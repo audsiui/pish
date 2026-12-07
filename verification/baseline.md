@@ -34,9 +34,13 @@ chunker, the per-message image reader, the BPE estimators, the per-message
 
 | Gate | Before (reference implementation in the test) | After | Ratio |
 |---|---|---|---|
-| Image replay, 300 images, keep=3, two requests in one turn | 600 disk reads / 808,644 B / 854 ms | 3 reads / 4,044 B / 13.7 ms | **200× loads, 200× bytes**, 62× wall clock |
-| Compression budget, 10k messages, anchor hit | 680 ms per call, 1 BPE encode | 3.32 µs per call, 0 encodes | **205,000×** |
-| Telegram reply needing 114 messages | 318 renders (2 per chunk), 172 ms | **1 render**, 151 ms | **318× renders**, 1.1× wall clock |
+| Image replay, 300 images, keep=3, two requests in one turn | 600 disk reads / 808,644 B / 120 ms | 3 reads / 4,044 B / 2.7 ms | **200× loads, 200× bytes**, 44× wall clock |
+| Compression budget, 10k messages, anchor hit | 162 ms per call, 1 BPE encode | 715 ns per call, 0 encodes | **227,000×** |
+| Telegram reply needing 114 messages | 318 renders (2 per chunk), 41.8 ms | **1 render**, 32.8 ms | **318× renders**, 1.3× wall clock |
+
+Wall-clock numbers move with machine load (earlier runs of the same gates gave
+854 ms / 680 ms / 172 ms for the "before" column); the counters do not. The
+ratio claims rest on the counters; the timings are there to show the direction.
 
 Counter variants (no wall clock involved, so they are stable):
 
