@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2c4953653dfc184f8c827d23b2f2266428a0a5463391740b746e6ed50a2ff0df # shrinks to reply = "\u{b}`'``~***`�/)\u{50e35}\u{feff}k.IѨ\u{b}%\u{202e}p"
+cc 12be3ad64b6fc31fe15c93b1d38d045cef7d341e8c3a3b7ead2f53964cf2a821 # shrinks to reply = "À*aa0(𐀀0\0 𐀀0\0𐀀(A¡0\u{10068}Ä\u{10cb09}\u{84}<\u{74465}mj\u{e742}¥M`Q🕴Z].Æ\t\"\u{eb455}\u{8201a}\nÊB𐖷L$\u{d9e3e}\\\u{b}%\u{fe11f}:\u{1b}$t\t\u{9d907}\u{ebf9f}🕴.\u{7f}\u{88d42}?\u{e2f2e}Ѩ\u{52ee6}8.\r\u{eee0f}{$'?r]:ï\u{7f}'5* _italic_ \n\n**bold** \n```rust\nlet x = 1;\n```\n\n\n**bold** \n\n**bold** \n\n**bold** ", max = 111

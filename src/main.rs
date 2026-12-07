@@ -8,6 +8,8 @@ mod daemon;
 mod defaults;
 mod doctor;
 mod ipc;
+#[cfg(kani)]
+mod kani_proofs;
 mod learn;
 mod logging;
 mod memory;

@@ -65,6 +65,14 @@ impl TelegramSender for BotSender {
     }
 }
 
+/// The shared sender for one `AppState`; `None` when Telegram is not enabled.
+fn bot_sender(state: &AppState) -> Option<BotSender> {
+    state.telegram_client.get().map(|client| BotSender {
+        client: client.clone(),
+        config: state.config.telegram.clone(),
+    })
+}
+
 /// Queue a final reply and try to deliver it immediately. Only a failed
 /// enqueue is an error: a failed send stays pending for the worker.
 pub async fn enqueue_and_send(state: &AppState, chat_id: i64, text: &str) -> anyhow::Result<()> {

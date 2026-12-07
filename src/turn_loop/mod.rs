@@ -131,11 +131,19 @@ impl TurnState {
         }
     }
 
-    pub(crate) fn anchor(&self) -> Option<(u64, i64)> {
-        match (self.last_prompt_tokens, self.last_request_seq) {
-            (Some(tokens), Some(seq)) => Some((tokens, seq)),
-            _ => None,
-        }
+    /// Prompt size for the next request, from the anchor when it still fits.
+    fn budget(
+        &self,
+        history: &[crate::store::MessageRow],
+        system_prompt: &str,
+        tool_tokens: usize,
+    ) -> usize {
+        compression::budget_tokens(
+            self.usage_anchor.as_ref(),
+            history,
+            system_prompt,
+            tool_tokens,
+        )
     }
 }
 
@@ -856,10 +864,12 @@ async fn handle_assistant_turn(
         state.touch();
         let _ = store.touch_session(&session.id).await;
 
-        let tool_tokens = compress::estimate_tool_tokens(
-            &tools::definitions_for(session.toolsets().as_deref(), &[]).unwrap_or_default(),
-        );
-        if let Err(err) = compression::maybe_prune(
+        let tool_tokens =
+            daemon::tool_payload_for(&ctx.state, session.toolsets().as_deref(), &[]).tokens;
+        let system_prompt = session.system_prompt();
+        let mut history = session.messages_snapshot();
+        let mut tokens = state.budget(&history, &system_prompt, tool_tokens);
+        match compression::maybe_prune(
             &ctx.state,
             session,
             &ctx.cancel,
@@ -1066,7 +1076,22 @@ async fn record_response_usage(
     let cost = usage.estimated_cost_usd(&price);
     state.usage.add(usage);
     state.estimated_cost_usd += cost;
-    state.last_prompt_tokens = Some(usage.prompt_tokens);
+    state.usage_anchor = state
+        .request_anchor
+        .as_ref()
+        .map(|anchor| compression::UsageAnchor {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            base_len: anchor.base_len,
+            base_last_id: anchor.base_last_id.clone(),
+            base_last_seq: anchor.base_last_seq,
+        });
+    if let Some(anchor) = state.usage_anchor.as_ref() {
+        let store = ctx.state.sessions.store();
+        if let Err(err) = session.set_usage_anchor(store, anchor).await {
+            log::warn!("保存 usage anchor 失败: {err:#}");
+        }
+    }
     if let Err(err) = session
         .add_usage(ctx.state.sessions.store(), &usage, cost)
         .await

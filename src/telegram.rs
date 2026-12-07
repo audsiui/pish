@@ -719,11 +719,15 @@ async fn send_one_rich_or_fallback(
     send_markdown_path(bot, chat_id, &part.raw).await
 }
 
-/// Send one chunk as MarkdownV2; a refusal the formatting caused is resent as
-/// plain text with the markers stripped, so the reader never sees `**` or `|`.
-/// A failure that may already be in the chat is reported instead of resent.
-async fn send_markdown_or_plain(bot: &Bot, chat_id: ChatId, text: &str) -> Result<Option<i32>> {
-    let markdown = to_markdown_v2(text);
+/// Send one already-rendered chunk as MarkdownV2; a refusal the formatting caused
+/// is resent as plain text with the markers stripped, so the reader never sees
+/// `**` or `|`. A failure that may already be in the chat is reported instead of
+/// resent.
+async fn send_formatted_or_plain(
+    bot: &Bot,
+    chat_id: ChatId,
+    markdown: &str,
+) -> Result<Option<i32>> {
     match bot
         .send_message(chat_id, markdown)
         .parse_mode(ParseMode::MarkdownV2)

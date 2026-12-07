@@ -118,6 +118,45 @@ impl AppState {
     }
 }
 
+/// Tool definitions for one tool surface, cached with their token cost.
+///
+/// The definitions are the largest constant part of every request and the token
+/// estimate is a stable function of them, so both are computed once per distinct
+/// `(toolsets, excluded)` pair instead of once per model round-trip.
+pub(crate) fn tool_payload_for(
+    state: &AppState,
+    toolsets: Option<&[String]>,
+    excluded: &[&'static str],
+) -> Arc<ToolPayload> {
+    let key = format!("{toolsets:?}|{}", excluded.join(","));
+    if let Ok(cache) = state.tool_payloads.lock()
+        && let Some(payload) = cache.get(&key)
+    {
+        return payload.clone();
+    }
+    #[cfg(test)]
+    crate::perf::bump_tool_payload_build();
+    let definitions = crate::tools::definitions_for(toolsets, excluded).unwrap_or_else(|err| {
+        log::warn!("toolset 解析失败，回退到全部工具: {err}");
+        crate::tools::definitions_for(None, excluded).unwrap_or_default()
+    });
+    let tokens = match serde_json::to_string(&definitions) {
+        Ok(json) => crate::compress::estimate_tokens_rough(&json),
+        Err(err) => {
+            log::warn!("序列化工具定义失败: {err}");
+            0
+        }
+    };
+    let payload = Arc::new(ToolPayload {
+        definitions,
+        tokens,
+    });
+    if let Ok(mut cache) = state.tool_payloads.lock() {
+        cache.insert(key, payload.clone());
+    }
+    payload
+}
+
 pub(crate) fn provider_for(state: &AppState, model: &str) -> Arc<Provider> {
     let mut providers = state.providers.lock().unwrap();
     providers
@@ -150,7 +189,15 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     }
     let (notice_tx, notice_rx) = mpsc::unbounded_channel::<SessionNotice>();
     crate::cron::legacy::remove_os_tick_tasks(&paths);
-    let (cron, trigger_rx) = CronService::new(&paths, &config, notice_tx.clone()).await?;
+    // One Telegram client for the whole process: cron delivery, the outbox
+    // worker, and the adapter all share its connection pool.
+    let telegram_client = if config.telegram.enabled() {
+        Some(crate::telegram::TelegramClient::new(&config.telegram)?)
+    } else {
+        None
+    };
+    let (cron, trigger_rx) =
+        CronService::new(&paths, &config, notice_tx.clone(), telegram_client.as_ref()).await?;
     let telegram_health = std::sync::Mutex::new(if config.telegram.enabled() {
         AdapterHealth::new("starting", None)
     } else {
@@ -2073,6 +2120,8 @@ mod cancel_tests {
             update: Arc::new(std::sync::Mutex::new(UpdateInfo::default())),
             instance_id: Uuid::new_v4().to_string(),
             providers: std::sync::Mutex::new(HashMap::new()),
+            tool_payloads: std::sync::Mutex::new(HashMap::new()),
+            telegram_client: std::sync::OnceLock::new(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
             restart_requested: AtomicBool::new(false),
@@ -2119,6 +2168,8 @@ mod cancel_tests {
             update: Arc::new(std::sync::Mutex::new(UpdateInfo::default())),
             instance_id: Uuid::new_v4().to_string(),
             providers: std::sync::Mutex::new(HashMap::new()),
+            tool_payloads: std::sync::Mutex::new(HashMap::new()),
+            telegram_client: std::sync::OnceLock::new(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
             restart_requested: AtomicBool::new(false),
@@ -2301,6 +2352,8 @@ mod cancel_tests {
             update: Arc::new(std::sync::Mutex::new(UpdateInfo::default())),
             instance_id: Uuid::new_v4().to_string(),
             providers: std::sync::Mutex::new(HashMap::new()),
+            tool_payloads: std::sync::Mutex::new(HashMap::new()),
+            telegram_client: std::sync::OnceLock::new(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
             restart_requested: AtomicBool::new(false),
@@ -3628,7 +3681,12 @@ mod cancel_tests {
             !pending[0].sha256.is_empty(),
             "stored under its content hash"
         );
-        assert!(std::path::Path::new(&pending[0].path).is_file());
+        let json = serde_json::to_string(&pending).unwrap();
+        let loaded =
+            crate::attachments::load_images(&state.paths.attachments, &session.id, Some(&json))
+                .expect("the stored image is readable by hash");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].mime, "image/png");
         state.sessions.delete(&session.id).await.unwrap();
         let _ = std::fs::remove_dir_all(state.paths.home.clone());
     }
@@ -3783,6 +3841,8 @@ mod cron_tests {
             update: Arc::new(std::sync::Mutex::new(UpdateInfo::default())),
             instance_id: Uuid::new_v4().to_string(),
             providers: std::sync::Mutex::new(HashMap::new()),
+            tool_payloads: std::sync::Mutex::new(HashMap::new()),
+            telegram_client: std::sync::OnceLock::new(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
             restart_requested: AtomicBool::new(false),

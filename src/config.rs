@@ -610,6 +610,7 @@ impl Config {
             }
             "compression_model" => Some(self.compression_model.clone().unwrap_or_default()),
             "vision_model" => Some(self.vision_model.clone().unwrap_or_default()),
+            "vision.replay_recent_images" => Some(self.vision.replay_recent_images.to_string()),
             "reasoning_effort" => Some(
                 self.reasoning_effort
                     .map(|level| level.as_str().to_string())
@@ -755,6 +756,12 @@ impl Config {
                 } else {
                     self.vision_model = Some(value.trim().to_string());
                 }
+            }
+            "vision.replay_recent_images" => {
+                self.vision.replay_recent_images = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("vision.replay_recent_images 必须是整数: {value}"))?;
             }
             "reasoning_effort" => {
                 let trimmed = value.trim();

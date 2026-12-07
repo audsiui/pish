@@ -225,15 +225,36 @@ fn closing_backticks(bytes: &[u8], from: usize, run: usize) -> Option<usize> {
 /// One message piece: the reopen markers, the body taken verbatim from the
 /// rendered reply, and the close markers.
 ///
-/// Only entities the rest of the reply really closes are carried: a marker
-/// nothing pairs with is a literal character the cut did not break.
-pub(crate) fn carry_raw_emphasis(
-    content: &str,
-    chunks: &[String],
-    max_units: usize,
-) -> Vec<String> {
-    if chunks.len() <= 1 {
-        return chunks.to_vec();
+/// Keeping the three parts apart is what makes the no-content-lost property
+/// checkable exactly: the bodies concatenated are the rendered reply, byte for
+/// byte. Only markers are ever added.
+struct Piece {
+    prefix: String,
+    body: String,
+    suffix: String,
+}
+
+impl Piece {
+    fn render(&self) -> String {
+        let mut out =
+            String::with_capacity(self.prefix.len() + self.body.len() + self.suffix.len());
+        out.push_str(&self.prefix);
+        out.push_str(&self.body);
+        out.push_str(&self.suffix);
+        out
+    }
+}
+
+fn split_pieces(formatted: &str, max_utf16: usize) -> Vec<Piece> {
+    let whole = || {
+        vec![Piece {
+            prefix: String::new(),
+            body: formatted.to_string(),
+            suffix: String::new(),
+        }]
+    };
+    if formatted.is_empty() || max_utf16 < MIN_SPLIT_BUDGET {
+        return whole();
     }
     let units = parse_units(formatted);
     if units.is_empty() {
@@ -327,16 +348,13 @@ mod tests {
     use super::*;
     use crate::telegram_markdown::{plain_text, to_markdown_v2};
 
-    /// Index of the chunk holding an unterminated opener, plus the carried copy.
-    fn straddling(content: &str, marker: &str, budget: usize) -> (Vec<String>, usize, Vec<String>) {
-        let chunks = chunk_markdown_message(content, budget);
-        assert!(chunks.len() > 1, "content did not split: {chunks:?}");
-        let open = chunks
-            .iter()
-            .position(|chunk| chunk.matches(marker).count() % 2 == 1)
-            .unwrap_or_else(|| panic!("{marker} never straddled a cut: {chunks:?}"));
-        let carried = carry_raw_emphasis(content, &chunks, 4096);
-        (chunks, open, carried)
+    fn plain(chunks: &[String]) -> String {
+        crate::telegram_markdown::plain_squash(
+            &chunks
+                .iter()
+                .map(|chunk| plain_text(chunk))
+                .collect::<String>(),
+        )
     }
 
     fn entities_balanced(chunk: &str) -> bool {
@@ -374,6 +392,10 @@ mod tests {
             );
             assert!(entities_balanced(chunk), "unbalanced entity: {chunk:?}");
         }
+        assert_eq!(
+            plain(&chunks),
+            crate::telegram_markdown::plain_squash(&plain_text(&formatted))
+        );
     }
 
     #[test]
@@ -386,6 +408,10 @@ mod tests {
             assert!(utf16_len(chunk) <= 300, "{}", utf16_len(chunk));
             assert!(entities_balanced(chunk), "unbalanced fence: {chunk:?}");
         }
+        assert_eq!(
+            plain(&chunks),
+            crate::telegram_markdown::plain_squash(&plain_text(&formatted))
+        );
     }
 
     #[test]
@@ -396,6 +422,10 @@ mod tests {
         for chunk in &chunks {
             assert!(utf16_len(chunk) <= 100, "{}", utf16_len(chunk));
         }
+        assert_eq!(
+            plain(&chunks),
+            crate::telegram_markdown::plain_squash(&plain_text(&formatted))
+        );
     }
 
     #[test]
@@ -403,12 +433,15 @@ mod tests {
         let formatted = r"a\.b\\c\*d".repeat(50);
         let chunks = split_formatted_markdown(&formatted, 64);
         for chunk in &chunks {
-            for line in chunk.lines() {
-                if line.contains('|') && !line.trim().is_empty() {
-                    assert!(line.trim_end().ends_with('|'), "table row was cut: {line}");
-                }
-            }
+            assert!(
+                !chunk.ends_with('\\') || chunk.ends_with("\\\\"),
+                "{chunk:?}"
+            );
         }
+        assert_eq!(
+            plain(&chunks),
+            crate::telegram_markdown::plain_squash(&plain_text(&formatted))
+        );
     }
 
     #[test]
@@ -423,5 +456,92 @@ mod tests {
         let formatted = to_markdown_v2("*bold* and `code` and 中文");
         let chunks = split_formatted_markdown(&formatted, 4096);
         assert_eq!(chunks, vec![formatted]);
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use crate::telegram_markdown::to_markdown_v2;
+    use proptest::prelude::*;
+
+    fn text() -> impl Strategy<Value = String> {
+        proptest::collection::vec(any::<char>(), 0..400)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn markdown() -> impl Strategy<Value = String> {
+        (
+            proptest::collection::vec(any::<char>(), 0..200),
+            proptest::collection::vec(0usize..6, 0..12),
+        )
+            .prop_map(|(chars, marks)| {
+                let mut text = chars.into_iter().collect::<String>();
+                for mark in marks {
+                    text.push_str(match mark {
+                        0 => "\n\n**bold** ",
+                        1 => " _italic_ ",
+                        2 => " `code` ",
+                        3 => "\n```rust\nlet x = 1;\n```\n",
+                        4 => " ~~gone~~ ",
+                        _ => " ||secret|| ",
+                    });
+                }
+                text
+            })
+    }
+
+    fn balanced(text: &str) -> bool {
+        let mut state = State::default();
+        for unit in parse_units(text) {
+            state.apply(unit.sig);
+        }
+        state.open.is_empty() && state.fence.is_none()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
+
+        /// INV-TG-1 / B08: no piece ever exceeds the ceiling, and nothing panics.
+        #[test]
+        fn chunks_fit_the_ceiling(reply in markdown(), max in 64usize..512) {
+            let formatted = to_markdown_v2(&reply);
+            let pieces = split_pieces(&formatted, max);
+            prop_assert!(!pieces.is_empty());
+            for piece in &pieces {
+                let rendered = piece.render();
+                prop_assert!(
+                    utf16_len(&rendered) <= max || utf16_len(&piece.body) > max,
+                    "piece of {} units over the {max} ceiling",
+                    utf16_len(&rendered)
+                );
+            }
+        }
+
+        /// INV-TG-2: the bodies concatenate back to the rendered reply exactly;
+        /// only markers are added, and every piece balances on its own.
+        #[test]
+        fn bodies_are_preserved_verbatim(reply in markdown(), max in 64usize..400) {
+            let formatted = to_markdown_v2(&reply);
+            let pieces = split_pieces(&formatted, max);
+            let bodies = pieces.iter().map(|piece| piece.body.as_str()).collect::<String>();
+            prop_assert_eq!(bodies, formatted);
+            for piece in &pieces {
+                prop_assert!(balanced(&piece.render()), "unbalanced piece");
+            }
+        }
+
+        /// A reply that already fits is returned byte for byte as one piece.
+        #[test]
+        fn fitting_text_is_returned_unchanged(reply in text()) {
+            let formatted = to_markdown_v2(&reply);
+            let pieces = split_pieces(&formatted, 4_096);
+            prop_assert_eq!(pieces.len(), 1);
+            prop_assert_eq!(pieces[0].body.as_str(), formatted.as_str());
+            if balanced(&formatted) {
+                prop_assert!(pieces[0].prefix.is_empty());
+                prop_assert!(pieces[0].suffix.is_empty());
+            }
+        }
     }
 }

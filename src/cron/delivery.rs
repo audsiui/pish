@@ -20,8 +20,8 @@ pub struct TelegramDelivery {
 }
 
 impl TelegramDelivery {
-    pub fn new(config: TelegramConfig) -> Self {
-        Self { config }
+    pub fn new(client: Arc<crate::telegram::TelegramClient>, config: TelegramConfig) -> Self {
+        Self { client, config }
     }
 }
 

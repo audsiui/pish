@@ -151,6 +151,12 @@ fn probe_jpeg(data: &[u8]) -> Option<(u32, u32)> {
 /// An image already inside both limits is returned untouched: decoding and
 /// re-encoding costs milliseconds per picture and changes the bytes for no gain.
 pub fn prepare_image(image: ImageData) -> Result<ImageData> {
+    if image.data.len() <= MAX_IMAGE_BYTES
+        && probe_dimensions(&image.data)
+            .is_some_and(|(width, height)| width.max(height) <= MAX_IMAGE_SIDE)
+    {
+        return Ok(image);
+    }
     let format =
         image::guess_format(&image.data).map_err(|err| anyhow::anyhow!("图片解码失败: {err}"))?;
     let mut decoded = image::load_from_memory_with_format(&image.data, format)
@@ -387,8 +393,10 @@ pub fn load_images(
         if !canonical.starts_with(&expected) {
             bail!("图片附件路径越界: {path}");
         }
-        let data = std::fs::read(&canonical)
-            .with_context(|| format!("读取图片附件失败: {}", item.path))?;
+        let data =
+            std::fs::read(&canonical).with_context(|| format!("读取图片附件失败: {path}"))?;
+        #[cfg(test)]
+        crate::perf::bump_image_load(data.len() as u64);
         images.push(ImageData {
             mime: item.mime,
             data,
@@ -622,6 +630,43 @@ mod tests {
         let err = load_images(&paths.attachments, "s1", Some(&missing)).unwrap_err();
         assert!(err.to_string().contains("图片附件不存在"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replay_plan_keeps_a_bounded_window() {
+        let plan = ImageReplayPlan::new(300, 3);
+        assert_eq!(plan.frontier, 297);
+        let replayed = (0..300).filter(|slot| plan.should_replay(*slot)).count();
+        assert_eq!(replayed, 3);
+
+        let plan = ImageReplayPlan::new(2, 3);
+        assert_eq!(plan.frontier, 0);
+        assert_eq!(plan.replay_count(), 2);
+
+        let plan = ImageReplayPlan::new(300, 0);
+        assert_eq!(plan.replay_count(), 0);
+
+        for total in 0..40usize {
+            for keep in 1..6usize {
+                let plan = ImageReplayPlan::new(total, keep);
+                let replayed = (0..total).filter(|slot| plan.should_replay(*slot)).count();
+                assert_eq!(replayed, plan.replay_count());
+                assert!(plan.frontier <= total);
+                if total > keep {
+                    assert!(replayed >= keep && replayed < 2 * keep);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn count_images_is_pure_and_tolerant() {
+        assert_eq!(count_images(None), 0);
+        assert_eq!(count_images(Some("[]")), 0);
+        assert_eq!(count_images(Some("  ")), 0);
+        assert_eq!(count_images(Some(r#"[{"mime":"image/png"}]"#)), 1);
+        assert_eq!(count_images(Some(r#"[{"mime":"a"},{"mime":"b"}]"#)), 2);
+        assert_eq!(count_images(Some("not-json")), 1);
     }
 }
 

@@ -600,6 +600,42 @@ mod tests {
     }
 
     #[test]
+    fn restart_helper_runs_in_its_own_systemd_scope() {
+        let argv = systemd_run_argv(
+            std::path::Path::new("/usr/local/bin/pish"),
+            std::path::Path::new("/home/u/.pish"),
+            4242,
+            "pish-restart-unit",
+        );
+        let argv = argv
+            .iter()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(argv[0], "systemd-run");
+        // `--collect` + `--unit` are what keep the helper alive after the
+        // daemon's own unit stops.
+        assert!(argv.contains(&"--quiet".to_string()), "{argv:?}");
+        assert!(argv.contains(&"--collect".to_string()), "{argv:?}");
+        assert!(argv.iter().any(|arg| arg == "--unit"), "{argv:?}");
+        assert!(
+            argv.iter().any(|arg| arg == "pish-restart-unit"),
+            "{argv:?}"
+        );
+        assert!(
+            argv.iter()
+                .any(|arg| arg == "--setenv=PISH_HOME=/home/u/.pish"),
+            "{argv:?}"
+        );
+        let separator = argv
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("argv separator");
+        assert_eq!(argv[separator + 1], "/usr/local/bin/pish");
+        assert_eq!(argv[separator + 2], "__restart-helper");
+        assert_eq!(argv.last().map(String::as_str), Some("4242"));
+    }
+
+    #[test]
     fn current_exe_for_restart_exists() {
         assert!(current_exe_for_restart().unwrap().exists());
     }

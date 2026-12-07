@@ -55,21 +55,32 @@ pub(crate) fn build_api_messages(
         match row.role.as_str() {
             "user" => {
                 let mut content = row.content.clone();
-                let images = match crate::attachments::load_images(
-                    attachments_dir,
-                    &row.session_id,
-                    row.attachments_json.as_deref(),
-                ) {
-                    Ok(images) => images,
-                    Err(err) => {
-                        // A missing attachment must not break replay: tell the
-                        // model the image existed and could not be loaded.
-                        log::warn!("加载图片附件失败: {err:#}");
-                        content.push_str(&format!("\n\n[image attachment unavailable: {err:#}]"));
-                        Vec::new()
+                let mut attached: Vec<&ImageData> = Vec::new();
+                let stored =
+                    crate::attachments::parse_stored_images(row.attachments_json.as_deref());
+                for (index, item) in stored.iter().enumerate() {
+                    let replayable = replay.should_replay(slot);
+                    slot += 1;
+                    if !replayable {
+                        content.push_str("\n\n");
+                        content.push_str(&item.marker());
+                        continue;
                     }
-                };
-                if images.is_empty() {
+                    match images.get(&row.id).and_then(|list| list.get(index)) {
+                        Some(image) => attached.push(image),
+                        None => {
+                            // The plan asked for these pixels and they are not
+                            // there: say so instead of silently dropping the
+                            // image from the model's view of the history.
+                            log::warn!("图片附件 {} 无法回放（缺失或损坏）", row.id);
+                            content.push_str(&format!(
+                                "\n\n[image attachment unavailable: {}]",
+                                item.reference()
+                            ));
+                        }
+                    }
+                }
+                if attached.is_empty() {
                     messages.push(user_message(&content));
                 } else {
                     messages.push(user_message_with_image_refs(&content, &attached));
@@ -259,6 +270,12 @@ fn flush_missing_tool_results(
             tool_status: Some("unknown".to_string()),
             tool_duration_ms: None,
             attachments_json: None,
+            rough_text_tokens: Some(crate::compress::estimate_message_rough(
+                "tool",
+                MISSING_TOOL_RESULT_NOTICE,
+                None,
+            ) as i64),
+            image_count: 0,
         });
     }
 }
@@ -366,8 +383,14 @@ mod tests {
             message(2, "user", "second"),
             message(3, "assistant", "ok"),
         ];
-        let messages =
-            build_api_messages("sys", &history, None, std::path::Path::new("unused")).unwrap();
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+        )
+        .unwrap();
         assert_eq!(roles(&messages), vec!["system", "user", "assistant"]);
         let ChatCompletionRequestMessage::User(user) = &messages[1] else {
             panic!("expected user");
@@ -386,8 +409,14 @@ mod tests {
             tool(3, "call-1", "content"),
             message(4, "assistant", "done"),
         ];
-        let messages =
-            build_api_messages("sys", &history, None, std::path::Path::new("unused")).unwrap();
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+        )
+        .unwrap();
         assert_eq!(
             roles(&messages),
             vec!["system", "user", "assistant", "tool", "tool", "assistant"]
@@ -409,8 +438,14 @@ mod tests {
             tool(2, "call-ghost", "stale"),
             message(3, "assistant", "hello"),
         ];
-        let messages =
-            build_api_messages("sys", &history, None, std::path::Path::new("unused")).unwrap();
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+        )
+        .unwrap();
         assert_eq!(roles(&messages), vec!["system", "user", "assistant"]);
     }
 
@@ -422,8 +457,14 @@ mod tests {
             tool(3, "call-1", "content"),
             message(4, "assistant", "unsolicited"),
         ];
-        let messages =
-            build_api_messages("sys", &history, None, std::path::Path::new("unused")).unwrap();
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+        )
+        .unwrap();
         assert_eq!(
             roles(&messages),
             vec!["system", "user", "assistant", "tool", "assistant"],
@@ -437,8 +478,14 @@ mod tests {
             assistant_calls(2, "", &[("call-1", "read_file")]),
             assistant_calls(3, "", &[("call-2", "read_file")]),
         ];
-        let messages =
-            build_api_messages("sys", &history, None, std::path::Path::new("unused")).unwrap();
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+        )
+        .unwrap();
         assert_eq!(
             roles(&messages),
             vec!["system", "user", "assistant", "tool", "assistant", "tool"]
@@ -451,8 +498,14 @@ mod tests {
             message(2, "assistant", "plain"),
             assistant_calls(3, "", &[("call-1", "read_file")]),
         ];
-        let messages =
-            build_api_messages("sys", &history, None, std::path::Path::new("unused")).unwrap();
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+        )
+        .unwrap();
         assert_eq!(
             roles(&messages),
             vec!["system", "user", "assistant", "user", "assistant", "tool"]
@@ -474,8 +527,14 @@ mod tests {
             message(3, "summary", "we talked"),
             message(4, "assistant", "next"),
         ];
-        let messages =
-            build_api_messages("sys", &history, None, std::path::Path::new("unused")).unwrap();
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+        )
+        .unwrap();
         assert_eq!(
             roles(&messages),
             vec!["system", "user", "assistant", "user", "assistant"]
@@ -502,6 +561,40 @@ mod tests {
             .collect::<Vec<_>>();
         row.attachments_json = Some(serde_json::to_string(&stored).unwrap());
         row
+    }
+
+    fn image_map(row: &MessageRow, count: usize) -> HashMap<String, Arc<Vec<ImageData>>> {
+        let images = (0..count)
+            .map(|index| ImageData {
+                mime: "image/png".to_string(),
+                data: vec![index as u8; 4],
+            })
+            .collect::<Vec<_>>();
+        let mut map = HashMap::new();
+        map.insert(row.id.clone(), Arc::new(images));
+        map
+    }
+
+    fn image_parts(messages: &[ChatCompletionRequestMessage]) -> usize {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatCompletionRequestMessage::User(user) => Some(&user.content),
+                _ => None,
+            })
+            .map(|content| match content {
+                ChatCompletionRequestUserMessageContent::Array(parts) => parts
+                    .iter()
+                    .filter(|part| {
+                        matches!(
+                            part,
+                            ChatCompletionRequestUserMessageContentPart::ImageUrl(_)
+                        )
+                    })
+                    .count(),
+                _ => 0,
+            })
+            .sum()
     }
 
     #[test]

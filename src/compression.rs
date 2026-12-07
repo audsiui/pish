@@ -153,14 +153,15 @@ pub(crate) fn budget_tokens(
     system_prompt: &str,
     tool_tokens: usize,
 ) -> usize {
-    match anchor {
-        Some((prompt_tokens, last_seq)) => {
-            let added = history
-                .iter()
-                .filter(|message| message.seq > last_seq)
-                .map(compress::message_tokens)
-                .sum::<usize>();
-            (prompt_tokens as usize).saturating_add(added).max(estimate)
+    if let Some(anchor) = anchor.filter(|anchor| anchor.matches(history)) {
+        let mut tokens = anchor
+            .prompt_tokens
+            .saturating_add(anchor.completion_tokens) as usize;
+        let mut appended = &history[anchor.base_len..];
+        // The response that produced the anchor is itself the first appended
+        // row on the next request; its output is already in `completion_tokens`.
+        if appended.first().is_some_and(|row| row.role == "assistant") {
+            appended = &appended[1..];
         }
         tokens = appended.iter().fold(tokens, |total, row| {
             total.saturating_add(compress::message_tokens(row))
@@ -698,11 +699,17 @@ pub(crate) async fn maybe_prune(
         let old_tokens = compress::message_tokens(message);
         let mut stub_row = message.clone();
         stub_row.content = stub.clone();
+        stub_row.rough_text_tokens = Some(compress::estimate_message_rough(
+            &stub_row.role,
+            &stub,
+            stub_row.tool_calls.as_deref(),
+        ) as i64);
         let new_tokens = compress::message_tokens(&stub_row);
         candidates.push(Candidate {
             index,
             message_id: message.id.clone(),
             content: message.content.clone(),
+            stub_rough: stub_row.rough_text_tokens.unwrap_or(0).max(0) as usize,
             stub,
             reclaim: old_tokens.saturating_sub(new_tokens),
         });
@@ -734,7 +741,7 @@ pub(crate) async fn maybe_prune(
             continue;
         }
         if let Err(err) = store
-            .update_message_content(&candidate.message_id, &candidate.stub)
+            .update_message_content(&candidate.message_id, &candidate.stub, candidate.stub_rough)
             .await
         {
             let _ = std::fs::remove_file(&archive_path);
