@@ -1,21 +1,16 @@
-use async_openai::{
-    Client,
-    config::OpenAIConfig,
-    error::OpenAIError,
-    types::chat::{
-        ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
-        ChatCompletionRequestAssistantMessage, ChatCompletionRequestAssistantMessageContent,
-        ChatCompletionRequestMessage, ChatCompletionRequestMessageContentPartImage,
-        ChatCompletionRequestMessageContentPartText, ChatCompletionRequestSystemMessage,
-        ChatCompletionRequestSystemMessageContent, ChatCompletionRequestToolMessage,
-        ChatCompletionRequestToolMessageContent, ChatCompletionRequestUserMessage,
-        ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
-        ChatCompletionStreamOptions, ChatCompletionTools, CompletionUsage,
-        CreateChatCompletionRequestArgs, FunctionCall, ImageUrl, ReasoningEffort,
-    },
-};
 use base64::Engine;
 use futures::StreamExt;
+use openai_dive::v1::api::Client;
+use openai_dive::v1::error::APIError;
+use openai_dive::v1::resources::chat::{
+    ChatCompletionParametersBuilder, ChatCompletionStreamOptions, ChatCompletionTool, ChatMessage,
+    ChatMessageContent, ChatMessageContentPart, ChatMessageImageContentPart,
+    ChatMessageTextContentPart, DeltaChatMessage, DeltaToolCall, Function as DiveFunction,
+    ImageUrlType, ToolCall as DiveToolCall,
+};
+use openai_dive::v1::resources::shared::{
+    FinishReason as DiveFinishReason, ReasoningEffort, Usage,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +22,6 @@ use crate::usage::TokenUsage;
 
 const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
-const COMPLETE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Why a stream stopped. Mirrors the OpenAI wire values plus a catch-all.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +30,6 @@ pub enum FinishReason {
     Length,
     ToolCalls,
     ContentFilter,
-    FunctionCall,
     Other(String),
 }
 
@@ -47,7 +40,6 @@ impl FinishReason {
             Self::Length => "length",
             Self::ToolCalls => "tool_calls",
             Self::ContentFilter => "content_filter",
-            Self::FunctionCall => "function_call",
             Self::Other(value) => value,
         }
     }
@@ -72,6 +64,9 @@ pub struct ChatError {
     /// True once visible text or tool-call fragments reached the turn. Retrying
     /// after that would duplicate output, so the retry policy refuses.
     pub emitted: bool,
+    /// Usage reported before the request ended. A cancelled or timed-out stream
+    /// may have consumed tokens without producing an `AssistantTurn`.
+    pub usage: Option<TokenUsage>,
 }
 
 impl ChatError {
@@ -81,6 +76,7 @@ impl ChatError {
             message: "对话已中断".to_string(),
             status: None,
             emitted: false,
+            usage: None,
         }
     }
 
@@ -95,57 +91,100 @@ impl ChatError {
     }
 }
 
-fn chat_error(err: OpenAIError, emitted: bool) -> ChatError {
+/// Map openai_dive's error enum onto the transport-neutral policy the turn loop
+/// has always used. The variants carry no status code except `UnknownError`, so
+/// the status is reconstructed from the variant; `ServerError` is reserved by
+/// the crate for reqwest transport failures, not HTTP 5xx.
+fn chat_error(err: APIError, emitted: bool) -> ChatError {
     match err {
-        OpenAIError::Reqwest(err) => ChatError {
-            kind: if err.is_timeout() {
+        APIError::AuthenticationError(body) => api_error(401, body, emitted),
+        APIError::BadRequestError(body) => api_error(400, body, emitted),
+        APIError::PermissionError(body) => api_error(403, body, emitted),
+        APIError::NotFoundError(body) => api_error(404, body, emitted),
+        APIError::GoneError(body) => api_error(410, body, emitted),
+        APIError::RateLimitError(body) => api_error(429, body, emitted),
+        APIError::InvalidRequestError(body) => api_error(400, body, emitted),
+        APIError::UnknownError(status, body) => {
+            if status >= 100 {
+                api_error(status, body, emitted)
+            } else {
+                ChatError {
+                    kind: ChatErrorKind::Unknown,
+                    message: api_body(&body),
+                    status: None,
+                    emitted,
+                    usage: None,
+                }
+            }
+        }
+        APIError::ServerError(message) => {
+            let lower = message.to_ascii_lowercase();
+            let kind = if lower.contains("timed out") || lower.contains("timeout") {
                 ChatErrorKind::Timeout
             } else {
                 ChatErrorKind::Transport
-            },
-            message: err.to_string(),
-            status: None,
-            emitted,
-        },
-        OpenAIError::ApiError(api) => ChatError {
-            kind: ChatErrorKind::Api,
-            message: api_body(&api),
-            status: Some(api.status_code.as_u16()),
-            emitted,
-        },
-        OpenAIError::StreamError(err) => ChatError {
+            };
+            ChatError {
+                kind,
+                message,
+                status: None,
+                emitted,
+                usage: None,
+            }
+        }
+        APIError::StreamError(message) => ChatError {
             kind: ChatErrorKind::Stream,
-            message: err.to_string(),
+            message,
             status: None,
             emitted,
+            usage: None,
         },
-        other => ChatError {
+        APIError::ParseError(message) | APIError::FileError(message) => ChatError {
             kind: ChatErrorKind::Unknown,
-            message: other.to_string(),
+            message,
             status: None,
             emitted,
+            usage: None,
+        },
+        APIError::WebSocketError(message) => ChatError {
+            kind: ChatErrorKind::Unknown,
+            message,
+            status: None,
+            emitted,
+            usage: None,
         },
     }
 }
 
-fn api_body(api: &async_openai::error::ApiErrorResponse) -> String {
-    let mut parts = vec![api.api_error.message.clone()];
-    if let Some(kind) = api.api_error.r#type.as_deref()
-        && !kind.trim().is_empty()
-    {
-        parts.push(kind.to_string());
+fn api_error(status: u16, body: String, emitted: bool) -> ChatError {
+    ChatError {
+        kind: ChatErrorKind::Api,
+        message: api_body(&body),
+        status: Some(status),
+        emitted,
+        usage: None,
     }
-    if let Some(code) = api.api_error.code.as_deref()
-        && !code.trim().is_empty()
-    {
-        parts.push(code.to_string());
+}
+
+/// Extract the human-readable provider error fields from the JSON body. Some
+/// compatible endpoints wrap the object in `error`, others send it directly;
+/// non-JSON bodies pass through unchanged.
+fn api_body(raw: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+        let error = value.get("error").unwrap_or(&value);
+        let mut parts = Vec::new();
+        for key in ["message", "type", "code", "param"] {
+            if let Some(text) = error.get(key).and_then(serde_json::Value::as_str)
+                && !text.trim().is_empty()
+            {
+                parts.push(text.to_string());
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join(" | ");
+        }
     }
-    if let Some(param) = api.api_error.param.as_deref()
-        && !param.trim().is_empty()
-    {
-        parts.push(param.to_string());
-    }
-    parts.join(" | ")
+    raw.to_string()
 }
 
 #[allow(dead_code)]
@@ -165,6 +204,9 @@ pub struct ToolCall {
 #[derive(Debug, Clone)]
 pub struct AssistantTurn {
     pub text: String,
+    /// Raw `reasoning_content` returned by thinking-mode providers, replayed
+    /// verbatim on later requests (DeepSeek/Kimi require the field back).
+    pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_calls_complete: bool,
     pub finish_reason: FinishReason,
@@ -172,7 +214,7 @@ pub struct AssistantTurn {
 }
 
 pub struct Provider {
-    client: Client<OpenAIConfig>,
+    client: Client,
     model: String,
     stream_options_unsupported: AtomicBool,
     /// Set once the endpoint rejects `reasoning_effort`; every later request
@@ -182,11 +224,10 @@ pub struct Provider {
 
 impl Provider {
     pub fn new(config: &Config, model: &str) -> Self {
-        let openai_config = OpenAIConfig::new()
-            .with_api_base(config.api_base.clone())
-            .with_api_key(config.api_key.clone());
+        let mut client = Client::new(config.api_key.clone());
+        client.set_base_url(config.api_base.trim_end_matches('/'));
         Self {
-            client: Client::with_config(openai_config),
+            client,
             model: model.to_string(),
             stream_options_unsupported: AtomicBool::new(false),
             reasoning_unsupported: AtomicBool::new(false),
@@ -196,20 +237,16 @@ impl Provider {
     /// One logical request. Retry policy lives in `turn_loop::retry`; this
     /// loop only drops request parameters the endpoint proved it cannot accept
     /// (`reasoning_effort`, `stream_options`), at most three attempts total.
-    ///
-    /// Note: async-openai's HTTP executor retries transport failures, 429 and
-    /// 5xx up to three times internally. That layer is not configurable in
-    /// 0.43, so a single call may already have retried before the turn-level
-    /// classifier sees an error.
+    #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat<F, G>(
         &self,
-        messages: Vec<ChatCompletionRequestMessage>,
-        tools: Option<Vec<ChatCompletionTools>>,
+        mut messages: Vec<ChatMessage>,
+        tools: Option<Vec<ChatCompletionTool>>,
         max_tokens: Option<u32>,
         reasoning: Option<ReasoningEffort>,
         cancel: &CancellationToken,
         mut on_text: F,
-        _on_reasoning: G,
+        mut on_reasoning: G,
     ) -> Result<AssistantTurn, ChatError>
     where
         F: FnMut(&str),
@@ -218,8 +255,14 @@ impl Provider {
         if cancel.is_cancelled() {
             return Err(ChatError::interrupted());
         }
+        if tools.as_ref().is_some_and(|tools| !tools.is_empty())
+            && crate::reasoning::echo_required(&self.model)
+        {
+            ensure_reasoning_echo(&mut messages);
+        }
         const MAX_ATTEMPTS: u32 = 3;
         let mut emitted = false;
+        let mut failed_usage = TokenUsage::default();
         for attempt in 1..=MAX_ATTEMPTS {
             let effort = reasoning
                 .clone()
@@ -232,13 +275,27 @@ impl Provider {
                     effort.clone(),
                     cancel,
                     &mut on_text,
+                    &mut on_reasoning,
                     &mut emitted,
                 )
                 .await;
-            let err = match result {
-                Ok(turn) => return Ok(turn),
+            let mut err = match result {
+                Ok(mut turn) => {
+                    if failed_usage.total_tokens > 0 {
+                        let mut usage = turn.usage.unwrap_or_default();
+                        usage.add(failed_usage);
+                        turn.usage = Some(usage);
+                    }
+                    return Ok(turn);
+                }
                 Err(err) => err,
             };
+            if let Some(usage) = err.usage {
+                failed_usage.add(usage);
+            }
+            if failed_usage.total_tokens > 0 {
+                err.usage = Some(failed_usage);
+            }
             if emitted || attempt == MAX_ATTEMPTS {
                 return Err(err);
             }
@@ -263,20 +320,22 @@ impl Provider {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn stream_once<F>(
+    async fn stream_once<F, G>(
         &self,
-        messages: &[ChatCompletionRequestMessage],
-        tools: Option<&[ChatCompletionTools]>,
+        messages: &[ChatMessage],
+        tools: Option<&[ChatCompletionTool]>,
         max_tokens: Option<u32>,
         reasoning: Option<ReasoningEffort>,
         cancel: &CancellationToken,
         on_text: &mut F,
+        on_reasoning: &mut G,
         emitted: &mut bool,
     ) -> Result<AssistantTurn, ChatError>
     where
         F: FnMut(&str),
+        G: FnMut(&str),
     {
-        let mut builder = CreateChatCompletionRequestArgs::default();
+        let mut builder = ChatCompletionParametersBuilder::default();
         builder
             .model(self.model.clone())
             .messages(messages.to_vec());
@@ -293,21 +352,26 @@ impl Provider {
             if uses_max_completion_tokens(&self.model) {
                 builder.max_completion_tokens(max_tokens);
             } else {
-                #[allow(deprecated)]
                 builder.max_tokens(max_tokens);
             }
         }
         if !self.stream_options_unsupported.load(Ordering::Relaxed) {
             builder.stream_options(ChatCompletionStreamOptions {
                 include_usage: Some(true),
-                ..Default::default()
+                continuous_usage_stats: None,
             });
         }
-        let request = builder.build().map_err(|err| chat_error(err, *emitted))?;
+        let parameters = builder.build().map_err(|err| ChatError {
+            kind: ChatErrorKind::Unknown,
+            message: err.to_string(),
+            status: None,
+            emitted: *emitted,
+            usage: None,
+        })?;
         let chat = self.client.chat();
         let mut stream = tokio::select! {
             _ = cancel.cancelled() => return Err(ChatError::interrupted()),
-            result = tokio::time::timeout(STREAM_REQUEST_TIMEOUT, chat.create_stream(request)) => {
+            result = tokio::time::timeout(STREAM_REQUEST_TIMEOUT, chat.create_stream(parameters)) => {
                 match result {
                     Ok(result) => result.map_err(|err| chat_error(err, *emitted))?,
                     Err(_) => {
@@ -316,6 +380,7 @@ impl Provider {
                             message: "等待模型响应超时（120s）".to_string(),
                             status: None,
                             emitted: *emitted,
+                            usage: None,
                         });
                     }
                 }
@@ -323,13 +388,20 @@ impl Provider {
         };
 
         let mut text = String::new();
+        let mut reasoning_text = String::new();
         let mut calls: Vec<PartialCall> = Vec::new();
         let mut usage: Option<TokenUsage> = None;
-        let mut finish_reason: Option<async_openai::types::chat::FinishReason> = None;
+        let mut finish_reason: Option<DiveFinishReason> = None;
 
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => return Err(ChatError::interrupted()),
+                _ = cancel.cancelled() => return Err(ChatError {
+                    kind: ChatErrorKind::Interrupted,
+                    message: "对话已中断".to_string(),
+                    status: None,
+                    emitted: *emitted,
+                    usage,
+                }),
                 item = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => {
                     match item {
                         Ok(Some(Ok(chunk))) => {
@@ -340,39 +412,44 @@ impl Provider {
                                 if let Some(reason) = choice.finish_reason {
                                     finish_reason = Some(reason);
                                 }
-                                let delta = choice.delta;
-                                if let Some(content) = delta.content
-                                    && !content.is_empty()
-                                {
-                                    text.push_str(&content);
-                                    *emitted = true;
-                                    on_text(&content);
-                                }
-                                if let Some(tool_calls) = delta.tool_calls {
-                                    for tool_call in tool_calls {
-                                        *emitted = true;
-                                        let index = tool_call.index as usize;
-                                        while calls.len() <= index {
-                                            calls.push(PartialCall::default());
-                                        }
-                                        let target = &mut calls[index];
-                                        if let Some(id) = tool_call.id {
-                                            target.id = id;
-                                        }
-                                        if let Some(function) = tool_call.function {
-                                            if let Some(name) = function.name {
-                                                target.name.push_str(&name);
-                                            }
-                                            if let Some(arguments) = function.arguments {
-                                                target.arguments.push_str(&arguments);
-                                            }
-                                        }
+                                match choice.delta {
+                                    DeltaChatMessage::Assistant {
+                                        content,
+                                        reasoning_content,
+                                        tool_calls,
+                                        ..
                                     }
+                                    | DeltaChatMessage::Untagged {
+                                        content,
+                                        reasoning_content,
+                                        tool_calls,
+                                        ..
+                                    } => apply_delta(
+                                        content,
+                                        reasoning_content,
+                                        tool_calls,
+                                        &mut text,
+                                        &mut reasoning_text,
+                                        &mut calls,
+                                        emitted,
+                                        on_text,
+                                        on_reasoning,
+                                    ),
+                                    _ => {}
                                 }
                             }
                         }
                         Ok(Some(Err(err))) => {
-                            return Err(chat_error(err, *emitted));
+                            // The provider already named a finish reason, so
+                            // the response is complete: a transport/decoder
+                            // failure while draining the tail must not throw
+                            // the turn away.
+                            if finish_reason.is_some() {
+                                break;
+                            }
+                            let mut error = chat_error(err, *emitted);
+                            error.usage = usage;
+                            return Err(error);
                         }
                         Ok(None) => break,
                         Err(_) => {
@@ -381,6 +458,7 @@ impl Provider {
                                 message: "模型流空闲超时（180s）".to_string(),
                                 status: None,
                                 emitted: *emitted,
+                                usage,
                             });
                         }
                     }
@@ -388,8 +466,25 @@ impl Provider {
             }
         }
 
-        let tool_calls_complete = finish_reason
-            == Some(async_openai::types::chat::FinishReason::ToolCalls)
+        // openai_dive treats a server-closed SSE stream as a normal end, so a
+        // missing finish_reason cannot be told apart from an endpoint that
+        // never sends one. A content-only response is still rejected: a
+        // truncated answer must never be persisted as complete. Tool-call
+        // fragments are the exception and fall through with
+        // `tool_calls_complete = false`, so the truncation policy retries the
+        // turn instead of executing half-written arguments (the behaviour
+        // before the provider migration).
+        if finish_reason.is_none() && !calls.iter().any(|call| !call.name.is_empty()) {
+            return Err(ChatError {
+                kind: ChatErrorKind::Stream,
+                message: "模型流在 finish_reason 之前结束".to_string(),
+                status: None,
+                emitted: *emitted,
+                usage,
+            });
+        }
+
+        let tool_calls_complete = finish_reason == Some(DiveFinishReason::ToolCalls)
             && !calls.is_empty()
             && calls
                 .iter()
@@ -415,6 +510,7 @@ impl Provider {
 
         Ok(AssistantTurn {
             text,
+            reasoning_content: (!reasoning_text.is_empty()).then_some(reasoning_text),
             tool_calls: calls,
             tool_calls_complete,
             finish_reason: convert_finish_reason(finish_reason),
@@ -422,58 +518,125 @@ impl Provider {
         })
     }
 
+    /// One non-tool completion (compaction summaries, vision descriptions).
+    ///
+    /// Implemented on the streaming path so a rejected request keeps the real
+    /// HTTP status: openai_dive's non-streaming `create` turns a 5xx body into
+    /// a status-less `InvalidRequestError`, which would stop the retry policy
+    /// from retrying a transient server failure.
     pub async fn complete(
         &self,
-        messages: Vec<ChatCompletionRequestMessage>,
+        messages: Vec<ChatMessage>,
         cancel: &CancellationToken,
     ) -> Result<(String, Option<TokenUsage>), ChatError> {
-        if cancel.is_cancelled() {
-            return Err(ChatError::interrupted());
-        }
-        let request = CreateChatCompletionRequestArgs::default()
-            .model(self.model.clone())
-            .messages(messages)
-            .build()
-            .map_err(|err| chat_error(err, false))?;
-
-        let chat = self.client.chat();
-        let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(ChatError::interrupted()),
-            result = tokio::time::timeout(COMPLETE_TIMEOUT, chat.create(request)) => {
-                match result {
-                    Ok(result) => result.map_err(|err| chat_error(err, false))?,
-                    Err(_) => {
-                        return Err(ChatError {
-                            kind: ChatErrorKind::Timeout,
-                            message: "模型请求超时（180s）".to_string(),
-                            status: None,
-                            emitted: false,
-                        });
-                    }
-                }
-            }
-        };
-        let text = response
-            .choices
-            .first()
-            .and_then(|choice| choice.message.content.clone())
-            .unwrap_or_default();
-        let usage = response.usage.as_ref().map(usage_from_openai);
-        Ok((text, usage))
+        let turn = self
+            .stream_chat(messages, None, None, None, cancel, |_| {}, |_| {})
+            .await?;
+        Ok((turn.text, turn.usage))
     }
 }
 
-fn usage_from_openai(raw: &CompletionUsage) -> TokenUsage {
+#[allow(clippy::too_many_arguments)]
+fn apply_delta(
+    content: Option<ChatMessageContent>,
+    reasoning_content: Option<String>,
+    tool_calls: Option<Vec<DeltaToolCall>>,
+    text: &mut String,
+    reasoning_text: &mut String,
+    calls: &mut Vec<PartialCall>,
+    emitted: &mut bool,
+    on_text: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+) {
+    if let Some(reasoning) = reasoning_content
+        && !reasoning.is_empty()
+    {
+        reasoning_text.push_str(&reasoning);
+        *emitted = true;
+        on_reasoning(&reasoning);
+    }
+    if let Some(content) = content {
+        let delta = content_text(content);
+        if !delta.is_empty() {
+            text.push_str(&delta);
+            *emitted = true;
+            on_text(&delta);
+        }
+    }
+    if let Some(tool_calls) = tool_calls {
+        for tool_call in tool_calls {
+            *emitted = true;
+            let index = tool_call.index.unwrap_or(0) as usize;
+            while calls.len() <= index {
+                calls.push(PartialCall::default());
+            }
+            let target = &mut calls[index];
+            if let Some(id) = tool_call.id {
+                target.id = id;
+            }
+            let function = tool_call.function;
+            if let Some(name) = function.name {
+                target.name.push_str(&name);
+            }
+            if let Some(arguments) = function.arguments {
+                target.arguments.push_str(&arguments);
+            }
+        }
+    }
+}
+
+/// DeepSeek/Kimi reject a replayed assistant turn whose `reasoning_content` is
+/// missing (DeepSeek V4 also rejects an empty string). A single space satisfies
+/// the non-empty check without fabricating reasoning; stored text wins.
+fn ensure_reasoning_echo(messages: &mut [ChatMessage]) {
+    for message in messages {
+        if let ChatMessage::Assistant {
+            reasoning_content, ..
+        } = message
+        {
+            let has_text = reasoning_content
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty());
+            if !has_text {
+                *reasoning_content = Some(" ".to_string());
+            }
+        }
+    }
+}
+
+fn content_text(content: ChatMessageContent) -> String {
+    match content {
+        ChatMessageContent::Text(text) => text,
+        ChatMessageContent::ContentPart(parts) => parts
+            .into_iter()
+            .filter_map(|part| match part {
+                ChatMessageContentPart::Text(part) => Some(part.text),
+                _ => None,
+            })
+            .collect(),
+        ChatMessageContent::None => String::new(),
+    }
+}
+
+fn usage_from_openai(raw: &Usage) -> TokenUsage {
     TokenUsage::from_openai(raw)
 }
 
-fn convert_finish_reason(reason: Option<async_openai::types::chat::FinishReason>) -> FinishReason {
+fn convert_finish_reason(reason: Option<DiveFinishReason>) -> FinishReason {
     match reason {
-        Some(async_openai::types::chat::FinishReason::Stop) => FinishReason::Stop,
-        Some(async_openai::types::chat::FinishReason::Length) => FinishReason::Length,
-        Some(async_openai::types::chat::FinishReason::ToolCalls) => FinishReason::ToolCalls,
-        Some(async_openai::types::chat::FinishReason::ContentFilter) => FinishReason::ContentFilter,
-        Some(async_openai::types::chat::FinishReason::FunctionCall) => FinishReason::FunctionCall,
+        Some(DiveFinishReason::StopSequenceReached | DiveFinishReason::EndTurn) => {
+            FinishReason::Stop
+        }
+        Some(DiveFinishReason::TokenLimitReached) => FinishReason::Length,
+        Some(DiveFinishReason::ToolCalls) => FinishReason::ToolCalls,
+        Some(DiveFinishReason::ContentFilterFlagged) => FinishReason::ContentFilter,
+        Some(DiveFinishReason::MalformedFunctionCall) => {
+            FinishReason::Other("malformed_function_call".to_string())
+        }
+        Some(DiveFinishReason::FinishReasonUnspecified) => {
+            FinishReason::Other("finish_reason_unspecified".to_string())
+        }
+        Some(DiveFinishReason::Other) => FinishReason::Other("other".to_string()),
         None => FinishReason::Other("none".to_string()),
     }
 }
@@ -546,108 +709,103 @@ fn stream_options_rejected(status: u16, body: &str) -> bool {
         .any(|needle| body.contains(needle))
 }
 
-pub fn system_message(text: impl Into<String>) -> ChatCompletionRequestMessage {
-    ChatCompletionRequestMessage::System(ChatCompletionRequestSystemMessage {
-        content: ChatCompletionRequestSystemMessageContent::Text(text.into()),
+pub fn system_message(text: impl Into<String>) -> ChatMessage {
+    ChatMessage::System {
+        content: ChatMessageContent::Text(text.into()),
         name: None,
-    })
+    }
 }
 
-pub fn user_message(text: impl Into<String>) -> ChatCompletionRequestMessage {
-    ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
-        content: ChatCompletionRequestUserMessageContent::Text(text.into()),
+pub fn user_message(text: impl Into<String>) -> ChatMessage {
+    ChatMessage::User {
+        content: ChatMessageContent::Text(text.into()),
         name: None,
-    })
+    }
 }
 
-pub fn user_message_with_images(
-    text: impl Into<String>,
-    images: &[ImageData],
-) -> ChatCompletionRequestMessage {
+pub fn user_message_with_images(text: impl Into<String>, images: &[ImageData]) -> ChatMessage {
     let images = images.iter().collect::<Vec<_>>();
     user_message_with_image_refs(text, &images)
 }
 
 /// Same as [`user_message_with_images`] over borrowed images, so a caller that
 /// already holds the pixels (a replay cache) never copies them to build a part.
-pub fn user_message_with_image_refs(
-    text: impl Into<String>,
-    images: &[&ImageData],
-) -> ChatCompletionRequestMessage {
+pub fn user_message_with_image_refs(text: impl Into<String>, images: &[&ImageData]) -> ChatMessage {
     if images.is_empty() {
         return user_message(text);
     }
 
     let mut parts = Vec::with_capacity(images.len() + 1);
-    parts.push(ChatCompletionRequestUserMessageContentPart::Text(
-        ChatCompletionRequestMessageContentPartText {
-            text: text.into(),
-            prompt_cache_breakpoint: None,
-        },
-    ));
+    parts.push(ChatMessageContentPart::Text(ChatMessageTextContentPart {
+        r#type: "text".to_string(),
+        text: text.into(),
+    }));
     for image in images {
         let encoded = base64::engine::general_purpose::STANDARD.encode(&image.data);
-        parts.push(ChatCompletionRequestUserMessageContentPart::ImageUrl(
-            ChatCompletionRequestMessageContentPartImage {
-                image_url: ImageUrl {
-                    url: format!("data:{};base64,{}", image.mime, encoded),
-                    detail: None,
-                },
-                prompt_cache_breakpoint: None,
+        parts.push(ChatMessageContentPart::Image(ChatMessageImageContentPart {
+            r#type: "image_url".to_string(),
+            image_url: ImageUrlType {
+                url: format!("data:{};base64,{}", image.mime, encoded),
+                detail: None,
             },
-        ));
+        }));
     }
 
-    ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
-        content: ChatCompletionRequestUserMessageContent::Array(parts),
+    ChatMessage::User {
+        content: ChatMessageContent::ContentPart(parts),
         name: None,
-    })
+    }
 }
 
-pub fn assistant_message(text: impl Into<String>) -> ChatCompletionRequestMessage {
-    ChatCompletionRequestMessage::Assistant(ChatCompletionRequestAssistantMessage {
-        content: Some(ChatCompletionRequestAssistantMessageContent::Text(
-            text.into(),
-        )),
-        ..Default::default()
-    })
+pub fn assistant_message(text: impl Into<String>, reasoning: Option<&str>) -> ChatMessage {
+    ChatMessage::Assistant {
+        content: Some(ChatMessageContent::Text(text.into())),
+        reasoning: None,
+        reasoning_content: reasoning.map(str::to_string),
+        refusal: None,
+        name: None,
+        audio: None,
+        tool_calls: None,
+    }
 }
 
 pub fn assistant_tool_calls_message(
     text: &str,
     calls: &[ToolCall],
-) -> ChatCompletionRequestMessage {
+    reasoning: Option<&str>,
+) -> ChatMessage {
     let tool_calls = calls
         .iter()
-        .map(|call| {
-            ChatCompletionMessageToolCalls::Function(ChatCompletionMessageToolCall {
-                id: call.id.clone(),
-                function: FunctionCall {
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                },
-            })
+        .map(|call| DiveToolCall {
+            id: call.id.clone(),
+            r#type: "function".to_string(),
+            function: DiveFunction {
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            },
         })
         .collect();
 
-    ChatCompletionRequestMessage::Assistant(ChatCompletionRequestAssistantMessage {
+    ChatMessage::Assistant {
         content: if text.is_empty() {
             None
         } else {
-            Some(ChatCompletionRequestAssistantMessageContent::Text(
-                text.to_string(),
-            ))
+            Some(ChatMessageContent::Text(text.to_string()))
         },
+        reasoning: None,
+        reasoning_content: reasoning.map(str::to_string),
+        refusal: None,
+        name: None,
+        audio: None,
         tool_calls: Some(tool_calls),
-        ..Default::default()
-    })
+    }
 }
 
-pub fn tool_message(tool_call_id: &str, content: &str) -> ChatCompletionRequestMessage {
-    ChatCompletionRequestMessage::Tool(ChatCompletionRequestToolMessage {
-        content: ChatCompletionRequestToolMessageContent::Text(content.to_string()),
+pub fn tool_message(tool_call_id: &str, content: &str) -> ChatMessage {
+    ChatMessage::Tool {
+        content: ChatMessageContent::Text(content.to_string()),
         tool_call_id: tool_call_id.to_string(),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -722,18 +880,19 @@ mod tests {
             message: "test".to_string(),
             status: None,
             emitted: false,
+            usage: None,
         };
         assert!(timeout.is_retryable());
     }
 
     #[test]
     fn stream_options_request_asks_for_usage() {
-        let request = CreateChatCompletionRequestArgs::default()
+        let request = ChatCompletionParametersBuilder::default()
             .model("m")
             .messages(vec![user_message("hi")])
             .stream_options(ChatCompletionStreamOptions {
                 include_usage: Some(true),
-                ..Default::default()
+                continuous_usage_stats: None,
             })
             .build()
             .unwrap();
@@ -814,6 +973,33 @@ mod tests {
         let second = rx.recv().await.unwrap();
         assert!(first.contains("\"stream_options\""), "{first}");
         assert!(!second.contains("\"stream_options\""), "{second}");
+    }
+
+    #[test]
+    fn thinking_families_pad_missing_reasoning() {
+        assert!(crate::reasoning::echo_required("deepseek-v4.1-flash"));
+        assert!(crate::reasoning::echo_required("kimi-k3.1-pro"));
+        assert!(!crate::reasoning::echo_required("gpt-5"));
+
+        let mut messages = vec![user_message("hi"), assistant_message("done", None)];
+        ensure_reasoning_echo(&mut messages);
+        let ChatMessage::Assistant {
+            reasoning_content, ..
+        } = &messages[1]
+        else {
+            panic!("expected assistant");
+        };
+        assert_eq!(reasoning_content.as_deref(), Some(" "));
+
+        let mut kept = vec![assistant_message("done", Some("why"))];
+        ensure_reasoning_echo(&mut kept);
+        let ChatMessage::Assistant {
+            reasoning_content, ..
+        } = &kept[0]
+        else {
+            panic!("expected assistant");
+        };
+        assert_eq!(reasoning_content.as_deref(), Some("why"));
     }
 
     #[test]
@@ -976,6 +1162,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_finish_reason_rejects_content_only_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            let body = sse(&[
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"content":"half"},"finish_reason":null}]}"#,
+            ]);
+            let response = response("200 OK", "text/event-stream", &body);
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let provider = Provider::new(&test_config(port), "m");
+        let result = provider
+            .stream_chat(
+                vec![user_message("hi")],
+                None,
+                None,
+                None,
+                &CancellationToken::new(),
+                |_| {},
+                |_| {},
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(err) if err.kind == ChatErrorKind::Stream && err.emitted),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_finish_reason_keeps_tool_fragments_for_truncation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            let body = sse(&[
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]},"finish_reason":null}]}"#,
+            ]);
+            let response = response("200 OK", "text/event-stream", &body);
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let provider = Provider::new(&test_config(port), "m");
+        let turn = provider
+            .stream_chat(
+                vec![user_message("hi")],
+                None,
+                None,
+                None,
+                &CancellationToken::new(),
+                |_| {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert!(!turn.tool_calls_complete);
+        assert_eq!(turn.finish_reason, FinishReason::Other("none".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stream_errors_after_finish_reason_keep_the_turn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            let content = r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}"#;
+            let finish = r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+            let body = format!("data: {content}\n\ndata: {finish}\n\n");
+            // Declare more bytes than are sent, so the client reports a
+            // transport error after it has already parsed the finish reason.
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len() + 64,
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let provider = Provider::new(&test_config(port), "m");
+        let turn = provider
+            .stream_chat(
+                vec![user_message("hi")],
+                None,
+                None,
+                None,
+                &CancellationToken::new(),
+                |_| {},
+                |_| {},
+            )
+            .await
+            .expect("a named finish reason makes the turn complete");
+        assert_eq!(turn.text, "done");
+        assert_eq!(turn.finish_reason, FinishReason::Stop);
+    }
+
+    #[tokio::test]
     async fn api_errors_are_mapped_without_provider_retry() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1060,10 +1354,15 @@ mod tests {
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let _ = read_request(&mut socket).await;
-            let body = r#"{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"summary"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#;
-            let response = response("200 OK", "application/json", body);
+            let body = sse(&[
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"content":"summary"},"finish_reason":null}]}"#,
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#,
+            ]);
+            let response = response("200 OK", "text/event-stream", &body);
             socket.write_all(response.as_bytes()).await.unwrap();
             socket.flush().await.unwrap();
+            let _ = socket.shutdown().await;
         });
 
         let provider = Provider::new(&test_config(port), "m");

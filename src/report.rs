@@ -27,6 +27,10 @@ pub(crate) struct SessionReport {
     pub busy: bool,
     pub queued: usize,
     pub model_priced: bool,
+    #[serde(default)]
+    pub review_running: bool,
+    #[serde(default)]
+    pub review_last_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +96,8 @@ pub(crate) async fn session_report(state: &AppState, session: &Session) -> Resul
         busy: session.is_busy(),
         queued: session.queued_len(),
         model_priced: state.config.pricing.contains_key(&info.model),
+        review_running: session.review_running(),
+        review_last_summary: session.last_review_summary(),
         session: info,
     })
 }
@@ -257,6 +263,12 @@ fn usage_rows(report: &SessionReport) -> Rows {
         "消息".to_string(),
         format!("{} · 压缩 {} 次", report.messages, report.compressions),
     ));
+    if report.review_running {
+        rows.push(("自审".to_string(), "运行中（token 已计入合计）".to_string()));
+    }
+    if let Some(summary) = report.review_last_summary.as_deref() {
+        rows.push(("最近自审".to_string(), summary.to_string()));
+    }
     Rows {
         title: format!("会话用量 · {}", info.model),
         rows,
@@ -355,10 +367,16 @@ fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows
     }
     let mut state = if report.busy { "忙碌" } else { "空闲" }.to_string();
     state.push_str(&format!(" · 队列 {}", report.queued));
+    if report.review_running {
+        state.push_str(" · 自审中");
+    }
     if info.queue_paused {
         state.push_str(" · 已暂停");
     }
     rows.push(("状态".to_string(), state));
+    if let Some(summary) = report.review_last_summary.as_deref() {
+        rows.push(("最近自审".to_string(), summary.to_string()));
+    }
     let mut cost = format!(
         "{}（全局 {}）",
         money(info.estimated_cost_usd),
@@ -457,6 +475,8 @@ mod tests {
             busy: false,
             queued: 0,
             model_priced: true,
+            review_running: false,
+            review_last_summary: None,
         }
     }
 
@@ -573,6 +593,22 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("当前占用"), "{text}");
+    }
+
+    #[test]
+    fn status_and_usage_show_review_state() {
+        let mut report = sample_session_report();
+        report.review_running = true;
+        report.review_last_summary = Some("[自审] 记忆 +1 条".to_string());
+        let runtime = sample_runtime_report();
+
+        let status = status_text(&runtime, Some(&report));
+        assert!(status.contains("空闲 · 队列 0 · 自审中"), "{status}");
+        assert!(status.contains("最近自审 [自审] 记忆 +1 条"), "{status}");
+
+        let usage = usage_text(&report);
+        assert!(usage.contains("自审 运行中（token 已计入合计）"), "{usage}");
+        assert!(usage.contains("最近自审 [自审] 记忆 +1 条"), "{usage}");
     }
 
     #[test]

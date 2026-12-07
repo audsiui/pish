@@ -3,15 +3,23 @@
 //! `agent/background_review.py`, minus the curator/journey/approval machinery.
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
+use crate::daemon::AppState;
 use crate::provider;
+use crate::reasoning::ReasoningLevel;
+use crate::session::{ReviewRun, Session};
+use crate::store::MessageRow;
 use crate::tools::{self, ToolRuntime};
 use crate::transcript;
 use crate::turn_loop::{TurnContext, TurnOutcome, TurnState, TurnStatus};
+use crate::usage::{self, TokenUsage};
 
 /// Tool rounds one review may take before it is cut off.
 const MAX_REVIEW_ITERATIONS: usize = 8;
@@ -177,14 +185,41 @@ fn seeded_counters(
     )
 }
 
-/// Run a background review if this turn left either counter due. Never changes
-/// the turn outcome: every failure is a log line.
-pub(crate) async fn maybe_run(
-    ctx: &TurnContext,
-    runtime: &ToolRuntime,
-    state: &TurnState,
-    outcome: &TurnOutcome,
-) {
+/// How long a foreground turn lets a running review acknowledge cancellation
+/// before proceeding anyway (Hermes uses the same bounded handshake).
+pub(crate) const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Owned inputs captured before the review is detached. Nothing here borrows
+/// the finished turn; the history and system prompt are the snapshot the
+/// review replays, even if the next turn starts immediately.
+struct ReviewInput {
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    origin: Option<String>,
+    kind: ReviewKind,
+    history: Vec<MessageRow>,
+    system_prompt: String,
+    model: String,
+    reasoning: Option<ReasoningLevel>,
+    cancel: CancellationToken,
+}
+
+struct ReviewGuard {
+    session: Arc<Session>,
+    run: ReviewRun,
+}
+
+impl Drop for ReviewGuard {
+    fn drop(&mut self) {
+        self.session.finish_review(self.run.id());
+        self.run.finish();
+    }
+}
+
+/// Schedule a detached background review when this turn left either counter
+/// due. The turn returns immediately; the review owns its cancellation and
+/// never touches message history.
+pub(crate) fn maybe_spawn(ctx: &TurnContext, state: &TurnState, outcome: &TurnOutcome) {
     if outcome.status != TurnStatus::Completed {
         return;
     }
@@ -206,16 +241,18 @@ pub(crate) async fn maybe_run(
         skill_interval,
     );
     session.seed_review_counters(memory_seed, skill_seed);
-    if state.memory_called {
+    let memory_satisfied = state.memory_written && !state.memory_write_failed;
+    if memory_satisfied {
         session.reset_memory_review();
     }
     let toolsets = session.toolsets();
     let toolsets = toolsets.as_deref();
     let memory_due = tools::toolsets::allows(toolsets, "memory")
-        && !state.memory_called
+        && !memory_satisfied
         && session.tick_memory_review(memory_interval);
+    let skill_satisfied = state.skill_manage_written && !state.skill_manage_write_failed;
     let skill_due = if tools::toolsets::allows(toolsets, "skill_manage") {
-        if state.skill_manage_called {
+        if skill_satisfied {
             // The turn already wrote to the library; do not pay for a second pass.
             session.reset_skill_iterations();
             false
@@ -228,96 +265,228 @@ pub(crate) async fn maybe_run(
     let Some(kind) = review_kind(memory_due, skill_due) else {
         return;
     };
+
+    let run = ReviewRun::new(
+        uuid::Uuid::new_v4().to_string(),
+        ctx.state.shutdown.child_token(),
+    );
+    if !session.install_review(run.clone()) {
+        log::warn!(
+            "background review not scheduled for session {}: another review is running or the session is closing",
+            session.id
+        );
+        return;
+    }
+    let input = ReviewInput {
+        state: ctx.state.clone(),
+        session: session.clone(),
+        origin: ctx.input.origin.clone(),
+        kind,
+        history: session.messages_snapshot(),
+        system_prompt: session.system_prompt(),
+        model: session.model(),
+        reasoning: session.reasoning_level(ctx.state.config.reasoning_effort),
+        cancel: run.cancel_token(),
+    };
     log::info!(
-        "background review due: {kind:?} (session {}, memory_turns={user_turns}, tool_rounds={tool_rounds})",
+        "background review scheduled: {kind:?} (session {}, memory_turns={user_turns}, tool_rounds={tool_rounds})",
         session.id
     );
-    if let Err(err) = run(ctx, runtime, kind).await {
-        log::warn!("background review failed: {err:#}");
-    }
+    tokio::spawn(async move {
+        let _guard = ReviewGuard {
+            session: input.session.clone(),
+            run,
+        };
+        run_review_task(input).await;
+    });
 }
 
-async fn run(ctx: &TurnContext, runtime: &ToolRuntime, kind: ReviewKind) -> anyhow::Result<()> {
+async fn run_review_task(input: ReviewInput) {
     let mut actions = Vec::new();
-    let result = run_review(ctx, runtime, kind, &mut actions).await;
+    let max_seconds = input.state.config.review.max_seconds;
+    let work = async {
+        if max_seconds == 0 {
+            run_review(&input, &mut actions).await
+        } else {
+            match tokio::time::timeout(
+                Duration::from_secs(max_seconds),
+                run_review(&input, &mut actions),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    log::warn!("background review exceeded {max_seconds}s; stopping");
+                    Ok(())
+                }
+            }
+        }
+    };
+    match AssertUnwindSafe(work).catch_unwind().await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) if input.cancel.is_cancelled() => {
+            log::debug!("background review cancelled: {err:#}");
+        }
+        Ok(Err(err)) => log::warn!("background review failed: {err:#}"),
+        Err(_) => log::error!("background review panicked"),
+    }
+    // A preempted/cancelled review did not get its learning pass; leave the
+    // due counter pending so the next turn retries instead of waiting another
+    // whole interval. Completed reviews (including no-op/failure/timeout)
+    // consume the interval.
+    if !input.cancel.is_cancelled() {
+        match input.kind {
+            ReviewKind::Memory => input.session.reset_memory_review(),
+            ReviewKind::Skill => input.session.reset_skill_iterations(),
+            ReviewKind::Combined => {
+                input.session.reset_memory_review();
+                input.session.reset_skill_iterations();
+            }
+        }
+    }
     if !actions.is_empty() {
         let summary = format_review_summary(&actions);
-        crate::daemon::deliver_review_summary(&ctx.state, ctx.input.origin.as_deref(), &summary)
-            .await;
+        input.session.record_review_summary(summary.clone());
+        let state = input.state.clone();
+        let origin = input.origin.clone();
+        // Display-only: never hold the review slot (or `/delete`) on a network
+        // send. Telegram has an outbox; CLI has no push channel here.
+        tokio::spawn(async move {
+            crate::daemon::deliver_review_summary(&state, origin.as_deref(), &summary).await;
+        });
     }
-    result
 }
 
-async fn run_review(
-    ctx: &TurnContext,
-    runtime: &ToolRuntime,
-    kind: ReviewKind,
-    actions: &mut Vec<String>,
-) -> anyhow::Result<()> {
-    // The main turn may have exhausted the memory retry budget; the review is
-    // a fresh context and must be able to consolidate what that turn could not.
-    *runtime
-        .memory_failures
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = 0;
-    let history = ctx.session.messages_snapshot();
+async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::Result<()> {
+    if input.cancel.is_cancelled() {
+        return Ok(());
+    }
+    let runtime = review_runtime(input);
     let replay = crate::attachments::ImageReplayPlan::new(
-        crate::attachments::count_history_images(&history),
-        ctx.state.config.vision.replay_recent_images,
+        crate::attachments::count_history_images(&input.history),
+        input.state.config.vision.replay_recent_images,
     );
-    let images = ctx
+    let images = input
         .session
-        .load_replay_images(&ctx.state.paths, &history, replay)
+        .load_replay_images(&input.state.paths, &input.history, replay)
         .await;
     let mut messages = transcript::build_api_messages(
-        &ctx.session.system_prompt(),
-        &history,
+        &input.system_prompt,
+        &input.history,
         None,
         &images,
         replay,
     )?;
-    messages.push(provider::user_message(prompt_for(kind)));
+    messages.push(provider::user_message(prompt_for(input.kind)));
     let toolsets = vec!["skills".to_string(), "memory".to_string()];
     let tools = tools::definitions_for(Some(&toolsets), &[]).map_err(anyhow::Error::msg)?;
     if tools.is_empty() {
         return Ok(());
     }
-    let provider = crate::daemon::provider_for(&ctx.state, &ctx.session.model());
+    let provider = crate::daemon::provider_for(&input.state, &input.model);
     let mut viewed: HashSet<(String, String)> = HashSet::new();
+    let mut total = TokenUsage::default();
+    let mut total_cost = 0.0;
     for _ in 0..MAX_REVIEW_ITERATIONS {
-        let turn = provider
+        if input.cancel.is_cancelled() {
+            break;
+        }
+        let turn = match provider
             .stream_chat(
                 messages.clone(),
                 Some(tools.clone()),
                 None,
-                ctx.session
-                    .reasoning_level(ctx.state.config.reasoning_effort)
-                    .and_then(|level| level.to_effort()),
-                &ctx.cancel,
+                input.reasoning.and_then(|level| level.to_effort()),
+                &input.cancel,
                 |_| {},
                 |_| {},
             )
-            .await?;
+            .await
+        {
+            Ok(turn) => turn,
+            Err(err) => {
+                // A cancelled/timed-out stream may have reported usage before
+                // it ended; bill what the provider actually told us about.
+                if let Some(call_usage) = err.usage {
+                    record_review_usage(input, call_usage, &mut total, &mut total_cost).await;
+                }
+                return Err(err.into());
+            }
+        };
+        if let Some(call_usage) = turn.usage {
+            record_review_usage(input, call_usage, &mut total, &mut total_cost).await;
+        }
         if turn.tool_calls.is_empty() || !turn.tool_calls_complete {
-            return Ok(());
+            break;
         }
         messages.push(provider::assistant_tool_calls_message(
             &turn.text,
             &turn.tool_calls,
+            turn.reasoning_content.as_deref(),
         ));
         for call in &turn.tool_calls {
+            if input.cancel.is_cancelled() {
+                break;
+            }
             let args: Value =
                 serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
-            let content = review_call(runtime, &call.name, &args, &mut viewed).await;
-            if let Some(action) = summarize_action(&call.name, &args, &content) {
-                if !actions.contains(&action) {
-                    actions.push(action);
-                }
+            let content = review_call(&runtime, &call.name, &args, &mut viewed).await;
+            if let Some(action) = summarize_action(&call.name, &args, &content)
+                && !actions.contains(&action)
+            {
+                actions.push(action);
             }
             messages.push(provider::tool_message(&call.id, &content));
         }
     }
+    if total.total_tokens > 0 {
+        log::info!(
+            "background review usage: prompt={} completion={} cost=${:.6}",
+            total.prompt_tokens,
+            total.completion_tokens,
+            total_cost
+        );
+    }
     Ok(())
+}
+
+async fn record_review_usage(
+    input: &ReviewInput,
+    call_usage: TokenUsage,
+    total: &mut TokenUsage,
+    total_cost: &mut f64,
+) {
+    let price = usage::price_for(&input.state.config, &input.model);
+    let cost = call_usage.estimated_cost_usd(&price);
+    total.add(call_usage);
+    *total_cost += cost;
+    // Review calls have no admission row; the session total is the billing
+    // surface that `/usage` and the global totals read.
+    if let Err(err) = input
+        .session
+        .add_usage(input.state.sessions.store(), &call_usage, cost)
+        .await
+    {
+        log::warn!("background review usage 记账失败: {err:#}");
+    }
+}
+
+fn review_runtime(input: &ReviewInput) -> ToolRuntime {
+    ToolRuntime {
+        paths: input.state.paths.clone(),
+        workspace: input.session.workspace(),
+        store: input.state.sessions.store().clone(),
+        session: input.session.clone(),
+        origin: input.origin.clone(),
+        cancel: input.cancel.clone(),
+        processes: input.state.processes.clone(),
+        file_sender: None,
+        cron: input.state.cron.clone(),
+        vision: None,
+        pending_images: Mutex::new(Vec::new()),
+        memory_failures: Mutex::new(0),
+        activity: Arc::new(Mutex::new(Instant::now())),
+    }
 }
 
 /// Short user-visible description of one successful review write. Errors and
@@ -397,7 +566,7 @@ async fn review_call(
         let file_path = args.get("file_path").and_then(Value::as_str);
         if matches!(
             action.as_str(),
-            "patch" | "edit" | "write_file" | "remove_file"
+            "patch" | "edit" | "write_file" | "remove_file" | "delete"
         ) && target_exists(runtime, skill, file_path)
         {
             let target = file_path
@@ -465,6 +634,556 @@ fn target_exists(runtime: &ToolRuntime, skill: &str, file_path: Option<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::{InterruptOutcome, PromptKind, QueuePlacement, StartOutcome};
+    use crate::turn::TurnEvent;
+    use crate::turn_loop::test_support::{
+        harness, read_request, server_error, spawn, stop_stream, text_stream, tool_call_stream,
+        usage_chunk,
+    };
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+
+    async fn respond(socket: &mut TcpStream, body: &str) {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.flush().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = socket.shutdown().await;
+    }
+
+    /// First connection is the turn; the second is the review, held until the
+    /// test releases it so a detached review can be observed mid-flight.
+    async fn gated_review_server() -> (u16, Arc<Notify>, Arc<Notify>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_task = started.clone();
+        let release_task = release.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            respond(&mut socket, &text_stream("done")).await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            started_task.notify_one();
+            release_task.notified().await;
+            respond(&mut socket, &text_stream("review")).await;
+        });
+        (port, started, release)
+    }
+
+    /// Turn with one tool round (so a skill review is due), then the held
+    /// review, then the next prompt's turn. Each connection runs in its own
+    /// task so the next turn can proceed while the review is still held.
+    async fn queued_review_server() -> (u16, Arc<Notify>, Arc<Notify>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_task = started.clone();
+        let release_task = release.clone();
+        tokio::spawn(async move {
+            let mut index = 0usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                index += 1;
+                let started = started_task.clone();
+                let release = release_task.clone();
+                tokio::spawn(async move {
+                    let _ = read_request(&mut socket).await;
+                    match index {
+                        1 => respond(&mut socket, &tool_call_stream("todo_list", "{}")).await,
+                        2 => respond(&mut socket, &text_stream("done")).await,
+                        3 => {
+                            started.notify_one();
+                            release.notified().await;
+                            respond(&mut socket, &text_stream("review")).await;
+                        }
+                        _ => respond(&mut socket, &text_stream("next")).await,
+                    }
+                });
+            }
+        });
+        (port, started, release)
+    }
+
+    /// Sends a usage chunk and then holds the stream open so the review can be
+    /// cancelled with a known partial usage already observed.
+    async fn partial_usage_review_server() -> (u16, Arc<Notify>, Arc<Notify>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_task = started.clone();
+        let release_task = release.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            respond(&mut socket, &text_stream("done")).await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            let chunk = usage_chunk(7, 0, 0, 0);
+            let body = format!("data: {chunk}\n\n");
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = socket.flush().await;
+            started_task.notify_one();
+            release_task.notified().await;
+            let _ = socket.shutdown().await;
+        });
+        (port, started, release)
+    }
+
+    async fn wait_started(started: &Notify) {
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("review never reached the provider");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_is_detached_and_records_usage() {
+        let (port, started, release) = gated_review_server().await;
+        let harness = harness(port, |config| {
+            config.memory.nudge_interval = 1;
+            config.skills.creation_nudge_interval = 0;
+        })
+        .await;
+        let (outcome, events) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::Completed { .. })),
+            "{events:?}"
+        );
+
+        wait_started(&started).await;
+        assert!(harness.session.review_running());
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("review did not finish");
+        assert!(!harness.session.review_running());
+
+        let info = harness.session.info();
+        assert_eq!(info.prompt_tokens, 20, "{info:?}");
+        assert_eq!(info.completion_tokens, 10, "{info:?}");
+        assert_eq!(info.total_tokens, 30, "{info:?}");
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_records_summary_and_memory_write() {
+        let args = serde_json::json!({
+            "target": "memory",
+            "operations": [{"action": "add", "content": "review-wrote-this"}]
+        })
+        .to_string();
+        let server = spawn(vec![
+            stop_stream(&text_stream("done")),
+            stop_stream(&tool_call_stream("memory", &args)),
+            stop_stream(&text_stream("saved")),
+        ])
+        .await;
+        let harness = harness(server.port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("review did not finish");
+
+        assert_eq!(
+            harness.session.last_review_summary().as_deref(),
+            Some("[自审] 记忆 +1 条")
+        );
+        let memory = std::fs::read_to_string(harness.state.paths.memories.join("MEMORY.md"))
+            .unwrap_or_default();
+        assert!(memory.contains("review-wrote-this"), "{memory:?}");
+        let info = harness.session.info();
+        assert_eq!(info.prompt_tokens, 30, "{info:?}");
+        assert_eq!(info.completion_tokens, 12, "{info:?}");
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_cancels_detached_review() {
+        let (port, started, release) = gated_review_server().await;
+        let harness = harness(port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        wait_started(&started).await;
+
+        let outcome = harness.session.interrupt(None);
+        assert!(
+            matches!(outcome, InterruptOutcome::ReviewCancelled { .. }),
+            "{outcome:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("cancelled review did not stop");
+        assert!(!harness.session.review_running());
+        assert!(matches!(
+            harness.session.interrupt(None),
+            InterruptOutcome::NotRunning
+        ));
+        release.notify_one();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_cancels_detached_review() {
+        let (port, started, release) = gated_review_server().await;
+        let harness = harness(port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        wait_started(&started).await;
+
+        let result = harness.state.sessions.delete(&harness.session.id).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!harness.session.review_running());
+        release.notify_one();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_shutdown_cancels_detached_review() {
+        let (port, started, release) = gated_review_server().await;
+        let harness = harness(port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        wait_started(&started).await;
+
+        harness.state.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("review did not stop on shutdown");
+        assert!(!harness.session.review_running());
+        release.notify_one();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preempt_review_is_bounded_and_idempotent() {
+        let (port, started, release) = gated_review_server().await;
+        let harness = harness(port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        wait_started(&started).await;
+
+        assert!(harness.session.preempt_review(Duration::from_secs(2)).await);
+        assert!(!harness.session.review_running());
+        assert!(harness.session.preempt_review(Duration::from_secs(2)).await);
+        release.notify_one();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_failure_does_not_touch_the_turn() {
+        let server = spawn(vec![
+            stop_stream(&text_stream("done")),
+            server_error(),
+            server_error(),
+            server_error(),
+        ])
+        .await;
+        let harness = harness(server.port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, events) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::Completed { .. })),
+            "{events:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("failed review did not clear");
+        assert!(!harness.session.review_running());
+        let info = harness.session.info();
+        assert_eq!(info.prompt_tokens, 10, "{info:?}");
+        assert_eq!(info.completion_tokens, 5, "{info:?}");
+        harness.cleanup();
+    }
+
+    #[test]
+    fn review_guard_clears_the_slot_on_panic() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let server = spawn(Vec::new()).await;
+            let harness = harness(server.port, |_| {}).await;
+            let run = ReviewRun::new("panic-review".to_string(), CancellationToken::new());
+            assert!(harness.session.install_review(run.clone()));
+            let session = harness.session.clone();
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let _guard = ReviewGuard { session, run };
+                panic!("boom");
+            }));
+            assert!(result.is_err());
+            assert!(!harness.session.review_running());
+            harness.cleanup();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreground_prompt_preempts_review_and_runs() {
+        let (port, started, release) = queued_review_server().await;
+        let harness = harness(port, |config| {
+            config.skills.creation_nudge_interval = 1;
+            config.memory.nudge_interval = 10;
+        })
+        .await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        wait_started(&started).await;
+        assert!(harness.session.review_running());
+
+        let admission_id = harness.enqueue_admission("next").await;
+        let (events, _rx) = crate::turn::turn_events();
+        let prompt = crate::session::QueuedPrompt {
+            admission_id,
+            turn_id: uuid::Uuid::new_v4().to_string(),
+            input: crate::turn::TurnInput::text("next"),
+            kind: PromptKind::User,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            cancel: CancellationToken::new(),
+            events,
+        };
+        let first = match harness
+            .session
+            .begin_or_enqueue(prompt, QueuePlacement::Back, 32)
+            .unwrap()
+        {
+            StartOutcome::Started(prompt) => prompt,
+            StartOutcome::Queued => panic!("prompt should start immediately"),
+        };
+
+        crate::daemon::run_queue(harness.state.clone(), harness.session.clone(), first).await;
+
+        // The preempted review left the skill cadence pending, so the next
+        // completed turn retries it; wait for that retry to clear.
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("retried review did not finish");
+        assert!(
+            !harness.session.review_running(),
+            "review survived a foreground turn"
+        );
+        let rows = harness.session.messages_snapshot();
+        assert!(
+            rows.iter()
+                .any(|row| row.role == "assistant" && row.content.contains("next")),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.content.contains("review")),
+            "review output leaked into the transcript: {rows:?}"
+        );
+        release.notify_one();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_writes_still_schedule_review() {
+        let memory_args = serde_json::json!({
+            "target": "memory",
+            "operations": [{"action": "patch", "old_text": "definitely-not-present", "content": "x"}]
+        })
+        .to_string();
+        let skill_args = serde_json::json!({
+            "action": "create",
+            "name": "Bad Name",
+            "content": "x"
+        })
+        .to_string();
+        let server = spawn(vec![
+            stop_stream(&tool_call_stream("memory", &memory_args)),
+            stop_stream(&tool_call_stream("skill_manage", &skill_args)),
+            stop_stream(&text_stream("done")),
+            stop_stream(&text_stream("review")),
+        ])
+        .await;
+        let harness = harness(server.port, |config| {
+            config.memory.nudge_interval = 1;
+            config.skills.creation_nudge_interval = 1;
+        })
+        .await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("failed writes must still trigger the review");
+
+        let info = harness.session.info();
+        assert_eq!(info.prompt_tokens, 40, "{info:?}");
+        assert_eq!(info.completion_tokens, 14, "{info:?}");
+        assert_eq!(
+            harness.session.review_counters(),
+            (0, 0),
+            "a completed review must consume the cadence"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mixed_memory_write_and_failure_still_reviews() {
+        let success = serde_json::json!({
+            "target": "memory",
+            "operations": [{"action": "add", "content": "remembered"}]
+        })
+        .to_string();
+        let failure = serde_json::json!({
+            "target": "memory",
+            "operations": [{"action": "patch", "old_text": "definitely-not-present", "content": "x"}]
+        })
+        .to_string();
+        let server = spawn(vec![
+            stop_stream(&tool_call_stream("memory", &success)),
+            stop_stream(&tool_call_stream("memory", &failure)),
+            stop_stream(&text_stream("done")),
+            stop_stream(&text_stream("review")),
+        ])
+        .await;
+        let harness = harness(server.port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("a failed write after a success must still schedule the review");
+
+        let info = harness.session.info();
+        assert_eq!(info.prompt_tokens, 40, "{info:?}");
+        assert_eq!(info.completion_tokens, 14, "{info:?}");
+        assert_eq!(harness.session.review_counters().0, 0);
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successful_memory_write_suppresses_review() {
+        let args = serde_json::json!({
+            "target": "memory",
+            "operations": [{"action": "add", "content": "remembered"}]
+        })
+        .to_string();
+        let server = spawn(vec![
+            stop_stream(&tool_call_stream("memory", &args)),
+            stop_stream(&text_stream("done")),
+            stop_stream(&text_stream("review")),
+        ])
+        .await;
+        let harness = harness(server.port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !harness.session.review_running(),
+            "a successful memory write must satisfy the nudge"
+        );
+        let info = harness.session.info();
+        assert_eq!(info.prompt_tokens, 20, "{info:?}");
+        assert_eq!(info.completion_tokens, 7, "{info:?}");
+        assert_eq!(harness.session.review_counters().0, 0);
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preempted_review_keeps_its_cadence_pending() {
+        let (port, started, release) = gated_review_server().await;
+        let harness = harness(port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        wait_started(&started).await;
+
+        assert!(harness.session.preempt_review(Duration::from_secs(2)).await);
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("preempted review did not stop");
+        assert!(
+            harness.session.review_counters().0 >= 1,
+            "a preempted review must leave the cadence due"
+        );
+        release.notify_one();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_review_records_partial_usage() {
+        let (port, started, release) = partial_usage_review_server().await;
+        let harness = harness(port, |config| config.memory.nudge_interval = 1).await;
+        let (outcome, _) = harness.run_text("hello").await;
+        assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+        wait_started(&started).await;
+        // Let the provider parse the usage chunk before the cancellation.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let outcome = harness.session.interrupt(None);
+        assert!(
+            matches!(outcome, InterruptOutcome::ReviewCancelled { .. }),
+            "{outcome:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+            .await
+            .expect("cancelled review did not stop");
+
+        let info = harness.session.info();
+        assert_eq!(info.prompt_tokens, 17, "{info:?}");
+        assert_eq!(info.completion_tokens, 5, "{info:?}");
+        assert!(harness.session.review_counters().0 >= 1);
+        release.notify_one();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn skill_delete_requires_a_view_in_review() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let runtime = harness.runtime();
+        let content = "---\nname: del-guard\ndescription: test\n---\n\n# Body\n";
+        let created = crate::tools::skills_manage::skill_manage(
+            &runtime,
+            serde_json::json!({"action": "create", "name": "del-guard", "content": content}),
+        )
+        .await;
+        assert!(created.contains("\"success\":true"), "{created}");
+
+        let mut viewed = HashSet::new();
+        let delete = serde_json::json!({"action": "delete", "name": "del-guard"});
+        let refused = review_call(&runtime, "skill_manage", &delete, &mut viewed).await;
+        assert!(
+            refused.contains("Refusing background review delete"),
+            "{refused}"
+        );
+
+        let view = review_call(
+            &runtime,
+            "skill_view",
+            &serde_json::json!({"name": "del-guard"}),
+            &mut viewed,
+        )
+        .await;
+        assert!(!view.contains("\"error\""), "{view}");
+        let deleted = review_call(&runtime, "skill_manage", &delete, &mut viewed).await;
+        assert!(deleted.contains("\"success\":true"), "{deleted}");
+        harness.cleanup();
+    }
 
     #[test]
     fn review_prompt_selection_is_combined_when_both_due() {

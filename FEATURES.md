@@ -165,7 +165,7 @@ REPL 斜杠命令：
 - `finish_reason=length` 的文本按 `truncation_retries` 提高 `max_tokens` 重试并拼接；工具调用参数不完整时不执行任何工具，先重试再失败。
 - 请求超时 120s，流空闲超时 180s，非流式压缩请求 180s；回合无活动超时默认 1800s（`turn_inactivity_timeout_seconds`，0 关闭）。
 - 中断/失败时保存已生成的部分文本。
-- 回合以 `completed` 结束后，按计数触发**后台自我复盘**（`review.enabled`，cron 会话不触发）：每 N 个完成的用户回合复盘记忆，每 N 次工具迭代复盘技能；计数器在会话重新载入时从持久化历史恢复，重启不会把下一次复盘无限推迟；本回合已调用 `memory`/`skill_manage` 会重置对应计数。复盘期间模型只能调用 `memory/skill_manage/skill_view/skills_list`，最多 8 轮，写现有技能前必须在本次复盘中先 `skill_view`（读前写）。成功写入后向 Telegram 发一条 `[自审] ...` 摘要（直写 outbox，不再触发 agent 回合）；CLI 无展示通道，只记日志。复盘失败只记日志，永不影响回合结果。
+- 回合以 `completed` 结束后，按计数触发**后台自我复盘**（`review.enabled`，cron 会话不触发）：每 N 个完成的用户回合复盘记忆，每 N 次工具迭代复盘技能；计数器在会话重新载入时从持久化历史恢复，重启不会把下一次复盘无限推迟；本回合成功写入 `memory`/`skill_manage` 会重置对应计数（失败或未执行的调用不再抑制复盘）。复盘在独立任务中运行，不阻塞队列：回合返回后会话立即空闲，下一条消息可以开始；新用户回合开始时最多等 2s，让运行中的复盘响应取消（`/stop`、`/delete`、daemon 关闭同样会取消）；被取消/预占的复盘不消耗复盘计数，下一次机会重试，只有完成的复盘才重置计数。复盘启动时快照历史与 system prompt，之后不再读写消息历史；模型只能调用 `memory/skill_manage/skill_view/skills_list`，最多 8 轮，写现有技能前必须在本次复盘中先 `skill_view`（读前写）。复盘 usage（含取消前 provider 已上报的部分 usage）计入会话 totals，`/usage` 与 `pish status` 可见；成功写入后向 Telegram 发一条 `[自审] ...` 摘要（直写 outbox，不再触发 agent 回合）。复盘失败、取消或 panic 只记日志，永不影响回合结果，也不会永久占用会话。
 - 历史重放独立为 `transcript` 模块：丢弃 orphan tool 行、补齐缺失的工具结果、丢弃空 assistant、修复角色交替，并对相同输入产生逐字节稳定的消息列表。
 - 图片按内容寻址存放：`attachments/<session>/images/<sha256>.<ext>`，同一份字节只落一个文件，删除某条消息不会让别的消息丢图；`attachments_json` 记录 `sha256`/`bytes`/`width`/`height`（旧行仍带 `path`，继续兼容读取）。读取时重算 sha256，不一致或缺失都降级为文本标记，不阻断回合。
 - 请求只回放最近 `vision.replay_recent_images`（默认 3）张图，窗口按整批推进（`frontier = ((total-keep)/keep)*keep`），其余图片在原文位置留 `[image attached: sha256:…]` 标记；回放窗口按消息缓存在会话内（上限 64MB/64 条），同一回合的后续请求不再读盘。
@@ -490,6 +490,7 @@ REPL 斜杠命令：
 - `skills.auto_load`（默认空）：每个新会话全文注入的技能名
 - `skills.creation_nudge_interval`（默认 10，0 关闭）：每 N 次工具迭代触发一次技能复盘
 - `review.enabled`（默认 true）：关闭后台自我复盘（`/learn` 不受影响）
+- `review.max_seconds`（默认 600，0 关闭）：单次后台自审的总时限，防止多轮工具调用无限拖长
 - `reasoning_effort`：全局默认思考等级（auto/none/minimal/low/medium/high/xhigh/max），会话可覆盖
 - `vision_model`：`view_image` 的辅助 vision 模型；不配置时不做“关闭”，而是把图片挂到会话，由当前会话模型直接看图（默认模型）
 - `vision.replay_recent_images`（默认 3，0 关闭回放）：每次请求把最近几张图以像素回放给模型，更早的图片只留 `[image attached: sha256:…]` 文本标记

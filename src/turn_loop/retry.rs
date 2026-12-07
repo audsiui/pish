@@ -1,4 +1,5 @@
-use async_openai::types::chat::{ChatCompletionRequestMessage, ReasoningEffort};
+use openai_dive::v1::resources::chat::ChatMessage;
+use openai_dive::v1::resources::shared::ReasoningEffort;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -156,7 +157,7 @@ pub(crate) async fn stream_with_retry<F, G, R>(
     ctx: &TurnContext,
     state: &mut TurnState,
     provider: &Provider,
-    messages: Vec<ChatCompletionRequestMessage>,
+    messages: Vec<ChatMessage>,
     tools: Option<Arc<crate::daemon::ToolPayload>>,
     max_tokens: Option<u32>,
     reasoning: Option<ReasoningEffort>,
@@ -168,7 +169,7 @@ pub(crate) async fn stream_with_retry<F, G, R>(
 where
     F: FnMut(&str),
     G: FnMut(&str),
-    R: Fn() -> anyhow::Result<Vec<ChatCompletionRequestMessage>>,
+    R: Fn() -> anyhow::Result<Vec<ChatMessage>>,
 {
     let mut messages = messages;
     let tool_tokens = tools.as_ref().map(|payload| payload.tokens).unwrap_or(0);
@@ -279,7 +280,7 @@ where
 
 pub(crate) async fn complete_with_retry(
     provider: &Provider,
-    messages: Vec<ChatCompletionRequestMessage>,
+    messages: Vec<ChatMessage>,
     cancel: &CancellationToken,
 ) -> Result<(String, Option<TokenUsage>), ChatError> {
     let mut attempt = 1;
@@ -289,15 +290,22 @@ pub(crate) async fn complete_with_retry(
         }
         match provider.complete(messages.clone(), cancel).await {
             Ok(value) => return Ok(value),
-            Err(err) => match decide(&err, attempt) {
-                Decision::Retry { delay_ms, .. } => {
-                    if !sleep_or_cancel(cancel, delay_ms).await {
-                        return Err(ChatError::interrupted());
+            Err(mut err) => {
+                // Compaction and vision discard any partial completion, so
+                // output already streamed from a failed attempt is not
+                // duplicate output: retrying is safe here. The main turn keeps
+                // the strict `emitted` policy in `decide`.
+                err.emitted = false;
+                match decide(&err, attempt) {
+                    Decision::Retry { delay_ms, .. } => {
+                        if !sleep_or_cancel(cancel, delay_ms).await {
+                            return Err(ChatError::interrupted());
+                        }
+                        attempt += 1;
                     }
-                    attempt += 1;
+                    Decision::CompactThenRetry | Decision::Fail { .. } => return Err(err),
                 }
-                Decision::CompactThenRetry | Decision::Fail { .. } => return Err(err),
-            },
+            }
         }
     }
 }
@@ -305,7 +313,7 @@ pub(crate) async fn complete_with_retry(
 /// Budget summaries must never emit tool calls; `complete` already has no tools.
 pub(crate) async fn complete_without_tools(
     provider: &Provider,
-    messages: Vec<ChatCompletionRequestMessage>,
+    messages: Vec<ChatMessage>,
     cancel: &CancellationToken,
 ) -> Result<(String, Option<TokenUsage>), ChatError> {
     complete_with_retry(provider, messages, cancel).await
@@ -321,6 +329,7 @@ mod tests {
             message: message.to_string(),
             status: Some(status),
             emitted: false,
+            usage: None,
         }
     }
 
@@ -417,5 +426,40 @@ mod tests {
         assert!(backoff_ms(1) >= 500);
         assert!(backoff_ms(2) >= 1_000);
         assert!(backoff_ms(10) <= 8_250);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn complete_retries_after_partial_output() {
+        use crate::config::Config;
+        use crate::provider::{Provider, user_message};
+        use crate::turn_loop::test_support::{chunk, spawn, sse, stop_stream, text_stream};
+
+        // The first attempt streams content but never names a finish reason, so
+        // the provider reports a stream error with `emitted` set. `complete`
+        // discards partial output, so the retry must still happen.
+        let partial = sse(&[&chunk("{\"content\":\"half\"}", "null")]);
+        let mut server = spawn(vec![
+            stop_stream(&partial),
+            stop_stream(&text_stream("summary")),
+        ])
+        .await;
+        let config = Config {
+            api_base: format!("http://127.0.0.1:{}/v1", server.port),
+            api_key: "test".to_string(),
+            model: "m".to_string(),
+            ..Config::default()
+        };
+        let provider = Provider::new(&config, "m");
+
+        let (text, _) = complete_with_retry(
+            &provider,
+            vec![user_message("summarize")],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, "summary");
+        assert!(server.requests.recv().await.is_some(), "first attempt");
+        assert!(server.requests.recv().await.is_some(), "retry");
     }
 }

@@ -1,5 +1,7 @@
 use anyhow::Result;
-use async_openai::types::chat::{ChatCompletionTool, ChatCompletionTools, FunctionObject};
+use openai_dive::v1::resources::chat::{
+    ChatCompletionFunction, ChatCompletionTool, ChatCompletionToolType,
+};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
@@ -92,21 +94,18 @@ pub fn timeout_budget(name: &str, args: &Value) -> Duration {
 pub fn definitions_for(
     toolsets: Option<&[String]>,
     exclude: &[&str],
-) -> Result<Vec<ChatCompletionTools>, String> {
+) -> Result<Vec<ChatCompletionTool>, String> {
     let tools = all_definitions();
     Ok(tools
         .into_iter()
         .filter(|tool| {
-            let name = match tool {
-                ChatCompletionTools::Function(function) => function.function.name.as_str(),
-                _ => return true,
-            };
+            let name = tool.function.name.as_str();
             !exclude.contains(&name) && toolsets::allows(toolsets, name)
         })
         .collect())
 }
 
-fn all_definitions() -> Vec<ChatCompletionTools> {
+fn all_definitions() -> Vec<ChatCompletionTool> {
     let tools = vec![
         tool(
             "read_file",
@@ -192,15 +191,15 @@ fn all_definitions() -> Vec<ChatCompletionTools> {
     tools
 }
 
-fn tool(name: &str, description: &str, parameters: Value) -> ChatCompletionTools {
-    ChatCompletionTools::Function(ChatCompletionTool {
-        function: FunctionObject {
+fn tool(name: &str, description: &str, parameters: Value) -> ChatCompletionTool {
+    ChatCompletionTool {
+        r#type: ChatCompletionToolType::Function,
+        function: ChatCompletionFunction {
             name: name.to_string(),
             description: Some(description.to_string()),
-            parameters: Some(parameters),
-            strict: None,
+            parameters,
         },
-    })
+    }
 }
 
 fn schema<T: schemars::JsonSchema>() -> Value {
@@ -546,13 +545,10 @@ mod schema_tests {
         }
     }
 
-    fn tool_names(tools: &[ChatCompletionTools]) -> Vec<String> {
+    fn tool_names(tools: &[ChatCompletionTool]) -> Vec<String> {
         tools
             .iter()
-            .filter_map(|tool| match tool {
-                ChatCompletionTools::Function(function) => Some(function.function.name.clone()),
-                _ => None,
-            })
+            .map(|tool| tool.function.name.clone())
             .collect()
     }
 

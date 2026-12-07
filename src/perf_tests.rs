@@ -90,26 +90,20 @@ fn legacy_all_images(attachments: &Path, history: &[MessageRow]) -> usize {
     bytes
 }
 
-fn image_parts(messages: &[async_openai::types::chat::ChatCompletionRequestMessage]) -> usize {
-    use async_openai::types::chat::{
-        ChatCompletionRequestMessage, ChatCompletionRequestUserMessageContent,
-        ChatCompletionRequestUserMessageContentPart,
+fn image_parts(messages: &[openai_dive::v1::resources::chat::ChatMessage]) -> usize {
+    use openai_dive::v1::resources::chat::{
+        ChatMessage, ChatMessageContent, ChatMessageContentPart,
     };
     messages
         .iter()
         .filter_map(|message| match message {
-            ChatCompletionRequestMessage::User(user) => Some(&user.content),
+            ChatMessage::User { content, .. } => Some(content),
             _ => None,
         })
         .map(|content| match content {
-            ChatCompletionRequestUserMessageContent::Array(parts) => parts
+            ChatMessageContent::ContentPart(parts) => parts
                 .iter()
-                .filter(|part| {
-                    matches!(
-                        part,
-                        ChatCompletionRequestUserMessageContentPart::ImageUrl(_)
-                    )
-                })
+                .filter(|part| matches!(part, ChatMessageContentPart::Image(_)))
                 .count(),
             _ => 0,
         })

@@ -13,7 +13,7 @@ pub(crate) mod test_support;
 mod tests;
 
 use anyhow::Context;
-use async_openai::types::chat::ChatCompletionTools;
+use openai_dive::v1::resources::chat::ChatCompletionTool;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -82,10 +82,14 @@ pub(crate) struct TurnState {
     pub request_hint: Option<String>,
     /// Tool rounds executed this turn; drives the skill-review cadence.
     pub tool_iterations: u32,
-    /// Set when the turn already wrote to the skill library.
-    pub skill_manage_called: bool,
-    /// Set when the turn called the memory tool; satisfies the memory nudge.
-    pub memory_called: bool,
+    /// Set when the turn successfully wrote to the skill library.
+    pub skill_manage_written: bool,
+    /// Set when a skill_manage call failed or timed out.
+    pub skill_manage_write_failed: bool,
+    /// Set when the turn successfully wrote memory; satisfies the memory nudge.
+    pub memory_written: bool,
+    /// Set when a memory call failed or timed out.
+    pub memory_write_failed: bool,
     pub max_tokens_override: Option<u32>,
     pub truncated_text: String,
     pub activity: Arc<Mutex<Instant>>,
@@ -115,8 +119,10 @@ impl TurnState {
             round_reasoning: String::new(),
             request_hint: None,
             tool_iterations: 0,
-            skill_manage_called: false,
-            memory_called: false,
+            skill_manage_written: false,
+            skill_manage_write_failed: false,
+            memory_written: false,
+            memory_write_failed: false,
             max_tokens_override: None,
             truncated_text: String::new(),
             activity: Arc::new(Mutex::new(Instant::now())),
@@ -637,9 +643,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         guard.release().await;
     }
     let outcome = finalize::finish(&ctx, &mut state, exit, exit_reason).await;
-    // Runs after the user has their answer, so a review can never change or
-    // delay the visible result — only the learning that follows it.
-    crate::review::maybe_run(&ctx, &runtime, &state, &outcome).await;
+    // The review is a detached task: the user's turn is already complete, and
+    // the queue must be free to start the next prompt. It owns its own cancel
+    // token and snapshots history before this return.
+    crate::review::maybe_spawn(&ctx, &state, &outcome);
     outcome
 }
 
@@ -724,6 +731,7 @@ async fn handle_assistant_turn(
                     None,
                     MessageMeta {
                         finish_reason: Some("content_filter".to_string()),
+                        reasoning_content: turn.reasoning_content.clone(),
                         ..Default::default()
                     },
                 )
@@ -747,16 +755,6 @@ async fn handle_assistant_turn(
 
     if !turn.tool_calls.is_empty() {
         state.tool_iterations = state.tool_iterations.saturating_add(1);
-        if turn
-            .tool_calls
-            .iter()
-            .any(|call| call.name == "skill_manage")
-        {
-            state.skill_manage_called = true;
-        }
-        if turn.tool_calls.iter().any(|call| call.name == "memory") {
-            state.memory_called = true;
-        }
         if !turn.tool_calls_complete {
             return match truncation::handle_incomplete_tool_calls(
                 ctx,
@@ -787,6 +785,7 @@ async fn handle_assistant_turn(
                 None,
                 MessageMeta {
                     finish_reason: Some("tool_calls".to_string()),
+                    reasoning_content: turn.reasoning_content.clone(),
                     ..Default::default()
                 },
             )
@@ -817,6 +816,7 @@ async fn handle_assistant_turn(
                         tool_status: Some("error".to_string()),
                         tool_duration_ms: Some(0),
                         attachments_json: None,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -828,7 +828,28 @@ async fn handle_assistant_turn(
             state.invalid_tool_rounds += 1;
         } else {
             state.invalid_tool_rounds = 0;
-            tool_batch::execute(runtime, batch.valid, &ctx.cancel, &ctx.events, &ctx.turn_id).await;
+            let records =
+                tool_batch::execute(runtime, batch.valid, &ctx.cancel, &ctx.events, &ctx.turn_id)
+                    .await;
+            for record in &records {
+                match record.name.as_str() {
+                    "memory" => match record.status {
+                        tool_batch::ToolStatus::Ok => state.memory_written = true,
+                        tool_batch::ToolStatus::Error | tool_batch::ToolStatus::Timeout => {
+                            state.memory_write_failed = true;
+                        }
+                        tool_batch::ToolStatus::Skipped => {}
+                    },
+                    "skill_manage" => match record.status {
+                        tool_batch::ToolStatus::Ok => state.skill_manage_written = true,
+                        tool_batch::ToolStatus::Error | tool_batch::ToolStatus::Timeout => {
+                            state.skill_manage_write_failed = true;
+                        }
+                        tool_batch::ToolStatus::Skipped => {}
+                    },
+                    _ => {}
+                }
+            }
         }
 
         let pending = runtime.take_pending_images();
@@ -948,6 +969,7 @@ async fn handle_assistant_turn(
     let content = combine_text(&mut state.truncated_text, &turn.text);
     let meta = MessageMeta {
         finish_reason: Some(turn.finish_reason.as_str().to_string()),
+        reasoning_content: turn.reasoning_content.clone(),
         ..Default::default()
     };
     match session
@@ -1213,11 +1235,8 @@ fn cancellation_reason(ctx: &TurnContext) -> String {
         .unwrap_or_else(|| "user_stop".to_string())
 }
 
-fn tool_name(tool: &ChatCompletionTools) -> Option<String> {
-    match tool {
-        ChatCompletionTools::Function(function) => Some(function.function.name.clone()),
-        _ => None,
-    }
+fn tool_name(tool: &ChatCompletionTool) -> Option<String> {
+    Some(tool.function.name.clone())
 }
 
 pub(crate) fn derive_title(text: &str) -> String {

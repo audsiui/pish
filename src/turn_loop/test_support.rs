@@ -261,6 +261,17 @@ pub(crate) fn text_stream(text: &str) -> String {
     ])
 }
 
+pub(crate) fn reasoning_stream(reasoning: &str, text: &str) -> String {
+    let reasoning_delta = serde_json::json!({ "reasoning_content": reasoning }).to_string();
+    let text_delta = serde_json::json!({ "content": text }).to_string();
+    sse(&[
+        &chunk(&reasoning_delta, "null"),
+        &chunk(&text_delta, "null"),
+        &chunk("{}", "\"stop\""),
+        &usage_chunk(10, 5, 2, 3),
+    ])
+}
+
 pub(crate) fn empty_stream() -> String {
     sse(&[
         &chunk("{}", "null"),
@@ -293,14 +304,6 @@ pub(crate) fn stop_stream(body: &str) -> (String, String, String) {
     )
 }
 
-pub(crate) fn json_ok(body: &str) -> (String, String, String) {
-    (
-        "200 OK".to_string(),
-        "application/json".to_string(),
-        body.to_string(),
-    )
-}
-
 pub(crate) fn unauthorized() -> (String, String, String) {
     (
         "401 Unauthorized".to_string(),
@@ -314,12 +317,5 @@ pub(crate) fn server_error() -> (String, String, String) {
         "500 Internal Server Error".to_string(),
         "application/json".to_string(),
         r#"{"error":{"message":"boom","type":"server_error"}}"#.to_string(),
-    )
-}
-
-pub(crate) fn completion_body(text: &str) -> String {
-    format!(
-        r#"{{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{{"index":0,"message":{{"role":"assistant","content":{}}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}}}"#,
-        serde_json::json!(text)
     )
 }

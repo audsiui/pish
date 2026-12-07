@@ -1,4 +1,4 @@
-use async_openai::types::chat::ReasoningEffort;
+use openai_dive::v1::resources::shared::ReasoningEffort;
 
 /// Thinking budget a model request may ask for. `Auto` means "inherit":
 /// neither the session nor the config forces a level, and the request omits
@@ -14,6 +14,17 @@ pub enum ReasoningLevel {
     High,
     Xhigh,
     Max,
+}
+
+/// Thinking-mode families that require the previous assistant turns'
+/// `reasoning_content` to be replayed. DeepSeek enforces this whenever the
+/// request carries tools; Kimi/Moonshot's preserved-thinking models always
+/// replay it. Other OpenAI-compatible models do not need the field.
+pub fn echo_required(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    ["deepseek", "kimi", "moonshot"]
+        .iter()
+        .any(|family| model.contains(family))
 }
 
 impl ReasoningLevel {
@@ -56,7 +67,7 @@ impl ReasoningLevel {
             Self::Low => Some(ReasoningEffort::Low),
             Self::Medium => Some(ReasoningEffort::Medium),
             Self::High => Some(ReasoningEffort::High),
-            Self::Xhigh => Some(ReasoningEffort::Xhigh),
+            Self::Xhigh => Some(ReasoningEffort::XHigh),
             Self::Max => Some(ReasoningEffort::Max),
         }
     }

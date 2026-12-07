@@ -1,4 +1,4 @@
-use async_openai::types::chat::CompletionUsage;
+use openai_dive::v1::resources::shared::Usage;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -31,7 +31,7 @@ impl TokenUsage {
     }
 
     /// OpenAI-compatible usage payload. Missing breakdowns count as zero.
-    pub fn from_openai(usage: &CompletionUsage) -> Self {
+    pub fn from_openai(usage: &Usage) -> Self {
         let cached_tokens = usage
             .prompt_tokens_details
             .as_ref()
@@ -44,8 +44,8 @@ impl TokenUsage {
             .and_then(|details| details.reasoning_tokens)
             .map(u64::from)
             .unwrap_or(0);
-        let prompt_tokens = u64::from(usage.prompt_tokens);
-        let completion_tokens = u64::from(usage.completion_tokens);
+        let prompt_tokens = usage.prompt_tokens.map(u64::from).unwrap_or(0);
+        let completion_tokens = usage.completion_tokens.map(u64::from).unwrap_or(0);
         // Some compatible endpoints omit `total_tokens`.
         let total_tokens = if usage.total_tokens == 0 {
             prompt_tokens.saturating_add(completion_tokens)

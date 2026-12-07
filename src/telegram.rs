@@ -571,6 +571,9 @@ fn interrupt_message(outcome: &crate::session::InterruptOutcome, killed: usize) 
             format!("该回合已结束（当前是 {current_turn_id}）")
         }
         crate::session::InterruptOutcome::NotRunning => "没有正在运行的回合".to_string(),
+        crate::session::InterruptOutcome::ReviewCancelled { review_id } => {
+            format!("已取消后台自审 {review_id}")
+        }
         crate::session::InterruptOutcome::Starting => "回合正在启动，请稍后再试".to_string(),
     };
     if killed > 0 {
@@ -2111,6 +2114,15 @@ mod tests {
                 2
             )
             .contains("已停止 2 个后台进程")
+        );
+        assert_eq!(
+            super::interrupt_message(
+                &crate::session::InterruptOutcome::ReviewCancelled {
+                    review_id: "review-1".to_string()
+                },
+                0
+            ),
+            "已取消后台自审 review-1"
         );
     }
 

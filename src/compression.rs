@@ -964,7 +964,7 @@ mod tests {
     use super::*;
     use crate::session::{CompressionVerdict, Session};
     use crate::turn_loop::test_support::{
-        completion_body, harness as test_harness, json_ok, spawn,
+        harness as test_harness, spawn, stop_stream, text_stream,
     };
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
@@ -991,7 +991,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn few_messages_still_compress() {
-        let server = spawn(vec![json_ok(&completion_body("short summary"))]).await;
+        let server = spawn(vec![stop_stream(&text_stream("short summary"))]).await;
         let mut requests = server.requests;
         let harness = test_harness(server.port, |config| {
             config.context_window = 1_000;
@@ -1049,7 +1049,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn manual_compaction_bypasses_threshold() {
-        let server = spawn(vec![json_ok(&completion_body("short summary"))]).await;
+        let server = spawn(vec![stop_stream(&text_stream("short summary"))]).await;
         let mut requests = server.requests;
         let harness = test_harness(server.port, |config| {
             // 128K window => 64K threshold; the seeded history stays under it
@@ -1132,7 +1132,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn current_request_is_restated_after_mid_turn_split() {
-        let server = spawn(vec![json_ok(&completion_body("summary"))]).await;
+        let server = spawn(vec![stop_stream(&text_stream("summary"))]).await;
         let harness = test_harness(server.port, |config| {
             config.context_window = 2_000;
             config.compression_threshold = 0.05;
@@ -1193,7 +1193,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn would_grow_is_refused_without_db_change() {
-        let server = spawn(vec![json_ok(&completion_body(&"g".repeat(40_000)))]).await;
+        let server = spawn(vec![stop_stream(&text_stream(&"g".repeat(40_000)))]).await;
         let harness = test_harness(server.port, |config| {
             config.context_window = 1_000;
             config.compression_threshold = 0.05;
@@ -1502,7 +1502,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn manual_compact_returns_immediately() {
-        let server = spawn(vec![json_ok(&completion_body("summary"))]).await;
+        let server = spawn(vec![stop_stream(&text_stream("summary"))]).await;
         let harness = test_harness(server.port, |config| {
             config.context_window = 200_000;
             config.compression_threshold = 0.05;

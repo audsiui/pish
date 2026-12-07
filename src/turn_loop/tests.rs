@@ -19,11 +19,9 @@ fn events_have_retry(events: &[TurnEvent], wanted: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retries_server_errors_then_completes() {
-    // async-openai retries 5xx three times internally, so the fifth response is
-    // the first one the turn-level classifier can complete with.
+    // openai_dive does not retry internally, so every 5xx reaches the
+    // turn-level classifier; two failures leave the third attempt free.
     let server = spawn(vec![
-        server_error(),
-        server_error(),
         server_error(),
         server_error(),
         stop_stream(&text_stream("ok")),
@@ -53,6 +51,34 @@ fn test_png_bytes() -> Vec<u8> {
         .write_to(&mut bytes, image::ImageFormat::Png)
         .unwrap();
     bytes.into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_content_is_persisted_and_replayed() {
+    let mut server = spawn(vec![
+        stop_stream(&reasoning_stream("why", "ok")),
+        stop_stream(&text_stream("next")),
+    ])
+    .await;
+    let harness = harness(server.port, |_| {}).await;
+    let (outcome, _) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    let rows = harness.session.messages_snapshot();
+    let assistant = rows
+        .iter()
+        .find(|row| row.role == "assistant")
+        .expect("assistant row");
+    assert_eq!(assistant.reasoning_content.as_deref(), Some("why"));
+
+    let (outcome, _) = harness.run_text("again").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    let _first = server.requests.recv().await.expect("first request");
+    let second = server.requests.recv().await.expect("second request");
+    assert!(
+        second.contains("\"reasoning_content\":\"why\""),
+        "replayed reasoning missing: {second}"
+    );
+    harness.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -211,7 +237,7 @@ async fn incomplete_tool_calls_are_retried_not_executed() {
 async fn budget_exhaustion_summarizes_without_tools() {
     let server = spawn(vec![
         stop_stream(&tool_call_stream("list_files", "{}")),
-        json_ok(&completion_body("summary text")),
+        stop_stream(&text_stream("summary text")),
     ])
     .await;
     let harness = harness(server.port, |config| config.max_turn_iterations = 1).await;
@@ -245,7 +271,7 @@ async fn budget_exhaustion_summarizes_without_tools() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compression_summarizes_before_the_api_call() {
     let server = spawn(vec![
-        json_ok(&completion_body("summary")),
+        stop_stream(&text_stream("summary")),
         stop_stream(&text_stream("done")),
     ])
     .await;

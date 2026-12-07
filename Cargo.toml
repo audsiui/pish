@@ -1,13 +1,13 @@
 [package]
 name = "pish"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 description = "Personal AI agent CLI and daemon"
 repository = "https://github.com/audsiui/pish"
 
 [dependencies]
 anyhow = "1.0.105"
-async-openai = { version = "0.43.0", features = ["chat-completion"] }
+openai_dive = { version = "1.5.1", default-features = false, features = ["reqwest", "tokio", "tokio-util", "rustls-tls", "stream"] }
 base64 = "0.23.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10"

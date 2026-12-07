@@ -82,7 +82,7 @@ pub(crate) struct AppState {
 
 /// The request-side tool surface and its token cost.
 pub(crate) struct ToolPayload {
-    pub definitions: Vec<async_openai::types::chat::ChatCompletionTools>,
+    pub definitions: Vec<openai_dive::v1::resources::chat::ChatCompletionTool>,
     pub tokens: usize,
 }
 
@@ -1109,8 +1109,14 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
             input,
             cancel,
             events,
+            kind,
             ..
         } = queued;
+        // Foreground priority: a user turn preempts a review from the previous
+        // turn, bounded so a wedged provider call cannot delay the prompt.
+        if kind == PromptKind::User {
+            session.preempt_review(crate::review::CANCEL_TIMEOUT).await;
+        }
         let outcome = AssertUnwindSafe(run_turn_once(
             state.clone(),
             session.clone(),
@@ -3697,11 +3703,9 @@ mod cancel_tests {
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let _ = crate::turn_loop::test_support::read_request(&mut socket).await;
-            let body = format!(
-                r#"{{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{{"index":0,"message":{{"role":"assistant","content":"{text}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}}}"#
-            );
+            let body = crate::turn_loop::test_support::text_stream(text);
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );

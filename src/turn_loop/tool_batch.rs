@@ -205,6 +205,7 @@ async fn persist(runtime: &ToolRuntime, record: &ToolResultRecord) {
         tool_status: Some(record.status.as_str().to_string()),
         tool_duration_ms: Some(record.duration_ms as i64),
         attachments_json: None,
+        ..Default::default()
     };
     if let Err(err) = runtime
         .session

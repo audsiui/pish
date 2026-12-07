@@ -1442,6 +1442,13 @@ impl CliDriver {
                     .unwrap_or("?")
             ),
             "not_running" => "没有正在运行的回合".to_string(),
+            "review_cancelled" => format!(
+                "已取消后台自审 {}",
+                interrupt
+                    .get("review_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            ),
             "starting" => "回合正在启动，请稍后再试".to_string(),
             other => format!("中断状态: {other}"),
         };
@@ -1450,7 +1457,7 @@ impl CliDriver {
             out.line(&format!("已停止 {killed} 个后台进程"));
         }
         match status {
-            "interrupted" | "not_running" => {
+            "interrupted" | "not_running" | "review_cancelled" => {
                 self.active_turn = None;
                 self.active_compaction = None;
             }

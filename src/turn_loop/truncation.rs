@@ -42,7 +42,14 @@ pub(crate) async fn handle_text(
     let content = format!("{}{}", state.truncated_text, turn.text);
     state.truncated_text.clear();
     if !content.trim().is_empty() {
-        persist_final(ctx, state, &content, "length").await;
+        persist_final(
+            ctx,
+            state,
+            &content,
+            "length",
+            turn.reasoning_content.as_deref(),
+        )
+        .await;
     }
     TruncationAction::Fail {
         error: format!("response truncated after {max_retries} retries"),
@@ -58,7 +65,14 @@ pub(crate) async fn handle_incomplete_tool_calls(
     if !turn.text.trim().is_empty() {
         // The model was mid-sentence (or mid-arguments); keep the prose but
         // never execute the partial calls.
-        persist_final(ctx, state, &turn.text, "length").await;
+        persist_final(
+            ctx,
+            state,
+            &turn.text,
+            "length",
+            turn.reasoning_content.as_deref(),
+        )
+        .await;
     }
     if state.truncation_retries < max_retries {
         state.max_tokens_override = Some(next_max_tokens(
@@ -88,9 +102,16 @@ fn emit_retry(ctx: &TurnContext, state: &TurnState, max_retries: u32) {
     );
 }
 
-async fn persist_final(ctx: &TurnContext, state: &mut TurnState, content: &str, reason: &str) {
+async fn persist_final(
+    ctx: &TurnContext,
+    state: &mut TurnState,
+    content: &str,
+    reason: &str,
+    reasoning: Option<&str>,
+) {
     let meta = MessageMeta {
         finish_reason: Some(reason.to_string()),
+        reasoning_content: reasoning.map(str::to_string),
         ..Default::default()
     };
     match ctx

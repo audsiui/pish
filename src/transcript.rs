@@ -1,8 +1,5 @@
 use anyhow::{Context, Result};
-use async_openai::types::chat::{
-    ChatCompletionRequestMessage, ChatCompletionRequestToolMessageContent,
-    ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
-};
+use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent, ChatMessageContentPart};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -44,7 +41,7 @@ pub(crate) fn build_api_messages(
     request_hint: Option<&str>,
     images: &HashMap<String, Arc<Vec<ImageData>>>,
     replay: ImageReplayPlan,
-) -> Result<Vec<ChatCompletionRequestMessage>> {
+) -> Result<Vec<ChatMessage>> {
     let repaired = repair_sequence(history);
 
     let mut messages = Vec::with_capacity(repaired.len() + 1);
@@ -91,9 +88,16 @@ pub(crate) fn build_api_messages(
                 if let Some(raw) = &row.tool_calls {
                     let calls: Vec<ToolCall> =
                         serde_json::from_str(raw).context("解析历史 tool_calls 失败")?;
-                    messages.push(assistant_tool_calls_message(&row.content, &calls));
+                    messages.push(assistant_tool_calls_message(
+                        &row.content,
+                        &calls,
+                        row.reasoning_content.as_deref(),
+                    ));
                 } else {
-                    messages.push(assistant_message(&row.content));
+                    messages.push(assistant_message(
+                        &row.content,
+                        row.reasoning_content.as_deref(),
+                    ));
                 }
                 last_visible_role = Some("assistant");
             }
@@ -113,7 +117,7 @@ pub(crate) fn build_api_messages(
                 };
                 let content = format!("{SUMMARY_PREFIX}{}", row.content);
                 if role == "assistant" {
-                    messages.push(assistant_message(&content));
+                    messages.push(assistant_message(&content, None));
                 } else {
                     messages.push(user_message(&content));
                 }
@@ -129,34 +133,29 @@ pub(crate) fn build_api_messages(
     Ok(messages)
 }
 
-fn append_request_hint(messages: &mut [ChatCompletionRequestMessage], hint: &str) {
+fn append_request_hint(messages: &mut [ChatMessage], hint: &str) {
     let Some(last) = messages.last_mut() else {
         return;
     };
-    match last {
-        ChatCompletionRequestMessage::User(user) => match &mut user.content {
-            ChatCompletionRequestUserMessageContent::Text(text) => {
-                text.push_str("\n\n");
-                text.push_str(hint);
-            }
-            ChatCompletionRequestUserMessageContent::Array(parts) => {
-                if let Some(ChatCompletionRequestUserMessageContentPart::Text(part)) =
-                    parts.iter_mut().find(|part| {
-                        matches!(part, ChatCompletionRequestUserMessageContentPart::Text(_))
-                    })
-                {
-                    part.text.push_str("\n\n");
-                    part.text.push_str(hint);
-                }
-            }
-        },
-        ChatCompletionRequestMessage::Tool(tool) => {
-            if let ChatCompletionRequestToolMessageContent::Text(text) = &mut tool.content {
-                text.push_str("\n\n");
-                text.push_str(hint);
+    let content = match last {
+        ChatMessage::User { content, .. } | ChatMessage::Tool { content, .. } => content,
+        _ => return,
+    };
+    match content {
+        ChatMessageContent::Text(text) => {
+            text.push_str("\n\n");
+            text.push_str(hint);
+        }
+        ChatMessageContent::ContentPart(parts) => {
+            if let Some(ChatMessageContentPart::Text(part)) = parts
+                .iter_mut()
+                .find(|part| matches!(part, ChatMessageContentPart::Text(_)))
+            {
+                part.text.push_str("\n\n");
+                part.text.push_str(hint);
             }
         }
-        _ => {}
+        ChatMessageContent::None => {}
     }
 }
 
@@ -270,6 +269,7 @@ fn flush_missing_tool_results(
             tool_status: Some("unknown".to_string()),
             tool_duration_ms: None,
             attachments_json: None,
+            reasoning_content: None,
             rough_text_tokens: Some(crate::compress::estimate_message_rough(
                 "tool",
                 MISSING_TOOL_RESULT_NOTICE,
@@ -363,14 +363,14 @@ mod tests {
         HashMap::new()
     }
 
-    fn roles(messages: &[ChatCompletionRequestMessage]) -> Vec<&'static str> {
+    fn roles(messages: &[ChatMessage]) -> Vec<&'static str> {
         messages
             .iter()
             .map(|message| match message {
-                ChatCompletionRequestMessage::System(_) => "system",
-                ChatCompletionRequestMessage::User(_) => "user",
-                ChatCompletionRequestMessage::Assistant(_) => "assistant",
-                ChatCompletionRequestMessage::Tool(_) => "tool",
+                ChatMessage::System { .. } => "system",
+                ChatMessage::User { .. } => "user",
+                ChatMessage::Assistant { .. } => "assistant",
+                ChatMessage::Tool { .. } => "tool",
                 _ => "other",
             })
             .collect()
@@ -392,10 +392,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(roles(&messages), vec!["system", "user", "assistant"]);
-        let ChatCompletionRequestMessage::User(user) = &messages[1] else {
+        let ChatMessage::User { content, .. } = &messages[1] else {
             panic!("expected user");
         };
-        let ChatCompletionRequestUserMessageContent::Text(text) = &user.content else {
+        let ChatMessageContent::Text(text) = content else {
             panic!("expected text");
         };
         assert_eq!(text, "first\n\nsecond");
@@ -421,11 +421,16 @@ mod tests {
             roles(&messages),
             vec!["system", "user", "assistant", "tool", "tool", "assistant"]
         );
-        let ChatCompletionRequestMessage::Tool(tool) = &messages[4] else {
+        let ChatMessage::Tool {
+            content,
+            tool_call_id,
+            ..
+        } = &messages[4]
+        else {
             panic!("expected tool");
         };
-        assert_eq!(tool.tool_call_id, "call-2");
-        let ChatCompletionRequestToolMessageContent::Text(text) = &tool.content else {
+        assert_eq!(tool_call_id, "call-2");
+        let ChatMessageContent::Text(text) = content else {
             panic!("expected text");
         };
         assert_eq!(text, MISSING_TOOL_RESULT_NOTICE);
@@ -510,10 +515,10 @@ mod tests {
             roles(&messages),
             vec!["system", "user", "assistant", "user", "assistant", "tool"]
         );
-        let ChatCompletionRequestMessage::User(user) = &messages[3] else {
+        let ChatMessage::User { content, .. } = &messages[3] else {
             panic!("expected separator user");
         };
-        let ChatCompletionRequestUserMessageContent::Text(text) = &user.content else {
+        let ChatMessageContent::Text(text) = content else {
             panic!("expected text");
         };
         assert_eq!(text, ASSISTANT_SEPARATOR);
@@ -539,10 +544,10 @@ mod tests {
             roles(&messages),
             vec!["system", "user", "assistant", "user", "assistant"]
         );
-        let ChatCompletionRequestMessage::User(user) = &messages[3] else {
+        let ChatMessage::User { content, .. } = &messages[3] else {
             panic!("expected summary as user");
         };
-        let ChatCompletionRequestUserMessageContent::Text(text) = &user.content else {
+        let ChatMessageContent::Text(text) = content else {
             panic!("expected text");
         };
         assert!(text.starts_with(SUMMARY_PREFIX));
@@ -575,22 +580,17 @@ mod tests {
         map
     }
 
-    fn image_parts(messages: &[ChatCompletionRequestMessage]) -> usize {
+    fn image_parts(messages: &[ChatMessage]) -> usize {
         messages
             .iter()
             .filter_map(|message| match message {
-                ChatCompletionRequestMessage::User(user) => Some(&user.content),
+                ChatMessage::User { content, .. } => Some(content),
                 _ => None,
             })
             .map(|content| match content {
-                ChatCompletionRequestUserMessageContent::Array(parts) => parts
+                ChatMessageContent::ContentPart(parts) => parts
                     .iter()
-                    .filter(|part| {
-                        matches!(
-                            part,
-                            ChatCompletionRequestUserMessageContentPart::ImageUrl(_)
-                        )
-                    })
+                    .filter(|part| matches!(part, ChatMessageContentPart::Image(_)))
                     .count(),
                 _ => 0,
             })
@@ -610,17 +610,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(image_parts(&messages), 1);
-        let ChatCompletionRequestMessage::User(user) = &messages[1] else {
+        let ChatMessage::User { content, .. } = &messages[1] else {
             panic!("expected user");
         };
-        let ChatCompletionRequestUserMessageContent::Array(parts) = &user.content else {
-            panic!("expected multimodal content: {:?}", user.content);
+        let ChatMessageContent::ContentPart(parts) = content else {
+            panic!("expected multimodal content: {content:?}");
         };
         assert!(
-            parts.iter().any(|part| matches!(
-                part,
-                ChatCompletionRequestUserMessageContentPart::ImageUrl(_)
-            )),
+            parts
+                .iter()
+                .any(|part| matches!(part, ChatMessageContentPart::Image(_))),
             "expected an image part"
         );
     }
@@ -642,11 +641,11 @@ mod tests {
         let markers = messages
             .iter()
             .filter_map(|message| match message {
-                ChatCompletionRequestMessage::User(user) => Some(&user.content),
+                ChatMessage::User { content, .. } => Some(content),
                 _ => None,
             })
             .filter_map(|content| match content {
-                ChatCompletionRequestUserMessageContent::Text(text) => Some(text.as_str()),
+                ChatMessageContent::Text(text) => Some(text.as_str()),
                 _ => None,
             })
             .filter(|text| text.contains("[image attached: sha256:"))
@@ -665,10 +664,10 @@ mod tests {
             ImageReplayPlan::new(1, 3),
         )
         .unwrap();
-        let ChatCompletionRequestMessage::User(user) = &messages[1] else {
+        let ChatMessage::User { content, .. } = &messages[1] else {
             panic!("expected user");
         };
-        let ChatCompletionRequestUserMessageContent::Text(text) = &user.content else {
+        let ChatMessageContent::Text(text) = content else {
             panic!("expected text fallback");
         };
         assert!(text.contains("look"), "{text}");
@@ -687,13 +686,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(image_parts(&messages), 0);
-        let ChatCompletionRequestMessage::User(user) = &messages[1] else {
+        let ChatMessage::User { content, .. } = &messages[1] else {
             panic!("expected user");
         };
-        let ChatCompletionRequestUserMessageContent::Text(text) = &user.content else {
+        let ChatMessageContent::Text(text) = content else {
             panic!("expected marker text");
         };
         assert!(text.contains("[image attached: sha256:"), "{text}");
+    }
+
+    #[test]
+    fn assistant_reasoning_replays_verbatim() {
+        let mut row = message(1, "assistant", "done");
+        row.reasoning_content = Some("because".to_string());
+        let messages = build_api_messages(
+            "sys",
+            &[row],
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+        )
+        .unwrap();
+        let ChatMessage::Assistant {
+            reasoning_content, ..
+        } = &messages[1]
+        else {
+            panic!("expected assistant");
+        };
+        assert_eq!(reasoning_content.as_deref(), Some("because"));
     }
 
     #[test]
@@ -876,7 +896,7 @@ mod properties {
             let roles = first
                 .iter()
                 .skip(1)
-                .map(|message| matches!(message, ChatCompletionRequestMessage::System(_)))
+                .map(|message| matches!(message, ChatMessage::System { .. }))
                 .collect::<Vec<_>>();
             assert!(!roles.iter().any(|is_system| *is_system));
         }

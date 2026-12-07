@@ -209,12 +209,20 @@ pub struct ReviewSettings {
     /// 关闭后台 self-review（/learn 不受影响）。
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 单次后台自审的总时限（秒）；0 表示不限制。
+    #[serde(default = "default_review_max_seconds")]
+    pub max_seconds: u64,
+}
+
+fn default_review_max_seconds() -> u64 {
+    600
 }
 
 impl Default for ReviewSettings {
     fn default() -> Self {
         Self {
             enabled: default_true(),
+            max_seconds: default_review_max_seconds(),
         }
     }
 }

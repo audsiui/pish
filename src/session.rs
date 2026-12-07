@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -114,6 +115,7 @@ impl From<&SessionRow> for SessionInfo {
 pub enum InterruptOutcome {
     Interrupted { turn_id: String },
     Stale { current_turn_id: String },
+    ReviewCancelled { review_id: String },
     NotRunning,
     Starting,
 }
@@ -197,6 +199,54 @@ pub enum StartOutcome {
     Queued,
 }
 
+/// One detached background review. The session owns the cancel/done tokens so
+/// `/stop`, session deletion and daemon shutdown can reach the task without
+/// touching its future.
+#[derive(Clone)]
+pub struct ReviewRun {
+    id: String,
+    cancel: CancellationToken,
+    done: CancellationToken,
+}
+
+impl ReviewRun {
+    pub fn new(id: String, cancel: CancellationToken) -> Self {
+        Self {
+            id,
+            cancel,
+            done: CancellationToken::new(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done.is_cancelled()
+    }
+
+    pub fn finish(&self) {
+        self.done.cancel();
+    }
+
+    pub async fn wait_done(&self) {
+        self.done.cancelled().await;
+    }
+}
+
 /// Bounded cache of decoded replay images, keyed by message id.
 ///
 /// One turn builds its request once per iteration, and every iteration replays
@@ -251,6 +301,8 @@ pub struct Session {
     state: Mutex<SessionState>,
     notices: Mutex<Vec<SessionNotice>>,
     current_turn: Mutex<Option<CurrentTurn>>,
+    review: Mutex<Option<ReviewRun>>,
+    last_review_summary: Mutex<Option<String>>,
     read_files: Mutex<HashMap<PathBuf, u64>>,
     compression_failures: Mutex<u32>,
     compression_cooldown_until: Mutex<Option<DateTime<Utc>>>,
@@ -313,6 +365,8 @@ impl Session {
             }),
             notices: Mutex::new(Vec::new()),
             current_turn: Mutex::new(None),
+            review: Mutex::new(None),
+            last_review_summary: Mutex::new(None),
             read_files: Mutex::new(HashMap::new()),
             compression_failures: Mutex::new(compression_failures),
             compression_cooldown_until: Mutex::new(compression_cooldown_until),
@@ -363,33 +417,31 @@ impl Session {
     }
 
     /// Count one completed user turn; true when a memory review is due.
+    /// A due counter is reset by the review task after it finishes, not here:
+    /// a review that is preempted or cannot start must retry next turn.
     pub fn tick_memory_review(&self, interval: u32) -> bool {
         if interval == 0 {
             return false;
         }
-        let counter = &self.turns_since_memory_review;
-        let turns = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if turns >= interval {
-            counter.store(0, std::sync::atomic::Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
+        self.turns_since_memory_review
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+            >= interval
     }
 
-    /// Count tool iterations; true when a skill review is due.
+    /// Count tool iterations; true when a skill review is due. The counter is
+    /// reset by the review task after it finishes (see `tick_memory_review`).
+    /// A pending skill review stays due even on a turn with no tool iterations,
+    /// so a preempted review retries instead of waiting for the next tool use.
     pub fn add_skill_iterations(&self, n: u32, interval: u32) -> bool {
-        if interval == 0 || n == 0 {
+        if interval == 0 {
             return false;
         }
         let counter = &self.iters_since_skill_review;
-        let total = counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
-        if total >= interval {
-            counter.store(0, std::sync::atomic::Ordering::Relaxed);
-            true
-        } else {
-            false
+        if n > 0 {
+            counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         }
+        counter.load(std::sync::atomic::Ordering::Relaxed) >= interval
     }
 
     /// Seed the review cadence from persisted history, once per loaded session.
@@ -440,6 +492,16 @@ impl Session {
     pub fn reset_skill_iterations(&self) {
         self.iters_since_skill_review
             .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn review_counters(&self) -> (u32, u32) {
+        (
+            self.turns_since_memory_review
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.iters_since_skill_review
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -835,13 +897,103 @@ impl Session {
                     };
                 }
                 turn.cancel.cancel();
+                // A review normally belongs to a finished turn, but a timed-out
+                // preemption can leave one alive beside a live turn. Stop both.
+                self.cancel_review();
                 InterruptOutcome::Interrupted {
                     turn_id: turn.turn_id,
                 }
             }
-            None if self.is_busy() => InterruptOutcome::Starting,
-            None => InterruptOutcome::NotRunning,
+            None => {
+                if let Some(review_id) = self.cancel_review() {
+                    return InterruptOutcome::ReviewCancelled { review_id };
+                }
+                if self.is_busy() {
+                    InterruptOutcome::Starting
+                } else {
+                    InterruptOutcome::NotRunning
+                }
+            }
         }
+    }
+
+    /// Install a detached review. A finished-but-not-yet-cleared slot may be
+    /// replaced; a live review is never superseded here (callers preempt first).
+    pub fn install_review(&self, run: ReviewRun) -> bool {
+        if self.state.lock().unwrap().activity == SessionActivity::Deleted {
+            return false;
+        }
+        let mut slot = self.review.lock().unwrap();
+        if slot.as_ref().is_some_and(|existing| !existing.is_done()) {
+            return false;
+        }
+        *slot = Some(run);
+        true
+    }
+
+    pub fn review_running(&self) -> bool {
+        self.review
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|run| !run.is_done())
+    }
+
+    /// Cancel the live review and report its id. Waiting is the caller's
+    /// bounded job; `/stop` must not block on a wedged provider call.
+    pub fn cancel_review(&self) -> Option<String> {
+        let slot = self.review.lock().unwrap();
+        let run = slot.as_ref()?;
+        if run.is_done() || run.is_cancelled() {
+            return None;
+        }
+        run.cancel();
+        Some(run.id().to_string())
+    }
+
+    /// Cancel and wait, bounded. Returns true when no review is running or it
+    /// acknowledged promptly; false when the caller should proceed anyway.
+    pub async fn preempt_review(&self, timeout: Duration) -> bool {
+        let run = self.review.lock().unwrap().clone();
+        let Some(run) = run else {
+            return true;
+        };
+        if run.is_done() {
+            return true;
+        }
+        run.cancel();
+        if tokio::time::timeout(timeout, run.wait_done()).await.is_ok() {
+            true
+        } else {
+            log::warn!("背景自审未在 {timeout:?} 内停止；前台继续");
+            false
+        }
+    }
+
+    /// Identity-scoped cleanup: a late finisher must never wipe a newer review.
+    pub fn finish_review(&self, id: &str) {
+        let mut slot = self.review.lock().unwrap();
+        if slot.as_ref().is_some_and(|run| run.id() == id)
+            && let Some(run) = slot.take()
+        {
+            run.finish();
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn wait_review_done(&self) {
+        let run = self.review.lock().unwrap().clone();
+        if let Some(run) = run {
+            run.wait_done().await;
+        }
+    }
+
+    pub fn record_review_summary(&self, summary: String) {
+        *self.last_review_summary.lock().unwrap() = Some(summary);
+    }
+
+    pub fn last_review_summary(&self) -> Option<String> {
+        self.last_review_summary.lock().unwrap().clone()
     }
 
     /// Remember the content hash a full read saw for `path`, so `write_file`
@@ -1239,9 +1391,19 @@ impl SessionManager {
             bail!("会话不存在: {id}");
         }
         if let Some(session) = &session {
+            if session.is_busy() {
+                bail!("会话正忙，请先停止当前回合或等待压缩结束");
+            }
+            // A detached review is not part of the session's turn state; stop
+            // it before the row and files disappear underneath it.
+            session.preempt_review(crate::review::CANCEL_TIMEOUT).await;
             if !session.mark_deleted_if_idle() {
                 bail!("会话正忙，请先停止当前回合或等待压缩结束");
             }
+            // `maybe_spawn` installs before spawning. If one slipped in between
+            // preempt and the Deleted transition, cancel it; new installs now
+            // fail on the Deleted check.
+            session.cancel_review();
             session.clear_queue();
         }
         // Queued admissions leave only through deletion; the FK cascade would
@@ -1327,17 +1489,105 @@ mod interrupt_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interrupt_idle_returns_not_running() {
+    async fn interrupt_cancels_a_detached_review_when_idle() {
         let server = spawn(Vec::new()).await;
         let harness = harness(server.port, |_| {}).await;
+        let cancel = CancellationToken::new();
+        let run = ReviewRun::new("review-1".to_string(), cancel.clone());
+        assert!(harness.session.install_review(run.clone()));
+
+        let outcome = harness.session.interrupt(Some("turn-x"));
+        assert!(
+            matches!(
+                outcome,
+                InterruptOutcome::ReviewCancelled { ref review_id } if review_id == "review-1"
+            ),
+            "{outcome:?}"
+        );
+        assert!(cancel.is_cancelled());
+        assert!(!harness.session.is_busy());
         assert!(matches!(
             harness.session.interrupt(None),
             InterruptOutcome::NotRunning
         ));
-        assert!(matches!(
-            harness.session.interrupt(Some("turn-x")),
-            InterruptOutcome::NotRunning
-        ));
+
+        harness.session.finish_review("review-1");
+        assert!(!harness.session.review_running());
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_install_is_exclusive_and_cleanup_is_identity_scoped() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let first = ReviewRun::new("first".to_string(), CancellationToken::new());
+        assert!(harness.session.install_review(first.clone()));
+        assert!(!harness.session.install_review(ReviewRun::new(
+            "second".to_string(),
+            CancellationToken::new()
+        )));
+
+        harness.session.finish_review("second");
+        assert!(
+            harness.session.review_running(),
+            "a late guard must not clear a newer review"
+        );
+        harness.session.finish_review("first");
+        assert!(!harness.session.review_running());
+        assert!(harness.session.mark_deleted_if_idle());
+        assert!(
+            !harness.session.install_review(ReviewRun::new(
+                "after-delete".to_string(),
+                CancellationToken::new()
+            )),
+            "a deleted session must not accept a review"
+        );
+        harness.session.restore_after_failed_delete();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_cadence_stays_pending_until_reset() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        assert!(!harness.session.tick_memory_review(2));
+        assert!(harness.session.tick_memory_review(2));
+        assert!(
+            harness.session.tick_memory_review(2),
+            "a due counter must stay due until the review resets it"
+        );
+        assert!(harness.session.review_counters().0 >= 2);
+        harness.session.reset_memory_review();
+        assert!(!harness.session.tick_memory_review(2));
+
+        assert!(!harness.session.add_skill_iterations(1, 2));
+        assert!(harness.session.add_skill_iterations(1, 2));
+        assert!(
+            harness.session.add_skill_iterations(0, 2),
+            "a due skill counter must stay due even with no new tool iterations"
+        );
+        harness.session.reset_skill_iterations();
+        assert!(!harness.session.add_skill_iterations(1, 2));
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_cancels_a_detached_review_before_removing_the_session() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let cancel = CancellationToken::new();
+        let run = ReviewRun::new("review-delete".to_string(), cancel.clone());
+        assert!(harness.session.install_review(run));
+
+        let session = harness.session.clone();
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+            session.finish_review("review-delete");
+        });
+
+        let result = harness.state.sessions.delete(&harness.session.id).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!harness.session.review_running());
         harness.cleanup();
     }
 }
