@@ -122,8 +122,9 @@ fn anchor_tokens(
     }
 }
 
-/// Compress only when the configured budget says so, honoring the persisted
-/// failure cooldown. `force` ignores both (compact-then-retry, `/compact`).
+/// Compress when the configured budget says so. `force` (compact-then-retry,
+/// `/compact`) ignores the threshold, the failure cooldown, and the attempt
+/// limit; an explicit user request must not silently do nothing.
 pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<CompressionOutcome> {
     let CompressionRequest {
         state,
@@ -204,7 +205,7 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
         return Ok(CompressionOutcome::skipped(tokens));
     }
 
-    if tokens <= threshold {
+    if !force && tokens <= threshold {
         return Ok(CompressionOutcome::skipped(tokens));
     }
 
@@ -927,6 +928,73 @@ mod tests {
                     .contains("[Active request restated after context compaction]")),
             "the current request must be restated: {messages:?}"
         );
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_compaction_bypasses_threshold() {
+        let server = spawn(vec![json_ok(&completion_body("short summary"))]).await;
+        let mut requests = server.requests;
+        let harness = test_harness(server.port, |config| {
+            // 128K window => 64K threshold; the seeded history stays under it
+            // but is larger than the 10K-token tail budget, so it compresses.
+            config.context_window = 128_000;
+            config.compression_threshold = 0.5;
+            config.compression_keep_last_messages = 1;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "hello").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(120_000)).await;
+        seed(&harness.session, &store, "assistant", "done").await;
+
+        let (events, _rx) = crate::turn::turn_events();
+        let cancel = CancellationToken::new();
+
+        let unforced = maybe_compress(CompressionRequest {
+            state: &harness.state,
+            session: &harness.session,
+            cancel: &cancel,
+            phase: CompactionPhase::Manual,
+            force: false,
+            attempt: 0,
+            max_attempts: 3,
+            anchor: None,
+            tool_tokens: 0,
+            events: &events,
+            turn_id: None,
+        })
+        .await
+        .expect("skip");
+        assert!(
+            !unforced.compressed,
+            "auto compaction below the threshold must stay a no-op"
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "a threshold skip must not call the provider"
+        );
+
+        let forced = maybe_compress(CompressionRequest {
+            state: &harness.state,
+            session: &harness.session,
+            cancel: &cancel,
+            phase: CompactionPhase::Manual,
+            force: true,
+            attempt: 0,
+            max_attempts: 3,
+            anchor: None,
+            tool_tokens: 0,
+            events: &events,
+            turn_id: None,
+        })
+        .await
+        .expect("compress");
+        assert!(
+            forced.compressed,
+            "manual compaction must ignore the threshold"
+        );
+        requests.recv().await.expect("summary request");
         harness.cleanup();
     }
 
