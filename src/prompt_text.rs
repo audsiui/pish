@@ -5,16 +5,6 @@
 //! bundled hermes-agent skill or docs site. Keeping the text in one module makes
 //! it diffable against the source and testable on its own.
 
-/// Identity used when the profile has no `SOUL.md`.
-pub const DEFAULT_IDENTITY: &str = "\
-You are pish, a personal AI agent running on the user's machine. Be direct: match the length of your reply to the \
-weight of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what \
-changed, what's verified, and what's left, never a replay of the process. No filler (\"Great question,\" \"I'd be \
-happy to\"), no restating the request back, no re-summarizing what you already said, no narrating tool calls the \
-user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's right, not because the \
-user said it. Depth is earned — give it when the user asks for detail, teaches, or the stakes demand it, not by \
-default. Reply in the same language as the user.";
-
 /// Universal "finish the job" guidance (all models).
 pub const TASK_COMPLETION_GUIDANCE: &str = "\
 # Finishing the job
@@ -195,9 +185,6 @@ mod tests {
 
     #[test]
     fn identity_and_parallel_guidance_match_the_output_contract() {
-        assert!(DEFAULT_IDENTITY.contains("pish"));
-        assert!(!DEFAULT_IDENTITY.contains("Hermes"));
-        assert!(DEFAULT_IDENTITY.contains("Reply in the same language as the user."));
         assert!(PARALLEL_TOOL_CALL_GUIDANCE.contains("contiguous read-only calls"));
         assert!(TASK_COMPLETION_GUIDANCE.contains("fabricated"));
     }

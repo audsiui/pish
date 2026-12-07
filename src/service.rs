@@ -114,49 +114,26 @@ pub fn spawn_daemon(paths: &PishPaths) -> Result<()> {
 #[cfg(windows)]
 fn spawn_daemon_windows(paths: &PishPaths, exe: &std::path::Path) -> Result<()> {
     let script = write_daemon_script(paths, exe)?;
-    let task = format!("pish-start-{:016x}", hash_path(paths));
-    let output = Command::new("schtasks")
-        .args([
-            "/Create",
-            "/F",
-            "/SC",
-            "ONCE",
-            "/ST",
-            "23:59",
-            "/TN",
-            &task,
-            "/TR",
-            &format!("\"{}\"", script.display()),
-        ])
-        .output()
-        .context("创建 daemon 启动任务失败")?;
-    if !output.status.success() {
-        bail!(
-            "创建 daemon 启动任务失败: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let _ = Command::new("schtasks")
-        .args(["/Run", "/TN", &task])
-        .output();
-    std::thread::sleep(Duration::from_millis(300));
-    let _ = Command::new("schtasks")
-        .args(["/Delete", "/F", "/TN", &task])
-        .output();
+    Command::new("wscript.exe")
+        .arg("//B")
+        .arg(&script)
+        .spawn()
+        .context("启动 daemon VBS 失败")?;
     Ok(())
 }
 
 #[cfg(windows)]
 fn write_daemon_script(paths: &PishPaths, exe: &std::path::Path) -> Result<PathBuf> {
-    let script = paths.home.join("daemon.cmd");
-    fs::write(
-        &script,
-        format!(
-            "@echo off\r\nset \"PISH_HOME={}\"\r\nstart \"\" /B \"{}\" daemon\r\n",
-            paths.home.display(),
-            exe.display()
-        ),
-    )?;
+    let script = paths.home.join("daemon.vbs");
+    let run_arg = format!("\"{}\" daemon", exe.display()).replace('"', "\"\"");
+    let content = format!(
+        "Set shell = CreateObject(\"WScript.Shell\")\r\n\
+         shell.Environment(\"PROCESS\")(\"PISH_HOME\") = \"{}\"\r\n\
+         shell.Run \"{}\", 0, False\r\n",
+        paths.home.display(),
+        run_arg
+    );
+    fs::write(&script, content)?;
     Ok(script)
 }
 
@@ -304,13 +281,12 @@ fn hash_path(paths: &PishPaths) -> u64 {
 fn service_artifact(paths: &PishPaths) -> PathBuf {
     #[cfg(windows)]
     {
-        paths.home.join("daemon.cmd")
+        paths.home.join("daemon.vbs")
     }
     #[cfg(target_os = "linux")]
     {
-        dirs::config_dir()
-            .unwrap_or_else(|| paths.home.join(".config"))
-            .join("systemd/user/pish.service")
+        let _ = paths;
+        PathBuf::from("/etc/systemd/system/pish.service")
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -322,6 +298,7 @@ fn service_artifact(paths: &PishPaths) -> PathBuf {
 fn platform_install(paths: &PishPaths) -> Result<()> {
     let exe = std::env::current_exe()?;
     let script = write_daemon_script(paths, &exe)?;
+    let _ = fs::remove_file(paths.home.join("daemon.cmd"));
     registry_add(paths, &script)
 }
 
@@ -331,6 +308,7 @@ fn platform_uninstall(paths: &PishPaths) -> Result<()> {
     let _ = Command::new("reg")
         .args(["delete", REGISTRY_KEY, "/v", &task, "/f"])
         .output();
+    let _ = fs::remove_file(paths.home.join("daemon.vbs"));
     let _ = fs::remove_file(paths.home.join("daemon.cmd"));
     Ok(())
 }
@@ -379,6 +357,7 @@ const REGISTRY_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
 #[cfg(windows)]
 fn registry_add(paths: &PishPaths, script: &std::path::Path) -> Result<()> {
     let task = service_name(paths);
+    let value = format!("wscript.exe //B \"{}\"", script.display());
     let output = Command::new("reg")
         .args([
             "add",
@@ -388,7 +367,7 @@ fn registry_add(paths: &PishPaths, script: &std::path::Path) -> Result<()> {
             "/t",
             "REG_SZ",
             "/d",
-            &format!("\"{}\"", script.display()),
+            &value,
             "/f",
         ])
         .output()
@@ -420,83 +399,71 @@ pub(crate) fn systemd_quote(value: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn enable_linger_best_effort() {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .ok();
-    let mut command = Command::new("loginctl");
-    command.arg("enable-linger");
-    if let Some(user) = user.as_deref() {
-        command.arg(user);
+fn require_root() -> Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("安装系统级 pish.service 需要 root；请用 root 运行 `pish setup`");
     }
-    match command.output() {
-        Ok(output) if output.status.success() => {
-            log::info!("已启用 systemd linger（登录注销后 daemon 仍可运行）");
-        }
-        Ok(output) => {
-            log::warn!(
-                "启用 systemd linger 失败（daemon 可能在注销后停止）：{}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Err(err) => log::warn!("无法执行 loginctl enable-linger: {err}"),
-    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn platform_install(paths: &PishPaths) -> Result<()> {
+    require_root()?;
     let exe = std::env::current_exe()?;
-    let unit_dir = dirs::config_dir()
-        .unwrap_or_else(|| paths.home.join(".config"))
-        .join("systemd/user");
-    fs::create_dir_all(&unit_dir)?;
+    let unit = service_artifact(paths);
+    if let Some(parent) = unit.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let environment = systemd_quote(&format!("PISH_HOME={}", paths.home.display()));
     let exec_start = format!(
         "{} {}",
         systemd_quote(&exe.display().to_string()),
         systemd_quote("daemon")
     );
-    let unit = format!(
-        "[Unit]\nDescription=pish daemon\nAfter=default.target\n\n[Service]\nType=simple\nEnvironment={environment}\nExecStart={exec_start}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
+    let unit_text = format!(
+        "[Unit]\nDescription=pish daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=root\nEnvironment={environment}\nExecStart={exec_start}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n"
     );
-    fs::write(unit_dir.join("pish.service"), unit)?;
+    fs::write(&unit, unit_text)?;
+    if let Some(config) = dirs::config_dir() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "pish.service"])
+            .output();
+        let _ = fs::remove_file(config.join("systemd/user/pish.service"));
+    }
     run_checked(
-        Command::new("systemctl").args(["--user", "daemon-reload"]),
+        Command::new("systemctl").args(["daemon-reload"]),
         "systemctl daemon-reload 失败",
     )?;
     run_checked(
-        Command::new("systemctl").args(["--user", "enable", "pish.service"]),
+        Command::new("systemctl").args(["enable", "pish.service"]),
         "启用 pish.service 失败",
     )?;
-    enable_linger_best_effort();
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn platform_uninstall(_paths: &PishPaths) -> Result<()> {
+fn platform_uninstall(paths: &PishPaths) -> Result<()> {
+    require_root()?;
     let _ = Command::new("systemctl")
-        .args(["--user", "disable", "pish.service"])
+        .args(["disable", "--now", "pish.service"])
         .output();
+    let _ = fs::remove_file(service_artifact(paths));
     if let Some(config) = dirs::config_dir() {
         let _ = fs::remove_file(config.join("systemd/user/pish.service"));
-        let _ = Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .output();
     }
+    let _ = Command::new("systemctl").args(["daemon-reload"]).output();
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn platform_installed(_paths: &PishPaths) -> Result<bool> {
-    Ok(dirs::config_dir()
-        .map(|config| config.join("systemd/user/pish.service").exists())
-        .unwrap_or(false))
+fn platform_installed(paths: &PishPaths) -> Result<bool> {
+    Ok(service_artifact(paths).exists())
 }
 
 #[cfg(target_os = "linux")]
 fn platform_start(_paths: &PishPaths) -> Result<()> {
     run_checked(
-        Command::new("systemctl").args(["--user", "start", "pish.service"]),
+        Command::new("systemctl").args(["start", "pish.service"]),
         "启动 pish.service 失败",
     )
 }
@@ -504,7 +471,7 @@ fn platform_start(_paths: &PishPaths) -> Result<()> {
 #[cfg(target_os = "linux")]
 fn platform_stop(_paths: &PishPaths, _pid: Option<u32>) -> Result<()> {
     let _ = Command::new("systemctl")
-        .args(["--user", "stop", "pish.service"])
+        .args(["stop", "pish.service"])
         .output();
     Ok(())
 }

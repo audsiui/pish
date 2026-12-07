@@ -5,6 +5,8 @@ mod compression;
 mod config;
 mod cron;
 mod daemon;
+mod defaults;
+mod doctor;
 mod ipc;
 mod learn;
 mod logging;

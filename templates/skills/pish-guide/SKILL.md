@@ -1,0 +1,150 @@
+---
+name: pish-guide
+description: pish 的 CLI 用法、服务与更新方式，以及 config.json 各配置项的含义
+---
+
+# pish 使用指南
+
+pish 是单 daemon + CLI/REPL/headless + Telegram 的个人 AI agent。日常操作通过 `pish` 命令和 `~/.pish/config.json` 完成。
+
+## 常用命令
+
+| 命令 | 作用 |
+|---|---|
+| `pish` | 进入交互式 REPL |
+| `pish -p "..."` | 非交互执行一条提示词 |
+| `pish setup` | 交互式写配置，安装并启动系统服务 |
+| `pish start` | 后台启动 daemon |
+| `pish daemon` | 前台运行 daemon（调试用） |
+| `pish stop` | 停止 daemon |
+| `pish restart` | 重启 daemon |
+| `pish status` | 查看 daemon、服务、更新状态 |
+| `pish doctor` | 检查配置、自动启动和 daemon 状态 |
+| `pish logs [-f]` | 查看日志；`-f` 跟随 |
+| `pish update [--check] [--force]` | 检查/安装更新；`--force` 忽略忙碌和开发构建检查 |
+| `pish config get/set` | 读写配置 |
+| `pish sessions list/show/rm` | 会话管理 |
+| `pish cron ...` | 定时任务管理 |
+
+安装和更新位置：
+
+- Windows 默认：`C:\Users\<you>\.pish\bin`
+- Linux 默认：`~/.pish/bin`
+- 设置 `PISH_HOME` 时，二进制和状态都跟着 `PISH_HOME` 走。
+- `pish start` / `pish stop` 只管理 daemon；`pish setup` 负责写入配置和注册开机启动。
+
+## 配置文件
+
+默认路径：`~/.pish/config.json`，也可以用 `PISH_HOME` 改变根目录。  
+API key 明文保存；环境变量优先于文件。
+
+### 核心配置
+
+| 配置项 | 含义 |
+|---|---|
+| `api_base` | OpenAI 兼容 API 地址，例如 `https://api.openai.com/v1` |
+| `api_key` | API key；可用 `PISH_API_KEY` 覆盖 |
+| `model` | 默认模型名，例如 `deepseek-chat` |
+| `context_window` | 上下文窗口 token 数，默认 128000 |
+| `workspace` | agent 的工作区目录，默认 `~/pish-workspace` |
+| `update_repo` | 自更新仓库，默认 `audsiui/pish`；设为 `null` 可禁用 |
+| `reasoning_effort` | 全局思考强度：`auto/none/minimal/low/medium/high/xhigh/max`；`auto` 表示不发送该字段 |
+| `vision_model` | `view_image` 使用的辅助视觉模型；不填则由当前模型看图 |
+
+### Telegram
+
+| 配置项 | 含义 |
+|---|---|
+| `telegram.bot_token` | Bot token；填了就启动 long-poll |
+| `telegram.allowed_user_id` | 白名单用户 ID；可留空 |
+| `telegram.rich_messages` | 是否使用 Bot API rich 消息，默认 true |
+| `telegram.allow_cjk_rich_messages` | 是否允许中文等 CJK 内容使用 rich 消息，默认 false |
+
+`allowed_user_id` 留空时，私聊 bot 发送 `/id` 获取自己的 ID，再填入配置或重新运行 `pish setup`。
+
+### 回合、压缩与队列
+
+| 配置项 | 含义 |
+|---|---|
+| `max_turn_iterations` | 单回合最多工具轮次 |
+| `empty_response_retries` | 模型返回空响应时的重试次数 |
+| `truncation_retries` | 因输出截断而重试的次数 |
+| `max_output_tokens` | 为模型输出预留的 token；不填表示不预留 |
+| `max_compression_attempts` | 单次压缩最多尝试次数 |
+| `compression_threshold` | 触发压缩的上下文比例，默认 0.5 |
+| `compression_keep_last_messages` | 压缩时原样保留的最近消息数 |
+| `compression_model` | 压缩摘要使用的模型；不填复用当前会话模型 |
+| `compression_timeout_seconds` | 手动压缩超时秒数，0 关闭 |
+| `max_queued_prompts` | 单会话最多排队用户消息数 |
+| `turn_inactivity_timeout_seconds` | 回合无活动超时秒数，0 禁用 |
+
+### 记忆、技能、复盘与 cron
+
+| 配置项 | 含义 |
+|---|---|
+| `memory.nudge_interval` | 每 N 个完成回合提醒复盘记忆，0 关闭 |
+| `skills.index_desc_limit` | 技能索引描述字符上限 |
+| `skills.auto_load` | 每个新会话自动全文注入的技能名列表 |
+| `skills.creation_nudge_interval` | 每 N 次工具迭代提醒沉淀技能，0 关闭 |
+| `review.enabled` | 是否启用后台自我复盘 |
+| `cron.catch_up_missed` | 停机后是否补跑错过的一次性任务 |
+| `cron.allow_agent_scheduling` | 是否允许 agent 创建 cron |
+| `cron.retry_unreachable` | 目标不可达时是否重试投递 |
+| `cron.preflight` | 创建任务时是否预检脚本/配置 |
+| `cron.wrap_response` | 是否用统一包装发送 cron 结果 |
+| `cron.max_parallel_jobs` | 最大并行 cron 任务数；不填不限 |
+| `cron.output_retention` | cron 输出保留份数 |
+| `cron.script_timeout_seconds` | cron 脚本/监控超时 |
+| `cron.failure_repeat_alert_hours` | 连续失败提醒间隔 |
+| `cron.failure_nudge_threshold` | 连续失败多少次后提醒 |
+| `cron.timezone` | cron 使用的时区 |
+
+### 环境变量
+
+常用覆盖项：
+
+- `PISH_HOME`：状态根目录，默认 `~/.pish`
+- `PISH_API_BASE` / `PISH_API_KEY` / `PISH_MODEL`
+- `PISH_WORKSPACE` / `PISH_CONTEXT_WINDOW`
+- `PISH_UPDATE_REPO`
+- `PISH_REASONING_EFFORT`
+- `PISH_VISION_MODEL`
+- `PISH_TELEGRAM_TOKEN` / `PISH_TELEGRAM_USER_ID`
+- `PISH_POWERSHELL`：Windows PowerShell 路径
+
+## 人格与项目上下文
+
+- `~/.pish/SOUL.md`：人格提示词。首次运行或 `pish setup` 自动生成默认内容；之后完全以该文件为准，可直接编辑，setup 不覆盖已有文件。
+- 工作区 `AGENTS.md`：项目上下文。`pish setup` 在文件不存在时生成默认模板；系统提示词只注入这个文件。
+
+## 目录与状态
+
+`~/.pish/` 下常见内容：
+
+- `config.json`：配置
+- `state.db`：会话、消息、用量、TODO
+- `logs/`：日志
+- `memories/MEMORY.md`、`memories/USER.md`：记忆与用户画像
+- `skills/<name>/SKILL.md`：技能；本指南位于 `skills/pish-guide/SKILL.md`
+- `attachments/<session-id>/`：图片和附件
+- `cron/`：定时任务、脚本和输出
+- `SOUL.md`：人格
+- `update.json`：更新检查缓存
+
+## 服务与更新
+
+- Windows 自动启动使用 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 指向隐藏 VBS，不弹黑窗。
+- Linux 自动启动使用 `/etc/systemd/system/pish.service`，以 root 运行；需要 root 执行 `pish setup`。
+- `pish update`：只在 daemon 正在运行时停止，替换后只在原本运行时重启；有会话忙碌时默认拒绝，`--force` 强制。
+- `pish doctor`：检查配置是否完整、自动启动是否配置、daemon 是否运行；只存在于 CLI，不是 Telegram 命令。
+
+## 当前配置不完整时
+
+`pish doctor` 会给出具体问题。常见修复：
+
+```bash
+pish setup
+pish restart
+```
+
+如果只改了 `config.json`，运行 `pish restart` 让 daemon 重新加载；新会话会使用新的模型、人格和项目上下文。

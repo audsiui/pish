@@ -27,6 +27,7 @@ use crate::turn::{ImageData, TurnEvent, TurnInput};
 
 const HELP: &str = "\
 /start            欢迎
+/id               获取你的 Telegram 用户 ID
 /help             命令列表
 /new              新建会话
 /resume [id|序号] 列出或恢复会话
@@ -53,6 +54,7 @@ const HELP: &str = "\
 
 const COMMANDS: &[(&str, &str)] = &[
     ("start", "欢迎使用"),
+    ("id", "获取 Telegram 用户 ID"),
     ("help", "命令列表"),
     ("new", "新建会话"),
     ("resume", "列出或恢复会话"),
@@ -80,7 +82,7 @@ pub async fn run(state: Arc<AppState>, config: TelegramConfig) -> Result<()> {
     let bot = Bot::new(config.bot_token.trim().to_string());
     state.set_telegram_health("running", None);
     log::info!("telegram long-poll starting");
-    register_commands(&bot).await;
+    register_commands(&bot, config.allowed_user_id.is_none()).await;
 
     teloxide::repl(bot, move |bot: Bot, msg: Message| {
         let state = state.clone();
@@ -105,15 +107,15 @@ pub async fn run(state: Arc<AppState>, config: TelegramConfig) -> Result<()> {
     Ok(())
 }
 
-async fn register_commands(bot: &Bot) {
+async fn register_commands(bot: &Bot, allow_id: bool) {
     let commands = COMMANDS
         .iter()
-        .map(|(name, description)| BotCommand::new(*name, *description));
+        .filter(|(name, _)| *name != "id" || allow_id)
+        .map(|(name, description)| BotCommand::new(*name, *description))
+        .collect::<Vec<_>>();
+    let count = commands.len();
     match bot.set_my_commands(commands).await {
-        Ok(_) => log::info!(
-            "telegram command menu registered ({} commands)",
-            COMMANDS.len()
-        ),
+        Ok(_) => log::info!("telegram command menu registered ({count} commands)"),
         Err(err) => log::warn!("telegram set_my_commands failed: {err}"),
     }
 }
@@ -127,6 +129,27 @@ async fn handle_message(
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
+    let text = msg
+        .text()
+        .or_else(|| msg.caption())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if config.allowed_user_id.is_none() {
+        if msg.chat.is_private() && matches!(text.as_str(), "/id" | "/start") {
+            reply(
+                &bot,
+                msg.chat.id,
+                &format!(
+                    "你的 Telegram 用户 ID 是 {}。\n把它填到 ~/.pish/config.json 的 telegram.allowed_user_id，或重新运行 pish setup。",
+                    user.id.0
+                ),
+            )
+            .await?;
+        }
+        return Ok(());
+    }
     if config.allowed_user_id != Some(user.id.0) {
         return Ok(());
     }
@@ -136,12 +159,6 @@ async fn handle_message(
 
     let chat_id = msg.chat.id;
     let route = format!("telegram:{}", chat_id.0);
-    let text = msg
-        .text()
-        .or_else(|| msg.caption())
-        .unwrap_or("")
-        .trim()
-        .to_string();
 
     // Commands are dispatched before session creation, matching Hermes: /help and friends
     // must not create an empty conversation.
@@ -711,6 +728,13 @@ async fn handle_command(
     match command {
         "/start" => {
             reply(bot, chat_id, "pish 已连接。直接发消息，或 /help 查看命令。").await?;
+        }
+        "/id" => {
+            let text = match state.config.telegram.allowed_user_id {
+                Some(id) => format!("当前 Telegram 用户 ID: {id}"),
+                None => "尚未配置 Telegram 用户 ID。".to_string(),
+            };
+            reply(bot, chat_id, &text).await?;
         }
         "/help" => {
             reply(bot, chat_id, HELP).await?;

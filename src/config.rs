@@ -33,7 +33,9 @@ impl Default for TelegramConfig {
 
 impl TelegramConfig {
     pub fn enabled(&self) -> bool {
-        !self.bot_token.trim().is_empty() && self.allowed_user_id.is_some()
+        // A token alone is enough to start long-poll so a first-time user can
+        // send /id and discover their Telegram user id.
+        !self.bot_token.trim().is_empty()
     }
 }
 
@@ -418,7 +420,9 @@ impl Config {
         }
         if !config.telegram.bot_token.trim().is_empty() && config.telegram.allowed_user_id.is_none()
         {
-            log::warn!("Telegram token 已配置但缺少 allowed_user_id；Telegram 将不会启动");
+            log::warn!(
+                "Telegram token 已配置但缺少 allowed_user_id；启动后私聊 bot 发送 /id 获取并填入配置"
+            );
         }
 
         Ok(config)
@@ -777,6 +781,19 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_starts_with_token_only() {
+        let mut telegram = TelegramConfig {
+            bot_token: "token".to_string(),
+            ..TelegramConfig::default()
+        };
+        assert!(telegram.enabled());
+        telegram.allowed_user_id = Some(42);
+        assert!(telegram.enabled());
+        telegram.bot_token.clear();
+        assert!(!telegram.enabled());
+    }
 
     #[test]
     fn reasoning_effort_config_set_and_get() {

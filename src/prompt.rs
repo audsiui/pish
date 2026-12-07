@@ -27,10 +27,7 @@ pub fn build_system_prompt(
     let mut context: Vec<String> = Vec::new();
     let mut volatile: Vec<String> = Vec::new();
 
-    stable.push(
-        read_capped(&paths.home.join("SOUL.md"), CONTEXT_CAP)
-            .unwrap_or_else(|| text::DEFAULT_IDENTITY.to_string()),
-    );
+    stable.push(read_capped(&paths.home.join("SOUL.md"), CONTEXT_CAP).unwrap_or_default());
     stable.push(text::TASK_COMPLETION_GUIDANCE.to_string());
     stable.push(text::PARALLEL_TOOL_CALL_GUIDANCE.to_string());
     if toolsets::allows(toolsets, "memory") {
@@ -89,15 +86,9 @@ fn execution_guidance_applies(model: &str) -> bool {
         .any(|family| model.contains(family))
 }
 
-/// First match wins: `.pish.md` lets a user override `AGENTS.md` for this
-/// workspace without touching a shared file.
 fn project_context(workspace: &Path) -> Option<String> {
-    for file in [".pish.md", "AGENTS.md"] {
-        if let Some(content) = read_capped(&workspace.join(file), CONTEXT_CAP) {
-            return Some(format!("# Project context\n\n## {file}\n\n{content}"));
-        }
-    }
-    None
+    read_capped(&workspace.join("AGENTS.md"), CONTEXT_CAP)
+        .map(|content| format!("# Project context\n\n## AGENTS.md\n\n{content}"))
 }
 
 fn memory_block(paths: &PishPaths, target: MemoryTarget) -> Option<String> {
@@ -287,7 +278,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pish-prompt-core-{}", Uuid::new_v4()));
         let paths = test_paths(&root);
         let workspace = root.join("workspace");
+        std::fs::create_dir_all(&paths.home).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(paths.home.join("SOUL.md"), crate::defaults::SOUL).unwrap();
 
         let prompt = build(&paths, &Config::default(), &workspace);
 
@@ -357,23 +350,32 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_prefers_pish_md_over_agents_md() {
+    fn missing_soul_has_no_builtin_identity() {
+        let root = std::env::temp_dir().join(format!("pish-prompt-soul-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let prompt = build(&paths, &Config::default(), &workspace);
+
+        assert!(
+            !prompt.contains("You are pish, a personal AI agent running on the user's machine."),
+            "{prompt}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn system_prompt_injects_agents_md() {
         let root = std::env::temp_dir().join(format!("pish-prompt-project-{}", Uuid::new_v4()));
         let paths = test_paths(&root);
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("AGENTS.md"), "agents rules").unwrap();
-        std::fs::write(workspace.join(".pish.md"), "pish rules").unwrap();
 
         let prompt = build(&paths, &Config::default(), &workspace);
 
         assert!(prompt.contains("# Project context"), "{prompt}");
-        assert!(prompt.contains("## .pish.md"), "{prompt}");
-        assert!(prompt.contains("pish rules"), "{prompt}");
-        assert!(!prompt.contains("agents rules"), "{prompt}");
-
-        std::fs::remove_file(workspace.join(".pish.md")).unwrap();
-        let prompt = build(&paths, &Config::default(), &workspace);
         assert!(prompt.contains("## AGENTS.md"), "{prompt}");
         assert!(prompt.contains("agents rules"), "{prompt}");
         let _ = std::fs::remove_dir_all(root);

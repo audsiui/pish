@@ -41,13 +41,15 @@ flowchart LR
 |---|---|
 | `pish` | 进入 REPL |
 | `pish -p "..."` | headless 单次执行 |
-| `pish daemon` | 前台运行守护进程 |
+| `pish daemon` | 前台运行守护进程（调试/看日志） |
+| `pish start` | 后台启动 daemon；Linux 用系统级 systemd，Windows 用隐藏 VBS |
 | `pish setup` | 交互式写配置，并安装/启动系统服务 |
 | `pish status` | 输出 daemon 信息 + 服务状态；daemon 不在时也输出服务状态 |
+| `pish doctor` | 检查配置完整性、自动启动配置和 daemon 状态；仅 CLI |
 | `pish logs [-f]` | 查看最近 100 行日志；`-f` 跟随最新日志并处理轮转 |
 | `pish stop` | 先 IPC 请求优雅关闭，超时再平台兜底 |
 | `pish restart` | 停止后按已安装服务或直接 spawn 启动 |
-| `pish update [--check]` | 检查/下载 GitHub Release；`--check` 只查询 |
+| `pish update [--check] [--force]` | 检查/下载 GitHub Release；`--check` 只查询；`--force` 忽略忙碌和开发构建检查 |
 | `pish config get/set` | 读写配置 |
 | `pish sessions list/show/rm` | 会话列表、历史、删除 |
 | `pish cron ...` | 定时任务全套管理 |
@@ -217,8 +219,8 @@ REPL 斜杠命令：
 
 按 stable → context → volatile 三层顺序拼接（线协议仍是一条 system 消息）：
 
-- stable：`~/.pish/SOUL.md`（≤20,000 字符，超出保留头 70% + 尾 20%）或内置人格、完成任务指引、并行工具调用指引、记忆路由指引、`session_search` 指引、技能写入指引、按模型家族追加的 tool-use 强制/执行纪律（gpt/codex/gemini/gemma/grok/glm/qwen/deepseek/muse）、`skills.auto_load` 里的技能全文。
-- context：工作区项目上下文，`.pish.md` 与 `AGENTS.md` **只取第一个存在的**（`.pish.md` 优先），≤20,000 字符。
+- stable：`~/.pish/SOUL.md`（首次运行/`setup` 自动生成，可编辑；≤20,000 字符，超出保留头 70% + 尾 20%）、完成任务指引、并行工具调用指引、记忆路由指引、`session_search` 指引、技能写入指引、按模型家族追加的 tool-use 强制/执行纪律（gpt/codex/gemini/gemma/grok/glm/qwen/deepseek/muse）、`skills.auto_load` 里的技能全文。程序内不再保留内置人格兜底。
+- context：工作区 `AGENTS.md`（≤20,000 字符）；`pish setup` 在工作区没有该文件时生成默认模板。
 - volatile：`## Skills` 索引块（使用指导 + `<available_skills>`，按分类分组，单技能分类不打分类头，描述按 `skills.index_desc_limit` 在词边界裁剪）、`MEMORY` / `USER PROFILE` 块（`[百分比 — 已用/上限 chars]`）、`# Runtime`（起始时间含 UTC 偏移、模型、工作区、pish home、OS；跨天时追加“今天的日期”）。
 - 会话创建时构建并持久化整条 system prompt；已有会话不自动重建，`/new` 新会话才会使用当前 guidance、记忆和技能索引。每轮 user 消息末尾追加 surface 提示（CLI / Telegram），cron 会话不加；技能索引相对 system prompt 发生变化时，追加一次变更提示（新增/移除的技能）。
 
@@ -239,6 +241,7 @@ REPL 斜杠命令：
 ### 技能
 
 - 目录：`~/.pish/skills/[<category>/...]/<dir>/SKILL.md`，递归扫描最多 6 层（`ignore` walker，跳过隐藏项与 `references/templates/assets/scripts`）；分类取相对路径的父级，空则为 `general`。
+- `pish setup` 会在 `~/.pish/skills/pish-guide/SKILL.md` 生成默认使用指南（CLI、配置项、服务、更新、人格/项目上下文）；已存在则不覆盖。
 - frontmatter：`name`/`description` 取顶层；`platforms`、`requires_toolsets`、`fallback_for_toolsets`、`requires_tools`、`fallback_for_tools` 先取顶层，缺失时取 `metadata.hermes.<key>`；列表元素支持字符串或数组。YAML 坏了退回逐行 `name:` / `description:`，目录名兜底。
 - 条件过滤：`requires_*` 必须全部满足，`fallback_for_*` 命中任一则隐藏；`platforms` 为空或含当前 OS（`windows`/`linux`）才可用。`skill_view` 显式加载只做平台检查。
 - 名称解析：`name` 或目录名匹配；重名时用 `category/dir_name`，仍有歧义报错。
@@ -276,7 +279,7 @@ REPL 斜杠命令：
 
 ## 8. Telegram 适配器
 
-启用条件：`telegram.bot_token` 非空且 `allowed_user_id` 存在。
+启用条件：`telegram.bot_token` 非空。`allowed_user_id` 可以留空；此时 Telegram 只响应私聊里的 `/id` / `/start`，用于首次获取用户 ID，其他消息一律忽略。填入 ID 后恢复白名单。
 
 ### 安全与入口
 
@@ -288,7 +291,9 @@ REPL 斜杠命令：
 
 ### Telegram 命令
 
-`/start`、`/help`、`/new`、`/resume`、`/delete`、`/history`、`/search`、`/read`、`/usage`、`/model`、`/reasoning`、`/title`、`/stop`、`/status`、`/memory`、`/compact`、`/queue`、`/discard`、`/skill`、`/learn`、`/cron`。
+`/start`、`/id`、`/help`、`/new`、`/resume`、`/delete`、`/history`、`/search`、`/read`、`/usage`、`/model`、`/reasoning`、`/title`、`/stop`、`/status`、`/memory`、`/compact`、`/queue`、`/discard`、`/skill`、`/learn`、`/cron`。
+
+`/id` 在未配置 `allowed_user_id` 时出现在命令菜单，并在私聊里直接返回发送者 ID；配置后隐藏。`start` / `doctor` 只在 CLI，不注册为 Telegram 命令。
 
 `/stop` 总是取消当前回合/压缩（`turn_id: null`），回复 `interrupted/stale/not_running/starting` 和后台进程停止数量；`/compact` 立即回复“压缩已开始”并由后台事件推送完成/失败/取消/超时；`/queue [list|cancel <n>|clear]` 管理排队消息。
 
@@ -461,7 +466,7 @@ REPL 斜杠命令：
 `~/.pish/config.json`：
 
 - `api_base`、`api_key`、`model`、`context_window`（默认 128000）、`workspace`（默认 `~/pish-workspace`）
-- `telegram.bot_token`、`telegram.allowed_user_id`
+- `telegram.bot_token`、`telegram.allowed_user_id`（可留空；先启动 Telegram，私聊发送 `/id` 获取后再填）
 - `telegram.rich_messages`（默认 true）：用 Bot API 10.1 rich 消息发原生表格/任务列表/`<details>`/块级公式
 - `telegram.allow_cjk_rich_messages`（默认 false）：允许中文等 CJK 内容走 rich 消息（客户端有字形重叠风险）
 - `update_repo`：GitHub `owner/name`
@@ -485,7 +490,14 @@ REPL 斜杠命令：
 - `reasoning_effort`：全局默认思考等级（auto/none/minimal/low/medium/high/xhigh/max），会话可覆盖
 - `vision_model`：`view_image` 的辅助 vision 模型；不配置时不做“关闭”，而是把图片挂到会话，由当前会话模型直接看图（默认模型）
 
-`pish setup` 会交互式写入这些配置，并在结束时安装/启动系统服务；API key 明文写盘。
+`pish setup` 会交互式写入这些配置，并在结束时安装/启动系统服务；API key 明文写盘。配置已存在时，选择 `n` 不会退出：会加载现有配置作为默认值继续走一遍，直接回车保留当前值；API key / Telegram token 不回显，输入 `-` 可清除。选择 `y` 则重新填写。
+
+- 模型：先请求 `GET {api_base}/models`，用上下键从返回列表选择；列表末尾有“手动输入”，也可以直接手输模型名。请求失败或非交互终端时回退为手输。
+- 思考强度：配置流程会询问 `reasoning_effort`（auto/none/minimal/low/medium/high/xhigh/max），`auto` 写为空（继承提供商默认）。
+- Telegram 用户 ID：可以留空；留空时 daemon 仍启动 Telegram，私聊发送 `/id` 获取后再填。
+- 人格：首次运行/`setup` 在 `~/.pish/SOUL.md` 写入默认内容，之后完全以该文件为准；`setup` 不覆盖已有文件。
+- 项目上下文：`setup` 在 workspace 生成默认 `AGENTS.md`（已存在则跳过），系统提示词只注入该文件。
+- 默认技能：`setup` 在 `~/.pish/skills/pish-guide/SKILL.md` 生成使用指南（CLI、配置项、服务、更新），已存在则跳过。
 
 ### 环境变量
 
@@ -516,14 +528,14 @@ REPL 斜杠命令：
 - `config.json`、`state.db`、`pish.lock`、`pish.sock`、`daemon.pid`、`ipc.token`
 - `logs/pish*.log`
 - `memories/MEMORY.md`、`memories/USER.md`
-- `skills/<name>/SKILL.md`
+- `skills/<name>/SKILL.md`（`setup` 会生成默认的 `skills/pish-guide/SKILL.md`）
 - `attachments/<session-id>/`：Telegram 下载的原始附件
 - `attachments/<session-id>/images/`：压缩后的会话图片（`attachments_json` 引用，0600）
 - `attachments/<session-id>/pruned/`：被确定性 prune 替换的原始工具输出（0600）
 - `shell/<session-id>/`（临时脚本、cwd/env 状态、spill）
 - `cron/jobs.json`、`cron/cron.db`、`cron/output/`、`cron/scripts/`、心跳/lock 文件
 - `history.txt`、`update.json`
-- `SOUL.md`（可选）
+- `SOUL.md`（首次运行/`setup` 自动生成；可直接编辑）
 
 Unix 下 `PISH_HOME` 必须是当前用户所有且 0700，否则 daemon 拒启；文件写入走 0600 + 临时文件 rename。
 
@@ -547,7 +559,7 @@ Unix 下 `PISH_HOME` 必须是当前用户所有且 0700，否则 daemon 拒启�
 
 IPC 方法：
 
-`runtime.describe`、`runtime.shutdown`、`runtime.authenticate`（Windows）、`session.create/resume/messages/list/search/set_model/set_title/interrupt/delete/compact/usage/ack_interrupted/resolve_unknown`、`session.queue`、`session.queue_cancel`、`session.queue_clear`、`memory.get/append`、`prompt.submit`、`prompt.attach`、`cron.trigger/cancel/tick/status`。
+`runtime.describe`、`runtime.busy`、`runtime.shutdown`、`runtime.authenticate`（Windows）、`session.create/resume/messages/list/search/set_model/set_title/interrupt/delete/compact/usage/ack_interrupted/resolve_unknown`、`session.queue`、`session.queue_cancel`、`session.queue_clear`、`memory.get/append`、`prompt.submit`、`prompt.attach`、`cron.trigger/cancel/tick/status`。
 
 `prompt.submit` 响应含 `accepted/started/queued/paused/attached/already_attached/status/admission_id/turn_id/position`；`prompt.attach` 接受 `admission_id` 或 `turn_id`，返回 `{attached, running|status, receiver_count}`；`session.compact` 返回 `{started, turn_id}`；`session.interrupt` 返回 `{interrupt: {status, turn_id|current_turn_id}, background_killed}`；`session.queue` 返回 `{session_id, paused, queued, items}`。
 
@@ -555,17 +567,19 @@ IPC 方法：
 
 ### 系统服务
 
-- Windows：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 启动项，值为 `daemon.cmd`；`daemon.cmd` 设置 `PISH_HOME` 并后台启动 `pish daemon`。
-- Linux：写 `~/.config/systemd/user/pish.service`，`Restart=on-failure`、`RestartSec=3`，`systemctl --user enable`，并 best-effort `loginctl enable-linger`。
-- `pish setup` 安装并启动；`pish restart` 未安装服务时直接 spawn daemon。
-- `pish stop` 先尝试 IPC 优雅关闭；3 秒未停再平台兜底（Windows 精确 PID `taskkill /T /F`，Linux `systemctl --user stop`）。
+- Windows：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 启动项，值为 `wscript.exe //B "<PISH_HOME>\daemon.vbs"`；VBS 设置 `PISH_HOME` 后以窗口样式 0 隐藏运行 `pish daemon`，不创建前台黑窗。旧的 `daemon.cmd` 会被清理。
+- Linux：写 `/etc/systemd/system/pish.service`，`User=root`、`Restart=on-failure`、`RestartSec=3`、`WantedBy=multi-user.target`；`systemctl daemon-reload && systemctl enable pish.service`。不再使用 systemd user service，也不再依赖用户 DBus/linger。
+- `pish setup` 安装并启动；`pish start` 只启动；`pish restart` 停止后再启动；未安装服务时直接 spawn daemon。
+- `pish stop` 先尝试 IPC 优雅关闭；3 秒未停再平台兜底（Windows 精确 PID `taskkill /T /F`，Linux `systemctl stop pish.service`）。
+- `pish doctor` 检查配置文件、API base/key/model、workspace、Telegram 一致性、update_repo、自动启动文件和 daemon 状态；只存在于 CLI，不注册 Telegram 命令。
 
 ### 更新
 
 - 配置 `update_repo` 后，daemon 每小时检查一次，24 小时缓存；结果写入 `runtime.describe` 的 `update` 字段。
 - `pish update --check` 查询 GitHub stable release，打印当前/最新版本和 release notes URL。
-- `pish update` 会先停 daemon，替换二进制，再启动；失败时若原本在运行会尝试恢复启动。
-- 只接受**裸二进制**资产，文件名必须包含 `pish-<target>`（如 `pish-x86_64-pc-windows-msvc.exe`）；zip/tar 包会被拒绝。
+- `pish update` 只在 daemon 正在运行时停止，替换二进制后只在原本运行时重启；有会话忙碌时默认拒绝，`--force` 强制。
+- 开发构建（`target/debug`、`target/release`、`target/dist`）默认拒绝自更新，`--force` 可覆盖。
+- 资产格式与 cargo-dist 对齐：Windows `pish-<target>.zip`，Linux `pish-<target>.tar.xz`；`self_update` 负责下载、校验和解压。
 - 不是自动安装：daemon 只检查并缓存，安装由 `pish update` 显式触发。
 
 ### 日志
