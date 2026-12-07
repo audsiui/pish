@@ -6,7 +6,7 @@ use interprocess::local_socket::{
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf};
 
 use crate::paths::PishPaths;
 use crate::protocol::WireMsg;
@@ -27,7 +27,9 @@ pub fn socket_name(paths: &PishPaths) -> Result<Name<'static>> {
 }
 
 pub struct IpcClient {
-    reader: BufReader<ReadHalf<Stream>>,
+    /// `Lines` owns the partial-line buffer, so cancelling a read future
+    /// (e.g. via `select!`) cannot drop bytes that were already consumed.
+    reader: Lines<BufReader<ReadHalf<Stream>>>,
     writer: WriteHalf<Stream>,
     next_id: u64,
     pending_events: VecDeque<WireMsg>,
@@ -42,7 +44,7 @@ impl IpcClient {
         let (read, write) = tokio::io::split(stream);
         #[allow(unused_mut)]
         let mut client = Self {
-            reader: BufReader::new(read),
+            reader: BufReader::new(read).lines(),
             writer: write,
             next_id: 1,
             pending_events: VecDeque::new(),
@@ -109,11 +111,130 @@ impl IpcClient {
     }
 
     async fn recv(&mut self) -> Result<WireMsg> {
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line).await?;
-        if n == 0 {
-            bail!("daemon 已断开连接");
+        let line = self
+            .reader
+            .next_line()
+            .await?
+            .context("daemon 已断开连接")?;
+        serde_json::from_str(&line).context("解析 daemon 消息失败")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interprocess::local_socket::ListenerOptions;
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    fn test_paths(home: &std::path::Path) -> PishPaths {
+        PishPaths {
+            home: home.to_path_buf(),
+            config: home.join("config.json"),
+            db: home.join("state.db"),
+            lock: home.join("pish.lock"),
+            socket: home.join("pish.sock"),
+            logs: home.join("logs"),
+            memories: home.join("memories"),
+            skills: home.join("skills"),
+            attachments: home.join("attachments"),
         }
-        serde_json::from_str(line.trim_end()).context("解析 daemon 消息失败")
+    }
+
+    /// A read cancelled mid-line must resume where it left off. `Lines` keeps
+    /// the partial buffer, so cancelling `next_event()` (as the REPL's
+    /// `select!` does) must not lose bytes or desync the stream.
+    #[tokio::test]
+    async fn cancelled_read_keeps_partial_line() {
+        let home = std::env::temp_dir().join(format!("pish-ipc-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = test_paths(&home);
+        #[cfg(windows)]
+        std::fs::write(paths.ipc_token(), "test-token").unwrap();
+
+        let listener = ListenerOptions::new()
+            .name(socket_name(&paths).unwrap())
+            .try_overwrite(true)
+            .create_tokio()
+            .unwrap();
+
+        let daemon = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let (read, mut write) = tokio::io::split(stream);
+            let mut read = BufReader::new(read);
+
+            #[cfg(windows)]
+            {
+                let mut line = String::new();
+                read.read_line(&mut line).await.unwrap();
+                let (id, method) = match serde_json::from_str::<WireMsg>(&line).unwrap() {
+                    WireMsg::Request { id, method, .. } => (id, method),
+                    other => panic!("expected request, got {other:?}"),
+                };
+                assert_eq!(method, "runtime.authenticate");
+                let mut bytes = serde_json::to_vec(&WireMsg::Response {
+                    id,
+                    result: json!({"ok": true}),
+                })
+                .unwrap();
+                bytes.push(b'\n');
+                write.write_all(&bytes).await.unwrap();
+                write.flush().await.unwrap();
+            }
+
+            // One event split across two writes. The gap is long enough for
+            // the client to be cancelled after consuming the first half.
+            write
+                .write_all(b"{\"type\":\"event\",\"event\":\"text.delta\",\"data\":{\"text\":\"he")
+                .await
+                .unwrap();
+            write.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            write.write_all(b"llo\"}}\n").await.unwrap();
+            write.flush().await.unwrap();
+
+            let mut line = String::new();
+            read.read_line(&mut line).await.unwrap();
+            let (id, method) = match serde_json::from_str::<WireMsg>(&line).unwrap() {
+                WireMsg::Request { id, method, .. } => (id, method),
+                other => panic!("expected request, got {other:?}"),
+            };
+            assert_eq!(method, "ping");
+            let mut bytes = serde_json::to_vec(&WireMsg::Response {
+                id,
+                result: json!({"pong": true}),
+            })
+            .unwrap();
+            bytes.push(b'\n');
+            write.write_all(&bytes).await.unwrap();
+            write.flush().await.unwrap();
+        });
+
+        let mut client = IpcClient::connect(&paths).await.unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    event = client.next_event() => break event.unwrap(),
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        })
+        .await
+        .expect("event should survive repeated cancellation");
+
+        let (name, data) = match event {
+            WireMsg::Event { event, data } => (event, data),
+            other => panic!("expected event, got {other:?}"),
+        };
+        assert_eq!(name, "text.delta");
+        assert_eq!(data["text"].as_str(), Some("hello"));
+
+        let result = client.call("ping", json!({})).await.unwrap();
+        assert_eq!(result, json!({"pong": true}));
+
+        daemon.await.unwrap();
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

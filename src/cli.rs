@@ -1672,14 +1672,12 @@ async fn repl(
         Input(Option<InputEvent>),
         Event(Result<WireMsg>),
         Stop,
-        Tick,
     }
     loop {
         let wake = tokio::select! {
             input = input_rx.recv() => Wake::Input(input),
             event = client.next_event() => Wake::Event(event),
             _ = tokio::signal::ctrl_c() => Wake::Stop,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => Wake::Tick,
         };
         match wake {
             Wake::Input(Some(InputEvent::Line(line))) => {
@@ -1742,7 +1740,6 @@ async fn repl(
                     eprintln!("错误: {err:#}");
                 }
             }
-            Wake::Tick => {}
         }
     }
     Ok(())
