@@ -1,0 +1,2180 @@
+use anyhow::{Context, Result};
+use chrono::{SecondsFormat, Utc};
+use sqlx::{
+    FromRow, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+};
+use std::time::Duration;
+
+use crate::paths::PishPaths;
+use crate::usage::TokenUsage;
+
+#[derive(Debug, Clone, FromRow, serde::Serialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub active_turn: Option<String>,
+    pub interrupted_at: Option<String>,
+    pub cached_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub last_exit_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub queue_paused: i64,
+    pub compression_failures: i64,
+    pub compression_cooldown_until: Option<String>,
+    pub compression_ineffective: i64,
+    pub compression_verdict_pending: i64,
+    pub compression_last_error: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow, serde::Serialize, serde::Deserialize)]
+pub struct MessageRow {
+    pub id: String,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    pub tool_calls: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub name: Option<String>,
+    pub seq: i64,
+    pub created_at: String,
+    pub finish_reason: Option<String>,
+    pub tool_status: Option<String>,
+    pub tool_duration_ms: Option<i64>,
+    pub attachments_json: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow, serde::Serialize)]
+pub struct SearchRow {
+    pub session_id: String,
+    pub title: String,
+    pub message_id: String,
+    pub role: String,
+    pub content: String,
+    pub snippet: String,
+    pub seq: i64,
+    pub created_at: String,
+}
+
+/// One queued Telegram delivery. The row is the ledger: a retry after a crash
+/// must not send the same final answer twice.
+#[derive(Debug, Clone, FromRow, serde::Serialize)]
+pub struct TelegramOutboxRow {
+    pub id: String,
+    pub chat_id: i64,
+    pub text: String,
+    pub kind: String,
+    pub status: String,
+    pub attempts: i64,
+    pub recovered: i64,
+    pub next_attempt_at: String,
+    pub last_error: Option<String>,
+    pub telegram_message_id: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub delivered_at: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow, serde::Serialize)]
+pub struct TodoRow {
+    pub id: String,
+    pub session_id: String,
+    pub content: String,
+    pub status: String,
+    pub parent: Option<String>,
+    pub created_at: String,
+}
+
+pub struct NewTodo<'a> {
+    pub id: Option<&'a str>,
+    pub content: &'a str,
+    pub status: &'a str,
+    pub parent: Option<&'a str>,
+}
+
+pub struct NewMessage<'a> {
+    pub role: &'a str,
+    pub content: &'a str,
+    pub tool_calls: Option<&'a str>,
+    pub tool_call_id: Option<&'a str>,
+    pub name: Option<&'a str>,
+}
+
+/// Extra bookkeeping persisted next to a message.
+#[derive(Debug, Clone, Default)]
+pub struct MessageMeta {
+    pub finish_reason: Option<String>,
+    pub tool_status: Option<String>,
+    pub tool_duration_ms: Option<i64>,
+    pub attachments_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionStatus {
+    Queued,
+    Started,
+    Completed,
+    Failed,
+    Interrupted,
+    Cancelled,
+    Unknown,
+}
+
+impl AdmissionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Started => "started",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, FromRow, serde::Serialize)]
+pub struct AdmissionRow {
+    pub id: String,
+    pub session_id: String,
+    pub submission_id: String,
+    pub seq: i64,
+    pub status: String,
+    pub text: String,
+    pub origin: Option<String>,
+    pub kind: String,
+    pub images_json: String,
+    pub turn_id: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
+    pub exit_reason: Option<String>,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cached_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub estimated_cost_usd: f64,
+}
+
+pub struct SubmitAdmission<'a> {
+    pub id: &'a str,
+    pub session_id: &'a str,
+    pub submission_id: &'a str,
+    pub text: &'a str,
+    pub origin: Option<&'a str>,
+    pub kind: &'a str,
+    pub images_json: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionLease {
+    pub session_id: String,
+    pub holder: String,
+    pub generation: i64,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct UsageTotals {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub cached_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Default)]
+pub struct RecoveryReport {
+    pub paused_sessions: Vec<String>,
+    pub queued: Vec<AdmissionRow>,
+}
+
+const RECOVERY_NOTICE: &str = "[pish 通知] 上一回合因 daemon 中断结束。未完成的工具调用在回放时会标记为结果未知；请检查当前状态再 /discard。";
+
+fn lease_expiry(ttl: Duration) -> String {
+    let millis = ttl.as_millis().min(i64::MAX as u128) as i64;
+    (Utc::now() + chrono::Duration::milliseconds(millis))
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[derive(Clone)]
+pub struct Store {
+    pool: SqlitePool,
+}
+
+impl Store {
+    pub async fn open(paths: &PishPaths) -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(&paths.db)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5))
+            .foreign_keys(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .with_context(|| format!("打开数据库失败: {}", paths.db.display()))?;
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .context("运行数据库迁移失败")?;
+        crate::paths::restrict_path(&paths.db);
+
+        Ok(Self { pool })
+    }
+
+    pub async fn create_session(
+        &self,
+        id: &str,
+        title: &str,
+        model: &str,
+        system_prompt: &str,
+    ) -> Result<()> {
+        let now = now();
+        sqlx::query(
+            "INSERT INTO sessions
+             (id, title, model, system_prompt, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(title)
+        .bind(model)
+        .bind(system_prompt)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_session(&self, id: &str) -> Result<Option<SessionRow>> {
+        let row = sqlx::query_as::<_, SessionRow>(
+            "SELECT id, title, model, system_prompt, created_at, updated_at,
+                    prompt_tokens, completion_tokens, total_tokens, active_turn, interrupted_at,
+                    cached_tokens, reasoning_tokens, estimated_cost_usd, last_exit_reason,
+                    last_error, queue_paused, compression_failures, compression_cooldown_until,
+                    compression_ineffective, compression_verdict_pending, compression_last_error,
+                    reasoning_effort
+             FROM sessions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_sessions(&self, limit: i64) -> Result<Vec<SessionRow>> {
+        let rows = sqlx::query_as::<_, SessionRow>(
+            "SELECT id, title, model, system_prompt, created_at, updated_at,
+                    prompt_tokens, completion_tokens, total_tokens, active_turn, interrupted_at,
+                    cached_tokens, reasoning_tokens, estimated_cost_usd, last_exit_reason,
+                    last_error, queue_paused, compression_failures, compression_cooldown_until,
+                    compression_ineffective, compression_verdict_pending, compression_last_error,
+                    reasoning_effort
+             FROM sessions ORDER BY updated_at DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn session_count(&self) -> Result<i64> {
+        let count = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    pub async fn count_compression_summaries(&self, session_id: &str) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'summary'",
+        )
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub async fn add_usage(&self, id: &str, usage: &TokenUsage, cost: f64) -> Result<()> {
+        sqlx::query(
+            "UPDATE sessions SET
+                prompt_tokens = prompt_tokens + ?,
+                completion_tokens = completion_tokens + ?,
+                total_tokens = total_tokens + ?,
+                cached_tokens = cached_tokens + ?,
+                reasoning_tokens = reasoning_tokens + ?,
+                estimated_cost_usd = estimated_cost_usd + ?,
+                updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(usage.prompt_tokens as i64)
+        .bind(usage.completion_tokens as i64)
+        .bind(usage.total_tokens as i64)
+        .bind(usage.cached_tokens as i64)
+        .bind(usage.reasoning_tokens as i64)
+        .bind(cost)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn usage_totals(&self) -> Result<UsageTotals> {
+        let row: (i64, i64, i64, i64, i64, f64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(prompt_tokens), 0),
+                    COALESCE(SUM(completion_tokens), 0),
+                    COALESCE(SUM(total_tokens), 0),
+                    COALESCE(SUM(cached_tokens), 0),
+                    COALESCE(SUM(reasoning_tokens), 0),
+                    CAST(COALESCE(SUM(estimated_cost_usd), 0) AS REAL)
+             FROM sessions",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(UsageTotals {
+            prompt_tokens: row.0,
+            completion_tokens: row.1,
+            total_tokens: row.2,
+            cached_tokens: row.3,
+            reasoning_tokens: row.4,
+            estimated_cost_usd: row.5,
+        })
+    }
+
+    pub async fn set_active_turn(&self, id: &str, turn: Option<&str>) -> Result<()> {
+        sqlx::query(
+            "UPDATE sessions SET active_turn = ?, interrupted_at = NULL, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(turn)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_interrupted(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE sessions SET interrupted_at = NULL, updated_at = ? WHERE id = ?")
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn recover_turn_runtime(&self) -> Result<RecoveryReport> {
+        let mut tx = self.pool.begin().await?;
+        let started: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, session_id FROM turn_admissions WHERE status = 'started'")
+                .fetch_all(&mut *tx)
+                .await?;
+        let timestamp = now();
+        sqlx::query(
+            "UPDATE turn_admissions SET status = ?, finished_at = ?, error = ?
+             WHERE status = ?",
+        )
+        .bind(AdmissionStatus::Unknown.as_str())
+        .bind(&timestamp)
+        .bind("daemon restarted before turn completed")
+        .bind(AdmissionStatus::Started.as_str())
+        .execute(&mut *tx)
+        .await?;
+
+        let mut paused_sessions = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, session_id) in &started {
+            if !seen.insert(session_id.clone()) {
+                continue;
+            }
+            let seq: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?",
+            )
+            .bind(session_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO messages (id, session_id, role, content, seq, created_at)
+                 VALUES (?, ?, 'user', ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(session_id)
+            .bind(RECOVERY_NOTICE)
+            .bind(seq)
+            .bind(&timestamp)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE sessions SET queue_paused = 1, active_turn = NULL,
+                    interrupted_at = ?, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&timestamp)
+            .bind(&timestamp)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+            paused_sessions.push(session_id.clone());
+        }
+
+        // A single daemon owns every lease; anything left is from the old process.
+        sqlx::query("DELETE FROM session_turn_leases")
+            .execute(&mut *tx)
+            .await?;
+
+        let queued = sqlx::query_as::<_, AdmissionRow>(
+            "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
+                    turn_id, created_at, started_at, finished_at, error, exit_reason,
+                    prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
+                    estimated_cost_usd
+             FROM turn_admissions WHERE status = ? ORDER BY session_id, seq",
+        )
+        .bind(AdmissionStatus::Queued.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(RecoveryReport {
+            paused_sessions,
+            queued,
+        })
+    }
+
+    pub async fn resolve_unknown(&self, session_id: &str) -> Result<usize> {
+        let timestamp = now();
+        let result = sqlx::query(
+            "UPDATE turn_admissions SET status = 'interrupted', finished_at = ?
+             WHERE session_id = ? AND status = 'unknown'",
+        )
+        .bind(&timestamp)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("UPDATE sessions SET queue_paused = 0, updated_at = ? WHERE id = ?")
+            .bind(&timestamp)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() as usize)
+    }
+
+    pub async fn enqueue_admission(
+        &self,
+        submit: SubmitAdmission<'_>,
+    ) -> Result<(AdmissionRow, bool)> {
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query_as::<_, AdmissionRow>(
+            "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
+                    turn_id, created_at, started_at, finished_at, error, exit_reason,
+                    prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
+                    estimated_cost_usd
+             FROM turn_admissions WHERE session_id = ? AND submission_id = ?",
+        )
+        .bind(submit.session_id)
+        .bind(submit.submission_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing {
+            tx.commit().await?;
+            return Ok((row, false));
+        }
+
+        let timestamp = now();
+        let seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM turn_admissions WHERE session_id = ?",
+        )
+        .bind(submit.session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO turn_admissions
+             (id, session_id, submission_id, seq, status, text, origin, kind, images_json,
+              created_at)
+             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+        )
+        .bind(submit.id)
+        .bind(submit.session_id)
+        .bind(submit.submission_id)
+        .bind(seq)
+        .bind(submit.text)
+        .bind(submit.origin)
+        .bind(submit.kind)
+        .bind(submit.images_json)
+        .bind(&timestamp)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query_as::<_, AdmissionRow>(
+            "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
+                    turn_id, created_at, started_at, finished_at, error, exit_reason,
+                    prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
+                    estimated_cost_usd
+             FROM turn_admissions WHERE id = ?",
+        )
+        .bind(submit.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((row, true))
+    }
+
+    pub async fn mark_admission_started(&self, id: &str, turn_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE turn_admissions SET status = 'started', turn_id = ?, started_at = ?
+             WHERE id = ? AND status = 'queued'",
+        )
+        .bind(turn_id)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_admission_usage(
+        &self,
+        id: &str,
+        usage: TokenUsage,
+        cost: f64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE turn_admissions SET
+                prompt_tokens = prompt_tokens + ?,
+                completion_tokens = completion_tokens + ?,
+                cached_tokens = cached_tokens + ?,
+                reasoning_tokens = reasoning_tokens + ?,
+                estimated_cost_usd = estimated_cost_usd + ?
+             WHERE id = ?",
+        )
+        .bind(usage.prompt_tokens as i64)
+        .bind(usage.completion_tokens as i64)
+        .bind(usage.cached_tokens as i64)
+        .bind(usage.reasoning_tokens as i64)
+        .bind(cost)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn finish_admission(
+        &self,
+        id: &str,
+        status: AdmissionStatus,
+        exit_reason: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE turn_admissions SET status = ?, finished_at = ?, exit_reason = ?, error = ?
+             WHERE id = ? AND status IN ('queued', 'started')",
+        )
+        .bind(status.as_str())
+        .bind(now())
+        .bind(exit_reason)
+        .bind(error)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Operational/debug lookup.
+    pub async fn get_admission(&self, id: &str) -> Result<Option<AdmissionRow>> {
+        let row = sqlx::query_as::<_, AdmissionRow>(
+            "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
+                    turn_id, created_at, started_at, finished_at, error, exit_reason,
+                    prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
+                    estimated_cost_usd
+             FROM turn_admissions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    #[allow(dead_code)] // Used by recovery tests and queue inspection.
+    pub async fn queued_admissions(&self, session_id: &str) -> Result<Vec<AdmissionRow>> {
+        let rows = sqlx::query_as::<_, AdmissionRow>(
+            "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
+                    turn_id, created_at, started_at, finished_at, error, exit_reason,
+                    prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
+                    estimated_cost_usd
+             FROM turn_admissions
+             WHERE session_id = ? AND status = 'queued' ORDER BY seq",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn cancel_admission(&self, id: &str, error: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE turn_admissions SET status = 'cancelled', finished_at = ?, error = ?
+             WHERE id = ? AND status = 'queued'",
+        )
+        .bind(now())
+        .bind(error)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn cancel_queued_admissions(&self, session_id: &str, error: &str) -> Result<usize> {
+        let result = sqlx::query(
+            "UPDATE turn_admissions SET status = 'cancelled', finished_at = ?, error = ?
+             WHERE session_id = ? AND status = 'queued'",
+        )
+        .bind(now())
+        .bind(error)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() as usize)
+    }
+
+    pub async fn acquire_turn_lease(
+        &self,
+        session_id: &str,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Option<SessionLease>> {
+        let mut tx = self.pool.begin().await?;
+        let existing: Option<(String, i64, String)> = sqlx::query_as(
+            "SELECT holder, generation, expires_at FROM session_turn_leases WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let timestamp = now();
+        let expires_at = lease_expiry(ttl);
+        let lease = match existing {
+            None => {
+                sqlx::query(
+                    "INSERT INTO session_turn_leases
+                     (session_id, holder, generation, expires_at, acquired_at)
+                     VALUES (?, ?, 1, ?, ?)",
+                )
+                .bind(session_id)
+                .bind(holder)
+                .bind(&expires_at)
+                .bind(&timestamp)
+                .execute(&mut *tx)
+                .await?;
+                SessionLease {
+                    session_id: session_id.to_string(),
+                    holder: holder.to_string(),
+                    generation: 1,
+                    expires_at,
+                }
+            }
+            Some((current_holder, generation, _current_expiry)) if current_holder == holder => {
+                sqlx::query("UPDATE session_turn_leases SET expires_at = ? WHERE session_id = ?")
+                    .bind(&expires_at)
+                    .bind(session_id)
+                    .execute(&mut *tx)
+                    .await?;
+                SessionLease {
+                    session_id: session_id.to_string(),
+                    holder: holder.to_string(),
+                    generation,
+                    expires_at,
+                }
+            }
+            Some((_, generation, current_expiry)) if current_expiry <= timestamp => {
+                let generation = generation + 1;
+                sqlx::query(
+                    "UPDATE session_turn_leases SET holder = ?, generation = ?, expires_at = ?,
+                        acquired_at = ? WHERE session_id = ?",
+                )
+                .bind(holder)
+                .bind(generation)
+                .bind(&expires_at)
+                .bind(&timestamp)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
+                SessionLease {
+                    session_id: session_id.to_string(),
+                    holder: holder.to_string(),
+                    generation,
+                    expires_at,
+                }
+            }
+            Some(_) => {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        };
+        tx.commit().await?;
+        Ok(Some(lease))
+    }
+
+    pub async fn refresh_turn_lease(&self, lease: &SessionLease, ttl: Duration) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE session_turn_leases SET expires_at = ?
+             WHERE session_id = ? AND holder = ? AND generation = ?",
+        )
+        .bind(lease_expiry(ttl))
+        .bind(&lease.session_id)
+        .bind(&lease.holder)
+        .bind(lease.generation)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn release_turn_lease(&self, lease: &SessionLease) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM session_turn_leases
+             WHERE session_id = ? AND holder = ? AND generation = ?",
+        )
+        .bind(&lease.session_id)
+        .bind(&lease.holder)
+        .bind(lease.generation)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_turn_lease(&self, session_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM session_turn_leases WHERE session_id = ?")
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn clear_all_turn_leases(&self) -> Result<()> {
+        sqlx::query("DELETE FROM session_turn_leases")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_compression_state(
+        &self,
+        session_id: &str,
+        failures: u32,
+        cooldown_until: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE sessions SET compression_failures = ?, compression_cooldown_until = ?,
+                updated_at = ? WHERE id = ?",
+        )
+        .bind(failures as i64)
+        .bind(cooldown_until)
+        .bind(now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_compression_quality(
+        &self,
+        session_id: &str,
+        ineffective: u32,
+        verdict_pending: bool,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE sessions SET compression_ineffective = ?, compression_verdict_pending = ?,
+                compression_last_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(ineffective as i64)
+        .bind(if verdict_pending { 1i64 } else { 0i64 })
+        .bind(last_error)
+        .bind(now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_session_exit(
+        &self,
+        session_id: &str,
+        exit_reason: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE sessions SET last_exit_reason = ?, last_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(exit_reason)
+        .bind(error)
+        .bind(now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_title(&self, id: &str, title: &str) -> Result<()> {
+        sqlx::query("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?")
+            .bind(title)
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_reasoning_effort(&self, id: &str, level: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE sessions SET reasoning_effort = ?, updated_at = ? WHERE id = ?")
+            .bind(level)
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_model(&self, id: &str, model: &str) -> Result<()> {
+        sqlx::query("UPDATE sessions SET model = ?, updated_at = ? WHERE id = ?")
+            .bind(model)
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn touch_session(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE sessions SET updated_at = ? WHERE id = ?")
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Stable API used by message writers and tests.
+    pub async fn insert_message(
+        &self,
+        id: &str,
+        session_id: &str,
+        message: NewMessage<'_>,
+    ) -> Result<MessageRow> {
+        self.insert_message_with_meta(id, session_id, message, MessageMeta::default())
+            .await
+    }
+
+    pub async fn insert_message_with_meta(
+        &self,
+        id: &str,
+        session_id: &str,
+        message: NewMessage<'_>,
+        meta: MessageMeta,
+    ) -> Result<MessageRow> {
+        let created_at = now();
+        let seq: i64 = sqlx::query_scalar(
+            "INSERT INTO messages
+             (id, session_id, role, content, tool_calls, tool_call_id, name, seq, created_at,
+              finish_reason, tool_status, tool_duration_ms, attachments_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?,
+                     (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?),
+                     ?, ?, ?, ?, ?)
+             RETURNING seq",
+        )
+        .bind(id)
+        .bind(session_id)
+        .bind(message.role)
+        .bind(message.content)
+        .bind(message.tool_calls)
+        .bind(message.tool_call_id)
+        .bind(message.name)
+        .bind(session_id)
+        .bind(&created_at)
+        .bind(meta.finish_reason.as_deref())
+        .bind(meta.tool_status.as_deref())
+        .bind(meta.tool_duration_ms)
+        .bind(meta.attachments_json.as_deref())
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(MessageRow {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            role: message.role.to_string(),
+            content: message.content.to_string(),
+            tool_calls: message.tool_calls.map(ToString::to_string),
+            tool_call_id: message.tool_call_id.map(ToString::to_string),
+            name: message.name.map(ToString::to_string),
+            seq,
+            created_at,
+            finish_reason: meta.finish_reason,
+            tool_status: meta.tool_status,
+            tool_duration_ms: meta.tool_duration_ms,
+            attachments_json: meta.attachments_json,
+        })
+    }
+
+    pub async fn load_messages(&self, session_id: &str) -> Result<Vec<MessageRow>> {
+        let rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json
+             FROM messages WHERE session_id = ? AND archived = 0
+             ORDER BY seq ASC, id ASC",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn update_message_content(&self, id: &str, content: &str) -> Result<()> {
+        sqlx::query("UPDATE messages SET content = ? WHERE id = ?")
+            .bind(content)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn load_message_by_id(&self, id: &str) -> Result<Option<MessageRow>> {
+        let row = sqlx::query_as::<_, MessageRow>(
+            "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json
+             FROM messages WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Read the window of stored rows around one search hit so the model can
+    /// see what the match was part of. Archived (compressed-away) rows are
+    /// included: the hit may itself be archived.
+    pub async fn load_messages_around(
+        &self,
+        session_id: &str,
+        anchor_id: &str,
+        window: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let anchor_seq = sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM messages WHERE id = ? AND session_id = ?",
+        )
+        .bind(anchor_id)
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(anchor_seq) = anchor_seq else {
+            return Ok(Vec::new());
+        };
+        let window = window.clamp(1, 20) as i64;
+        let rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json
+             FROM messages
+             WHERE session_id = ? AND seq BETWEEN ? AND ? AND archived IN (0, 1)
+             ORDER BY seq ASC, archived ASC, id ASC",
+        )
+        .bind(session_id)
+        .bind(anchor_seq.saturating_sub(window))
+        .bind(anchor_seq.saturating_add(window))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut seen = std::collections::HashSet::with_capacity(rows.len());
+        Ok(rows
+            .into_iter()
+            .filter(|row| seen.insert(row.id.clone()))
+            .collect())
+    }
+
+    /// Older active rows for history pagination; returned oldest-first.
+    pub async fn load_messages_before(
+        &self,
+        session_id: &str,
+        before_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let mut rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json
+             FROM messages
+             WHERE session_id = ? AND archived = 0 AND seq < ?
+             ORDER BY seq DESC LIMIT ?",
+        )
+        .bind(session_id)
+        .bind(before_seq)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub async fn search_messages(&self, query: &str, limit: i64) -> Result<Vec<SearchRow>> {
+        let expression = fts_query(query);
+        if expression.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if contains_cjk(query) {
+            if trigram_route_ok(query) {
+                match self.search_trigram(&expression, limit).await {
+                    Ok(rows) if !rows.is_empty() => return Ok(rows),
+                    Ok(_) => {}
+                    Err(err) => log::warn!("trigram 搜索失败，回退 LIKE: {err:#}"),
+                }
+            }
+            return self.search_like(query, limit).await;
+        }
+
+        match self.search_fts(&expression, limit).await {
+            Ok(rows) if !rows.is_empty() => Ok(rows),
+            Ok(_) => {
+                if trigram_eligible(query) {
+                    match self.search_trigram(&expression, limit).await {
+                        Ok(rows) if !rows.is_empty() => return Ok(rows),
+                        Ok(_) => {}
+                        Err(err) => log::warn!("trigram 搜索失败: {err:#}"),
+                    }
+                }
+                Ok(Vec::new())
+            }
+            Err(err) => {
+                log::warn!("FTS 搜索失败，回退 LIKE: {err:#}");
+                self.search_like(query, limit).await
+            }
+        }
+    }
+
+    async fn search_fts(&self, expression: &str, limit: i64) -> Result<Vec<SearchRow>> {
+        let rows = sqlx::query_as::<_, SearchRow>(
+            "SELECT m.session_id, s.title, m.id AS message_id, m.role,
+                    substr(m.content, 1, 4001) AS content,
+                    snippet(messages_fts, 0, '[', ']', ' … ', 12) AS snippet,
+                    m.seq, m.created_at
+             FROM messages_fts
+             JOIN messages m ON m.rowid = messages_fts.rowid
+             JOIN sessions s ON s.id = m.session_id
+             WHERE messages_fts MATCH ?
+             ORDER BY rank
+             LIMIT ?",
+        )
+        .bind(expression)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn search_trigram(&self, expression: &str, limit: i64) -> Result<Vec<SearchRow>> {
+        let rows = sqlx::query_as::<_, SearchRow>(
+            "SELECT m.session_id, s.title, m.id AS message_id, m.role,
+                    substr(m.content, 1, 4001) AS content,
+                    snippet(messages_fts_trigram, 0, '[', ']', ' … ', 12) AS snippet,
+                    m.seq, m.created_at
+             FROM messages_fts_trigram
+             JOIN messages m ON m.rowid = messages_fts_trigram.rowid
+             JOIN sessions s ON s.id = m.session_id
+             WHERE messages_fts_trigram MATCH ?
+             ORDER BY rank
+             LIMIT ?",
+        )
+        .bind(expression)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn search_like(&self, query: &str, limit: i64) -> Result<Vec<SearchRow>> {
+        let tokens = query_tokens(query);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from(
+            "SELECT m.session_id, s.title, m.id AS message_id, m.role,
+                    substr(m.content, 1, 4001) AS content,
+                    substr(m.content, max(1, instr(m.content, ?) - 40), 120) AS snippet,
+                    m.seq, m.created_at
+             FROM messages m
+             JOIN sessions s ON s.id = m.session_id
+             WHERE (",
+        );
+        for (index, _) in tokens.iter().enumerate() {
+            if index > 0 {
+                sql.push_str(" OR ");
+            }
+            sql.push_str("m.content LIKE ? ESCAPE '\\'");
+        }
+        sql.push_str(
+            ") ORDER BY m.created_at DESC, m.seq DESC
+             LIMIT ?",
+        );
+
+        // 动态部分只有 LIKE 占位符的数量；查询词全部走 bind，不拼接用户输入。
+        let mut statement =
+            sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(sql.as_str())).bind(tokens[0]);
+        for token in &tokens {
+            statement = statement.bind(like_pattern(token));
+        }
+        let rows = statement.bind(limit).fetch_all(&self.pool).await?;
+        Ok(rows)
+    }
+
+    pub async fn update_system_prompt(&self, id: &str, system_prompt: &str) -> Result<()> {
+        sqlx::query("UPDATE sessions SET system_prompt = ?, updated_at = ? WHERE id = ?")
+            .bind(system_prompt)
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn replace_range_with_summary(
+        &self,
+        session_id: &str,
+        start_seq: i64,
+        end_seq: i64,
+        summary: &str,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        // Keep the original rows for FTS/session search; they leave only the
+        // active prompt. The active-row partial unique index lets the summary
+        // share the archived range's first seq.
+        sqlx::query(
+            "UPDATE messages SET archived = 1
+             WHERE session_id = ? AND seq >= ? AND seq < ? AND archived = 0",
+        )
+        .bind(session_id)
+        .bind(start_seq)
+        .bind(end_seq)
+        .execute(&mut *tx)
+        .await?;
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let created_at = now();
+        sqlx::query(
+            "INSERT INTO messages (id, session_id, role, content, seq, created_at)
+             VALUES (?, ?, 'summary', ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(session_id)
+        .bind(summary)
+        .bind(start_seq)
+        .bind(&created_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn delete_session(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn enqueue_telegram_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        kind: &str,
+    ) -> Result<TelegramOutboxRow> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now();
+        sqlx::query(
+            "INSERT INTO telegram_outbox
+             (id, chat_id, text, kind, status, attempts, recovered, next_attempt_at,
+              created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(chat_id)
+        .bind(text)
+        .bind(kind)
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(TelegramOutboxRow {
+            id,
+            chat_id,
+            text: text.to_string(),
+            kind: kind.to_string(),
+            status: "pending".to_string(),
+            attempts: 0,
+            recovered: 0,
+            next_attempt_at: now.clone(),
+            last_error: None,
+            telegram_message_id: None,
+            created_at: now.clone(),
+            updated_at: now,
+            delivered_at: None,
+        })
+    }
+
+    pub async fn get_telegram_message(&self, id: &str) -> Result<Option<TelegramOutboxRow>> {
+        let row = sqlx::query_as::<_, TelegramOutboxRow>(
+            "SELECT id, chat_id, text, kind, status, attempts, recovered, next_attempt_at,
+                    last_error, telegram_message_id, created_at, updated_at, delivered_at
+             FROM telegram_outbox WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Take ownership of a pending row. False means another worker already did.
+    pub async fn claim_telegram_message(&self, id: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE telegram_outbox SET status = 'sending', updated_at = ?
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn mark_telegram_delivered(
+        &self,
+        id: &str,
+        telegram_message_id: Option<i64>,
+    ) -> Result<()> {
+        let now = now();
+        sqlx::query(
+            "UPDATE telegram_outbox
+             SET status = 'delivered', telegram_message_id = ?, last_error = NULL,
+                 delivered_at = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(telegram_message_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_telegram_retry(
+        &self,
+        id: &str,
+        next_attempt_at: &str,
+        error: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE telegram_outbox
+             SET status = 'pending', attempts = attempts + 1, next_attempt_at = ?,
+                 last_error = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(next_attempt_at)
+        .bind(error)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_telegram_abandoned(&self, id: &str, error: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE telegram_outbox
+             SET status = 'abandoned', attempts = attempts + 1, last_error = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(error)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn due_telegram_messages(
+        &self,
+        now: &str,
+        limit: usize,
+    ) -> Result<Vec<TelegramOutboxRow>> {
+        let rows = sqlx::query_as::<_, TelegramOutboxRow>(
+            "SELECT id, chat_id, text, kind, status, attempts, recovered, next_attempt_at,
+                    last_error, telegram_message_id, created_at, updated_at, delivered_at
+             FROM telegram_outbox
+             WHERE status = 'pending' AND next_attempt_at <= ?
+             ORDER BY next_attempt_at ASC
+             LIMIT ?",
+        )
+        .bind(now)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Rows left in `sending` by a crash go back to the queue, marked so the
+    /// redelivery says it may be a duplicate.
+    pub async fn recover_sending_telegram_messages(&self, now: &str) -> Result<usize> {
+        let result = sqlx::query(
+            "UPDATE telegram_outbox
+             SET status = 'pending', recovered = 1, updated_at = ?
+             WHERE status = 'sending'",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() as usize)
+    }
+
+    pub async fn prune_telegram_outbox(&self, now: &str) -> Result<usize> {
+        let current = now
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap_or_else(|_| Utc::now());
+        let delivered_cutoff =
+            (current - chrono::Duration::days(7)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let abandoned_cutoff =
+            (current - chrono::Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let result = sqlx::query(
+            "DELETE FROM telegram_outbox
+             WHERE (status = 'delivered' AND delivered_at < ?)
+                OR (status = 'abandoned' AND updated_at < ?)",
+        )
+        .bind(delivered_cutoff)
+        .bind(abandoned_cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() as usize)
+    }
+
+    pub async fn get_route(&self, route: &str) -> Result<Option<String>> {
+        let session_id: Option<String> =
+            sqlx::query_scalar("SELECT session_id FROM routes WHERE route = ?")
+                .bind(route)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(session_id)
+    }
+
+    pub async fn delete_route(&self, route: &str) -> Result<()> {
+        sqlx::query("DELETE FROM routes WHERE route = ?")
+            .bind(route)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_route(&self, route: &str, session_id: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO routes (route, session_id, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(route) DO UPDATE SET
+                 session_id = excluded.session_id,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(route)
+        .bind(session_id)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_todos(&self, session_id: &str) -> Result<Vec<TodoRow>> {
+        let rows = sqlx::query_as::<_, TodoRow>(
+            "SELECT id, session_id, content, status, parent, created_at
+             FROM todos WHERE session_id = ?
+             ORDER BY position ASC, created_at ASC, id ASC",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Replace the whole list atomically: the delete and the inserts share one
+    /// transaction, so a failed insert leaves the previous list intact.
+    pub async fn replace_todos(
+        &self,
+        session_id: &str,
+        items: &[NewTodo<'_>],
+    ) -> Result<Vec<TodoRow>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM todos WHERE session_id = ?")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        for (position, item) in items.iter().enumerate() {
+            let id = item
+                .id
+                .map(ToString::to_string)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            sqlx::query(
+                "INSERT INTO todos (id, session_id, content, status, parent, position, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(session_id)
+            .bind(item.content)
+            .bind(item.status)
+            .bind(item.parent)
+            .bind(position as i64)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        self.list_todos(session_id).await
+    }
+}
+
+fn query_tokens(query: &str) -> Vec<&str> {
+    query
+        .split_whitespace()
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0x20000..=0x2A6DF
+    )
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk)
+}
+
+fn cjk_count(text: &str) -> usize {
+    text.chars().filter(|ch| is_cjk(*ch)).count()
+}
+
+fn trigram_route_ok(query: &str) -> bool {
+    let tokens = query_tokens(query);
+    if tokens.is_empty() || cjk_count(query) < 3 {
+        return false;
+    }
+    for token in tokens.iter().copied() {
+        if token.chars().count() < 3 {
+            return false;
+        }
+        if contains_cjk(token) && cjk_count(token) < 3 {
+            return false;
+        }
+    }
+    true
+}
+
+fn trigram_eligible(query: &str) -> bool {
+    let tokens = query_tokens(query);
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .copied()
+            .all(|token| token.chars().count() >= 3)
+}
+
+fn like_pattern(term: &str) -> String {
+    let mut pattern = String::with_capacity(term.len() + 2);
+    pattern.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+fn fts_query(input: &str) -> String {
+    input
+        .split_whitespace()
+        .filter(|term| !term.is_empty())
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn test_paths(dir: &Path) -> PishPaths {
+        PishPaths {
+            home: dir.to_path_buf(),
+            config: dir.join("config.json"),
+            db: dir.join("state.db"),
+            lock: dir.join("pish.lock"),
+            socket: dir.join("pish.sock"),
+            logs: dir.join("logs"),
+            memories: dir.join("memories"),
+            skills: dir.join("skills"),
+            attachments: dir.join("attachments"),
+        }
+    }
+
+    #[tokio::test]
+    async fn archived_messages_stay_searchable_but_leave_active_history() {
+        let dir = std::env::temp_dir().join(format!("pish-store-archive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        let store = Store::open(&paths).await.unwrap();
+        store
+            .create_session("s1", "Archive", "mock", "system")
+            .await
+            .unwrap();
+        for (index, content) in [(0, "old-searchable-token"), (1, "old-second"), (2, "tail")] {
+            store
+                .insert_message(
+                    &format!("m{index}"),
+                    "s1",
+                    NewMessage {
+                        role: if index == 0 { "user" } else { "assistant" },
+                        content,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .replace_range_with_summary("s1", 1, 3, "summary")
+            .await
+            .unwrap();
+
+        let active = store.load_messages("s1").await.unwrap();
+        assert!(active.iter().any(|message| message.role == "summary"));
+        assert_eq!(active.len(), 2, "summary + one tail row");
+        let hits = store
+            .search_messages("old-searchable-token", 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "archived rows must remain in FTS");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn session_search_hits_are_readable() {
+        let dir = std::env::temp_dir().join(format!("pish-store-scroll-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&test_paths(&dir)).await.unwrap();
+        store
+            .create_session("s1", "Scroll", "mock", "system")
+            .await
+            .unwrap();
+        for index in 0..150 {
+            let content = if index == 0 {
+                "old-searchable-token first".to_string()
+            } else {
+                format!("row {index}")
+            };
+            store
+                .insert_message(
+                    &format!("m{index}"),
+                    "s1",
+                    NewMessage {
+                        role: if index % 2 == 0 { "user" } else { "assistant" },
+                        content: &content,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let hits = store
+            .search_messages("old-searchable-token", 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "the oldest row must stay searchable");
+        let hit = &hits[0];
+        assert_eq!(hit.message_id, "m0");
+        assert_eq!(hit.role, "user");
+        assert!(hit.content.contains("old-searchable-token"));
+
+        let around = store
+            .load_messages_around("s1", &hit.message_id, 5)
+            .await
+            .unwrap();
+        assert_eq!(around.len(), 6, "anchor plus five neighbours");
+        assert_eq!(around[0].id, "m0");
+        assert_eq!(around[5].id, "m5");
+        assert!(
+            store
+                .load_messages_around("s1", "missing", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let older = store.load_messages_before("s1", 141, 100).await.unwrap();
+        assert_eq!(older.len(), 100);
+        assert_eq!(older.first().unwrap().seq, 41);
+        assert_eq!(older.last().unwrap().seq, 140);
+        assert!(older.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn telegram_outbox_prunes_old_rows_only() {
+        let dir = std::env::temp_dir().join(format!("pish-outbox-prune-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&test_paths(&dir)).await.unwrap();
+        let delivered = store
+            .enqueue_telegram_message(42, "old delivered", "final")
+            .await
+            .unwrap();
+        let abandoned = store
+            .enqueue_telegram_message(42, "old abandoned", "final")
+            .await
+            .unwrap();
+        let pending = store
+            .enqueue_telegram_message(42, "still pending", "final")
+            .await
+            .unwrap();
+        store
+            .mark_telegram_delivered(&delivered.id, Some(1))
+            .await
+            .unwrap();
+        store
+            .mark_telegram_abandoned(&abandoned.id, "boom")
+            .await
+            .unwrap();
+
+        let current = Utc::now();
+        let now = current.to_rfc3339_opts(SecondsFormat::Millis, true);
+        assert_eq!(store.prune_telegram_outbox(&now).await.unwrap(), 0);
+
+        let old =
+            (current - chrono::Duration::days(40)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        sqlx::query("UPDATE telegram_outbox SET delivered_at = ? WHERE id = ?")
+            .bind(&old)
+            .bind(&delivered.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE telegram_outbox SET updated_at = ? WHERE id = ?")
+            .bind(&old)
+            .bind(&abandoned.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        assert_eq!(store.prune_telegram_outbox(&now).await.unwrap(), 2);
+        assert!(
+            store
+                .get_telegram_message(&pending.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "pending rows must survive a prune"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn replace_todos_is_atomic_and_returns_full_list() {
+        let dir = std::env::temp_dir().join(format!("pish-todos-v2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&test_paths(&dir)).await.unwrap();
+        store
+            .create_session("s1", "todos", "mock", "system")
+            .await
+            .unwrap();
+
+        let rows = store
+            .replace_todos(
+                "s1",
+                &[
+                    NewTodo {
+                        id: Some("t1"),
+                        content: "设计",
+                        status: "in_progress",
+                        parent: None,
+                    },
+                    NewTodo {
+                        id: Some("t2"),
+                        content: "实现",
+                        status: "pending",
+                        parent: Some("t1"),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "t1");
+        assert_eq!(rows[0].status, "in_progress");
+        assert!(rows[0].parent.is_none());
+        assert_eq!(rows[1].id, "t2");
+        assert_eq!(rows[1].parent.as_deref(), Some("t1"));
+
+        let cleared = store.replace_todos("s1", &[]).await.unwrap();
+        assert!(cleared.is_empty());
+        assert!(store.list_todos("s1").await.unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn clear_interrupted_clears_the_marker() {
+        let dir = std::env::temp_dir().join(format!("pish-store-clear-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        let store = Store::open(&paths).await.unwrap();
+        store
+            .create_session("s1", "Interrupted", "mock", "system")
+            .await
+            .unwrap();
+        let (admission, _) = store
+            .enqueue_admission(SubmitAdmission {
+                id: "a1",
+                session_id: "s1",
+                submission_id: "sub1",
+                text: "hello",
+                origin: None,
+                kind: "user",
+                images_json: "[]",
+            })
+            .await
+            .unwrap();
+        store
+            .mark_admission_started(&admission.id, "turn-1")
+            .await
+            .unwrap();
+        let report = store.recover_turn_runtime().await.unwrap();
+        assert_eq!(report.paused_sessions, vec!["s1".to_string()]);
+        let row = store.get_session("s1").await.unwrap().unwrap();
+        assert!(row.interrupted_at.is_some());
+        assert_eq!(row.queue_paused, 1);
+        assert_eq!(store.resolve_unknown("s1").await.unwrap(), 1);
+        assert_eq!(
+            store.get_session("s1").await.unwrap().unwrap().queue_paused,
+            0
+        );
+        store.clear_interrupted("s1").await.unwrap();
+        assert!(
+            store
+                .get_session("s1")
+                .await
+                .unwrap()
+                .unwrap()
+                .interrupted_at
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn fts_usage_and_recovery() {
+        let dir = std::env::temp_dir().join(format!("pish-store-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        let store = Store::open(&paths).await.unwrap();
+        store
+            .create_session("s1", "Search Test", "mock", "system")
+            .await
+            .unwrap();
+        store
+            .insert_message(
+                "m1",
+                "s1",
+                NewMessage {
+                    role: "user",
+                    content: "unique-token alpha",
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let hits = store.search_messages("unique-token", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "s1");
+        assert!(hits[0].snippet.contains("unique-token"));
+
+        store
+            .add_usage("s1", &TokenUsage::new(3, 4), 0.5)
+            .await
+            .unwrap();
+        let totals = store.usage_totals().await.unwrap();
+        assert_eq!(totals.prompt_tokens, 3);
+        assert_eq!(totals.completion_tokens, 4);
+        assert_eq!(totals.total_tokens, 7);
+        assert!((totals.estimated_cost_usd - 0.5).abs() < 1e-9);
+        assert_eq!(store.session_count().await.unwrap(), 1);
+
+        let (admission, _) = store
+            .enqueue_admission(SubmitAdmission {
+                id: "a1",
+                session_id: "s1",
+                submission_id: "sub1",
+                text: "hello",
+                origin: None,
+                kind: "user",
+                images_json: "[]",
+            })
+            .await
+            .unwrap();
+        store
+            .mark_admission_started(&admission.id, "turn-1")
+            .await
+            .unwrap();
+        let report = store.recover_turn_runtime().await.unwrap();
+        assert_eq!(report.paused_sessions, vec!["s1".to_string()]);
+        let row = store.get_session("s1").await.unwrap().unwrap();
+        assert!(row.active_turn.is_none());
+        assert!(row.interrupted_at.is_some());
+        let messages = store.load_messages("s1").await.unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == "user" && message.content.contains("中断")),
+            "recovery notice should be a visible user message: {messages:?}"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn admission_queue_is_idempotent_and_survives_recovery() {
+        let dir = std::env::temp_dir().join(format!("pish-admission-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&test_paths(&dir)).await.unwrap();
+        store
+            .create_session("s1", "admission", "mock", "system")
+            .await
+            .unwrap();
+        let totals = store.usage_totals().await.unwrap();
+        assert_eq!(totals.total_tokens, 0);
+        assert_eq!(totals.estimated_cost_usd, 0.0);
+
+        let submit =
+            |id: &'static str, submission: &'static str, text: &'static str| SubmitAdmission {
+                id,
+                session_id: "s1",
+                submission_id: submission,
+                text,
+                origin: None,
+                kind: "user",
+                images_json: "[]",
+            };
+
+        let (first, created) = store
+            .enqueue_admission(submit("a1", "sub1", "one"))
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(first.status, AdmissionStatus::Queued.as_str());
+        let (duplicate, created) = store
+            .enqueue_admission(submit("a2", "sub1", "dup"))
+            .await
+            .unwrap();
+        assert!(!created, "same submission_id must be idempotent");
+        assert_eq!(duplicate.id, "a1");
+
+        store.mark_admission_started("a1", "turn-1").await.unwrap();
+        assert_eq!(
+            store.get_admission("a1").await.unwrap().unwrap().status,
+            AdmissionStatus::Started.as_str()
+        );
+        store
+            .enqueue_admission(submit("a3", "sub2", "two"))
+            .await
+            .unwrap();
+        assert_eq!(store.queued_admissions("s1").await.unwrap().len(), 1);
+
+        let report = store.recover_turn_runtime().await.unwrap();
+        assert_eq!(report.paused_sessions, vec!["s1".to_string()]);
+        assert_eq!(report.queued.len(), 1, "queued admissions are retained");
+        assert_eq!(
+            store.get_admission("a1").await.unwrap().unwrap().status,
+            AdmissionStatus::Unknown.as_str()
+        );
+        assert_eq!(store.resolve_unknown("s1").await.unwrap(), 1);
+        assert_eq!(
+            store.get_admission("a1").await.unwrap().unwrap().status,
+            AdmissionStatus::Interrupted.as_str()
+        );
+        assert_eq!(
+            store.get_session("s1").await.unwrap().unwrap().queue_paused,
+            0
+        );
+        assert_eq!(
+            store
+                .cancel_queued_admissions("s1", "session deleted")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store.get_admission("a3").await.unwrap().unwrap().status,
+            AdmissionStatus::Cancelled.as_str()
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn turn_lease_is_exclusive_refreshable_and_expires() {
+        let dir = std::env::temp_dir().join(format!("pish-lease-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&test_paths(&dir)).await.unwrap();
+        store
+            .create_session("s1", "lease", "mock", "system")
+            .await
+            .unwrap();
+        let ttl = Duration::from_secs(300);
+
+        let lease_a = store
+            .acquire_turn_lease("s1", "a", ttl)
+            .await
+            .unwrap()
+            .expect("first acquire wins");
+        assert_eq!(lease_a.generation, 1);
+        assert!(!lease_a.expires_at.is_empty());
+        assert!(
+            store
+                .acquire_turn_lease("s1", "b", ttl)
+                .await
+                .unwrap()
+                .is_none(),
+            "a live lease blocks another holder"
+        );
+        assert!(store.refresh_turn_lease(&lease_a, ttl).await.unwrap());
+        let mut stale = lease_a.clone();
+        stale.generation = 99;
+        assert!(!store.refresh_turn_lease(&stale, ttl).await.unwrap());
+
+        let expiring = store
+            .acquire_turn_lease("s1", "a", Duration::from_secs(0))
+            .await
+            .unwrap()
+            .expect("same holder re-acquires");
+        assert_eq!(expiring.holder, "a");
+        let lease_b = store
+            .acquire_turn_lease("s1", "b", ttl)
+            .await
+            .unwrap()
+            .expect("an expired lease is stealable");
+        assert_eq!(lease_b.generation, 2, "generation advances on takeover");
+        store.release_turn_lease(&lease_b).await.unwrap();
+        let lease_c = store
+            .acquire_turn_lease("s1", "c", ttl)
+            .await
+            .unwrap()
+            .expect("released lease is free");
+        assert_eq!(lease_c.generation, 1);
+        store.clear_turn_lease("s1").await.unwrap();
+        assert!(
+            store
+                .acquire_turn_lease("s1", "d", ttl)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        store.clear_all_turn_leases().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_insert_seq_is_unique() {
+        let dir = std::env::temp_dir().join(format!("pish-seq-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&test_paths(&dir)).await.unwrap();
+        store
+            .create_session("s1", "race", "mock", "system")
+            .await
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..100 {
+            let store = store.clone();
+            handles.push(tokio::spawn(async move {
+                store
+                    .insert_message(
+                        &format!("m{i}"),
+                        "s1",
+                        NewMessage {
+                            role: "user",
+                            content: "x",
+                            tool_calls: None,
+                            tool_call_id: None,
+                            name: None,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .seq
+            }));
+        }
+        let mut seqs = Vec::new();
+        for handle in handles {
+            seqs.push(handle.await.unwrap());
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1_i64..=100).collect::<Vec<_>>());
+
+        let duplicate = sqlx::query(
+            "INSERT INTO messages (id, session_id, role, content, seq, created_at)
+             VALUES ('dup', 's1', 'user', 'x', 1, 'now')",
+        )
+        .execute(&store.pool)
+        .await;
+        assert!(duplicate.is_err(), "unique(session_id, seq) 未生效");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chinese_search_uses_trigram_and_like() {
+        let dir = std::env::temp_dir().join(format!("pish-cjk-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&test_paths(&dir)).await.unwrap();
+        store
+            .create_session("s1", "cn", "mock", "system")
+            .await
+            .unwrap();
+        store
+            .insert_message(
+                "m1",
+                "s1",
+                NewMessage {
+                    role: "user",
+                    content: "今天天气很好，我们出去散步吧",
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let direct = store
+            .search_trigram(&fts_query("出去散步"), 10)
+            .await
+            .unwrap();
+        assert_eq!(direct.len(), 1, "trigram 索引应命中中文 user 消息");
+        assert!(direct[0].snippet.contains("散步"));
+
+        let short = store.search_messages("天气", 10).await.unwrap();
+        assert_eq!(short.len(), 1, "2 字中文应走 LIKE");
+        assert!(short[0].snippet.contains("天气"));
+
+        let long = store.search_messages("出去散步", 10).await.unwrap();
+        assert_eq!(long.len(), 1, ">=3 字中文应走 trigram");
+        assert!(long[0].snippet.contains("散步"));
+
+        let phrase = store.search_messages("天气很好", 10).await.unwrap();
+        assert_eq!(phrase.len(), 1);
+
+        store
+            .insert_message(
+                "m2",
+                "s1",
+                NewMessage {
+                    role: "tool",
+                    content: "工具输出里有独特中文词",
+                    tool_calls: None,
+                    tool_call_id: Some("call-1"),
+                    name: Some("terminal"),
+                },
+            )
+            .await
+            .unwrap();
+        let tool_hit = store.search_messages("独特中文词", 10).await.unwrap();
+        assert_eq!(tool_hit.len(), 1, "trigram 排除 tool 行时应回退 LIKE");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compression_summaries_are_counted() {
+        let dir =
+            std::env::temp_dir().join(format!("pish-store-compression-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&test_paths(&dir)).await.unwrap();
+        store
+            .create_session("s1", "Compressed", "mock", "system")
+            .await
+            .unwrap();
+        for index in 0..3 {
+            let content = format!("row {index}");
+            store
+                .insert_message(
+                    &format!("m{index}"),
+                    "s1",
+                    NewMessage {
+                        role: if index == 0 { "user" } else { "assistant" },
+                        content: &content,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.count_compression_summaries("s1").await.unwrap(), 0);
+        store
+            .replace_range_with_summary("s1", 1, 3, "first")
+            .await
+            .unwrap();
+        assert_eq!(store.count_compression_summaries("s1").await.unwrap(), 1);
+        store
+            .replace_range_with_summary("s1", 1, 3, "second")
+            .await
+            .unwrap();
+        assert_eq!(store.count_compression_summaries("s1").await.unwrap(), 2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

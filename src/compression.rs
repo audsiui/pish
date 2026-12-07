@@ -1,0 +1,1535 @@
+use anyhow::{Result, bail};
+use chrono::{Duration as ChronoDuration, Utc};
+use futures::FutureExt;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+use crate::compress;
+use crate::daemon::{AppState, provider_for};
+use crate::prompt::build_system_prompt;
+use crate::provider::{ChatErrorKind, system_message, user_message};
+use crate::session::Session;
+use crate::store::MessageMeta;
+use crate::turn::{TurnEvent, TurnEvents};
+use crate::usage::{self, TokenUsage};
+
+const SUMMARY_SYSTEM_PROMPT: &str = "You compress conversation transcripts for an AI agent. Preserve the user's requirements, decisions, file paths, commands, errors, and open questions. Reply with only a concise summary.";
+const COOLDOWN_SECONDS: [i64; 3] = [60, 300, 900];
+const REFUSED_COOLDOWN_SECONDS: i64 = 600;
+const PRUNED_MARKER: &str = "[pish pruned output";
+const ARCHIVE_NOTE: &str =
+    "[Earlier messages were archived and remain available to the user via /search.]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionPhase {
+    PreApi,
+    PostTool,
+    Manual,
+}
+
+impl CompactionPhase {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::PreApi => "pre_api",
+            Self::PostTool => "post_tool",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // `cancelled`/`restated_user` are read by tests and phase-5 callers.
+pub(crate) struct CompressionOutcome {
+    pub compressed: bool,
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+    pub attempts: u32,
+    pub usage: TokenUsage,
+    pub estimated_cost_usd: f64,
+    /// A cancelled summary must never count as a provider failure.
+    pub cancelled: bool,
+    /// The current user request was summarized and re-appended verbatim.
+    pub restated_user: bool,
+}
+
+impl CompressionOutcome {
+    fn skipped(before_tokens: usize) -> Self {
+        Self {
+            compressed: false,
+            before_tokens,
+            after_tokens: before_tokens,
+            attempts: 0,
+            usage: TokenUsage::default(),
+            estimated_cost_usd: 0.0,
+            cancelled: false,
+            restated_user: false,
+        }
+    }
+
+    fn cancelled(before_tokens: usize) -> Self {
+        Self {
+            cancelled: true,
+            ..Self::skipped(before_tokens)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)] // Fields are asserted by tests and future queue diagnostics.
+pub struct PruneOutcome {
+    pub reclaimed_tokens: usize,
+    pub pruned: usize,
+}
+
+pub(crate) struct CompressionRequest<'a> {
+    pub state: &'a Arc<AppState>,
+    pub session: &'a Arc<Session>,
+    pub cancel: &'a CancellationToken,
+    pub phase: CompactionPhase,
+    pub force: bool,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub anchor: Option<(u64, i64)>,
+    pub tool_tokens: usize,
+    pub events: &'a TurnEvents,
+    pub turn_id: Option<&'a str>,
+}
+
+fn threshold_for(state: &AppState) -> usize {
+    compress::compression_threshold(
+        state.config.context_window,
+        state.config.compression_threshold,
+        state.config.max_output_tokens,
+    )
+}
+
+fn anchor_tokens(
+    history: &[crate::store::MessageRow],
+    anchor: Option<(u64, i64)>,
+    estimate: usize,
+) -> usize {
+    match anchor {
+        Some((prompt_tokens, last_seq)) => {
+            let added = history
+                .iter()
+                .filter(|message| message.seq > last_seq)
+                .map(compress::message_tokens)
+                .sum::<usize>();
+            (prompt_tokens as usize).saturating_add(added).max(estimate)
+        }
+        None => estimate,
+    }
+}
+
+/// Compress only when the configured budget says so, honoring the persisted
+/// failure cooldown. `force` ignores both (compact-then-retry, `/compact`).
+pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<CompressionOutcome> {
+    let CompressionRequest {
+        state,
+        session,
+        cancel,
+        phase,
+        force,
+        attempt,
+        max_attempts,
+        anchor,
+        tool_tokens,
+        events,
+        turn_id,
+    } = req;
+    let store = state.sessions.store();
+    let keep_last = state.config.compression_keep_last_messages.max(1);
+    let threshold = threshold_for(state);
+    let history = session.messages_snapshot();
+    let system_prompt = session.system_prompt();
+    let estimate = compress::estimate_request_tokens(&system_prompt, &history, tool_tokens);
+    let tokens = anchor_tokens(&history, anchor, estimate);
+
+    let (mut failures, cooldown_until) = session.compression_state();
+    let (mut ineffective, _, _) = session.compression_quality_state();
+    let now = Utc::now();
+    if force {
+        if failures > 0 || cooldown_until.is_some() {
+            session.set_compression_state(store, 0, None).await?;
+            failures = 0;
+        }
+        if ineffective > 0 {
+            session
+                .set_compression_quality(store, 0, false, None)
+                .await?;
+            ineffective = 0;
+        }
+    } else if let Some(until) = cooldown_until
+        && until > now
+    {
+        emit_compaction(
+            events,
+            turn_id,
+            phase,
+            "cooldown",
+            0,
+            0,
+            attempt,
+            max_attempts,
+            Some(&format!(
+                "compression cooldown until {}",
+                until.to_rfc3339()
+            )),
+        );
+        return Ok(CompressionOutcome::skipped(tokens));
+    }
+
+    if !force && ineffective >= 2 && cooldown_until.is_none_or(|until| until <= now) {
+        // One probe after the cooldown expired; a second ineffective verdict
+        // installs a new cooldown.
+        ineffective = 1;
+        session
+            .set_compression_quality(store, ineffective, false, None)
+            .await?;
+    }
+
+    if !force && attempt >= max_attempts {
+        emit_compaction(
+            events,
+            turn_id,
+            phase,
+            "limit",
+            tokens as u64,
+            0,
+            attempt,
+            max_attempts,
+            Some("compression attempt limit reached"),
+        );
+        return Ok(CompressionOutcome::skipped(tokens));
+    }
+
+    if tokens <= threshold {
+        return Ok(CompressionOutcome::skipped(tokens));
+    }
+
+    // The floor is what no summary can remove: system prompt plus tool schema.
+    // Retrying it every turn would burn the provider without ever succeeding.
+    let floor = compress::estimate_text_tokens(&system_prompt).saturating_add(tool_tokens);
+    if floor >= threshold {
+        session
+            .set_compression_state(
+                store,
+                failures,
+                Some(now + ChronoDuration::seconds(REFUSED_COOLDOWN_SECONDS)),
+            )
+            .await?;
+        session
+            .set_compression_quality(
+                store,
+                ineffective.saturating_add(1),
+                true,
+                Some("compression floor exceeds threshold"),
+            )
+            .await?;
+        emit_compaction(
+            events,
+            turn_id,
+            phase,
+            "floor",
+            tokens as u64,
+            0,
+            attempt,
+            max_attempts,
+            Some("compression floor exceeds threshold"),
+        );
+        return Ok(CompressionOutcome::skipped(tokens));
+    }
+
+    let Some(plan) =
+        compress::plan_window(&history, state.config.context_window, threshold, keep_last)
+    else {
+        emit_compaction(
+            events,
+            turn_id,
+            phase,
+            "noop",
+            tokens as u64,
+            0,
+            attempt,
+            max_attempts,
+            Some("no compressible window"),
+        );
+        return Ok(CompressionOutcome::skipped(tokens));
+    };
+    let Some((start_seq, end_seq)) = compress::summary_seq_range(&history, plan) else {
+        emit_compaction(
+            events,
+            turn_id,
+            phase,
+            "noop",
+            tokens as u64,
+            0,
+            attempt,
+            max_attempts,
+            Some("no compressible range"),
+        );
+        return Ok(CompressionOutcome::skipped(tokens));
+    };
+
+    let transcript = compress::bound_summary_input(&compress::transcript(
+        &history[plan.head_end..plan.tail_start],
+    ));
+    let model = state
+        .config
+        .compression_model
+        .clone()
+        .unwrap_or_else(|| session.model());
+    let price = usage::price_for(&state.config, &model);
+    let messages = vec![
+        system_message(SUMMARY_SYSTEM_PROMPT),
+        user_message(format!(
+            "Summarize this conversation transcript:\n\n{transcript}"
+        )),
+    ];
+    emit_compaction(
+        events,
+        turn_id,
+        phase,
+        "started",
+        tokens as u64,
+        0,
+        attempt,
+        max_attempts,
+        None,
+    );
+
+    let provider = provider_for(state, &model);
+    let result = crate::turn_loop::retry::complete_with_retry(&provider, messages, cancel).await;
+    let (summary, summary_usage) = match result {
+        Ok(value) => value,
+        Err(err) => {
+            if err.kind == ChatErrorKind::Interrupted {
+                emit_compaction(
+                    events,
+                    turn_id,
+                    phase,
+                    "cancelled",
+                    tokens as u64,
+                    0,
+                    attempt,
+                    max_attempts,
+                    Some("compression cancelled"),
+                );
+                return Ok(CompressionOutcome::cancelled(tokens));
+            }
+            record_failure(
+                session,
+                store,
+                failures,
+                ineffective,
+                now,
+                events,
+                turn_id,
+                phase,
+                tokens,
+                attempt,
+                max_attempts,
+                &format!("{err}"),
+            )
+            .await?;
+            return Err(anyhow::anyhow!("压缩请求失败: {err}"));
+        }
+    };
+    let summary = summary.trim();
+    if summary.is_empty() {
+        record_failure(
+            session,
+            store,
+            failures,
+            ineffective,
+            now,
+            events,
+            turn_id,
+            phase,
+            tokens,
+            attempt,
+            max_attempts,
+            "压缩返回空摘要",
+        )
+        .await?;
+        bail!("压缩返回空摘要");
+    }
+
+    // A summary that cannot shrink the prompt would only hide the original.
+    let before_messages = compress::estimate_tokens(&system_prompt, &history);
+    let summarized = history[plan.head_end..plan.tail_start]
+        .iter()
+        .map(compress::message_tokens)
+        .sum::<usize>();
+    let summary_tokens = compress::estimate_text_tokens(summary).saturating_add(16);
+    let restated = plan
+        .restate_user
+        .map(|index| compress::message_tokens(&history[index]))
+        .unwrap_or(0);
+    let after_messages = before_messages
+        .saturating_sub(summarized)
+        .saturating_add(summary_tokens)
+        .saturating_add(restated);
+    if after_messages >= before_messages {
+        let next_ineffective = ineffective.saturating_add(1);
+        let cooldown = (next_ineffective >= 2)
+            .then(|| Utc::now() + ChronoDuration::seconds(REFUSED_COOLDOWN_SECONDS));
+        session
+            .set_compression_state(store, failures, cooldown)
+            .await?;
+        session
+            .set_compression_quality(
+                store,
+                next_ineffective,
+                false,
+                Some("compression refused: would grow"),
+            )
+            .await?;
+        emit_compaction(
+            events,
+            turn_id,
+            phase,
+            "noop",
+            tokens as u64,
+            0,
+            attempt,
+            max_attempts,
+            Some("compression refused: would grow"),
+        );
+        return Ok(CompressionOutcome::skipped(tokens));
+    }
+
+    let stored_summary = format!("{summary}\n\n{ARCHIVE_NOTE}");
+    store
+        .replace_range_with_summary(&session.id, start_seq, end_seq, &stored_summary)
+        .await?;
+
+    if let Some(index) = plan.restate_user {
+        let source = &history[index];
+        session
+            .push_message_meta(
+                store,
+                "user",
+                &format!(
+                    "[Active request restated after context compaction]\n{}",
+                    source.content
+                ),
+                None,
+                None,
+                None,
+                MessageMeta {
+                    attachments_json: source.attachments_json.clone(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
+
+    let prompt = build_system_prompt(
+        &state.paths,
+        &state.config,
+        &session.workspace(),
+        &session.model(),
+        session.toolsets().as_deref(),
+        Some(&session.info().created_at),
+    );
+    session.set_system_prompt(store, &prompt).await?;
+    session.reload_messages(store).await?;
+    session.set_compression_state(store, 0, None).await?;
+    session
+        .set_compression_quality(store, 0, true, None)
+        .await?;
+
+    let messages = session.messages_snapshot();
+    let after_tokens =
+        compress::estimate_request_tokens(&session.system_prompt(), &messages, tool_tokens);
+    emit_compaction(
+        events,
+        turn_id,
+        phase,
+        "completed",
+        tokens as u64,
+        after_tokens as u64,
+        attempt,
+        max_attempts,
+        None,
+    );
+
+    let summary_usage = summary_usage.unwrap_or_else(|| {
+        TokenUsage::new(
+            compress::estimate_text_tokens(&transcript) as u64,
+            compress::estimate_text_tokens(summary) as u64,
+        )
+    });
+    let cost = summary_usage.estimated_cost_usd(&price);
+    log::info!(
+        "compressed session {}: {} -> {} tokens, kept {} messages",
+        session.id,
+        tokens,
+        after_tokens,
+        messages.len()
+    );
+    Ok(CompressionOutcome {
+        compressed: true,
+        before_tokens: tokens,
+        after_tokens,
+        attempts: attempt.saturating_add(1),
+        usage: summary_usage,
+        estimated_cost_usd: cost,
+        cancelled: false,
+        restated_user: plan.restate_user.is_some(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_failure(
+    session: &Arc<Session>,
+    store: &crate::store::Store,
+    failures: u32,
+    ineffective: u32,
+    now: chrono::DateTime<Utc>,
+    events: &TurnEvents,
+    turn_id: Option<&str>,
+    phase: CompactionPhase,
+    tokens: usize,
+    attempt: u32,
+    max_attempts: u32,
+    error: &str,
+) -> Result<()> {
+    let failures = failures.saturating_add(1);
+    let cooldown = now + cooldown_seconds(failures);
+    session
+        .set_compression_state(store, failures, Some(cooldown))
+        .await?;
+    session
+        .set_compression_quality(
+            store,
+            ineffective,
+            false,
+            Some(&format!("compression failed: {error}")),
+        )
+        .await?;
+    emit_compaction(
+        events,
+        turn_id,
+        phase,
+        "failed",
+        tokens as u64,
+        0,
+        attempt,
+        max_attempts,
+        Some(error),
+    );
+    Ok(())
+}
+
+/// Deterministic pre-pass: replace oversized tool output with a short stub so
+/// the summary call sees the same budget the main request has to fit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn maybe_prune(
+    state: &Arc<AppState>,
+    session: &Arc<Session>,
+    cancel: &CancellationToken,
+    phase: CompactionPhase,
+    tool_tokens: usize,
+    anchor: Option<(u64, i64)>,
+    events: &TurnEvents,
+    turn_id: Option<&str>,
+) -> Result<PruneOutcome> {
+    let store = state.sessions.store();
+    let threshold = threshold_for(state);
+    let history = session.messages_snapshot();
+    let system_prompt = session.system_prompt();
+    let estimate = compress::estimate_request_tokens(&system_prompt, &history, tool_tokens);
+    let tokens = anchor_tokens(&history, anchor, estimate);
+    if tokens <= threshold {
+        return Ok(PruneOutcome::default());
+    }
+    let Some(plan) = compress::plan_window(
+        &history,
+        state.config.context_window,
+        threshold,
+        state.config.compression_keep_last_messages.max(1),
+    ) else {
+        return Ok(PruneOutcome::default());
+    };
+    if cancel.is_cancelled() {
+        return Ok(PruneOutcome::default());
+    }
+
+    let current_user = history.iter().rposition(|message| message.role == "user");
+    let protected_tail = history.len().saturating_sub(8);
+    struct Candidate {
+        index: usize,
+        message_id: String,
+        content: String,
+        stub: String,
+        reclaim: usize,
+    }
+    let archive_dir = state.paths.attachments.join(&session.id).join("pruned");
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for (index, message) in history.iter().enumerate() {
+        if message.role != "tool" {
+            continue;
+        }
+        if message.name.as_deref() == Some("skill_view") {
+            continue;
+        }
+        let chars = message.content.chars().count();
+        if chars < compress::PRUNE_MIN_RESULT_CHARS {
+            continue;
+        }
+        if index >= protected_tail || index < plan.head_end {
+            continue;
+        }
+        if current_user.is_some_and(|user| index >= user) {
+            continue;
+        }
+        if message.content.starts_with(PRUNED_MARKER) {
+            continue;
+        }
+        let preview = message
+            .content
+            .chars()
+            .take(200)
+            .collect::<String>()
+            .replace(['\n', '\r'], " ");
+        let archive_path = archive_dir.join(format!("{}.txt", message.id));
+        let stub = format!(
+            "[pish pruned output — {chars} chars archived at {}]\n{preview}",
+            archive_path.display()
+        );
+        let old_tokens = compress::message_tokens(message);
+        let mut stub_row = message.clone();
+        stub_row.content = stub.clone();
+        let new_tokens = compress::message_tokens(&stub_row);
+        candidates.push(Candidate {
+            index,
+            message_id: message.id.clone(),
+            content: message.content.clone(),
+            stub,
+            reclaim: old_tokens.saturating_sub(new_tokens),
+        });
+    }
+    let reclaim_total = candidates
+        .iter()
+        .map(|candidate| candidate.reclaim)
+        .sum::<usize>();
+    if reclaim_total < compress::PRUNE_MIN_RECLAIM_TOKENS
+        || tokens.saturating_sub(reclaim_total) > threshold
+    {
+        return Ok(PruneOutcome::default());
+    }
+
+    std::fs::create_dir_all(&archive_dir)?;
+    crate::paths::restrict_dir(&archive_dir);
+    let mut pruned = 0usize;
+    let mut reclaimed = 0usize;
+    for candidate in candidates {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let archive_path = archive_dir.join(format!("{}.txt", candidate.message_id));
+        if let Err(err) = crate::paths::write_private(&archive_path, candidate.content.as_bytes()) {
+            log::warn!(
+                "归档被裁剪的工具结果失败 {}: {err:#}",
+                archive_path.display()
+            );
+            continue;
+        }
+        if let Err(err) = store
+            .update_message_content(&candidate.message_id, &candidate.stub)
+            .await
+        {
+            let _ = std::fs::remove_file(&archive_path);
+            log::warn!("写回裁剪后的工具结果失败: {err:#}");
+            continue;
+        }
+        session.replace_message_content(&candidate.message_id, &candidate.stub);
+        pruned += 1;
+        reclaimed = reclaimed.saturating_add(candidate.reclaim);
+        log::debug!(
+            "pruned tool result {} ({} chars, index {})",
+            candidate.message_id,
+            candidate.content.chars().count(),
+            candidate.index
+        );
+    }
+    let outcome = PruneOutcome {
+        reclaimed_tokens: reclaimed,
+        pruned,
+    };
+    if pruned > 0 {
+        emit_compaction(
+            events,
+            turn_id,
+            phase,
+            "pruned",
+            tokens as u64,
+            tokens.saturating_sub(reclaimed) as u64,
+            0,
+            0,
+            None,
+        );
+    }
+    Ok(outcome)
+}
+
+/// `/compact`: start an async compaction turn and return its generation
+/// immediately. The caller subscribes to `events` before this call so a fast
+/// completion is never missed.
+pub(crate) async fn start_compaction(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    events: TurnEvents,
+) -> Result<String> {
+    if session.is_queue_paused() {
+        bail!("上一回合结果未知，请先 /discard");
+    }
+    if !session.begin_compaction() {
+        bail!("会话正忙，请等当前回合结束");
+    }
+    let turn_id = format!("compact-{}", uuid::Uuid::new_v4());
+    let cancel = CancellationToken::new();
+    session.register_turn(&turn_id, None, events.clone(), cancel.clone());
+
+    let state2 = state.clone();
+    let session2 = session.clone();
+    let events2 = events.clone();
+    let turn_id2 = turn_id.clone();
+    tokio::spawn(async move {
+        let cancel2 = cancel.clone();
+        let result = AssertUnwindSafe(async {
+            let timeout_seconds = state2.config.compression_timeout_seconds;
+            let tool_tokens = compress::estimate_tool_tokens(
+                &crate::tools::definitions_for(session2.toolsets().as_deref(), &[])
+                    .unwrap_or_default(),
+            );
+            let future = maybe_compress(CompressionRequest {
+                state: &state2,
+                session: &session2,
+                cancel: &cancel2,
+                phase: CompactionPhase::Manual,
+                force: true,
+                attempt: 0,
+                max_attempts: state2.config.max_compression_attempts.max(1),
+                anchor: None,
+                tool_tokens,
+                events: &events2,
+                turn_id: Some(&turn_id2),
+            });
+            if timeout_seconds == 0 {
+                return future.await;
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(timeout_seconds), future)
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    // Drop the provider request and report one terminal event.
+                    cancel2.cancel();
+                    let _ = events2.send(TurnEvent::Compaction {
+                        turn_id: turn_id2.clone(),
+                        phase: "manual".to_string(),
+                        status: "timeout".to_string(),
+                        before_tokens: 0,
+                        after_tokens: 0,
+                        attempt: 0,
+                        max_attempts: 0,
+                        error: Some(format!("压缩超时（{timeout_seconds}s）")),
+                    });
+                    Err(anyhow::anyhow!("压缩超时"))
+                }
+            }
+        })
+        .catch_unwind()
+        .await;
+        match result {
+            Ok(Ok(outcome)) => {
+                if outcome.compressed
+                    && let Err(err) = session2
+                        .add_usage(
+                            state2.sessions.store(),
+                            &outcome.usage,
+                            outcome.estimated_cost_usd,
+                        )
+                        .await
+                {
+                    log::warn!("累计手动压缩 usage 失败: {err:#}");
+                }
+            }
+            Ok(Err(err)) => log::warn!("手动压缩失败: {err:#}"),
+            Err(_) => {
+                log::error!("compaction panicked for session {}", session2.id);
+                let _ = events2.send(TurnEvent::Compaction {
+                    turn_id: turn_id2.clone(),
+                    phase: "manual".to_string(),
+                    status: "failed".to_string(),
+                    before_tokens: 0,
+                    after_tokens: 0,
+                    attempt: 0,
+                    max_attempts: 0,
+                    error: Some("压缩发生 panic".to_string()),
+                });
+            }
+        }
+        session2.finish_turn_state(&turn_id2);
+        if let Some(queued) = session2.finish_compaction() {
+            crate::daemon::spawn_run_queue(state2.clone(), session2.clone(), queued);
+        } else {
+            crate::daemon::start_notice_turn(state2.clone(), session2.clone()).await;
+        }
+    });
+    Ok(turn_id)
+}
+
+fn cooldown_seconds(failures: u32) -> ChronoDuration {
+    let index = failures
+        .saturating_sub(1)
+        .min(COOLDOWN_SECONDS.len() as u32 - 1) as usize;
+    ChronoDuration::seconds(COOLDOWN_SECONDS[index])
+}
+
+/// Provider usage landed; a still-oversized prompt means the last summary did
+/// not actually help. Two such verdicts install a cooldown.
+pub(crate) async fn apply_usage_verdict(
+    state: &Arc<AppState>,
+    session: &Arc<Session>,
+    prompt_tokens: u64,
+    events: &TurnEvents,
+    turn_id: &str,
+) {
+    let threshold = threshold_for(state);
+    let store = state.sessions.store();
+    match session
+        .apply_compression_verdict(store, prompt_tokens, threshold)
+        .await
+    {
+        Ok(crate::session::CompressionVerdict::Ineffective { count }) => {
+            let _ = events.send(TurnEvent::Compaction {
+                turn_id: turn_id.to_string(),
+                phase: "verdict".to_string(),
+                status: "ineffective".to_string(),
+                before_tokens: prompt_tokens,
+                after_tokens: threshold as u64,
+                attempt: count,
+                max_attempts: 2,
+                error: None,
+            });
+        }
+        Ok(_) => {}
+        Err(err) => log::warn!("记录压缩有效性失败: {err:#}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_compaction(
+    events: &TurnEvents,
+    turn_id: Option<&str>,
+    phase: CompactionPhase,
+    status: &str,
+    before_tokens: u64,
+    after_tokens: u64,
+    attempt: u32,
+    max_attempts: u32,
+    error: Option<&str>,
+) {
+    let Some(turn_id) = turn_id else {
+        return;
+    };
+    let _ = events.send(TurnEvent::Compaction {
+        turn_id: turn_id.to_string(),
+        phase: phase.as_str().to_string(),
+        status: status.to_string(),
+        before_tokens,
+        after_tokens,
+        attempt,
+        max_attempts,
+        error: error.map(ToString::to_string),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{CompressionVerdict, Session};
+    use crate::turn_loop::test_support::{
+        completion_body, harness as test_harness, json_ok, spawn,
+    };
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    async fn hanging_provider() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = vec![0u8; 65536];
+            let _ = socket.read(&mut buffer).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        port
+    }
+
+    async fn seed(session: &Arc<Session>, store: &crate::store::Store, role: &str, content: &str) {
+        session.push_message(store, role, content).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn few_messages_still_compress() {
+        let server = spawn(vec![json_ok(&completion_body("short summary"))]).await;
+        let mut requests = server.requests;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 1_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 1;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "hello").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(20_000)).await;
+        seed(&harness.session, &store, "assistant", "done").await;
+
+        let (events, _rx) = crate::turn::turn_events();
+        let outcome = maybe_compress(CompressionRequest {
+            state: &harness.state,
+            session: &harness.session,
+            cancel: &CancellationToken::new(),
+            phase: CompactionPhase::Manual,
+            force: true,
+            attempt: 0,
+            max_attempts: 3,
+            anchor: None,
+            tool_tokens: 0,
+            events: &events,
+            turn_id: None,
+        })
+        .await
+        .expect("compress");
+        assert!(outcome.compressed, "two messages must still compress");
+        assert!(outcome.restated_user, "current user was summarized");
+        let request = requests.recv().await.expect("summary request");
+        assert!(request.contains("hello"), "{request}");
+        let messages = harness.session.messages_snapshot();
+        assert!(
+            messages.iter().any(|message| message.role == "summary"),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| message.role == "user"
+                && message
+                    .content
+                    .contains("[Active request restated after context compaction]")),
+            "the current request must be restated: {messages:?}"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn current_request_is_restated_after_mid_turn_split() {
+        let server = spawn(vec![json_ok(&completion_body("summary"))]).await;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 2_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 20;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "first request").await;
+        seed(&harness.session, &store, "assistant", "ack").await;
+        seed(&harness.session, &store, "user", "current request").await;
+        for index in 0..23 {
+            let role = if index % 2 == 0 { "assistant" } else { "tool" };
+            let mut content = "z".repeat(6_000);
+            content.push_str(&format!("-{index}"));
+            seed(&harness.session, &store, role, &content).await;
+        }
+
+        let (events, _rx) = crate::turn::turn_events();
+        let outcome = maybe_compress(CompressionRequest {
+            state: &harness.state,
+            session: &harness.session,
+            cancel: &CancellationToken::new(),
+            phase: CompactionPhase::PostTool,
+            force: true,
+            attempt: 0,
+            max_attempts: 3,
+            anchor: None,
+            tool_tokens: 0,
+            events: &events,
+            turn_id: None,
+        })
+        .await
+        .expect("compress");
+        assert!(outcome.compressed);
+        let messages = harness.session.messages_snapshot();
+        assert!(
+            messages.iter().any(|message| message.role == "summary"),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| message.role == "user"
+                && message.content.contains("current request")
+                && message
+                    .content
+                    .contains("[Active request restated after context compaction]")),
+            "current user must survive the split: {messages:?}"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn would_grow_is_refused_without_db_change() {
+        let server = spawn(vec![json_ok(&completion_body(&"g".repeat(40_000)))]).await;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 1_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 1;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "hi").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(20_000)).await;
+        let before = harness.session.messages_snapshot();
+
+        let (events, mut rx) = crate::turn::turn_events();
+        let outcome = maybe_compress(CompressionRequest {
+            state: &harness.state,
+            session: &harness.session,
+            cancel: &CancellationToken::new(),
+            phase: CompactionPhase::PreApi,
+            force: true,
+            attempt: 0,
+            max_attempts: 3,
+            anchor: None,
+            tool_tokens: 0,
+            events: &events,
+            turn_id: Some("turn-1"),
+        })
+        .await
+        .expect("no error");
+        assert!(!outcome.compressed);
+        let after = harness.session.messages_snapshot();
+        assert_eq!(before.len(), after.len(), "history must not change");
+        assert_eq!(
+            store
+                .load_messages(&harness.session.id)
+                .await
+                .unwrap()
+                .len(),
+            before.len()
+        );
+        let (ineffective, pending, error) = harness.session.compression_quality_state();
+        assert_eq!(ineffective, 1);
+        assert!(!pending);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("would grow")),
+            "{error:?}"
+        );
+        let mut saw_noop = false;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, TurnEvent::Compaction { status, .. } if status == "noop") {
+                saw_noop = true;
+            }
+        }
+        assert!(saw_noop);
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_summary_does_not_set_cooldown() {
+        let server = spawn(Vec::new()).await;
+        let mut requests = server.requests;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 1_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 1;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "hello").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(20_000)).await;
+        harness
+            .session
+            .set_compression_state(&store, 2, Some(Utc::now() + ChronoDuration::seconds(60)))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let (events, _rx) = crate::turn::turn_events();
+        let outcome = maybe_compress(CompressionRequest {
+            state: &harness.state,
+            session: &harness.session,
+            cancel: &cancel,
+            phase: CompactionPhase::Manual,
+            force: true,
+            attempt: 0,
+            max_attempts: 3,
+            anchor: None,
+            tool_tokens: 0,
+            events: &events,
+            turn_id: None,
+        })
+        .await
+        .expect("cancelled summary is not an error");
+        assert!(outcome.cancelled);
+        let (failures, cooldown) = harness.session.compression_state();
+        assert_eq!(failures, 0, "a cancellation is not a failure");
+        assert!(cooldown.is_none());
+        assert!(
+            requests.try_recv().is_err(),
+            "a pre-cancelled request never reaches the provider"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn max_compression_attempts_is_enforced() {
+        let server = spawn(Vec::new()).await;
+        let mut requests = server.requests;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 1_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 1;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "hello").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(20_000)).await;
+
+        let (events, mut rx) = crate::turn::turn_events();
+        let outcome = maybe_compress(CompressionRequest {
+            state: &harness.state,
+            session: &harness.session,
+            cancel: &CancellationToken::new(),
+            phase: CompactionPhase::PreApi,
+            force: false,
+            attempt: 3,
+            max_attempts: 3,
+            anchor: None,
+            tool_tokens: 0,
+            events: &events,
+            turn_id: Some("turn-1"),
+        })
+        .await
+        .expect("skipped");
+        assert!(!outcome.compressed);
+        assert!(requests.try_recv().is_err());
+        let mut saw_limit = false;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, TurnEvent::Compaction { status, .. } if status == "limit") {
+                saw_limit = true;
+            }
+        }
+        assert!(saw_limit);
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn floor_exceeds_threshold_skips_provider() {
+        let server = spawn(Vec::new()).await;
+        let mut requests = server.requests;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 1_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 1;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "hello").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(20_000)).await;
+
+        let (events, mut rx) = crate::turn::turn_events();
+        let outcome = maybe_compress(CompressionRequest {
+            state: &harness.state,
+            session: &harness.session,
+            cancel: &CancellationToken::new(),
+            phase: CompactionPhase::PreApi,
+            force: false,
+            attempt: 0,
+            max_attempts: 3,
+            anchor: None,
+            tool_tokens: 10_000,
+            events: &events,
+            turn_id: Some("turn-1"),
+        })
+        .await
+        .expect("skipped");
+        assert!(!outcome.compressed);
+        assert!(requests.try_recv().is_err());
+        let (failures, cooldown) = harness.session.compression_state();
+        assert_eq!(failures, 0);
+        assert!(cooldown.is_some(), "floor installs a cooldown");
+        let (ineffective, pending, error) = harness.session.compression_quality_state();
+        assert_eq!(ineffective, 1);
+        assert!(pending);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("floor")),
+            "{error:?}"
+        );
+        let mut saw_floor = false;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, TurnEvent::Compaction { status, .. } if status == "floor") {
+                saw_floor = true;
+            }
+        }
+        assert!(saw_floor);
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ineffective_verdict_uses_real_prompt_tokens() {
+        let server = spawn(Vec::new()).await;
+        let harness = test_harness(server.port, |_| {}).await;
+        let store = harness.state.sessions.store().clone();
+        harness
+            .session
+            .set_compression_quality(&store, 0, true, None)
+            .await
+            .unwrap();
+        let first = harness
+            .session
+            .apply_compression_verdict(&store, 60, 50)
+            .await
+            .unwrap();
+        assert_eq!(first, CompressionVerdict::Ineffective { count: 1 });
+        let (_, cooldown) = harness.session.compression_state();
+        assert!(cooldown.is_none(), "one verdict is not yet a cooldown");
+        harness
+            .session
+            .set_compression_quality(&store, 1, true, None)
+            .await
+            .unwrap();
+        let second = harness
+            .session
+            .apply_compression_verdict(&store, 60, 50)
+            .await
+            .unwrap();
+        assert_eq!(second, CompressionVerdict::Ineffective { count: 2 });
+        let (failures, cooldown) = harness.session.compression_state();
+        assert_eq!(failures, 0);
+        assert!(cooldown.is_some(), "two verdicts install a cooldown");
+        harness.cleanup();
+    }
+
+    async fn prune_fixture(harness: &crate::turn_loop::test_support::Harness) -> String {
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "first request").await;
+        seed(&harness.session, &store, "assistant", "ack").await;
+        let mut tool = String::from("UNIQUEPREFIX ");
+        tool.push_str(&"x".repeat(60_000));
+        harness
+            .session
+            .push_message_full(
+                &store,
+                "tool",
+                &tool,
+                None,
+                Some("call-1"),
+                Some("read_file"),
+            )
+            .await
+            .unwrap();
+        seed(&harness.session, &store, "assistant", "done").await;
+        seed(&harness.session, &store, "user", "next request").await;
+        for index in 0..8 {
+            seed(
+                &harness.session,
+                &store,
+                if index % 2 == 0 { "assistant" } else { "tool" },
+                &format!("small-{index}"),
+            )
+            .await;
+        }
+        harness
+            .session
+            .messages_snapshot()
+            .into_iter()
+            .find(|message| message.name.as_deref() == Some("read_file"))
+            .expect("tool row")
+            .id
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_compact_returns_immediately() {
+        let server = spawn(vec![json_ok(&completion_body("summary"))]).await;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 200_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 1;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "please summarize").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(100_000)).await;
+        seed(&harness.session, &store, "assistant", "tail").await;
+        let (events, mut rx) = crate::turn::turn_events();
+        let started = std::time::Instant::now();
+        let turn_id = start_compaction(harness.state.clone(), harness.session.clone(), events)
+            .await
+            .expect("start");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "start_compaction must not wait for the provider"
+        );
+        assert!(turn_id.starts_with("compact-"));
+        assert_eq!(
+            harness.session.active_turn_id().as_deref(),
+            Some(turn_id.as_str())
+        );
+        let terminal = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Ok(event) = rx.recv().await {
+                if let TurnEvent::Compaction { status, .. } = event
+                    && matches!(
+                        status.as_str(),
+                        "completed"
+                            | "failed"
+                            | "cancelled"
+                            | "timeout"
+                            | "noop"
+                            | "limit"
+                            | "floor"
+                            | "cooldown"
+                    )
+                {
+                    return Some(status);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        assert_eq!(terminal.as_deref(), Some("completed"));
+        for _ in 0..100 {
+            if !harness.session.is_busy() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_compact_timeout_cancels_and_emits_timeout() {
+        let port = hanging_provider().await;
+        let harness = test_harness(port, |config| {
+            config.context_window = 200_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 1;
+            config.compression_timeout_seconds = 1;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "hello").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(100_000)).await;
+        seed(&harness.session, &store, "assistant", "tail").await;
+        let (events, mut rx) = crate::turn::turn_events();
+        start_compaction(harness.state.clone(), harness.session.clone(), events)
+            .await
+            .expect("start");
+        let status = tokio::time::timeout(Duration::from_secs(4), async {
+            while let Ok(event) = rx.recv().await {
+                if let TurnEvent::Compaction { status, .. } = event
+                    && status == "timeout"
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(status.ok(), Some(true), "timeout event missing");
+        let (failures, _) = harness.session.compression_state();
+        assert_eq!(failures, 0, "a timeout is not a provider failure");
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_compact_cancel_emits_cancelled_without_cooldown() {
+        let port = hanging_provider().await;
+        let harness = test_harness(port, |config| {
+            config.context_window = 200_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 1;
+            config.compression_timeout_seconds = 10;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "hello").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(100_000)).await;
+        seed(&harness.session, &store, "assistant", "tail").await;
+        let (events, mut rx) = crate::turn::turn_events();
+        let turn_id = start_compaction(harness.state.clone(), harness.session.clone(), events)
+            .await
+            .expect("start");
+        let _ = harness.session.interrupt(Some(&turn_id));
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(event) = rx.recv().await {
+                if let TurnEvent::Compaction { status, .. } = event
+                    && status == "cancelled"
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(status.ok(), Some(true), "cancelled event missing");
+        let (failures, cooldown) = harness.session.compression_state();
+        assert_eq!(failures, 0);
+        assert!(cooldown.is_none(), "cancellation must not set a cooldown");
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pruning_is_deterministic_across_runs() {
+        let server = spawn(Vec::new()).await;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 10_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 2;
+        })
+        .await;
+        prune_fixture(&harness).await;
+        let (events, _rx) = crate::turn::turn_events();
+        let first = maybe_prune(
+            &harness.state,
+            &harness.session,
+            &CancellationToken::new(),
+            CompactionPhase::PreApi,
+            0,
+            None,
+            &events,
+            None,
+        )
+        .await
+        .unwrap();
+        let second = maybe_prune(
+            &harness.state,
+            &harness.session,
+            &CancellationToken::new(),
+            CompactionPhase::PostTool,
+            0,
+            None,
+            &events,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.pruned, 1);
+        assert_eq!(second.pruned, 0, "a second pass finds nothing to prune");
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prune_commits_only_when_it_clears_threshold() {
+        let server = spawn(Vec::new()).await;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 2_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 2;
+        })
+        .await;
+        let tool_id = prune_fixture(&harness).await;
+        let before = harness.session.messages_snapshot();
+        let (events, _rx) = crate::turn::turn_events();
+        let outcome = maybe_prune(
+            &harness.state,
+            &harness.session,
+            &CancellationToken::new(),
+            CompactionPhase::PreApi,
+            0,
+            None,
+            &events,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.pruned, 0, "prune alone cannot clear the threshold");
+        let after = harness.session.messages_snapshot();
+        assert!(
+            after
+                .iter()
+                .all(|message| !message.content.starts_with(PRUNED_MARKER))
+        );
+        assert_eq!(
+            after
+                .iter()
+                .find(|message| message.id == tool_id)
+                .unwrap()
+                .content,
+            before
+                .iter()
+                .find(|message| message.id == tool_id)
+                .unwrap()
+                .content
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prune_archives_original_and_updates_fts() {
+        let server = spawn(Vec::new()).await;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 10_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 2;
+        })
+        .await;
+        let tool_id = prune_fixture(&harness).await;
+        let (events, _rx) = crate::turn::turn_events();
+        let outcome = maybe_prune(
+            &harness.state,
+            &harness.session,
+            &CancellationToken::new(),
+            CompactionPhase::PreApi,
+            0,
+            None,
+            &events,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.pruned, 1, "{outcome:?}");
+        assert!(outcome.reclaimed_tokens >= compress::PRUNE_MIN_RECLAIM_TOKENS);
+        let messages = harness.session.messages_snapshot();
+        let tool = messages
+            .iter()
+            .find(|message| message.id == tool_id)
+            .unwrap();
+        assert!(tool.content.starts_with(PRUNED_MARKER), "{}", tool.content);
+        let archive = harness
+            .state
+            .paths
+            .attachments
+            .join(&harness.session.id)
+            .join("pruned")
+            .join(format!("{tool_id}.txt"));
+        let archived = std::fs::read_to_string(&archive).unwrap();
+        assert!(archived.contains("UNIQUEPREFIX"));
+        assert!(archived.len() > 60_000);
+        let hits = harness
+            .state
+            .sessions
+            .store()
+            .search_messages("UNIQUEPREFIX", 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|hit| hit.message_id == tool_id),
+            "FTS sees the pruned stub preview: {hits:?}"
+        );
+        harness.cleanup();
+    }
+}

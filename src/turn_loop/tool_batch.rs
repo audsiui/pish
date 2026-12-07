@@ -1,0 +1,299 @@
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+use crate::store::MessageMeta;
+use crate::tools::{self, ToolRuntime};
+use crate::turn::{TurnEvent, TurnEvents};
+
+use super::validation::ValidCall;
+
+/// How often a running tool batch proves the turn is still alive.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const PREVIEW_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolStatus {
+    Ok,
+    Error,
+    Timeout,
+    Skipped,
+}
+
+impl ToolStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error => "error",
+            Self::Timeout => "timeout",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ToolResultRecord {
+    pub id: String,
+    pub name: String,
+    pub content: String,
+    pub status: ToolStatus,
+    pub duration_ms: u64,
+}
+
+/// Execute one validated batch. Read-only tools in a contiguous run execute
+/// concurrently; everything else runs sequentially and persists as it finishes.
+pub(crate) async fn execute(
+    runtime: &ToolRuntime,
+    calls: Vec<ValidCall>,
+    cancel: &CancellationToken,
+    events: &TurnEvents,
+    turn_id: &str,
+) -> Vec<ToolResultRecord> {
+    // A tool may legitimately block for minutes (builds, downloads); keep the
+    // turn's inactivity watchdog fed for as long as the batch runs.
+    let heartbeat = {
+        let activity = runtime.activity.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+            loop {
+                tick.tick().await;
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if let Ok(mut at) = activity.lock() {
+                    *at = Instant::now();
+                }
+            }
+        })
+    };
+
+    let total = calls.len();
+    let mut results: Vec<ToolResultRecord> = Vec::with_capacity(total);
+    let mut index = 0;
+    while index < total {
+        if cancel.is_cancelled() {
+            for call in &calls[index..] {
+                let record = ToolResultRecord {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: "[tool execution skipped: turn interrupted]".to_string(),
+                    status: ToolStatus::Skipped,
+                    duration_ms: 0,
+                };
+                persist(runtime, &record).await;
+                send_completed(events, turn_id, &record);
+                results.push(record);
+            }
+            break;
+        }
+
+        if parallel_safe(&calls[index].name) {
+            let mut end = index;
+            while end < total && parallel_safe(&calls[end].name) {
+                end += 1;
+            }
+            for (offset, call) in calls[index..end].iter().enumerate() {
+                send_started(events, turn_id, call, index + offset + 1, total);
+            }
+            let futures = calls[index..end].iter().map(|call| {
+                let name = call.name.clone();
+                let args = call.args.clone();
+                async move {
+                    let budget = tools::timeout_budget(&name, &args);
+                    let started = Instant::now();
+                    let outcome =
+                        tokio::time::timeout(budget, tools::execute(runtime, &name, args)).await;
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    match outcome {
+                        Ok(content) => (content, duration_ms, false),
+                        Err(_) => (timed_out_payload(budget), duration_ms, true),
+                    }
+                }
+            });
+            let executed = futures::future::join_all(futures).await;
+            for (offset, (content, duration_ms, timed_out)) in executed.into_iter().enumerate() {
+                let call = &calls[index + offset];
+                let status = tool_status(&call.name, &content, timed_out);
+                let record = ToolResultRecord {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    content,
+                    status,
+                    duration_ms,
+                };
+                persist(runtime, &record).await;
+                send_completed(events, turn_id, &record);
+                results.push(record);
+            }
+            index = end;
+            continue;
+        }
+
+        let call = &calls[index];
+        send_started(events, turn_id, call, index + 1, total);
+        let budget = tools::timeout_budget(&call.name, &call.args);
+        let started = Instant::now();
+        let (content, timed_out) = match tokio::time::timeout(
+            budget,
+            tools::execute(runtime, &call.name, call.args.clone()),
+        )
+        .await
+        {
+            Ok(content) => (content, false),
+            Err(_) => (timed_out_payload(budget), true),
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let status = tool_status(&call.name, &content, timed_out);
+        let record = ToolResultRecord {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            content,
+            status,
+            duration_ms,
+        };
+        persist(runtime, &record).await;
+        send_completed(events, turn_id, &record);
+        results.push(record);
+        index += 1;
+    }
+    heartbeat.abort();
+    results
+}
+
+fn timed_out_payload(budget: Duration) -> String {
+    serde_json::json!({"error": format!("tool timed out after {}s", budget.as_secs())}).to_string()
+}
+
+fn tool_status(name: &str, content: &str, timed_out: bool) -> ToolStatus {
+    if timed_out {
+        return ToolStatus::Timeout;
+    }
+    if name == "terminal"
+        && serde_json::from_str::<serde_json::Value>(content)
+            .ok()
+            .and_then(|value| value.get("exit_code").and_then(serde_json::Value::as_i64))
+            == Some(124)
+    {
+        // The shell hit its own `timeout`; report it as a timeout, not an error.
+        return ToolStatus::Timeout;
+    }
+    if content.trim_start().starts_with('{')
+        && serde_json::from_str::<serde_json::Value>(content)
+            .map(|value| value.get("error").is_some())
+            .unwrap_or(false)
+    {
+        return ToolStatus::Error;
+    }
+    ToolStatus::Ok
+}
+
+fn parallel_safe(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_files"
+            | "search_files"
+            | "session_search"
+            | "skills_list"
+            | "skill_view"
+    )
+}
+
+async fn persist(runtime: &ToolRuntime, record: &ToolResultRecord) {
+    let meta = MessageMeta {
+        finish_reason: None,
+        tool_status: Some(record.status.as_str().to_string()),
+        tool_duration_ms: Some(record.duration_ms as i64),
+        attachments_json: None,
+    };
+    if let Err(err) = runtime
+        .session
+        .push_message_meta(
+            &runtime.store,
+            "tool",
+            &record.content,
+            None,
+            Some(&record.id),
+            Some(&record.name),
+            meta,
+        )
+        .await
+    {
+        log::warn!("保存工具结果失败: {err:#}");
+    }
+}
+
+fn send_started(events: &TurnEvents, turn_id: &str, call: &ValidCall, index: usize, total: usize) {
+    let _ = events.send(TurnEvent::ToolStarted {
+        turn_id: turn_id.to_string(),
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        index,
+        total,
+    });
+}
+
+fn send_completed(events: &TurnEvents, turn_id: &str, record: &ToolResultRecord) {
+    let _ = events.send(TurnEvent::ToolCompleted {
+        turn_id: turn_id.to_string(),
+        call_id: record.id.clone(),
+        name: record.name.clone(),
+        status: record.status.as_str().to_string(),
+        duration_ms: record.duration_ms,
+        preview: preview(&record.content),
+    });
+}
+
+fn preview(content: &str) -> String {
+    content
+        .chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\n' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .take(PREVIEW_CHARS)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_read_only_tools_are_parallel_safe() {
+        assert!(parallel_safe("read_file"));
+        assert!(parallel_safe("skill_view"));
+        assert!(!parallel_safe("terminal"));
+        assert!(!parallel_safe("write_file"));
+        assert!(!parallel_safe("view_image"));
+    }
+
+    #[test]
+    fn shell_timeout_is_reported_as_timeout() {
+        let content = serde_json::json!({"exit_code": 124, "output": ""}).to_string();
+        assert_eq!(
+            tool_status("terminal", &content, false),
+            ToolStatus::Timeout
+        );
+        assert_eq!(
+            tool_status("terminal", "{\"exit_code\":1}", false),
+            ToolStatus::Ok
+        );
+        assert_eq!(
+            tool_status("read_file", "{\"error\":\"boom\"}", false),
+            ToolStatus::Error
+        );
+        assert_eq!(tool_status("read_file", "hello", false), ToolStatus::Ok);
+    }
+
+    #[test]
+    fn preview_strips_control_characters() {
+        let text = format!("a\u{0}b{}", "x".repeat(300));
+        let preview = preview(&text);
+        assert!(!preview.contains('\u{0}'));
+        assert_eq!(preview.chars().count(), 200);
+    }
+}

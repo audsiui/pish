@@ -1,0 +1,791 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+use crate::paths::PishPaths;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramConfig {
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub allowed_user_id: Option<u64>,
+    /// Send pipe tables, task lists, `<details>` and block math as Bot API 10.1
+    /// rich messages instead of rewriting them to MarkdownV2 bullets.
+    #[serde(default = "default_true")]
+    pub rich_messages: bool,
+    /// Allow rich messages for CJK text. Telegram Mac/Desktop renders CJK rich
+    /// messages with overlapping glyphs, so Chinese content stays on MarkdownV2.
+    #[serde(default)]
+    pub allow_cjk_rich_messages: bool,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self {
+            bot_token: String::new(),
+            allowed_user_id: None,
+            rich_messages: true,
+            allow_cjk_rich_messages: false,
+        }
+    }
+}
+
+impl TelegramConfig {
+    pub fn enabled(&self) -> bool {
+        !self.bot_token.trim().is_empty() && self.allowed_user_id.is_some()
+    }
+}
+
+/// Scheduler settings for the in-daemon cron engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CronConfig {
+    /// Run a period job once after downtime instead of only booking it as missed.
+    #[serde(default = "default_true")]
+    pub catch_up_missed: bool,
+    /// Allow agent-created jobs (exposes the `cronjob_manage` toolset to agents).
+    #[serde(default)]
+    pub allow_agent_scheduling: bool,
+    /// Retry a run that never reached the model (unreachable provider / busy DB).
+    #[serde(default = "default_true")]
+    pub retry_unreachable: bool,
+    /// Validate a job's configuration before every run.
+    #[serde(default = "default_true")]
+    pub preflight: bool,
+    /// Wrap delivered output with a cron header/footer.
+    #[serde(default = "default_true")]
+    pub wrap_response: bool,
+    /// Concurrent cron runs; None means unlimited.
+    #[serde(default)]
+    pub max_parallel_jobs: Option<usize>,
+    /// Output documents kept per job; 0 keeps everything.
+    #[serde(default = "default_output_retention")]
+    pub output_retention: usize,
+    /// Hard limit for a single script/monitor execution, in seconds.
+    #[serde(default = "default_script_timeout")]
+    pub script_timeout_seconds: u64,
+    /// Re-alert a persistent failure after this many hours (0 disables).
+    #[serde(default = "default_failure_repeat_alert_hours")]
+    pub failure_repeat_alert_hours: f64,
+    /// Append a "review this job" nudge after this many consecutive failures (0 disables).
+    #[serde(default = "default_failure_nudge_threshold")]
+    pub failure_nudge_threshold: u32,
+    /// Default IANA timezone for schedules; None uses the system local zone.
+    #[serde(default)]
+    pub timezone: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn parse_bool_value(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn default_output_retention() -> usize {
+    50
+}
+
+fn default_script_timeout() -> u64 {
+    3600
+}
+
+fn default_failure_repeat_alert_hours() -> f64 {
+    6.0
+}
+
+fn default_failure_nudge_threshold() -> u32 {
+    3
+}
+
+impl Default for CronConfig {
+    fn default() -> Self {
+        Self {
+            catch_up_missed: true,
+            allow_agent_scheduling: false,
+            retry_unreachable: true,
+            preflight: true,
+            wrap_response: true,
+            max_parallel_jobs: None,
+            output_retention: default_output_retention(),
+            script_timeout_seconds: default_script_timeout(),
+            failure_repeat_alert_hours: default_failure_repeat_alert_hours(),
+            failure_nudge_threshold: default_failure_nudge_threshold(),
+            timezone: None,
+        }
+    }
+}
+
+impl CronConfig {
+    /// `PISH_CRON_MAX_PARALLEL` wins over the config file; 0 means unlimited.
+    pub fn max_parallel(&self) -> Option<usize> {
+        let from_env = std::env::var("PISH_CRON_MAX_PARALLEL")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok());
+        let value = from_env.or(self.max_parallel_jobs)?;
+        (value > 0).then_some(value)
+    }
+
+    /// `PISH_CRON_SCRIPT_TIMEOUT` wins over the config file; 0 means no limit.
+    pub fn script_timeout_seconds(&self) -> u64 {
+        std::env::var("PISH_CRON_SCRIPT_TIMEOUT")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(self.script_timeout_seconds)
+    }
+
+    /// Agent inactivity budget. `PISH_CRON_TIMEOUT` (seconds) wins; 0 means unlimited.
+    pub fn agent_inactivity_timeout(&self) -> Option<std::time::Duration> {
+        let seconds = std::env::var("PISH_CRON_TIMEOUT")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(600);
+        (seconds > 0).then(|| std::time::Duration::from_secs(seconds))
+    }
+}
+
+/// Memory review cadence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySettings {
+    /// 每 N 个完成的用户回合触发一次 memory review；0 关闭。
+    #[serde(default = "default_memory_nudge_interval")]
+    pub nudge_interval: u32,
+}
+
+fn default_memory_nudge_interval() -> u32 {
+    10
+}
+
+impl Default for MemorySettings {
+    fn default() -> Self {
+        Self {
+            nudge_interval: default_memory_nudge_interval(),
+        }
+    }
+}
+
+/// Skill index and skill review settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillsSettings {
+    /// 技能索引描述字符上限，60..=1024。
+    #[serde(default = "default_skill_desc_limit")]
+    pub index_desc_limit: usize,
+    /// 每个新会话全文注入的技能名。
+    #[serde(default)]
+    pub auto_load: Vec<String>,
+    /// 每 N 次工具迭代触发一次 skill review；0 关闭。
+    #[serde(default = "default_skill_nudge_interval")]
+    pub creation_nudge_interval: u32,
+}
+
+fn default_skill_desc_limit() -> usize {
+    60
+}
+
+fn default_skill_nudge_interval() -> u32 {
+    10
+}
+
+impl Default for SkillsSettings {
+    fn default() -> Self {
+        Self {
+            index_desc_limit: default_skill_desc_limit(),
+            auto_load: Vec::new(),
+            creation_nudge_interval: default_skill_nudge_interval(),
+        }
+    }
+}
+
+/// Background self-review settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewSettings {
+    /// 关闭后台 self-review（/learn 不受影响）。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for ReviewSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub api_base: String,
+    pub api_key: String,
+    pub model: String,
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
+    #[serde(default = "default_workspace")]
+    pub workspace: PathBuf,
+    #[serde(default)]
+    pub telegram: TelegramConfig,
+    #[serde(default = "default_update_repo")]
+    pub update_repo: Option<String>,
+    #[serde(default)]
+    pub cron: CronConfig,
+    /// Hard cap on model round-trips per turn.
+    #[serde(default = "default_max_turn_iterations")]
+    pub max_turn_iterations: u32,
+    /// Extra attempts when the model returns an empty response.
+    #[serde(default = "default_empty_response_retries")]
+    pub empty_response_retries: u32,
+    /// Extra attempts when a response is truncated by `max_tokens`.
+    #[serde(default = "default_truncation_retries")]
+    pub truncation_retries: u32,
+    /// Summary attempts allowed per compression episode.
+    #[serde(default = "default_max_compression_attempts")]
+    pub max_compression_attempts: u32,
+    /// Tokens reserved for model output when computing the compression threshold.
+    /// `None` reserves nothing.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    /// Hard cap on user prompts waiting in one session queue.
+    #[serde(default = "default_max_queued_prompts")]
+    pub max_queued_prompts: usize,
+    /// Abort a manual compaction after this many seconds; 0 disables the timeout.
+    #[serde(default = "default_compression_timeout_seconds")]
+    pub compression_timeout_seconds: u64,
+    /// Fraction of the context window that triggers compression.
+    #[serde(default = "default_compression_threshold")]
+    pub compression_threshold: f64,
+    /// Recent messages always kept verbatim when compressing.
+    #[serde(default = "default_compression_keep_last_messages")]
+    pub compression_keep_last_messages: usize,
+    /// Model used for summaries; `None` reuses the session model.
+    #[serde(default)]
+    pub compression_model: Option<String>,
+    /// Default thinking budget for model requests; sessions may override it.
+    /// `None` omits `reasoning_effort` from the request, which means the
+    /// provider's own default (it never means "no thinking"; that is `none`).
+    #[serde(default)]
+    pub reasoning_effort: Option<crate::reasoning::ReasoningLevel>,
+    /// Model used by the `view_image` tool; `None` attaches images to the main
+    /// conversation instead of describing them out-of-band.
+    #[serde(default)]
+    pub vision_model: Option<String>,
+    /// Per-million-token prices keyed by exact model name.
+    #[serde(default)]
+    pub pricing: std::collections::HashMap<String, crate::usage::ModelPrice>,
+    /// Cancel a turn that sees no provider activity for this many seconds; 0 disables.
+    #[serde(default = "default_turn_inactivity_timeout_seconds")]
+    pub turn_inactivity_timeout_seconds: u64,
+    #[serde(default)]
+    pub memory: MemorySettings,
+    #[serde(default)]
+    pub skills: SkillsSettings,
+    #[serde(default)]
+    pub review: ReviewSettings,
+}
+
+fn default_context_window() -> u64 {
+    128_000
+}
+
+fn default_max_turn_iterations() -> u32 {
+    500
+}
+
+fn default_empty_response_retries() -> u32 {
+    2
+}
+
+fn default_truncation_retries() -> u32 {
+    2
+}
+
+fn default_max_compression_attempts() -> u32 {
+    3
+}
+
+fn default_max_queued_prompts() -> usize {
+    32
+}
+
+fn default_compression_timeout_seconds() -> u64 {
+    600
+}
+
+fn default_compression_threshold() -> f64 {
+    0.50
+}
+
+fn default_compression_keep_last_messages() -> usize {
+    20
+}
+
+fn default_turn_inactivity_timeout_seconds() -> u64 {
+    1800
+}
+
+fn default_update_repo() -> Option<String> {
+    Some("audsiui/pish".to_string())
+}
+
+fn default_workspace() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("pish-workspace")
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            api_base: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            context_window: default_context_window(),
+            workspace: default_workspace(),
+            telegram: TelegramConfig::default(),
+            update_repo: default_update_repo(),
+            cron: CronConfig::default(),
+            max_turn_iterations: default_max_turn_iterations(),
+            empty_response_retries: default_empty_response_retries(),
+            truncation_retries: default_truncation_retries(),
+            max_compression_attempts: default_max_compression_attempts(),
+            max_output_tokens: None,
+            max_queued_prompts: default_max_queued_prompts(),
+            compression_timeout_seconds: default_compression_timeout_seconds(),
+            compression_threshold: default_compression_threshold(),
+            compression_keep_last_messages: default_compression_keep_last_messages(),
+            compression_model: None,
+            reasoning_effort: None,
+            vision_model: None,
+            pricing: std::collections::HashMap::new(),
+            turn_inactivity_timeout_seconds: default_turn_inactivity_timeout_seconds(),
+            memory: MemorySettings::default(),
+            skills: SkillsSettings::default(),
+            review: ReviewSettings::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load_raw(paths: &PishPaths) -> Result<Self> {
+        let raw = std::fs::read_to_string(&paths.config).with_context(|| {
+            format!(
+                "未找到配置文件 {}。请先运行 `pish setup`。",
+                paths.config.display()
+            )
+        })?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("解析配置文件失败: {}", paths.config.display()))
+    }
+
+    pub fn load(paths: &PishPaths) -> Result<Self> {
+        let mut config = Self::load_raw(paths)?;
+        config.apply_env();
+        config.workspace = expand_tilde(&config.workspace);
+        if let Ok(absolute) = std::path::absolute(&config.workspace) {
+            config.workspace = absolute;
+        }
+
+        if config.api_base.trim().is_empty() {
+            bail!("config.api_base 不能为空");
+        }
+        if config.api_key.trim().is_empty() {
+            bail!("config.api_key 不能为空；也可以用 PISH_API_KEY 覆盖");
+        }
+        if config.model.trim().is_empty() {
+            bail!("config.model 不能为空");
+        }
+        if config.context_window == 0 {
+            config.context_window = default_context_window();
+        }
+        if config.max_turn_iterations == 0 {
+            bail!("config.max_turn_iterations 必须大于 0");
+        }
+        if !(0.05..=0.95).contains(&config.compression_threshold) {
+            bail!("config.compression_threshold 必须在 0.05 到 0.95 之间");
+        }
+        if config.compression_keep_last_messages == 0 {
+            bail!("config.compression_keep_last_messages 必须大于 0");
+        }
+        if config.max_queued_prompts == 0 {
+            bail!("config.max_queued_prompts 必须大于 0");
+        }
+        config.skills.index_desc_limit = config.skills.index_desc_limit.clamp(60, 1024);
+        if let Some(repo) = config.update_repo.as_deref() {
+            validate_repo(repo)?;
+        }
+        if !config.telegram.bot_token.trim().is_empty() && config.telegram.allowed_user_id.is_none()
+        {
+            log::warn!("Telegram token 已配置但缺少 allowed_user_id；Telegram 将不会启动");
+        }
+
+        Ok(config)
+    }
+
+    pub fn save(&self, paths: &PishPaths) -> Result<()> {
+        let raw = serde_json::to_string_pretty(self)?;
+        crate::paths::write_private(&paths.config, raw.as_bytes())
+            .with_context(|| format!("写入配置文件失败: {}", paths.config.display()))?;
+        Ok(())
+    }
+
+    fn apply_env(&mut self) {
+        if let Ok(value) = std::env::var("PISH_API_BASE")
+            && !value.trim().is_empty()
+        {
+            self.api_base = value;
+        }
+        if let Ok(value) = std::env::var("PISH_API_KEY")
+            && !value.trim().is_empty()
+        {
+            self.api_key = value;
+        }
+        if let Ok(value) = std::env::var("PISH_MODEL")
+            && !value.trim().is_empty()
+        {
+            self.model = value;
+        }
+        if let Ok(value) = std::env::var("PISH_WORKSPACE")
+            && !value.trim().is_empty()
+        {
+            self.workspace = PathBuf::from(value);
+        }
+        if let Ok(value) = std::env::var("PISH_CONTEXT_WINDOW")
+            && let Ok(n) = value.trim().parse::<u64>()
+            && n > 0
+        {
+            self.context_window = n;
+        }
+        if let Ok(value) = std::env::var("PISH_TELEGRAM_TOKEN")
+            && !value.trim().is_empty()
+        {
+            self.telegram.bot_token = value;
+        }
+        if let Ok(value) = std::env::var("PISH_TELEGRAM_USER_ID")
+            && let Ok(id) = value.trim().parse::<u64>()
+        {
+            self.telegram.allowed_user_id = Some(id);
+        }
+        if let Ok(value) = std::env::var("PISH_UPDATE_REPO")
+            && !value.trim().is_empty()
+        {
+            self.update_repo = Some(value.trim().to_string());
+        }
+        if let Ok(value) = std::env::var("PISH_MAX_TURN_ITERATIONS")
+            && let Ok(n) = value.trim().parse::<u32>()
+        {
+            self.max_turn_iterations = n;
+        }
+        if let Ok(value) = std::env::var("PISH_EMPTY_RESPONSE_RETRIES")
+            && let Ok(n) = value.trim().parse::<u32>()
+        {
+            self.empty_response_retries = n;
+        }
+        if let Ok(value) = std::env::var("PISH_TRUNCATION_RETRIES")
+            && let Ok(n) = value.trim().parse::<u32>()
+        {
+            self.truncation_retries = n;
+        }
+        if let Ok(value) = std::env::var("PISH_MAX_COMPRESSION_ATTEMPTS")
+            && let Ok(n) = value.trim().parse::<u32>()
+        {
+            self.max_compression_attempts = n;
+        }
+        if let Ok(value) = std::env::var("PISH_COMPRESSION_THRESHOLD")
+            && let Ok(n) = value.trim().parse::<f64>()
+        {
+            self.compression_threshold = n;
+        }
+        if let Ok(value) = std::env::var("PISH_COMPRESSION_KEEP_LAST_MESSAGES")
+            && let Ok(n) = value.trim().parse::<usize>()
+        {
+            self.compression_keep_last_messages = n;
+        }
+        if let Ok(value) = std::env::var("PISH_MAX_OUTPUT_TOKENS")
+            && let Ok(n) = value.trim().parse::<u32>()
+        {
+            self.max_output_tokens = (n > 0).then_some(n);
+        }
+        if let Ok(value) = std::env::var("PISH_MAX_QUEUED_PROMPTS")
+            && let Ok(n) = value.trim().parse::<usize>()
+        {
+            self.max_queued_prompts = n;
+        }
+        if let Ok(value) = std::env::var("PISH_COMPRESSION_TIMEOUT_SECONDS")
+            && let Ok(n) = value.trim().parse::<u64>()
+        {
+            self.compression_timeout_seconds = n;
+        }
+        if let Ok(value) = std::env::var("PISH_COMPRESSION_MODEL")
+            && !value.trim().is_empty()
+        {
+            self.compression_model = Some(value.trim().to_string());
+        }
+        if let Ok(value) = std::env::var("PISH_VISION_MODEL")
+            && !value.trim().is_empty()
+        {
+            self.vision_model = Some(value.trim().to_string());
+        }
+        if let Ok(value) = std::env::var("PISH_REASONING_EFFORT")
+            && !value.trim().is_empty()
+        {
+            match crate::reasoning::ReasoningLevel::parse(&value) {
+                Ok(level) if level.is_auto() => self.reasoning_effort = None,
+                Ok(level) => self.reasoning_effort = Some(level),
+                Err(err) => log::warn!("忽略 PISH_REASONING_EFFORT: {err}"),
+            }
+        }
+        if let Ok(value) = std::env::var("PISH_TURN_INACTIVITY_TIMEOUT")
+            && let Ok(n) = value.trim().parse::<u64>()
+        {
+            self.turn_inactivity_timeout_seconds = n;
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        match key {
+            "api_base" => Some(self.api_base.clone()),
+            "api_key" => Some(self.api_key.clone()),
+            "model" => Some(self.model.clone()),
+            "context_window" => Some(self.context_window.to_string()),
+            "workspace" => Some(self.workspace.display().to_string()),
+            "telegram.bot_token" => Some(self.telegram.bot_token.clone()),
+            "telegram.allowed_user_id" => Some(
+                self.telegram
+                    .allowed_user_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+            ),
+            "telegram.rich_messages" => Some(self.telegram.rich_messages.to_string()),
+            "telegram.allow_cjk_rich_messages" => {
+                Some(self.telegram.allow_cjk_rich_messages.to_string())
+            }
+            "update_repo" => Some(self.update_repo.clone().unwrap_or_default()),
+            "max_turn_iterations" => Some(self.max_turn_iterations.to_string()),
+            "empty_response_retries" => Some(self.empty_response_retries.to_string()),
+            "truncation_retries" => Some(self.truncation_retries.to_string()),
+            "max_compression_attempts" => Some(self.max_compression_attempts.to_string()),
+            "max_output_tokens" => Some(
+                self.max_output_tokens
+                    .map(|tokens| tokens.to_string())
+                    .unwrap_or_default(),
+            ),
+            "max_queued_prompts" => Some(self.max_queued_prompts.to_string()),
+            "compression_timeout_seconds" => Some(self.compression_timeout_seconds.to_string()),
+            "compression_threshold" => Some(self.compression_threshold.to_string()),
+            "compression_keep_last_messages" => {
+                Some(self.compression_keep_last_messages.to_string())
+            }
+            "compression_model" => Some(self.compression_model.clone().unwrap_or_default()),
+            "vision_model" => Some(self.vision_model.clone().unwrap_or_default()),
+            "reasoning_effort" => Some(
+                self.reasoning_effort
+                    .map(|level| level.as_str().to_string())
+                    .unwrap_or_default(),
+            ),
+            "turn_inactivity_timeout_seconds" => {
+                Some(self.turn_inactivity_timeout_seconds.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "api_base" => self.api_base = value.to_string(),
+            "api_key" => self.api_key = value.to_string(),
+            "model" => self.model = value.to_string(),
+            "context_window" => {
+                self.context_window = value
+                    .trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("context_window 必须是整数: {value}"))?;
+                if self.context_window == 0 {
+                    bail!("context_window 必须大于 0");
+                }
+            }
+            "workspace" => self.workspace = expand_tilde(Path::new(value)),
+            "telegram.bot_token" => self.telegram.bot_token = value.trim().to_string(),
+            "telegram.allowed_user_id" => {
+                if value.trim().is_empty() {
+                    self.telegram.allowed_user_id = None;
+                } else {
+                    self.telegram.allowed_user_id = Some(
+                        value
+                            .trim()
+                            .parse::<u64>()
+                            .with_context(|| format!("allowed_user_id 必须是整数: {value}"))?,
+                    );
+                }
+            }
+            "telegram.rich_messages" => {
+                self.telegram.rich_messages = parse_bool_value(value)
+                    .with_context(|| format!("telegram.rich_messages 必须是布尔值: {value}"))?;
+            }
+            "telegram.allow_cjk_rich_messages" => {
+                self.telegram.allow_cjk_rich_messages =
+                    parse_bool_value(value).with_context(|| {
+                        format!("telegram.allow_cjk_rich_messages 必须是布尔值: {value}")
+                    })?;
+            }
+            "update_repo" => {
+                if value.trim().is_empty() {
+                    self.update_repo = None;
+                } else {
+                    validate_repo(value)?;
+                    self.update_repo = Some(value.trim().to_string());
+                }
+            }
+            "max_turn_iterations" => {
+                let parsed = value
+                    .trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("max_turn_iterations 必须是整数: {value}"))?;
+                if parsed == 0 {
+                    bail!("max_turn_iterations 必须大于 0");
+                }
+                self.max_turn_iterations = parsed;
+            }
+            "empty_response_retries" => {
+                self.empty_response_retries = value
+                    .trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("empty_response_retries 必须是整数: {value}"))?;
+            }
+            "truncation_retries" => {
+                self.truncation_retries = value
+                    .trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("truncation_retries 必须是整数: {value}"))?;
+            }
+            "max_compression_attempts" => {
+                self.max_compression_attempts = value
+                    .trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("max_compression_attempts 必须是整数: {value}"))?;
+            }
+            "max_output_tokens" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    self.max_output_tokens = None;
+                } else {
+                    let parsed = trimmed
+                        .parse::<u32>()
+                        .with_context(|| format!("max_output_tokens 必须是整数: {value}"))?;
+                    self.max_output_tokens = (parsed > 0).then_some(parsed);
+                }
+            }
+            "max_queued_prompts" => {
+                let parsed = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("max_queued_prompts 必须是整数: {value}"))?;
+                if parsed == 0 {
+                    bail!("max_queued_prompts 必须大于 0");
+                }
+                self.max_queued_prompts = parsed;
+            }
+            "compression_timeout_seconds" => {
+                self.compression_timeout_seconds = value
+                    .trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("compression_timeout_seconds 必须是整数: {value}"))?;
+            }
+            "compression_threshold" => {
+                let parsed = value
+                    .trim()
+                    .parse::<f64>()
+                    .with_context(|| format!("compression_threshold 必须是小数: {value}"))?;
+                if !(0.05..=0.95).contains(&parsed) {
+                    bail!("compression_threshold 必须在 0.05 到 0.95 之间");
+                }
+                self.compression_threshold = parsed;
+            }
+            "compression_keep_last_messages" => {
+                let parsed = value.trim().parse::<usize>().with_context(|| {
+                    format!("compression_keep_last_messages 必须是整数: {value}")
+                })?;
+                if parsed == 0 {
+                    bail!("compression_keep_last_messages 必须大于 0");
+                }
+                self.compression_keep_last_messages = parsed;
+            }
+            "compression_model" => {
+                if value.trim().is_empty() {
+                    self.compression_model = None;
+                } else {
+                    self.compression_model = Some(value.trim().to_string());
+                }
+            }
+            "vision_model" => {
+                if value.trim().is_empty() {
+                    self.vision_model = None;
+                } else {
+                    self.vision_model = Some(value.trim().to_string());
+                }
+            }
+            "reasoning_effort" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    self.reasoning_effort = None;
+                } else {
+                    self.reasoning_effort = Some(
+                        crate::reasoning::ReasoningLevel::parse(trimmed)
+                            .map_err(|err| anyhow::anyhow!(err))?,
+                    );
+                }
+            }
+            "turn_inactivity_timeout_seconds" => {
+                self.turn_inactivity_timeout_seconds =
+                    value.trim().parse::<u64>().with_context(|| {
+                        format!("turn_inactivity_timeout_seconds 必须是整数: {value}")
+                    })?;
+            }
+            _ => bail!(
+                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, turn_inactivity_timeout_seconds"
+            ),
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_repo(value: &str) -> Result<()> {
+    let parts = value.trim().split('/').collect::<Vec<_>>();
+    if parts.len() != 2 || parts.iter().any(|part| part.trim().is_empty()) {
+        bail!("update_repo 必须是 GitHub 的 owner/name 格式: {value}");
+    }
+    Ok(())
+}
+
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if text == "~" {
+        return dirs::home_dir().unwrap_or_else(|| path.to_path_buf());
+    }
+    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_effort_config_set_and_get() {
+        let mut config = Config::default();
+        assert_eq!(config.get("reasoning_effort").unwrap(), "");
+        config.set("reasoning_effort", "High").unwrap();
+        assert_eq!(config.get("reasoning_effort").unwrap(), "high");
+        config.set("reasoning_effort", "auto").unwrap();
+        assert_eq!(config.get("reasoning_effort").unwrap(), "");
+        assert!(config.set("reasoning_effort", "turbo").is_err());
+    }
+}

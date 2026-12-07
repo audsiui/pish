@@ -1,0 +1,107 @@
+use crate::usage::TokenUsage;
+
+/// Every subscription point (wire, Telegram, cron) shares one broadcast sender
+/// so a turn can be re-attached after a reconnect or a daemon restart.
+pub type TurnEvents = tokio::sync::broadcast::Sender<TurnEvent>;
+pub const TURN_EVENT_BUFFER: usize = 1024;
+
+pub fn turn_events() -> (TurnEvents, tokio::sync::broadcast::Receiver<TurnEvent>) {
+    tokio::sync::broadcast::channel(TURN_EVENT_BUFFER)
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageData {
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnInput {
+    pub text: String,
+    pub images: Vec<ImageData>,
+    pub origin: Option<String>,
+}
+
+impl TurnInput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+            origin: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TurnEvent {
+    Started {
+        turn_id: String,
+        admission_id: Option<String>,
+    },
+    Step {
+        turn_id: String,
+        iteration: u32,
+        max_iterations: u32,
+    },
+    Text {
+        turn_id: String,
+        text: String,
+    },
+    Reasoning {
+        turn_id: String,
+        text: String,
+    },
+    ToolStarted {
+        turn_id: String,
+        call_id: String,
+        name: String,
+        index: usize,
+        total: usize,
+    },
+    ToolCompleted {
+        turn_id: String,
+        call_id: String,
+        name: String,
+        status: String,
+        duration_ms: u64,
+        preview: String,
+    },
+    Retrying {
+        turn_id: String,
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        reason: String,
+    },
+    Compaction {
+        turn_id: String,
+        phase: String,
+        status: String,
+        before_tokens: u64,
+        after_tokens: u64,
+        attempt: u32,
+        max_attempts: u32,
+        error: Option<String>,
+    },
+    Usage {
+        turn_id: String,
+        usage: TokenUsage,
+        estimated_cost_usd: f64,
+    },
+    Completed {
+        turn_id: String,
+        message_id: String,
+        exit_reason: String,
+        usage: TokenUsage,
+        estimated_cost_usd: f64,
+    },
+    Interrupted {
+        turn_id: String,
+        reason: String,
+    },
+    Failed {
+        turn_id: String,
+        error: String,
+        exit_reason: String,
+    },
+}

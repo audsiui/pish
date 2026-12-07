@@ -1,0 +1,1154 @@
+pub(crate) mod admission;
+mod empty;
+mod finalize;
+mod lease;
+pub(crate) mod retry;
+mod tool_batch;
+mod truncation;
+mod validation;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;
+
+use anyhow::Context;
+use async_openai::types::chat::ChatCompletionTools;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+use crate::compress;
+use crate::compression::{self, CompactionPhase};
+use crate::daemon::{self, AppState};
+use crate::provider::{AssistantTurn, ChatErrorKind, FinishReason};
+use crate::session::Session;
+use crate::store::{MessageMeta, Store};
+use crate::tools::{self, ToolRuntime};
+use crate::transcript;
+use crate::turn::{TurnEvent, TurnEvents, TurnInput};
+use crate::usage::{self, TokenUsage};
+
+use finalize::TurnExit;
+pub(crate) use lease::TurnLeaseGuard;
+
+const MAX_INVALID_TOOL_ROUNDS: u32 = 3;
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(30);
+
+pub(crate) struct TurnContext {
+    pub state: Arc<AppState>,
+    pub session: Arc<Session>,
+    pub turn_id: String,
+    pub input: TurnInput,
+    pub admission_id: Option<String>,
+    pub cancel: CancellationToken,
+    pub cancel_reason: Arc<Mutex<Option<String>>>,
+    pub events: TurnEvents,
+    pub options: TurnOptions,
+}
+
+pub(crate) struct TurnOptions {
+    pub max_iterations: u32,
+    pub excluded_tools: Vec<&'static str>,
+}
+
+impl Default for TurnOptions {
+    fn default() -> Self {
+        Self {
+            max_iterations: 500,
+            excluded_tools: Vec::new(),
+        }
+    }
+}
+
+pub(crate) struct TurnState {
+    #[allow(dead_code)]
+    pub turn_id: String,
+    #[allow(dead_code)]
+    pub admission_id: Option<String>,
+    pub iteration: u32,
+    pub max_iterations: u32,
+    pub compression_attempts: u32,
+    pub empty_response_retries: u32,
+    pub truncation_retries: u32,
+    pub invalid_tool_rounds: u32,
+    pub usage: TokenUsage,
+    pub estimated_cost_usd: f64,
+    pub final_message_id: Option<String>,
+    pub final_response: Option<String>,
+    pub round_text: String,
+    pub round_reasoning: String,
+    pub request_hint: Option<String>,
+    /// Tool rounds executed this turn; drives the skill-review cadence.
+    pub tool_iterations: u32,
+    /// Set when the turn already wrote to the skill library.
+    pub skill_manage_called: bool,
+    /// Set when the turn called the memory tool; satisfies the memory nudge.
+    pub memory_called: bool,
+    pub max_tokens_override: Option<u32>,
+    pub truncated_text: String,
+    pub activity: Arc<Mutex<Instant>>,
+    pub last_prompt_tokens: Option<u64>,
+    pub last_request_seq: Option<i64>,
+}
+
+impl TurnState {
+    fn new(turn_id: String, admission_id: Option<String>, max_iterations: u32) -> Self {
+        Self {
+            turn_id,
+            admission_id,
+            iteration: 0,
+            max_iterations: max_iterations.max(1),
+            compression_attempts: 0,
+            empty_response_retries: 0,
+            truncation_retries: 0,
+            invalid_tool_rounds: 0,
+            usage: TokenUsage::default(),
+            estimated_cost_usd: 0.0,
+            final_message_id: None,
+            final_response: None,
+            round_text: String::new(),
+            round_reasoning: String::new(),
+            request_hint: None,
+            tool_iterations: 0,
+            skill_manage_called: false,
+            memory_called: false,
+            max_tokens_override: None,
+            truncated_text: String::new(),
+            activity: Arc::new(Mutex::new(Instant::now())),
+            last_prompt_tokens: None,
+            last_request_seq: None,
+        }
+    }
+
+    fn touch(&self) {
+        if let Ok(mut activity) = self.activity.lock() {
+            *activity = Instant::now();
+        }
+    }
+
+    pub(crate) fn anchor(&self) -> Option<(u64, i64)> {
+        match (self.last_prompt_tokens, self.last_request_seq) {
+            (Some(tokens), Some(seq)) => Some((tokens, seq)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnStatus {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnExitReason {
+    Completed,
+    Interrupted,
+    Failed,
+    MaxIterations,
+    EmptyResponse,
+    Truncated,
+    ContentFilter,
+    ContextOverflow,
+    InvalidToolCalls,
+    LeaseLost,
+    InactivityTimeout,
+}
+
+impl TurnExitReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Failed => "failed",
+            Self::MaxIterations => "max_iterations",
+            Self::EmptyResponse => "empty_response",
+            Self::Truncated => "truncated",
+            Self::ContentFilter => "content_filter",
+            Self::ContextOverflow => "context_overflow",
+            Self::InvalidToolCalls => "invalid_tool_calls",
+            Self::LeaseLost => "lease_lost",
+            Self::InactivityTimeout => "inactivity_timeout",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct TurnOutcome {
+    pub status: TurnStatus,
+    pub exit_reason: TurnExitReason,
+    /// Read by the turn-loop tests; the daemon persists the same values
+    /// through the session, so no production code consumes them.
+    #[allow(dead_code)]
+    pub final_response: Option<String>,
+    pub message_id: Option<String>,
+    #[allow(dead_code)]
+    pub usage: TokenUsage,
+    #[allow(dead_code)]
+    pub estimated_cost_usd: f64,
+}
+
+enum TurnStep {
+    Continue,
+    Finish {
+        exit: TurnExit,
+        reason: TurnExitReason,
+    },
+}
+
+/// Run one full turn: lease, prompt replay, model/tool rounds, compression,
+/// retries and terminal bookkeeping. The caller only wires panic boundaries.
+pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
+    let state_handle = ctx.state.clone();
+    let session = ctx.session.clone();
+    let store = state_handle.sessions.store().clone();
+    let config = state_handle.config.clone();
+    let turn_id = ctx.turn_id.clone();
+    let mut state = TurnState::new(
+        turn_id.clone(),
+        ctx.admission_id.clone(),
+        ctx.options.max_iterations,
+    );
+
+    let mut lease = None;
+    if ctx.admission_id.is_some() {
+        let holder = format!("{}:{}", state_handle.instance_id, turn_id);
+        match TurnLeaseGuard::acquire(
+            &store,
+            &session.id,
+            &holder,
+            ctx.cancel.clone(),
+            ctx.cancel_reason.clone(),
+        )
+        .await
+        {
+            Ok(guard) => {
+                if let Some(admission_id) = ctx.admission_id.as_deref()
+                    && let Err(err) = store.mark_admission_started(admission_id, &turn_id).await
+                {
+                    log::warn!("标记 admission started 失败: {err:#}");
+                }
+                if let Err(err) = store.set_active_turn(&session.id, Some(&turn_id)).await {
+                    log::warn!("写入 active_turn 失败: {err:#}");
+                }
+                lease = Some(guard);
+            }
+            Err(err) => {
+                let error = format!("{err:#}");
+                emit(
+                    &ctx,
+                    TurnEvent::Failed {
+                        turn_id: turn_id.clone(),
+                        error: error.clone(),
+                        exit_reason: TurnExitReason::LeaseLost.as_str().to_string(),
+                    },
+                );
+                if let Some(admission_id) = ctx.admission_id.as_deref() {
+                    let _ = store
+                        .finish_admission(
+                            admission_id,
+                            crate::store::AdmissionStatus::Failed,
+                            "lease_busy",
+                            Some(&error),
+                        )
+                        .await;
+                }
+                ctx.session.finish_turn_state(&turn_id);
+                return TurnOutcome {
+                    status: TurnStatus::Failed,
+                    exit_reason: TurnExitReason::LeaseLost,
+                    final_response: None,
+                    message_id: None,
+                    usage: TokenUsage::default(),
+                    estimated_cost_usd: 0.0,
+                };
+            }
+        }
+    }
+
+    session.register_turn(
+        &turn_id,
+        ctx.admission_id.as_deref(),
+        ctx.events.clone(),
+        ctx.cancel.clone(),
+    );
+    emit(
+        &ctx,
+        TurnEvent::Started {
+            turn_id: turn_id.clone(),
+            admission_id: ctx.admission_id.clone(),
+        },
+    );
+
+    // Persist the pixels now: a restored session must replay the same images,
+    // not a dead "[image attached]" marker.
+    let attachments_json = if ctx.input.images.is_empty() {
+        None
+    } else {
+        match crate::attachments::save_images(&ctx.state.paths, &session.id, &ctx.input.images) {
+            Ok(stored) => {
+                Some(serde_json::to_string(&stored).expect("StoredImage is always serializable"))
+            }
+            Err(err) => {
+                let error = format!("保存图片附件失败: {err:#}");
+                if let Some(mut guard) = lease.take() {
+                    guard.release().await;
+                }
+                return finalize::finish(
+                    &ctx,
+                    &mut state,
+                    TurnExit::Failed { error },
+                    TurnExitReason::Failed,
+                )
+                .await;
+            }
+        }
+    };
+    let stored_text = ctx.input.text.clone();
+    let first_user = session.messages_snapshot().is_empty();
+    if let Err(err) = session
+        .push_message_meta(
+            &store,
+            "user",
+            &stored_text,
+            None,
+            None,
+            None,
+            MessageMeta {
+                attachments_json,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        let error = format!("{err:#}");
+        if let Some(mut guard) = lease.take() {
+            guard.release().await;
+        }
+        return finalize::finish(
+            &ctx,
+            &mut state,
+            TurnExit::Failed { error },
+            TurnExitReason::Failed,
+        )
+        .await;
+    }
+    if first_user && session.info().title.trim().is_empty() {
+        let title = derive_title(&stored_text);
+        if let Err(err) = session.set_title(&store, &title).await {
+            log::warn!("设置会话标题失败: {err:#}");
+        }
+    }
+    let _ = store.touch_session(&session.id).await;
+
+    let runtime = build_runtime(&ctx, &session, state.activity.clone());
+    let tool_definitions =
+        tools::definitions_for(session.toolsets().as_deref(), &ctx.options.excluded_tools)
+            .unwrap_or_else(|err| {
+                log::warn!("toolset 解析失败，回退到全部工具: {err}");
+                tools::definitions_for(None, &ctx.options.excluded_tools).unwrap_or_default()
+            });
+    let allowed_tool_names: HashSet<String> =
+        tool_definitions.iter().filter_map(tool_name).collect();
+    let tool_payload = (!tool_definitions.is_empty()).then_some(tool_definitions);
+
+    let watchdog = {
+        let activity = state.activity.clone();
+        let cancel = ctx.cancel.clone();
+        let reason = ctx.cancel_reason.clone();
+        (config.turn_inactivity_timeout_seconds > 0).then(move || {
+            let timeout = Duration::from_secs(config.turn_inactivity_timeout_seconds);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(WATCHDOG_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let idle = activity
+                        .lock()
+                        .map(|activity| activity.elapsed())
+                        .unwrap_or_default();
+                    if idle >= timeout {
+                        if let Ok(mut slot) = reason.lock() {
+                            *slot = Some("inactivity_timeout".to_string());
+                        }
+                        cancel.cancel();
+                        break;
+                    }
+                }
+            })
+        })
+    };
+
+    let mut checkpoint_injected = false;
+    let (exit, exit_reason) = 'turn: loop {
+        if ctx.cancel.is_cancelled() {
+            break 'turn (
+                TurnExit::Interrupted {
+                    reason: cancellation_reason(&ctx),
+                },
+                interruption_reason(&ctx),
+            );
+        }
+        if state.iteration >= state.max_iterations {
+            break 'turn budget_exhausted(&ctx, &session, &mut state).await;
+        }
+        state.iteration += 1;
+        emit(
+            &ctx,
+            TurnEvent::Step {
+                turn_id: turn_id.clone(),
+                iteration: state.iteration,
+                max_iterations: state.max_iterations,
+            },
+        );
+
+        let tool_tokens =
+            compress::estimate_tool_tokens(tool_payload.as_deref().unwrap_or_default());
+        if let Err(err) = compression::maybe_prune(
+            &ctx.state,
+            &session,
+            &ctx.cancel,
+            CompactionPhase::PreApi,
+            tool_tokens,
+            state.anchor(),
+            &ctx.events,
+            Some(&turn_id),
+        )
+        .await
+        {
+            log::warn!("裁剪工具结果失败，继续本轮: {err:#}");
+        }
+        match compression::maybe_compress(compression::CompressionRequest {
+            state: &ctx.state,
+            session: &session,
+            cancel: &ctx.cancel,
+            phase: CompactionPhase::PreApi,
+            force: false,
+            attempt: state.compression_attempts,
+            max_attempts: config.max_compression_attempts,
+            anchor: state.anchor(),
+            tool_tokens,
+            events: &ctx.events,
+            turn_id: Some(&turn_id),
+        })
+        .await
+        {
+            Ok(outcome) if outcome.compressed => {
+                record_compaction_usage(&ctx, &mut state, &outcome).await;
+                state.compression_attempts += 1;
+            }
+            Ok(_) => {}
+            Err(err) => log::warn!("压缩失败，继续本轮: {err:#}"),
+        }
+
+        let mut history = session.messages_snapshot();
+        if !checkpoint_injected
+            && state.iteration.saturating_mul(10) >= state.max_iterations.saturating_mul(9)
+            && let Some(last) = history.last_mut()
+            && last.role == "tool"
+        {
+            last.content.push_str(&format!(
+                "\n\n[SYSTEM NOTICE — iteration budget checkpoint] You have used {} of {} iterations. Checkpoint durable progress now, then continue.",
+                state.iteration, state.max_iterations
+            ));
+            checkpoint_injected = true;
+        }
+        state.last_request_seq = history.last().map(|row| row.seq);
+        let mut hints: Vec<String> = Vec::new();
+        if !transcript::answered_tool_result_visible(&history, "todo_list") {
+            match store.list_todos(&session.id).await {
+                Ok(rows) => {
+                    if let Some(block) = crate::tools::todo::format_for_injection(&rows) {
+                        hints.push(block);
+                    }
+                }
+                Err(err) => log::warn!("读取 todo 清单用于注入失败: {err:#}"),
+            }
+        }
+        if let Some(hint) = state.request_hint.take() {
+            hints.push(hint);
+        }
+        if let Some(note) =
+            crate::prompt::platform_note(ctx.input.origin.as_deref(), session.cron())
+        {
+            hints.push(note.to_string());
+        }
+        if let Some(note) = crate::tools::skills::index_delta_note(&session, &ctx.state.paths) {
+            hints.push(note);
+        }
+        let hint = (!hints.is_empty()).then(|| hints.join("\n\n"));
+        let messages = match transcript::build_api_messages(
+            &session.system_prompt(),
+            &history,
+            hint.as_deref(),
+            &ctx.state.paths.attachments,
+        ) {
+            Ok(messages) => messages,
+            Err(err) => {
+                break 'turn (
+                    TurnExit::Failed {
+                        error: format!("{err:#}"),
+                    },
+                    TurnExitReason::Failed,
+                );
+            }
+        };
+
+        let provider = daemon::provider_for(&ctx.state, &session.model());
+        state.round_text.clear();
+        state.round_reasoning.clear();
+        state.touch();
+        let max_tokens = state
+            .max_tokens_override
+            .or(ctx.state.config.max_output_tokens);
+        let result = retry::stream_with_retry(
+            &ctx,
+            &mut state,
+            &provider,
+            messages,
+            tool_payload.clone(),
+            max_tokens,
+            session
+                .reasoning_level(ctx.state.config.reasoning_effort)
+                .and_then(|level| level.to_effort()),
+            &ctx.cancel,
+            || {
+                transcript::build_api_messages(
+                    &session.system_prompt(),
+                    &session.messages_snapshot(),
+                    None,
+                    &ctx.state.paths.attachments,
+                )
+            },
+            |delta| {
+                emit(
+                    &ctx,
+                    TurnEvent::Text {
+                        turn_id: turn_id.clone(),
+                        text: delta.to_string(),
+                    },
+                );
+            },
+            |delta| {
+                emit(
+                    &ctx,
+                    TurnEvent::Reasoning {
+                        turn_id: turn_id.clone(),
+                        text: delta.to_string(),
+                    },
+                );
+            },
+        )
+        .await;
+
+        match result {
+            Ok(turn) => match handle_assistant_turn(
+                &ctx,
+                &session,
+                &store,
+                &mut state,
+                &runtime,
+                turn,
+                &allowed_tool_names,
+            )
+            .await
+            {
+                TurnStep::Continue => continue,
+                TurnStep::Finish { exit, reason } => break 'turn (exit, reason),
+            },
+            Err(err) => {
+                let interrupted = err.kind == ChatErrorKind::Interrupted;
+                let has_partial = !state.round_text.trim().is_empty();
+                if has_partial {
+                    let mark = if interrupted { "interrupted" } else { "failed" };
+                    finalize::persist_partial(&ctx, &mut state, mark).await;
+                }
+                if interrupted {
+                    break 'turn (
+                        TurnExit::Interrupted {
+                            reason: cancellation_reason(&ctx),
+                        },
+                        interruption_reason(&ctx),
+                    );
+                }
+                let reason = if err.status == Some(400) && retry::is_context_overflow(&err.message)
+                {
+                    TurnExitReason::ContextOverflow
+                } else {
+                    TurnExitReason::Failed
+                };
+                break 'turn (
+                    TurnExit::Failed {
+                        error: format!("{err}"),
+                    },
+                    reason,
+                );
+            }
+        }
+    };
+
+    if let Some(watchdog) = watchdog {
+        watchdog.abort();
+    }
+    if let Some(mut guard) = lease.take() {
+        guard.release().await;
+    }
+    let outcome = finalize::finish(&ctx, &mut state, exit, exit_reason).await;
+    // Runs after the user has their answer, so a review can never change or
+    // delay the visible result — only the learning that follows it.
+    crate::review::maybe_run(&ctx, &runtime, &state, &outcome).await;
+    outcome
+}
+
+fn build_runtime(
+    ctx: &TurnContext,
+    session: &Arc<Session>,
+    activity: Arc<Mutex<Instant>>,
+) -> ToolRuntime {
+    let telegram_config = ctx.state.config.telegram.clone();
+    let file_sender: tools::FileSender = Arc::new(move |origin, path| {
+        let config = telegram_config.clone();
+        Box::pin(async move {
+            let chat = origin
+                .strip_prefix("telegram:")
+                .ok_or_else(|| anyhow::anyhow!("只有 Telegram 入口支持发送文件"))?;
+            let chat_id = chat.parse::<i64>().context("无效的 Telegram chat id")?;
+            crate::telegram::send_file(&config, chat_id, &path).await?;
+            Ok(format!("已发送文件: {}", path.display()))
+        })
+    });
+    let vision = ctx
+        .state
+        .config
+        .vision_model
+        .as_ref()
+        .map(|model| daemon::provider_for(&ctx.state, model));
+    ToolRuntime {
+        paths: ctx.state.paths.clone(),
+        workspace: session.workspace(),
+        store: ctx.state.sessions.store().clone(),
+        session: session.clone(),
+        origin: ctx.input.origin.clone(),
+        cancel: ctx.cancel.clone(),
+        processes: ctx.state.processes.clone(),
+        file_sender: Some(file_sender),
+        cron: ctx.state.cron.clone(),
+        vision,
+        pending_images: std::sync::Mutex::new(Vec::new()),
+        memory_failures: std::sync::Mutex::new(0),
+        activity,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_assistant_turn(
+    ctx: &TurnContext,
+    session: &Arc<Session>,
+    store: &Store,
+    state: &mut TurnState,
+    runtime: &ToolRuntime,
+    turn: AssistantTurn,
+    allowed_tool_names: &HashSet<String>,
+) -> TurnStep {
+    let usage = turn.usage.unwrap_or_else(|| {
+        let prompt =
+            compress::estimate_tokens(&session.system_prompt(), &session.messages_snapshot())
+                as u64;
+        let mut completion = turn.text.clone();
+        for call in &turn.tool_calls {
+            completion.push_str(&call.arguments);
+        }
+        TokenUsage::new(prompt, compress::estimate_text_tokens(&completion) as u64)
+    });
+    record_response_usage(ctx, session, state, usage).await;
+    state.touch();
+
+    if turn.finish_reason == FinishReason::ContentFilter {
+        let content = combine_text(&mut state.truncated_text, &turn.text);
+        if !content.trim().is_empty() {
+            match session
+                .push_message_meta(
+                    store,
+                    "assistant",
+                    &content,
+                    None,
+                    None,
+                    None,
+                    MessageMeta {
+                        finish_reason: Some("content_filter".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(row) => {
+                    state.final_message_id = Some(row.id);
+                    state.final_response = Some(content);
+                }
+                Err(err) => log::warn!("保存 content_filter 回复失败: {err:#}"),
+            }
+        }
+        state.max_tokens_override = None;
+        return TurnStep::Finish {
+            exit: TurnExit::Failed {
+                error: "content_filter".to_string(),
+            },
+            reason: TurnExitReason::ContentFilter,
+        };
+    }
+
+    if !turn.tool_calls.is_empty() {
+        state.tool_iterations = state.tool_iterations.saturating_add(1);
+        if turn
+            .tool_calls
+            .iter()
+            .any(|call| call.name == "skill_manage")
+        {
+            state.skill_manage_called = true;
+        }
+        if turn.tool_calls.iter().any(|call| call.name == "memory") {
+            state.memory_called = true;
+        }
+        if !turn.tool_calls_complete {
+            return match truncation::handle_incomplete_tool_calls(
+                ctx,
+                state,
+                &turn,
+                ctx.state.config.truncation_retries,
+            )
+            .await
+            {
+                truncation::TruncationAction::Retry => TurnStep::Continue,
+                truncation::TruncationAction::Fail { error } => TurnStep::Finish {
+                    exit: TurnExit::Failed { error },
+                    reason: TurnExitReason::Truncated,
+                },
+            };
+        }
+
+        let content = combine_text(&mut state.truncated_text, &turn.text);
+        let calls_json =
+            serde_json::to_string(&turn.tool_calls).unwrap_or_else(|_| "[]".to_string());
+        if let Err(err) = session
+            .push_message_meta(
+                store,
+                "assistant",
+                &content,
+                Some(&calls_json),
+                None,
+                None,
+                MessageMeta {
+                    finish_reason: Some("tool_calls".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            return TurnStep::Finish {
+                exit: TurnExit::Failed {
+                    error: format!("保存 assistant tool_calls 失败: {err:#}"),
+                },
+                reason: TurnExitReason::Failed,
+            };
+        }
+        state.max_tokens_override = None;
+
+        let batch = validation::validate(&turn.tool_calls, allowed_tool_names);
+        for invalid in &batch.invalid {
+            let content = serde_json::json!({"error": invalid.error}).to_string();
+            if let Err(err) = session
+                .push_message_meta(
+                    store,
+                    "tool",
+                    &content,
+                    None,
+                    Some(&invalid.id),
+                    (!invalid.name.is_empty()).then_some(invalid.name.as_str()),
+                    MessageMeta {
+                        finish_reason: None,
+                        tool_status: Some("error".to_string()),
+                        tool_duration_ms: Some(0),
+                        attachments_json: None,
+                    },
+                )
+                .await
+            {
+                log::warn!("保存非法工具调用结果失败: {err:#}");
+            }
+        }
+        if batch.valid.is_empty() {
+            state.invalid_tool_rounds += 1;
+        } else {
+            state.invalid_tool_rounds = 0;
+            tool_batch::execute(runtime, batch.valid, &ctx.cancel, &ctx.events, &ctx.turn_id).await;
+        }
+
+        let pending = runtime.take_pending_images();
+        if !pending.is_empty() {
+            let paths = pending
+                .iter()
+                .map(|stored| stored.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            match serde_json::to_string(&pending) {
+                Ok(json) => {
+                    if let Err(err) = session
+                        .push_message_meta(
+                            store,
+                            "user",
+                            &format!("[image attached: {paths}]"),
+                            None,
+                            None,
+                            None,
+                            MessageMeta {
+                                attachments_json: Some(json),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        log::warn!("保存图片附件消息失败: {err:#}");
+                        crate::attachments::delete_images(&ctx.state.paths, &session.id, &pending);
+                    }
+                }
+                Err(err) => {
+                    log::warn!("序列化图片附件失败: {err:#}");
+                    crate::attachments::delete_images(&ctx.state.paths, &session.id, &pending);
+                }
+            }
+        }
+        state.touch();
+        let _ = store.touch_session(&session.id).await;
+
+        let tool_tokens = compress::estimate_tool_tokens(
+            &tools::definitions_for(session.toolsets().as_deref(), &[]).unwrap_or_default(),
+        );
+        if let Err(err) = compression::maybe_prune(
+            &ctx.state,
+            session,
+            &ctx.cancel,
+            CompactionPhase::PostTool,
+            tool_tokens,
+            state.anchor(),
+            &ctx.events,
+            Some(&ctx.turn_id),
+        )
+        .await
+        {
+            log::warn!("裁剪工具结果失败，继续本轮: {err:#}");
+        }
+        match compression::maybe_compress(compression::CompressionRequest {
+            state: &ctx.state,
+            session,
+            cancel: &ctx.cancel,
+            phase: CompactionPhase::PostTool,
+            force: false,
+            attempt: state.compression_attempts,
+            max_attempts: ctx.state.config.max_compression_attempts,
+            anchor: state.anchor(),
+            tool_tokens,
+            events: &ctx.events,
+            turn_id: Some(&ctx.turn_id),
+        })
+        .await
+        {
+            Ok(outcome) if outcome.compressed => {
+                record_compaction_usage(ctx, state, &outcome).await;
+                state.compression_attempts += 1;
+            }
+            Ok(_) => {}
+            Err(err) => log::warn!("工具后压缩失败，继续本轮: {err:#}"),
+        }
+
+        if state.invalid_tool_rounds >= MAX_INVALID_TOOL_ROUNDS {
+            return TurnStep::Finish {
+                exit: TurnExit::Failed {
+                    error: "invalid_tool_calls".to_string(),
+                },
+                reason: TurnExitReason::InvalidToolCalls,
+            };
+        }
+        return TurnStep::Continue;
+    }
+
+    if turn.finish_reason == FinishReason::Length {
+        return match truncation::handle_text(ctx, state, &turn, ctx.state.config.truncation_retries)
+            .await
+        {
+            truncation::TruncationAction::Retry => TurnStep::Continue,
+            truncation::TruncationAction::Fail { error } => TurnStep::Finish {
+                exit: TurnExit::Failed { error },
+                reason: TurnExitReason::Truncated,
+            },
+        };
+    }
+
+    if turn.text.trim().is_empty() {
+        return match empty::handle(ctx, state, &turn).await {
+            empty::EmptyAction::Retry => TurnStep::Continue,
+            empty::EmptyAction::Fail { error } => TurnStep::Finish {
+                exit: TurnExit::Failed { error },
+                reason: TurnExitReason::EmptyResponse,
+            },
+        };
+    }
+
+    let content = combine_text(&mut state.truncated_text, &turn.text);
+    let meta = MessageMeta {
+        finish_reason: Some(turn.finish_reason.as_str().to_string()),
+        ..Default::default()
+    };
+    match session
+        .push_message_meta(store, "assistant", &content, None, None, None, meta)
+        .await
+    {
+        Ok(row) => {
+            state.final_message_id = Some(row.id);
+            state.final_response = Some(content);
+        }
+        Err(err) => {
+            return TurnStep::Finish {
+                exit: TurnExit::Failed {
+                    error: format!("保存 assistant 回复失败: {err:#}"),
+                },
+                reason: TurnExitReason::Failed,
+            };
+        }
+    }
+    state.max_tokens_override = None;
+    let _ = store.touch_session(&session.id).await;
+    TurnStep::Finish {
+        exit: TurnExit::Completed,
+        reason: TurnExitReason::Completed,
+    }
+}
+
+/// Last-resort summary when the iteration budget is exhausted: one request with
+/// no tools, so the user always gets a description of what remains.
+async fn budget_exhausted(
+    ctx: &TurnContext,
+    session: &Arc<Session>,
+    state: &mut TurnState,
+) -> (TurnExit, TurnExitReason) {
+    let history = session.messages_snapshot();
+    let mut messages = match transcript::build_api_messages(
+        &session.system_prompt(),
+        &history,
+        None,
+        &ctx.state.paths.attachments,
+    ) {
+        Ok(messages) => messages,
+        Err(err) => {
+            return (
+                TurnExit::Failed {
+                    error: format!("{err:#}"),
+                },
+                TurnExitReason::MaxIterations,
+            );
+        }
+    };
+    messages.push(crate::provider::user_message(format!(
+        "[SYSTEM: Iteration budget exhausted after {} iterations. Do not call tools. Produce a concise summary of what was completed, what remains, and any blocker.]",
+        state.max_iterations
+    )));
+    let provider = daemon::provider_for(&ctx.state, &session.model());
+    match retry::complete_without_tools(&provider, messages, &ctx.cancel).await {
+        Ok((summary, usage)) => {
+            let usage = usage.unwrap_or_else(|| {
+                TokenUsage::new(
+                    compress::estimate_tokens(
+                        &session.system_prompt(),
+                        &session.messages_snapshot(),
+                    ) as u64,
+                    compress::estimate_text_tokens(&summary) as u64,
+                )
+            });
+            record_response_usage(ctx, session, state, usage).await;
+            if !summary.trim().is_empty() {
+                emit(
+                    ctx,
+                    TurnEvent::Text {
+                        turn_id: ctx.turn_id.clone(),
+                        text: summary.clone(),
+                    },
+                );
+                match session
+                    .push_message_meta(
+                        &ctx.state.sessions.store(),
+                        "assistant",
+                        &summary,
+                        None,
+                        None,
+                        None,
+                        MessageMeta {
+                            finish_reason: Some("stop".to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(row) => {
+                        state.final_message_id = Some(row.id);
+                        state.final_response = Some(summary);
+                    }
+                    Err(err) => log::warn!("保存预算耗尽摘要失败: {err:#}"),
+                }
+            }
+            let _ = ctx.state.sessions.store().touch_session(&session.id).await;
+            (TurnExit::Completed, TurnExitReason::MaxIterations)
+        }
+        Err(err) => (
+            TurnExit::Failed {
+                error: format!("max_iterations: {err}"),
+            },
+            TurnExitReason::MaxIterations,
+        ),
+    }
+}
+
+async fn record_response_usage(
+    ctx: &TurnContext,
+    session: &Arc<Session>,
+    state: &mut TurnState,
+    usage: TokenUsage,
+) -> f64 {
+    let price = usage::price_for(&ctx.state.config, &session.model());
+    let cost = usage.estimated_cost_usd(&price);
+    state.usage.add(usage);
+    state.estimated_cost_usd += cost;
+    state.last_prompt_tokens = Some(usage.prompt_tokens);
+    if let Err(err) = session
+        .add_usage(&ctx.state.sessions.store(), &usage, cost)
+        .await
+    {
+        log::warn!("累计会话 usage 失败: {err:#}");
+    }
+    if let Some(admission_id) = ctx.admission_id.as_deref()
+        && let Err(err) = ctx
+            .state
+            .sessions
+            .store()
+            .update_admission_usage(admission_id, usage, cost)
+            .await
+    {
+        log::warn!("累计 admission usage 失败: {err:#}");
+    }
+    emit(
+        ctx,
+        TurnEvent::Usage {
+            turn_id: ctx.turn_id.clone(),
+            usage,
+            estimated_cost_usd: cost,
+        },
+    );
+    compression::apply_usage_verdict(
+        &ctx.state,
+        session,
+        usage.prompt_tokens,
+        &ctx.events,
+        &ctx.turn_id,
+    )
+    .await;
+    cost
+}
+
+pub(crate) async fn record_compaction_usage(
+    ctx: &TurnContext,
+    state: &mut TurnState,
+    outcome: &compression::CompressionOutcome,
+) {
+    log::debug!(
+        "compaction {} -> {} tokens in {} attempt(s)",
+        outcome.before_tokens,
+        outcome.after_tokens,
+        outcome.attempts
+    );
+    state.usage.add(outcome.usage);
+    state.estimated_cost_usd += outcome.estimated_cost_usd;
+    state.last_prompt_tokens = None;
+    state.last_request_seq = None;
+    if let Err(err) = ctx
+        .session
+        .add_usage(
+            &ctx.state.sessions.store(),
+            &outcome.usage,
+            outcome.estimated_cost_usd,
+        )
+        .await
+    {
+        log::warn!("累计压缩 usage 失败: {err:#}");
+    }
+    if let Some(admission_id) = ctx.admission_id.as_deref()
+        && let Err(err) = ctx
+            .state
+            .sessions
+            .store()
+            .update_admission_usage(admission_id, outcome.usage, outcome.estimated_cost_usd)
+            .await
+    {
+        log::warn!("累计 admission 压缩 usage 失败: {err:#}");
+    }
+    emit(
+        ctx,
+        TurnEvent::Usage {
+            turn_id: ctx.turn_id.clone(),
+            usage: outcome.usage,
+            estimated_cost_usd: outcome.estimated_cost_usd,
+        },
+    );
+}
+
+pub(crate) fn emit(ctx: &TurnContext, event: TurnEvent) {
+    let _ = ctx.events.send(event);
+}
+
+fn combine_text(truncated: &mut String, text: &str) -> String {
+    if truncated.is_empty() {
+        return text.to_string();
+    }
+    let mut content = std::mem::take(truncated);
+    content.push_str(text);
+    content
+}
+
+fn interruption_reason(ctx: &TurnContext) -> TurnExitReason {
+    let reason = ctx
+        .cancel_reason
+        .lock()
+        .ok()
+        .and_then(|value| value.clone());
+    match reason.as_deref() {
+        Some("lease_lost") => TurnExitReason::LeaseLost,
+        Some("inactivity_timeout") => TurnExitReason::InactivityTimeout,
+        _ => TurnExitReason::Interrupted,
+    }
+}
+
+fn cancellation_reason(ctx: &TurnContext) -> String {
+    ctx.cancel_reason
+        .lock()
+        .ok()
+        .and_then(|value| value.clone())
+        .unwrap_or_else(|| "user_stop".to_string())
+}
+
+fn tool_name(tool: &ChatCompletionTools) -> Option<String> {
+    match tool {
+        ChatCompletionTools::Function(function) => Some(function.function.name.clone()),
+        _ => None,
+    }
+}
+
+pub(crate) fn derive_title(text: &str) -> String {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return "新对话".to_string();
+    }
+    first_line.chars().take(50).collect()
+}

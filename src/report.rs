@@ -1,0 +1,601 @@
+use anyhow::Result;
+use chrono::DateTime;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use crate::compress;
+use crate::daemon::{AdapterHealth, AppState};
+use crate::reasoning::ReasoningLevel;
+use crate::session::{Session, SessionInfo};
+use crate::store::UsageTotals;
+use crate::update::UpdateInfo;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct ContextReport {
+    pub used: u64,
+    pub window: u64,
+    pub threshold: f64,
+    pub keep_last: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SessionReport {
+    pub session: SessionInfo,
+    pub messages: usize,
+    pub compressions: u64,
+    pub context: ContextReport,
+    pub busy: bool,
+    pub queued: usize,
+    pub model_priced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RuntimeReport {
+    pub version: String,
+    pub home: PathBuf,
+    pub workspace: PathBuf,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+    pub telegram: bool,
+    pub telegram_allowed_user: Option<u64>,
+    pub telegram_health: AdapterHealth,
+    pub pid: u32,
+    pub sessions: i64,
+    pub usage: UsageTotals,
+    pub update: UpdateInfo,
+}
+
+impl RuntimeReport {
+    pub(crate) async fn collect(state: &AppState) -> Result<Self> {
+        let store = state.sessions.store();
+        Ok(Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            home: state.paths.home.clone(),
+            workspace: state.config.workspace.clone(),
+            model: state.config.model.clone(),
+            reasoning_effort: state
+                .config
+                .reasoning_effort
+                .map(|level| level.as_str().to_string()),
+            telegram: state.config.telegram.enabled(),
+            telegram_allowed_user: state.config.telegram.allowed_user_id,
+            telegram_health: state.telegram_health(),
+            pid: std::process::id(),
+            sessions: store.session_count().await?,
+            usage: store.usage_totals().await?,
+            update: state
+                .update
+                .lock()
+                .map(|info| info.clone())
+                .unwrap_or_default(),
+        })
+    }
+}
+
+pub(crate) async fn session_report(state: &AppState, session: &Session) -> Result<SessionReport> {
+    let info = session.info();
+    let history = session.messages_snapshot();
+    let used = compress::estimate_tokens(&session.system_prompt(), &history) as u64;
+    Ok(SessionReport {
+        messages: history.len(),
+        compressions: state
+            .sessions
+            .store()
+            .count_compression_summaries(&session.id)
+            .await?,
+        context: ContextReport {
+            used,
+            window: state.config.context_window,
+            threshold: state.config.compression_threshold,
+            keep_last: state.config.compression_keep_last_messages,
+        },
+        busy: session.is_busy(),
+        queued: session.queued_len(),
+        model_priced: state.config.pricing.contains_key(&info.model),
+        session: info,
+    })
+}
+
+struct Rows {
+    title: String,
+    rows: Vec<(String, String)>,
+}
+
+impl Rows {
+    fn plain(&self) -> String {
+        let mut out = format!("{}\n{}", self.title, "─".repeat(34));
+        for (label, value) in &self.rows {
+            out.push('\n');
+            out.push_str(label);
+            out.push(' ');
+            out.push_str(value);
+        }
+        out
+    }
+
+    fn markdown(&self) -> String {
+        let mut out = format!("**{}**\n\n", self.title);
+        let body = self
+            .rows
+            .iter()
+            .map(|(label, value)| format!("- **{label}**：{value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.push_str(&body);
+        out
+    }
+}
+
+fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn percent(part: u64, whole: u64) -> String {
+    if whole == 0 {
+        return "—".to_string();
+    }
+    format!("{:.1}%", part as f64 * 100.0 / whole as f64)
+}
+
+fn money(cost: f64) -> String {
+    format!("${cost:.6}")
+}
+
+fn stamp(raw: &str) -> String {
+    match DateTime::parse_from_rfc3339(raw) {
+        Ok(value) => value
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+        Err(_) => raw.to_string(),
+    }
+}
+
+fn reasoning_text(session: Option<&str>, global: Option<&str>) -> String {
+    let session_level = session.and_then(|raw| ReasoningLevel::parse(raw).ok());
+    if let Some(level) = session_level.filter(|level| !level.is_auto()) {
+        return format!("{}（会话）", level.as_str());
+    }
+    match global.and_then(|raw| ReasoningLevel::parse(raw).ok()) {
+        Some(level) => format!("{}（全局）", level.as_str()),
+        None => "auto（提供商默认）".to_string(),
+    }
+}
+
+fn telegram_text(runtime: &RuntimeReport) -> String {
+    if !runtime.telegram {
+        return "未启用".to_string();
+    }
+    let state = match runtime.telegram_health.state.as_str() {
+        "disabled" => "未运行",
+        "starting" => "启动中",
+        "running" => "正常",
+        "error" => "异常",
+        other => other,
+    };
+    let mut text = format!("已启用 · {state}");
+    if let Some(user) = runtime.telegram_allowed_user {
+        text.push_str(&format!(" · 白名单 {user}"));
+    }
+    if let Some(error) = runtime.telegram_health.error.as_deref() {
+        text.push_str(&format!(" · {error}"));
+    }
+    text
+}
+
+fn update_text(update: &UpdateInfo) -> String {
+    if let Some(error) = update.error.as_deref() {
+        return format!("检查失败：{error}");
+    }
+    if update.available {
+        return match update.latest_version.as_deref() {
+            Some(version) => format!("v{version} 可用"),
+            None => "有可用更新".to_string(),
+        };
+    }
+    if update.checked_at.is_some() {
+        "已是最新".to_string()
+    } else {
+        "未检查".to_string()
+    }
+}
+
+fn usage_rows(report: &SessionReport) -> Rows {
+    let info = &report.session;
+    let prompt = info.prompt_tokens;
+    let cached = info.cached_tokens.min(prompt);
+    let mut rows = vec![
+        (
+            "输入".to_string(),
+            format!(
+                "{} · 缓存命中 {}（{}）· 未命中计费 {}",
+                thousands(prompt),
+                thousands(cached),
+                percent(cached, prompt),
+                thousands(prompt - cached)
+            ),
+        ),
+        (
+            "输出".to_string(),
+            if info.reasoning_tokens > 0 {
+                format!(
+                    "{} · 其中思考 {}",
+                    thousands(info.completion_tokens),
+                    thousands(info.reasoning_tokens)
+                )
+            } else {
+                thousands(info.completion_tokens)
+            },
+        ),
+        ("合计".to_string(), thousands(info.total_tokens)),
+        ("估算费用".to_string(), money(info.estimated_cost_usd)),
+    ];
+    if !report.model_priced {
+        rows.push((
+            "注意".to_string(),
+            "当前模型未配置价格，新增费用按 0 计".to_string(),
+        ));
+    }
+    rows.push((
+        "上下文".to_string(),
+        format!(
+            "~{} / {}（{}）",
+            thousands(report.context.used),
+            thousands(report.context.window),
+            percent(report.context.used, report.context.window)
+        ),
+    ));
+    rows.push((
+        "消息".to_string(),
+        format!("{} · 压缩 {} 次", report.messages, report.compressions),
+    ));
+    Rows {
+        title: format!("会话用量 · {}", info.model),
+        rows,
+    }
+}
+
+fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows {
+    let title = format!("pish {} · daemon {}", runtime.version, runtime.pid);
+    let Some(report) = session else {
+        return Rows {
+            title,
+            rows: vec![
+                ("会话".to_string(), "无".to_string()),
+                (
+                    "模型".to_string(),
+                    format!(
+                        "{} · 推理 {}",
+                        runtime.model,
+                        reasoning_text(None, runtime.reasoning_effort.as_deref())
+                    ),
+                ),
+                (
+                    "工作区".to_string(),
+                    runtime.workspace.display().to_string(),
+                ),
+                ("Telegram".to_string(), telegram_text(runtime)),
+                ("更新".to_string(), update_text(&runtime.update)),
+            ],
+        };
+    };
+    let info = &report.session;
+    let mut rows = vec![
+        (
+            "会话".to_string(),
+            format!(
+                "{} · {}",
+                info.id,
+                if info.title.is_empty() {
+                    "未命名"
+                } else {
+                    info.title.as_str()
+                }
+            ),
+        ),
+        (
+            "模型".to_string(),
+            format!(
+                "{} · 推理 {}",
+                info.model,
+                reasoning_text(
+                    info.reasoning_effort.as_deref(),
+                    runtime.reasoning_effort.as_deref()
+                )
+            ),
+        ),
+        (
+            "上下文".to_string(),
+            format!(
+                "{} · 压缩阈值 {:.0}% · 保留最近 {} 条",
+                thousands(report.context.window),
+                report.context.threshold * 100.0,
+                report.context.keep_last
+            ),
+        ),
+        (
+            "当前占用".to_string(),
+            format!(
+                "~{} / {}（{}）",
+                thousands(report.context.used),
+                thousands(report.context.window),
+                percent(report.context.used, report.context.window)
+            ),
+        ),
+        (
+            "用量".to_string(),
+            format!(
+                "输入 {} · 输出 {} · 合计 {}",
+                thousands(info.prompt_tokens),
+                thousands(info.completion_tokens),
+                thousands(info.total_tokens)
+            ),
+        ),
+        (
+            "消息".to_string(),
+            format!("{} · 压缩 {} 次", report.messages, report.compressions),
+        ),
+    ];
+    if info.compression_failures > 0 {
+        rows.push((
+            "压缩失败".to_string(),
+            format!("{} 次", info.compression_failures),
+        ));
+    }
+    if let Some(until) = info.compression_cooldown_until.as_deref() {
+        rows.push(("压缩冷却".to_string(), format!("至 {}", stamp(until))));
+    }
+    let mut state = if report.busy { "忙碌" } else { "空闲" }.to_string();
+    state.push_str(&format!(" · 队列 {}", report.queued));
+    if info.queue_paused {
+        state.push_str(" · 已暂停");
+    }
+    rows.push(("状态".to_string(), state));
+    let mut cost = format!(
+        "{}（全局 {}）",
+        money(info.estimated_cost_usd),
+        money(runtime.usage.estimated_cost_usd)
+    );
+    if !report.model_priced {
+        cost.push_str(" · 当前模型未配置价格");
+    }
+    rows.push(("费用".to_string(), cost));
+    rows.push((
+        "工作区".to_string(),
+        runtime.workspace.display().to_string(),
+    ));
+    rows.push((
+        "创建".to_string(),
+        format!(
+            "{} · 更新 {}",
+            stamp(&info.created_at),
+            stamp(&info.updated_at)
+        ),
+    ));
+    if let Some(when) = info.interrupted_at.as_deref() {
+        rows.push(("上次中断".to_string(), stamp(when)));
+    }
+    if let Some(error) = info.last_error.as_deref() {
+        let prefix = info
+            .last_exit_reason
+            .as_deref()
+            .map(|reason| format!("{reason}: "))
+            .unwrap_or_default();
+        rows.push(("上次错误".to_string(), format!("{prefix}{error}")));
+    }
+    rows.push(("Telegram".to_string(), telegram_text(runtime)));
+    rows.push(("更新".to_string(), update_text(&runtime.update)));
+    Rows { title, rows }
+}
+
+pub(crate) fn usage_text(report: &SessionReport) -> String {
+    usage_rows(report).plain()
+}
+
+pub(crate) fn usage_markdown(report: &SessionReport) -> String {
+    usage_rows(report).markdown()
+}
+
+pub(crate) fn status_text(runtime: &RuntimeReport, session: Option<&SessionReport>) -> String {
+    status_rows(runtime, session).plain()
+}
+
+pub(crate) fn status_markdown(runtime: &RuntimeReport, session: Option<&SessionReport>) -> String {
+    status_rows(runtime, session).markdown()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_session_info() -> SessionInfo {
+        SessionInfo {
+            id: "ab12cd34".to_string(),
+            title: "我的会话".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+            created_at: "2026-12-04T02:00:00+00:00".to_string(),
+            updated_at: "2026-12-04T03:30:00+00:00".to_string(),
+            prompt_tokens: 15_801,
+            completion_tokens: 1_234,
+            total_tokens: 17_035,
+            cached_tokens: 3_456,
+            reasoning_tokens: 345,
+            estimated_cost_usd: 0.012345,
+            interrupted_at: None,
+            last_exit_reason: None,
+            last_error: None,
+            queue_paused: false,
+            compression_failures: 0,
+            compression_cooldown_until: None,
+            compression_ineffective: 0,
+            compression_verdict_pending: false,
+            compression_last_error: None,
+            active_turn: None,
+            reasoning_effort: Some("high".to_string()),
+        }
+    }
+
+    fn sample_session_report() -> SessionReport {
+        SessionReport {
+            session: sample_session_info(),
+            messages: 42,
+            compressions: 3,
+            context: ContextReport {
+                used: 45_678,
+                window: 128_000,
+                threshold: 0.5,
+                keep_last: 20,
+            },
+            busy: false,
+            queued: 0,
+            model_priced: true,
+        }
+    }
+
+    fn sample_runtime_report() -> RuntimeReport {
+        let mut health = AdapterHealth::disabled();
+        health.state = "running".to_string();
+        RuntimeReport {
+            version: "0.0.1".to_string(),
+            home: PathBuf::from("/home/pish"),
+            workspace: PathBuf::from("/ws"),
+            model: "deepseek-v4.1-flash".to_string(),
+            reasoning_effort: Some("medium".to_string()),
+            telegram: true,
+            telegram_allowed_user: Some(12345),
+            telegram_health: health,
+            pid: 4242,
+            sessions: 7,
+            usage: UsageTotals {
+                prompt_tokens: 100_000,
+                completion_tokens: 20_000,
+                total_tokens: 120_000,
+                cached_tokens: 30_000,
+                reasoning_tokens: 5_000,
+                estimated_cost_usd: 1.234567,
+            },
+            update: UpdateInfo::default(),
+        }
+    }
+
+    #[test]
+    fn usage_text_reports_tokens_and_context() {
+        let report = sample_session_report();
+        let text = usage_text(&report);
+        assert!(
+            text.contains("输入 15,801 · 缓存命中 3,456（21.9%）· 未命中计费 12,345"),
+            "{text}"
+        );
+        assert!(text.contains("输出 1,234 · 其中思考 345"), "{text}");
+        assert!(text.contains("合计 17,035"), "{text}");
+        assert!(text.contains("估算费用 $0.012345"), "{text}");
+        assert!(text.contains("上下文 ~45,678 / 128,000（35.7%）"), "{text}");
+        assert!(text.contains("消息 42 · 压缩 3 次"), "{text}");
+        assert!(!text.contains("prompt:"), "{text}");
+    }
+
+    #[test]
+    fn usage_markdown_converts_to_markdown_v2() {
+        let report = sample_session_report();
+        let markdown = usage_markdown(&report);
+        assert!(
+            markdown.contains("**会话用量 · deepseek-v4.1-flash**"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("- **输入**：15,801 · 缓存命中 3,456（21.9%）· 未命中计费 12,345"),
+            "{markdown}"
+        );
+        let v2 = crate::telegram_markdown::to_markdown_v2(&markdown);
+        assert!(v2.contains("*输入*"), "{v2}");
+        assert!(!v2.contains("**"), "{v2}");
+    }
+
+    #[test]
+    fn usage_text_warns_when_model_is_unpriced() {
+        let mut report = sample_session_report();
+        report.model_priced = false;
+        let text = usage_text(&report);
+        assert!(
+            text.contains("注意 当前模型未配置价格，新增费用按 0 计"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn status_text_reports_session_and_runtime() {
+        let report = sample_session_report();
+        let runtime = sample_runtime_report();
+        let text = status_text(&runtime, Some(&report));
+        assert!(text.contains("会话 ab12cd34 · 我的会话"), "{text}");
+        assert!(
+            text.contains("模型 deepseek-v4.1-flash · 推理 high（会话）"),
+            "{text}"
+        );
+        assert!(
+            text.contains("上下文 128,000 · 压缩阈值 50% · 保留最近 20 条"),
+            "{text}"
+        );
+        assert!(
+            text.contains("当前占用 ~45,678 / 128,000（35.7%）"),
+            "{text}"
+        );
+        assert!(
+            text.contains("用量 输入 15,801 · 输出 1,234 · 合计 17,035"),
+            "{text}"
+        );
+        assert!(text.contains("状态 空闲 · 队列 0"), "{text}");
+        assert!(text.contains("费用 $0.012345（全局 $1.234567）"), "{text}");
+        assert!(text.contains("工作区 /ws"), "{text}");
+        assert!(text.contains("创建 "), "{text}");
+        assert!(
+            text.contains("Telegram 已启用 · 正常 · 白名单 12345"),
+            "{text}"
+        );
+        assert!(text.contains("更新 未检查"), "{text}");
+    }
+
+    #[test]
+    fn status_text_without_session_shows_runtime_only() {
+        let runtime = sample_runtime_report();
+        let text = status_text(&runtime, None);
+        assert!(text.contains("会话 无"), "{text}");
+        assert!(
+            text.contains("模型 deepseek-v4.1-flash · 推理 medium（全局）"),
+            "{text}"
+        );
+        assert!(!text.contains("当前占用"), "{text}");
+    }
+
+    #[test]
+    fn reports_round_trip_through_json() {
+        let session = sample_session_report();
+        let value = serde_json::to_value(&session).unwrap();
+        let decoded: SessionReport = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+
+        let runtime = sample_runtime_report();
+        let value = serde_json::to_value(&runtime).unwrap();
+        let decoded: RuntimeReport = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+    }
+
+    #[test]
+    fn helpers_format_numbers_and_dates() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000), "1,000");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+        assert_eq!(percent(3_456, 15_801), "21.9%");
+        assert_eq!(percent(0, 0), "—");
+        assert_eq!(stamp("not-a-date"), "not-a-date");
+    }
+}
