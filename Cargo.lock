@@ -2415,7 +2415,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "pish"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-openai",

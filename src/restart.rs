@@ -144,11 +144,40 @@ fn spawn_helper(paths: &PishPaths, parent_pid: u32) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn spawn_helper(paths: &PishPaths, parent_pid: u32) -> Result<()> {
+    if service::installed(paths) {
+        return spawn_helper_systemd(paths, parent_pid);
+    }
     use std::os::unix::process::CommandExt;
 
     let mut command = helper_command(paths, parent_pid)?;
     command.process_group(0);
     command.spawn().context("启动重启 helper 失败")?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_helper_systemd(paths: &PishPaths, parent_pid: u32) -> Result<()> {
+    let exe = current_exe_for_restart()?;
+    let unit = format!("pish-restart-{}", uuid::Uuid::new_v4().simple());
+    let setenv = format!("--setenv=PISH_HOME={}", paths.home.display());
+    let pid = parent_pid.to_string();
+    let output = Command::new("systemd-run")
+        .args(["--quiet", "--collect", "--unit"])
+        .arg(&unit)
+        .arg(&setenv)
+        .arg("--")
+        .arg(&exe)
+        .args(["__restart-helper", "--pid"])
+        .arg(&pid)
+        .output()
+        .context("执行 systemd-run 失败")?;
+    if !output.status.success() {
+        bail!(
+            "systemd-run 启动重启 helper 失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    log::info!("restart helper started via systemd-run ({unit})");
     Ok(())
 }
 

@@ -571,6 +571,7 @@ IPC 方法：
 - Linux：写 `/etc/systemd/system/pish.service`，`User=root`、`Restart=on-failure`、`RestartSec=3`、`WantedBy=multi-user.target`；`systemctl daemon-reload && systemctl enable pish.service`。不再使用 systemd user service，也不再依赖用户 DBus/linger。
 - `pish setup` 安装并启动；`pish start` 只启动；`pish restart` 停止后再启动；未安装服务时直接 spawn daemon。
 - `pish stop` 先尝试 IPC 优雅关闭；3 秒未停再平台兜底（Windows 精确 PID `taskkill /T /F`，Linux `systemctl stop pish.service`）。
+- Linux `/restart` 的 helper 在已安装 systemd 服务时通过 `systemd-run` 启动到独立 transient unit，避免旧 daemon 退出时被 `KillMode=control-group` 一起杀掉；未安装服务时退回普通后台进程。
 - `pish doctor` 检查配置文件、API base/key/model、workspace、Telegram 一致性、update_repo、自动启动文件和 daemon 状态；只存在于 CLI，不注册 Telegram 命令。
 
 ### 更新
