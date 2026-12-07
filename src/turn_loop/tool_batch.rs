@@ -43,7 +43,7 @@ pub(crate) struct ToolResultRecord {
 /// concurrently; everything else runs sequentially and persists as it finishes.
 pub(crate) async fn execute(
     runtime: &ToolRuntime,
-    calls: Vec<ValidCall>,
+    mut calls: Vec<ValidCall>,
     cancel: &CancellationToken,
     events: &TurnEvents,
     turn_id: &str,
@@ -92,22 +92,35 @@ pub(crate) async fn execute(
             while end < total && parallel_safe(&calls[end].name) {
                 end += 1;
             }
-            for (offset, call) in calls[index..end].iter().enumerate() {
-                send_started(events, turn_id, call, index + offset + 1, total);
+            // Move each argument tree into its own future: a read-only batch
+            // never needs the parsed arguments again after this point.
+            let mut batch: Vec<(String, String, serde_json::Value)> =
+                Vec::with_capacity(end - index);
+            for call in &mut calls[index..end] {
+                batch.push((
+                    call.id.clone(),
+                    call.name.clone(),
+                    std::mem::take(&mut call.args),
+                ));
             }
-            let futures = calls[index..end].iter().map(|call| {
-                let name = call.name.clone();
-                let args = call.args.clone();
-                async move {
-                    let budget = tools::timeout_budget(&name, &args);
-                    let started = Instant::now();
-                    let outcome =
-                        tokio::time::timeout(budget, tools::execute(runtime, &name, args)).await;
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    match outcome {
-                        Ok(content) => (content, duration_ms, false),
-                        Err(_) => (timed_out_payload(budget), duration_ms, true),
-                    }
+            for (offset, (call_id, name, _)) in batch.iter().enumerate() {
+                let _ = events.send(TurnEvent::ToolStarted {
+                    turn_id: turn_id.to_string(),
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    index: index + offset + 1,
+                    total,
+                });
+            }
+            let futures = batch.into_iter().map(|(_, name, args)| async move {
+                let budget = tools::timeout_budget(&name, &args);
+                let started = Instant::now();
+                let outcome =
+                    tokio::time::timeout(budget, tools::execute(runtime, &name, args)).await;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                match outcome {
+                    Ok(content) => (content, duration_ms, false),
+                    Err(_) => (timed_out_payload(budget), duration_ms, true),
                 }
             });
             let executed = futures::future::join_all(futures).await;
@@ -129,24 +142,25 @@ pub(crate) async fn execute(
             continue;
         }
 
-        let call = &calls[index];
+        let call = &mut calls[index];
         send_started(events, turn_id, call, index + 1, total);
-        let budget = tools::timeout_budget(&call.name, &call.args);
+        let id = call.id.clone();
+        let name = call.name.clone();
+        let budget = tools::timeout_budget(&name, &call.args);
+        // Serial tools include the large `write_file` payloads: hand the parsed
+        // arguments to the executor instead of deep-cloning the whole tree.
+        let args = std::mem::take(&mut call.args);
         let started = Instant::now();
-        let (content, timed_out) = match tokio::time::timeout(
-            budget,
-            tools::execute(runtime, &call.name, call.args.clone()),
-        )
-        .await
-        {
-            Ok(content) => (content, false),
-            Err(_) => (timed_out_payload(budget), true),
-        };
+        let (content, timed_out) =
+            match tokio::time::timeout(budget, tools::execute(runtime, &name, args)).await {
+                Ok(content) => (content, false),
+                Err(_) => (timed_out_payload(budget), true),
+            };
         let duration_ms = started.elapsed().as_millis() as u64;
-        let status = tool_status(&call.name, &content, timed_out);
+        let status = tool_status(&name, &content, timed_out);
         let record = ToolResultRecord {
-            id: call.id.clone(),
-            name: call.name.clone(),
+            id,
+            name,
             content,
             status,
             duration_ms,

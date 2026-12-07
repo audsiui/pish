@@ -93,7 +93,7 @@ pub(crate) struct CompressionRequest<'a> {
     /// Prompt size for this request, computed once by the caller from the single
     /// history snapshot it also passes in.
     pub tokens: usize,
-    pub history: &'a [crate::store::MessageRow],
+    pub history: &'a [std::sync::Arc<crate::store::MessageRow>],
     pub tool_tokens: usize,
     pub events: &'a TurnEvents,
     pub turn_id: Option<&'a str>,
@@ -133,11 +133,11 @@ pub(crate) struct RequestAnchor {
 }
 
 impl UsageAnchor {
-    fn matches(&self, history: &[crate::store::MessageRow]) -> bool {
+    fn matches<M: crate::store::MessageRef>(&self, history: &[M]) -> bool {
         if self.base_len == 0 || history.len() < self.base_len {
             return false;
         }
-        let last = &history[self.base_len - 1];
+        let last = history[self.base_len - 1].message();
         last.id == self.base_last_id && last.seq == self.base_last_seq
     }
 }
@@ -147,9 +147,9 @@ impl UsageAnchor {
 /// With a valid anchor this is the provider's own count plus the rows appended
 /// since — no full-history walk, no encoder. A broken anchor falls back to a
 /// full rough sum, which is still O(messages) but allocation free.
-pub(crate) fn budget_tokens(
+pub(crate) fn budget_tokens<M: crate::store::MessageRef>(
     anchor: Option<&UsageAnchor>,
-    history: &[crate::store::MessageRow],
+    history: &[M],
     system_prompt: &str,
     tool_tokens: usize,
 ) -> usize {
@@ -160,11 +160,14 @@ pub(crate) fn budget_tokens(
         let mut appended = &history[anchor.base_len..];
         // The response that produced the anchor is itself the first appended
         // row on the next request; its output is already in `completion_tokens`.
-        if appended.first().is_some_and(|row| row.role == "assistant") {
+        if appended
+            .first()
+            .is_some_and(|row| row.message().role == "assistant")
+        {
             appended = &appended[1..];
         }
         tokens = appended.iter().fold(tokens, |total, row| {
-            total.saturating_add(compress::message_tokens(row))
+            total.saturating_add(compress::message_tokens(row.message()))
         });
         return tokens;
     }
@@ -453,11 +456,15 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
 
     // A summary that cannot shrink the prompt would only hide the original.
     let system_prompt = session.system_prompt();
-    let before_messages = compress::estimate_tokens_rough(&system_prompt)
-        .saturating_add(history.iter().map(compress::message_tokens).sum::<usize>());
+    let before_messages = compress::estimate_tokens_rough(&system_prompt).saturating_add(
+        history
+            .iter()
+            .map(|row| compress::message_tokens(row))
+            .sum::<usize>(),
+    );
     let summarized = history[plan.head_end..plan.tail_start]
         .iter()
-        .map(compress::message_tokens)
+        .map(|row| compress::message_tokens(row))
         .sum::<usize>();
     let summary_tokens = compress::estimate_tokens_rough(summary).saturating_add(16);
     let restated = plan
@@ -626,13 +633,13 @@ async fn record_failure(
 /// Deterministic pre-pass: replace oversized tool output with a short stub so
 /// the summary call sees the same budget the main request has to fit.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn maybe_prune(
+pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
     state: &Arc<AppState>,
     session: &Arc<Session>,
     cancel: &CancellationToken,
     phase: CompactionPhase,
     tokens: usize,
-    history: &[crate::store::MessageRow],
+    history: &[M],
     events: &TurnEvents,
     turn_id: Option<&str>,
 ) -> Result<PruneOutcome> {
@@ -653,7 +660,9 @@ pub(crate) async fn maybe_prune(
         return Ok(PruneOutcome::default());
     }
 
-    let current_user = history.iter().rposition(|message| message.role == "user");
+    let current_user = history
+        .iter()
+        .rposition(|message| message.message().role == "user");
     let protected_tail = history.len().saturating_sub(8);
     struct Candidate {
         index: usize,
@@ -666,6 +675,7 @@ pub(crate) async fn maybe_prune(
     let archive_dir = state.paths.attachments.join(&session.id).join("pruned");
     let mut candidates: Vec<Candidate> = Vec::new();
     for (index, message) in history.iter().enumerate() {
+        let message = message.message();
         if message.role != "tool" {
             continue;
         }
@@ -1498,6 +1508,7 @@ mod tests {
             .find(|message| message.name.as_deref() == Some("read_file"))
             .expect("tool row")
             .id
+            .clone()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

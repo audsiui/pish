@@ -11,12 +11,14 @@ use openai_dive::v1::resources::chat::{
 use openai_dive::v1::resources::shared::{
     FinishReason as DiveFinishReason, ReasoningEffort, Usage,
 };
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::reasoning::ReasoningCarrier;
 use crate::turn::ImageData;
 use crate::usage::TokenUsage;
 
@@ -204,9 +206,12 @@ pub struct ToolCall {
 #[derive(Debug, Clone)]
 pub struct AssistantTurn {
     pub text: String,
-    /// Raw `reasoning_content` returned by thinking-mode providers, replayed
-    /// verbatim on later requests (DeepSeek/Kimi require the field back).
+    /// Raw reasoning returned by thinking-mode providers, replayed verbatim on
+    /// later requests (DeepSeek/Kimi require the field back).
     pub reasoning_content: Option<String>,
+    /// Wire field `reasoning_content` above arrived on; replaying it on the
+    /// same field preserves the endpoint's own convention.
+    pub reasoning_carrier: Option<ReasoningCarrier>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_calls_complete: bool,
     pub finish_reason: FinishReason,
@@ -234,95 +239,72 @@ impl Provider {
         }
     }
 
-    /// One logical request. Retry policy lives in `turn_loop::retry`; this
-    /// loop only drops request parameters the endpoint proved it cannot accept
-    /// (`reasoning_effort`, `stream_options`), at most three attempts total.
+    /// One HTTP attempt. Retry policy (network errors, context overflow, and
+    /// the endpoint-proven `reasoning_effort`/`stream_options` rejections) lives
+    /// in `turn_loop::retry`, which owns the message list between attempts.
+    /// Taking `messages` by value lets the first attempt move the transcript
+    /// into the request builder instead of cloning it.
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat<F, G>(
         &self,
-        mut messages: Vec<ChatMessage>,
-        tools: Option<Vec<ChatCompletionTool>>,
+        messages: Vec<ChatMessage>,
+        tools: Option<Arc<Vec<ChatCompletionTool>>>,
         max_tokens: Option<u32>,
         reasoning: Option<ReasoningEffort>,
         cancel: &CancellationToken,
-        mut on_text: F,
-        mut on_reasoning: G,
+        on_text: F,
+        on_reasoning: G,
     ) -> Result<AssistantTurn, ChatError>
     where
         F: FnMut(&str),
-        G: FnMut(&str),
+        G: FnMut(&str, ReasoningCarrier),
     {
         if cancel.is_cancelled() {
             return Err(ChatError::interrupted());
         }
-        if tools.as_ref().is_some_and(|tools| !tools.is_empty())
-            && crate::reasoning::echo_required(&self.model)
-        {
-            ensure_reasoning_echo(&mut messages);
-        }
-        const MAX_ATTEMPTS: u32 = 3;
+        let effort = reasoning
+            .clone()
+            .filter(|_| !self.reasoning_unsupported.load(Ordering::Relaxed));
         let mut emitted = false;
-        let mut failed_usage = TokenUsage::default();
-        for attempt in 1..=MAX_ATTEMPTS {
-            let effort = reasoning
-                .clone()
-                .filter(|_| !self.reasoning_unsupported.load(Ordering::Relaxed));
-            let result = self
-                .stream_once(
-                    &messages,
-                    tools.as_deref(),
-                    max_tokens,
-                    effort.clone(),
-                    cancel,
-                    &mut on_text,
-                    &mut on_reasoning,
-                    &mut emitted,
-                )
-                .await;
-            let mut err = match result {
-                Ok(mut turn) => {
-                    if failed_usage.total_tokens > 0 {
-                        let mut usage = turn.usage.unwrap_or_default();
-                        usage.add(failed_usage);
-                        turn.usage = Some(usage);
-                    }
-                    return Ok(turn);
-                }
-                Err(err) => err,
-            };
-            if let Some(usage) = err.usage {
-                failed_usage.add(usage);
-            }
-            if failed_usage.total_tokens > 0 {
-                err.usage = Some(failed_usage);
-            }
-            if emitted || attempt == MAX_ATTEMPTS {
-                return Err(err);
-            }
-            if effort.is_some() && rejects_reasoning_effort(&err) {
-                self.reasoning_unsupported.store(true, Ordering::Relaxed);
-                log::info!("模型端点拒绝 reasoning_effort，后续请求不再携带该字段");
-                emitted = false;
-                continue;
-            }
-            if !self.stream_options_unsupported.load(Ordering::Relaxed)
-                && rejects_stream_options(&err)
-            {
-                self.stream_options_unsupported
-                    .store(true, Ordering::Relaxed);
-                log::info!("模型端点拒绝 stream_options，后续请求不再携带该字段");
-                emitted = false;
-                continue;
-            }
-            return Err(err);
-        }
-        unreachable!("stream_chat loop returns on its last attempt")
+        let mut on_text = on_text;
+        let mut on_reasoning = on_reasoning;
+        self.stream_once(
+            messages,
+            tools.as_deref().map(|tools| tools.as_slice()),
+            max_tokens,
+            effort,
+            cancel,
+            &mut on_text,
+            &mut on_reasoning,
+            &mut emitted,
+        )
+        .await
+    }
+
+    /// The endpoint rejected `reasoning_effort` once; later requests omit it.
+    pub(crate) fn reasoning_unsupported(&self) -> bool {
+        self.reasoning_unsupported.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_reasoning_unsupported(&self) {
+        self.reasoning_unsupported.store(true, Ordering::Relaxed);
+        log::info!("模型端点拒绝 reasoning_effort，后续请求不再携带该字段");
+    }
+
+    pub(crate) fn stream_options_unsupported(&self) -> bool {
+        self.stream_options_unsupported.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_stream_options_unsupported(&self) {
+        self.stream_options_unsupported
+            .store(true, Ordering::Relaxed);
+        log::info!("模型端点拒绝 stream_options，后续请求不再携带该字段");
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn stream_once<F, G>(
         &self,
-        messages: &[ChatMessage],
+        messages: Vec<ChatMessage>,
         tools: Option<&[ChatCompletionTool]>,
         max_tokens: Option<u32>,
         reasoning: Option<ReasoningEffort>,
@@ -333,12 +315,10 @@ impl Provider {
     ) -> Result<AssistantTurn, ChatError>
     where
         F: FnMut(&str),
-        G: FnMut(&str),
+        G: FnMut(&str, ReasoningCarrier),
     {
         let mut builder = ChatCompletionParametersBuilder::default();
-        builder
-            .model(self.model.clone())
-            .messages(messages.to_vec());
+        builder.model(self.model.clone()).messages(messages);
         if let Some(tools) = tools
             && !tools.is_empty()
         {
@@ -389,6 +369,7 @@ impl Provider {
 
         let mut text = String::new();
         let mut reasoning_text = String::new();
+        let mut reasoning_carrier: Option<ReasoningCarrier> = None;
         let mut calls: Vec<PartialCall> = Vec::new();
         let mut usage: Option<TokenUsage> = None;
         let mut finish_reason: Option<DiveFinishReason> = None;
@@ -415,21 +396,25 @@ impl Provider {
                                 match choice.delta {
                                     DeltaChatMessage::Assistant {
                                         content,
+                                        reasoning,
                                         reasoning_content,
                                         tool_calls,
                                         ..
                                     }
                                     | DeltaChatMessage::Untagged {
                                         content,
+                                        reasoning,
                                         reasoning_content,
                                         tool_calls,
                                         ..
                                     } => apply_delta(
                                         content,
+                                        reasoning,
                                         reasoning_content,
                                         tool_calls,
                                         &mut text,
                                         &mut reasoning_text,
+                                        &mut reasoning_carrier,
                                         &mut calls,
                                         emitted,
                                         on_text,
@@ -508,9 +493,16 @@ impl Provider {
             })
             .collect();
 
+        let reasoning_carrier = if reasoning_text.is_empty() {
+            None
+        } else {
+            Some(reasoning_carrier.unwrap_or(ReasoningCarrier::Content))
+        };
+
         Ok(AssistantTurn {
             text,
             reasoning_content: (!reasoning_text.is_empty()).then_some(reasoning_text),
+            reasoning_carrier,
             tool_calls: calls,
             tool_calls_complete,
             finish_reason: convert_finish_reason(finish_reason),
@@ -530,7 +522,7 @@ impl Provider {
         cancel: &CancellationToken,
     ) -> Result<(String, Option<TokenUsage>), ChatError> {
         let turn = self
-            .stream_chat(messages, None, None, None, cancel, |_| {}, |_| {})
+            .stream_chat(messages, None, None, None, cancel, |_| {}, |_, _| {})
             .await?;
         Ok((turn.text, turn.usage))
     }
@@ -539,21 +531,37 @@ impl Provider {
 #[allow(clippy::too_many_arguments)]
 fn apply_delta(
     content: Option<ChatMessageContent>,
+    reasoning: Option<String>,
     reasoning_content: Option<String>,
     tool_calls: Option<Vec<DeltaToolCall>>,
     text: &mut String,
     reasoning_text: &mut String,
+    carrier: &mut Option<ReasoningCarrier>,
     calls: &mut Vec<PartialCall>,
     emitted: &mut bool,
     on_text: &mut dyn FnMut(&str),
-    on_reasoning: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str, ReasoningCarrier),
 ) {
-    if let Some(reasoning) = reasoning_content
-        && !reasoning.is_empty()
-    {
+    // Providers disagree on the wire field: DeepSeek streams
+    // `delta.reasoning_content`, OpenRouter-style gateways stream
+    // `delta.reasoning` (often alongside `reasoning_details`). Some mirror one
+    // into the other, so prefer the DeepSeek field to avoid counting twice and
+    // remember which field the text actually came from.
+    let piece = reasoning_content
+        .filter(|text| !text.is_empty())
+        .map(|text| (text, ReasoningCarrier::Content))
+        .or_else(|| {
+            reasoning
+                .filter(|text| !text.is_empty())
+                .map(|text| (text, ReasoningCarrier::Reasoning))
+        });
+    if let Some((reasoning, wire)) = piece {
+        if wire == ReasoningCarrier::Content || carrier.is_none() {
+            *carrier = Some(wire);
+        }
         reasoning_text.push_str(&reasoning);
         *emitted = true;
-        on_reasoning(&reasoning);
+        on_reasoning(&reasoning, wire);
     }
     if let Some(content) = content {
         let delta = content_text(content);
@@ -580,25 +588,6 @@ fn apply_delta(
             }
             if let Some(arguments) = function.arguments {
                 target.arguments.push_str(&arguments);
-            }
-        }
-    }
-}
-
-/// DeepSeek/Kimi reject a replayed assistant turn whose `reasoning_content` is
-/// missing (DeepSeek V4 also rejects an empty string). A single space satisfies
-/// the non-empty check without fabricating reasoning; stored text wins.
-fn ensure_reasoning_echo(messages: &mut [ChatMessage]) {
-    for message in messages {
-        if let ChatMessage::Assistant {
-            reasoning_content, ..
-        } = message
-        {
-            let has_text = reasoning_content
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty());
-            if !has_text {
-                *reasoning_content = Some(" ".to_string());
             }
         }
     }
@@ -665,7 +654,7 @@ fn uses_max_completion_tokens(model: &str) -> bool {
         .any(|family| model.contains(family))
 }
 
-fn rejects_reasoning_effort(err: &ChatError) -> bool {
+pub(crate) fn rejects_reasoning_effort(err: &ChatError) -> bool {
     match err.status {
         Some(status) => reasoning_effort_rejected(status, &err.message.to_lowercase()),
         None => false,
@@ -687,7 +676,7 @@ fn reasoning_effort_rejected(status: u16, body: &str) -> bool {
         .any(|needle| body.contains(needle))
 }
 
-fn rejects_stream_options(err: &ChatError) -> bool {
+pub(crate) fn rejects_stream_options(err: &ChatError) -> bool {
     let Some(status) = err.status else {
         return false;
     };
@@ -757,11 +746,32 @@ pub fn user_message_with_image_refs(text: impl Into<String>, images: &[&ImageDat
     }
 }
 
-pub fn assistant_message(text: impl Into<String>, reasoning: Option<&str>) -> ChatMessage {
+/// Put the stored text back on the wire field it arrived on. Rows written
+/// before the carrier column existed keep the historical `reasoning_content`
+/// placement.
+fn reasoning_fields(
+    reasoning: Option<&str>,
+    carrier: Option<ReasoningCarrier>,
+) -> (Option<String>, Option<String>) {
+    match reasoning {
+        Some(text) if carrier == Some(ReasoningCarrier::Reasoning) => {
+            (Some(text.to_string()), None)
+        }
+        Some(text) => (None, Some(text.to_string())),
+        None => (None, None),
+    }
+}
+
+pub fn assistant_message(
+    text: impl Into<String>,
+    reasoning: Option<&str>,
+    carrier: Option<ReasoningCarrier>,
+) -> ChatMessage {
+    let (reasoning, reasoning_content) = reasoning_fields(reasoning, carrier);
     ChatMessage::Assistant {
         content: Some(ChatMessageContent::Text(text.into())),
-        reasoning: None,
-        reasoning_content: reasoning.map(str::to_string),
+        reasoning,
+        reasoning_content,
         refusal: None,
         name: None,
         audio: None,
@@ -773,6 +783,7 @@ pub fn assistant_tool_calls_message(
     text: &str,
     calls: &[ToolCall],
     reasoning: Option<&str>,
+    carrier: Option<ReasoningCarrier>,
 ) -> ChatMessage {
     let tool_calls = calls
         .iter()
@@ -786,14 +797,15 @@ pub fn assistant_tool_calls_message(
         })
         .collect();
 
+    let (reasoning, reasoning_content) = reasoning_fields(reasoning, carrier);
     ChatMessage::Assistant {
         content: if text.is_empty() {
             None
         } else {
             Some(ChatMessageContent::Text(text.to_string()))
         },
-        reasoning: None,
-        reasoning_content: reasoning.map(str::to_string),
+        reasoning,
+        reasoning_content,
         refusal: None,
         name: None,
         audio: None,
@@ -945,6 +957,23 @@ mod tests {
 
         let provider = Provider::new(&test_config(port), "m");
         let cancel = CancellationToken::new();
+        let first_err = provider
+            .stream_chat(
+                vec![user_message("hi")],
+                None,
+                None,
+                None,
+                &cancel,
+                |_| {},
+                |_, _| {},
+            )
+            .await
+            .expect_err("the endpoint rejects stream_options");
+        assert!(rejects_stream_options(&first_err));
+        assert!(!provider.stream_options_unsupported());
+        // `turn_loop::retry` performs exactly this transition before retrying.
+        provider.mark_stream_options_unsupported();
+
         let mut emitted = String::new();
         let turn = provider
             .stream_chat(
@@ -956,7 +985,7 @@ mod tests {
                 |delta| {
                     emitted.push_str(delta);
                 },
-                |_| {},
+                |_, _| {},
             )
             .await
             .unwrap();
@@ -975,31 +1004,95 @@ mod tests {
         assert!(!second.contains("\"stream_options\""), "{second}");
     }
 
+    #[tokio::test]
+    async fn openrouter_reasoning_field_is_captured_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            let body = sse(&[
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"reasoning":"We need","reasoning_details":[{"type":"reasoning.text","text":"We need","index":0}]},"finish_reason":null}]}"#,
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"reasoning":" compare","reasoning_content":" compare"},"finish_reason":null}]}"#,
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"content":"9.9"},"finish_reason":null}]}"#,
+                r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            ]);
+            let response = response("200 OK", "text/event-stream", &body);
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let provider = Provider::new(&test_config(port), "m");
+        let mut streamed_reasoning = String::new();
+        let turn = provider
+            .stream_chat(
+                vec![user_message("hi")],
+                None,
+                None,
+                None,
+                &CancellationToken::new(),
+                |_| {},
+                |delta, _| streamed_reasoning.push_str(delta),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            turn.reasoning_content.as_deref(),
+            Some("We need compare"),
+            "delta.reasoning must feed the replayable reasoning chain"
+        );
+        assert_eq!(
+            turn.reasoning_carrier,
+            Some(ReasoningCarrier::Content),
+            "a mirrored reasoning_content chunk upgrades the carrier"
+        );
+        assert_eq!(streamed_reasoning, "We need compare");
+        assert_eq!(turn.text, "9.9");
+    }
+
     #[test]
-    fn thinking_families_pad_missing_reasoning() {
-        assert!(crate::reasoning::echo_required("deepseek-v4.1-flash"));
-        assert!(crate::reasoning::echo_required("kimi-k3.1-pro"));
-        assert!(!crate::reasoning::echo_required("gpt-5"));
+    fn reasoning_carrier_follows_the_field_that_supplied_text() {
+        let mut text = String::new();
+        let mut reasoning_text = String::new();
+        let mut carrier = None;
+        let mut calls = Vec::new();
+        let mut emitted = false;
+        let mut no_text = |_: &str| {};
+        let mut no_reasoning = |_: &str, _: ReasoningCarrier| {};
 
-        let mut messages = vec![user_message("hi"), assistant_message("done", None)];
-        ensure_reasoning_echo(&mut messages);
-        let ChatMessage::Assistant {
-            reasoning_content, ..
-        } = &messages[1]
-        else {
-            panic!("expected assistant");
-        };
-        assert_eq!(reasoning_content.as_deref(), Some(" "));
+        apply_delta(
+            None,
+            Some("from reasoning".to_string()),
+            None,
+            None,
+            &mut text,
+            &mut reasoning_text,
+            &mut carrier,
+            &mut calls,
+            &mut emitted,
+            &mut no_text,
+            &mut no_reasoning,
+        );
+        assert_eq!(carrier, Some(ReasoningCarrier::Reasoning));
+        assert_eq!(reasoning_text, "from reasoning");
 
-        let mut kept = vec![assistant_message("done", Some("why"))];
-        ensure_reasoning_echo(&mut kept);
-        let ChatMessage::Assistant {
-            reasoning_content, ..
-        } = &kept[0]
-        else {
-            panic!("expected assistant");
-        };
-        assert_eq!(reasoning_content.as_deref(), Some("why"));
+        apply_delta(
+            None,
+            Some("ignored mirror".to_string()),
+            Some("from content".to_string()),
+            None,
+            &mut text,
+            &mut reasoning_text,
+            &mut carrier,
+            &mut calls,
+            &mut emitted,
+            &mut no_text,
+            &mut no_reasoning,
+        );
+        assert_eq!(carrier, Some(ReasoningCarrier::Content));
+        assert_eq!(reasoning_text, "from reasoningfrom content");
     }
 
     #[test]
@@ -1060,15 +1153,33 @@ mod tests {
         });
 
         let provider = Provider::new(&test_config(port), "m");
+        let cancel = CancellationToken::new();
+        let first_err = provider
+            .stream_chat(
+                vec![user_message("hi")],
+                None,
+                None,
+                Some(ReasoningEffort::High),
+                &cancel,
+                |_| {},
+                |_, _| {},
+            )
+            .await
+            .expect_err("the endpoint rejects reasoning_effort");
+        assert!(rejects_reasoning_effort(&first_err));
+        assert!(!provider.reasoning_unsupported());
+        // `turn_loop::retry` performs exactly this transition before retrying.
+        provider.mark_reasoning_unsupported();
+
         let turn = provider
             .stream_chat(
                 vec![user_message("hi")],
                 None,
                 None,
                 Some(ReasoningEffort::High),
-                &CancellationToken::new(),
+                &cancel,
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await
             .unwrap();
@@ -1109,7 +1220,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await
             .unwrap();
@@ -1151,7 +1262,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await
             .unwrap();
@@ -1186,7 +1297,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await;
         assert!(
@@ -1220,7 +1331,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await
             .unwrap();
@@ -1261,7 +1372,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await
             .expect("a named finish reason makes the turn complete");
@@ -1304,7 +1415,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await;
         let request = rx.recv().await.unwrap_or_default();
@@ -1338,7 +1449,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await;
         assert!(

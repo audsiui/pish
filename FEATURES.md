@@ -51,12 +51,12 @@ flowchart LR
 | `pish restart` | 停止后按已安装服务或直接 spawn 启动 |
 | `pish update [--check] [--force]` | 检查/下载 GitHub Release；`--check` 只查询；`--force` 忽略忙碌和开发构建检查 |
 | `pish config get/set` | 读写配置 |
-| `pish sessions list/show/rm` | 会话列表、历史、删除 |
+| `pish sessions list [--all]/show/rm` | 会话列表（默认隐藏 cron 会话）、历史、删除 |
 | `pish cron ...` | 定时任务全套管理 |
 
 `pish config` 支持的 key：
 
-`api_base`、`api_key`、`model`、`context_window`、`workspace`、`telegram.bot_token`、`telegram.allowed_user_id`、`telegram.rich_messages`、`telegram.allow_cjk_rich_messages`、`update_repo`、`max_turn_iterations`、`empty_response_retries`、`truncation_retries`、`max_compression_attempts`、`compression_threshold`、`compression_keep_last_messages`、`compression_model`、`reasoning_effort`、`vision_model`、`vision.replay_recent_images`、`turn_inactivity_timeout_seconds`。`pricing` 只从 `config.json` 读取。
+`api_base`、`api_key`、`model`、`context_window`、`workspace`、`telegram.bot_token`、`telegram.allowed_user_id`、`telegram.rich_messages`、`telegram.allow_cjk_rich_messages`、`update_repo`、`max_turn_iterations`、`empty_response_retries`、`truncation_retries`、`max_compression_attempts`、`compression_threshold`、`compression_keep_last_messages`、`compression_model`、`reasoning_effort`、`vision_model`、`vision.replay_recent_images`、`turn_inactivity_timeout_seconds`、`max_cached_sessions`、`max_cached_session_bytes`、`cron.session_retention`。`pricing` 只从 `config.json` 读取。
 
 ---
 
@@ -481,10 +481,13 @@ REPL 斜杠命令：
   - `wrap_response`（默认 true）
   - `max_parallel_jobs`（None 不限）
   - `output_retention`（默认 50）
+  - `session_retention`（默认 20）：cron 会话保留个数；更旧的会话行连同 `shell/`、`attachments/` 目录一起删除，0 表示全部保留
   - `script_timeout_seconds`（默认 3600）
   - `failure_repeat_alert_hours`（默认 6）
   - `failure_nudge_threshold`（默认 3）
   - `timezone`
+- `max_cached_sessions`（默认 32，0 不限）：daemon 内存中保留的会话数；只淘汰空闲且无排队、无自审、无其他持有者的会话
+- `max_cached_session_bytes`（默认 256MiB，0 不限）：会话历史与图片缓存的近似内存预算
 - `memory.nudge_interval`（默认 10，0 关闭）：每 N 个完成的用户回合触发一次记忆复盘
 - `skills.index_desc_limit`（默认 60，读取时 clamp 到 60..=1024）：技能索引描述字符上限
 - `skills.auto_load`（默认空）：每个新会话全文注入的技能名
@@ -601,6 +604,8 @@ IPC 方法：
 | 项目 | 上限/默认 |
 |---|---|
 | 单会话用户排队 | `max_queued_prompts`，默认 32（notice 不受限） |
+| 内存会话缓存 | `max_cached_sessions` 默认 32、`max_cached_session_bytes` 默认 256MiB；只淘汰空闲会话 |
+| cron 会话保留 | `cron.session_retention` 默认 20；超出后删除 DB 行与 `shell/`、`attachments/` 目录 |
 | 单回合工具轮次 | 100 |
 | 后台进程 | 50 |
 | `terminal` 超时 | 默认 180s，最大 3600s；外层预算 +30s |

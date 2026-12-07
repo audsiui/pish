@@ -51,6 +51,7 @@ pub(crate) async fn persist_partial(
         finish_reason: Some(mark.to_string()),
         reasoning_content: (!state.round_reasoning.trim().is_empty())
             .then(|| state.round_reasoning.clone()),
+        reasoning_carrier: state.round_reasoning_carrier,
         ..Default::default()
     };
     match ctx

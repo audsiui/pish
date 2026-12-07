@@ -168,7 +168,7 @@ pub(crate) async fn stream_with_retry<F, G, R>(
 ) -> Result<AssistantTurn, ChatError>
 where
     F: FnMut(&str),
-    G: FnMut(&str),
+    G: FnMut(&str, crate::reasoning::ReasoningCarrier),
     R: Fn() -> anyhow::Result<Vec<ChatMessage>>,
 {
     let mut messages = messages;
@@ -179,101 +179,152 @@ where
             return Err(ChatError::interrupted());
         }
         let activity = state.activity.clone();
-        let round_text = &mut state.round_text;
-        let round_reasoning = &mut state.round_reasoning;
-        let on_text_ref = &mut on_text;
-        let on_reasoning_ref = &mut on_reasoning;
-        let result = provider
-            .stream_chat(
-                messages.clone(),
-                tools.as_ref().map(|payload| payload.definitions.clone()),
-                max_tokens,
-                reasoning.clone(),
-                cancel,
-                |delta| {
-                    round_text.push_str(delta);
-                    *activity.lock().unwrap() = std::time::Instant::now();
-                    on_text_ref(delta);
-                },
-                |delta| {
-                    round_reasoning.push_str(delta);
-                    *activity.lock().unwrap() = std::time::Instant::now();
-                    on_reasoning_ref(delta);
-                },
-            )
-            .await;
-        match result {
+        let result = {
+            let round_text = &mut state.round_text;
+            let round_reasoning = &mut state.round_reasoning;
+            let round_reasoning_carrier = &mut state.round_reasoning_carrier;
+            let on_text_ref = &mut on_text;
+            let on_reasoning_ref = &mut on_reasoning;
+            let text_activity = activity.clone();
+            let reasoning_activity = activity.clone();
+            // `messages` is moved into the request builder: the first attempt
+            // never clones the transcript. A retry asks `rebuild` for a fresh
+            // list (the session history is unchanged unless compaction ran).
+            provider
+                .stream_chat(
+                    messages,
+                    tools
+                        .as_ref()
+                        .map(|payload| Arc::clone(&payload.definitions)),
+                    max_tokens,
+                    reasoning.clone(),
+                    cancel,
+                    move |delta| {
+                        round_text.push_str(delta);
+                        *text_activity.lock().unwrap() = std::time::Instant::now();
+                        on_text_ref(delta);
+                    },
+                    move |delta, carrier| {
+                        round_reasoning.push_str(delta);
+                        if round_reasoning_carrier.is_none() {
+                            *round_reasoning_carrier = Some(carrier);
+                        }
+                        *reasoning_activity.lock().unwrap() = std::time::Instant::now();
+                        on_reasoning_ref(delta, carrier);
+                    },
+                )
+                .await
+        };
+        let err = match result {
             Ok(turn) => return Ok(turn),
-            Err(err) => match decide(&err, attempt) {
-                Decision::Fail { reason } => {
-                    log::warn!("模型请求失败（{reason}）: {err}");
-                    return Err(err);
-                }
-                Decision::Retry { delay_ms, reason } => {
-                    super::emit(
-                        ctx,
-                        crate::turn::TurnEvent::Retrying {
-                            turn_id: ctx.turn_id.clone(),
-                            attempt: attempt + 1,
-                            max_attempts: MAX_API_ATTEMPTS,
-                            delay_ms,
-                            reason,
-                        },
-                    );
-                    if !sleep_or_cancel(cancel, delay_ms).await {
-                        return Err(ChatError::interrupted());
+            Err(err) => err,
+        };
+
+        // Endpoint-proven rejections: drop the parameter and resend once.
+        if !err.emitted && attempt < MAX_API_ATTEMPTS {
+            let rejection = if reasoning.is_some()
+                && !provider.reasoning_unsupported()
+                && crate::provider::rejects_reasoning_effort(&err)
+            {
+                provider.mark_reasoning_unsupported();
+                true
+            } else if !provider.stream_options_unsupported()
+                && crate::provider::rejects_stream_options(&err)
+            {
+                provider.mark_stream_options_unsupported();
+                true
+            } else {
+                false
+            };
+            if rejection {
+                match rebuild() {
+                    Ok(fresh) => messages = fresh,
+                    Err(rebuild_err) => {
+                        log::warn!("参数被拒后重建消息失败: {rebuild_err:#}");
+                        return Err(err);
                     }
-                    attempt += 1;
                 }
-                Decision::CompactThenRetry => {
-                    let outcome = compression::maybe_compress(compression::CompressionRequest {
-                        state: &ctx.state,
-                        session: &ctx.session,
-                        cancel,
-                        phase: CompactionPhase::PreApi,
-                        force: true,
-                        attempt,
+                attempt += 1;
+                continue;
+            }
+        }
+
+        match decide(&err, attempt) {
+            Decision::Fail { reason } => {
+                log::warn!("模型请求失败（{reason}）: {err}");
+                return Err(err);
+            }
+            Decision::Retry { delay_ms, reason } => {
+                super::emit(
+                    ctx,
+                    crate::turn::TurnEvent::Retrying {
+                        turn_id: ctx.turn_id.clone(),
+                        attempt: attempt + 1,
                         max_attempts: MAX_API_ATTEMPTS,
-                        tokens: state.budget(
-                            &ctx.session.messages_snapshot(),
-                            &ctx.session.system_prompt(),
-                            tool_tokens,
-                        ),
-                        history: &ctx.session.messages_snapshot(),
-                        tool_tokens,
-                        events: &ctx.events,
-                        turn_id: Some(&ctx.turn_id),
-                    })
-                    .await;
-                    match outcome {
-                        Ok(outcome) if outcome.compressed => {
-                            super::record_compaction_usage(ctx, state, &outcome).await;
-                            state.compression_attempts += 1;
-                            state.usage_anchor = None;
-                            if let Err(clear_err) = ctx
-                                .session
-                                .clear_usage_anchor(ctx.state.sessions.store())
-                                .await
-                            {
-                                log::warn!("清除 usage anchor 失败: {clear_err:#}");
-                            }
-                            match rebuild() {
-                                Ok(fresh) => messages = fresh,
-                                Err(rebuild_err) => {
-                                    log::warn!("压缩后重建消息失败: {rebuild_err:#}");
-                                    return Err(err);
-                                }
-                            }
-                            attempt += 1;
-                        }
-                        Ok(_) => return Err(err),
-                        Err(compress_err) => {
-                            log::warn!("强制压缩失败: {compress_err:#}");
-                            return Err(err);
-                        }
+                        delay_ms,
+                        reason,
+                    },
+                );
+                if !sleep_or_cancel(cancel, delay_ms).await {
+                    return Err(ChatError::interrupted());
+                }
+                match rebuild() {
+                    Ok(fresh) => messages = fresh,
+                    Err(rebuild_err) => {
+                        log::warn!("重试前重建消息失败: {rebuild_err:#}");
+                        return Err(err);
                     }
                 }
-            },
+                attempt += 1;
+            }
+            Decision::CompactThenRetry => {
+                let outcome = compression::maybe_compress(compression::CompressionRequest {
+                    state: &ctx.state,
+                    session: &ctx.session,
+                    cancel,
+                    phase: CompactionPhase::PreApi,
+                    force: true,
+                    attempt,
+                    max_attempts: MAX_API_ATTEMPTS,
+                    tokens: state.budget(
+                        &ctx.session.messages_snapshot(),
+                        &ctx.session.system_prompt(),
+                        tool_tokens,
+                    ),
+                    history: &ctx.session.messages_snapshot(),
+                    tool_tokens,
+                    events: &ctx.events,
+                    turn_id: Some(&ctx.turn_id),
+                })
+                .await;
+                match outcome {
+                    Ok(outcome) if outcome.compressed => {
+                        super::record_compaction_usage(ctx, state, &outcome).await;
+                        state.compression_attempts += 1;
+                        state.usage_anchor = None;
+                        if let Err(clear_err) = ctx
+                            .session
+                            .clear_usage_anchor(ctx.state.sessions.store())
+                            .await
+                        {
+                            log::warn!("清除 usage anchor 失败: {clear_err:#}");
+                        }
+                        match rebuild() {
+                            Ok(fresh) => messages = fresh,
+                            Err(rebuild_err) => {
+                                log::warn!("压缩后重建消息失败: {rebuild_err:#}");
+                                return Err(err);
+                            }
+                        }
+                        attempt += 1;
+                    }
+                    Ok(_) => return Err(err),
+                    Err(compress_err) => {
+                        log::warn!("强制压缩失败: {compress_err:#}");
+                        return Err(err);
+                    }
+                }
+            }
         }
     }
 }
@@ -296,6 +347,13 @@ pub(crate) async fn complete_with_retry(
                 // duplicate output: retrying is safe here. The main turn keeps
                 // the strict `emitted` policy in `decide`.
                 err.emitted = false;
+                if !provider.stream_options_unsupported()
+                    && crate::provider::rejects_stream_options(&err)
+                {
+                    provider.mark_stream_options_unsupported();
+                    attempt += 1;
+                    continue;
+                }
                 match decide(&err, attempt) {
                     Decision::Retry { delay_ms, .. } => {
                         if !sleep_or_cancel(cancel, delay_ms).await {

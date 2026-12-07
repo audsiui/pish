@@ -1,4 +1,4 @@
-use crate::store::MessageRow;
+use crate::store::{MessageRef, MessageRow};
 
 /// Hard ceiling for the transcript handed to the summary model.
 pub const SUMMARY_INPUT_MAX_CHARS: usize = 160_000;
@@ -66,10 +66,10 @@ pub fn estimate_message_rough(role: &str, content: &str, tool_calls: Option<&str
 }
 
 /// Whole-request estimate: system prompt plus every replayed message.
-pub fn estimate_tokens(system_prompt: &str, messages: &[MessageRow]) -> usize {
+pub fn estimate_tokens<M: MessageRef>(system_prompt: &str, messages: &[M]) -> usize {
     messages
         .iter()
-        .map(message_tokens)
+        .map(|message| message_tokens(message.message()))
         .fold(estimate_tokens_rough(system_prompt), |total, tokens| {
             total.saturating_add(tokens)
         })
@@ -77,9 +77,9 @@ pub fn estimate_tokens(system_prompt: &str, messages: &[MessageRow]) -> usize {
 
 /// Prompt estimate covering every request component, so a compression verdict
 /// is comparable to the provider's reported `prompt_tokens`.
-pub fn estimate_request_tokens(
+pub fn estimate_request_tokens<M: MessageRef>(
     system_prompt: &str,
-    messages: &[MessageRow],
+    messages: &[M],
     tool_tokens: usize,
 ) -> usize {
     estimate_tokens(system_prompt, messages).saturating_add(tool_tokens)
@@ -142,8 +142,8 @@ pub struct CompressionPlan {
 /// The head protects the first user request. The tail is a token-budgeted
 /// window that always keeps the newest message and never starts with an orphan
 /// tool result.
-pub fn plan_window(
-    messages: &[MessageRow],
+pub fn plan_window<M: MessageRef>(
+    messages: &[M],
     context_window: u64,
     threshold_tokens: usize,
     keep_last: usize,
@@ -152,8 +152,10 @@ pub fn plan_window(
     if n < 2 {
         return None;
     }
-    let current_user = messages.iter().rposition(|message| message.role == "user");
-    let head_end = if messages[0].role == "user" && current_user != Some(0) {
+    let current_user = messages
+        .iter()
+        .rposition(|message| message.message().role == "user");
+    let head_end = if messages[0].message().role == "user" && current_user != Some(0) {
         1
     } else {
         0
@@ -163,17 +165,17 @@ pub fn plan_window(
     let mut tail_start = (head_end + 1).max(n.saturating_sub(keep_last.max(1)));
     let mut tail_tokens = messages[tail_start..]
         .iter()
-        .map(message_tokens)
+        .map(|message| message_tokens(message.message()))
         .sum::<usize>();
 
     // Shrink from the oldest edge of the tail until it fits the budget, always
     // dropping a whole assistant/tool group so no orphan tool result remains.
     while tail_tokens > budget && tail_start < n - 1 {
-        let row = &messages[tail_start];
+        let row = messages[tail_start].message();
         let drop_to = if (row.role == "assistant" && row.tool_calls.is_some()) || row.role == "tool"
         {
             let mut end = tail_start + 1;
-            while end < n && messages[end].role == "tool" {
+            while end < n && messages[end].message().role == "tool" {
                 end += 1;
             }
             end
@@ -182,7 +184,7 @@ pub fn plan_window(
         };
         let drop_to = drop_to.min(n - 1);
         for message in &messages[tail_start..drop_to] {
-            tail_tokens = tail_tokens.saturating_sub(message_tokens(message));
+            tail_tokens = tail_tokens.saturating_sub(message_tokens(message.message()));
         }
         tail_start = drop_to;
     }
@@ -190,7 +192,7 @@ pub fn plan_window(
     // Spend leftover budget on older messages.
     while tail_start > head_end + 1 {
         let candidate = tail_start - 1;
-        let added = message_tokens(&messages[candidate]);
+        let added = message_tokens(messages[candidate].message());
         if tail_tokens.saturating_add(added) > budget {
             break;
         }
@@ -199,19 +201,19 @@ pub fn plan_window(
     }
 
     // Never let the tail begin with a tool result whose call was summarized.
-    if tail_start < n && messages[tail_start].role == "tool" {
+    if tail_start < n && messages[tail_start].message().role == "tool" {
         let mut check = tail_start;
-        while check > 0 && messages[check].role == "tool" {
+        while check > 0 && messages[check].message().role == "tool" {
             check -= 1;
         }
         if check > head_end
-            && messages[check].role == "assistant"
-            && messages[check].tool_calls.is_some()
+            && messages[check].message().role == "assistant"
+            && messages[check].message().tool_calls.is_some()
         {
             tail_start = check;
         } else {
             let mut end = tail_start + 1;
-            while end < n && messages[end].role == "tool" {
+            while end < n && messages[end].message().role == "tool" {
                 end += 1;
             }
             tail_start = end;
@@ -232,18 +234,25 @@ pub fn plan_window(
 }
 
 /// Sequence range `[start, end)` to replace with a summary.
-pub fn summary_seq_range(messages: &[MessageRow], plan: CompressionPlan) -> Option<(i64, i64)> {
+pub fn summary_seq_range<M: MessageRef>(
+    messages: &[M],
+    plan: CompressionPlan,
+) -> Option<(i64, i64)> {
     if plan.head_end >= plan.tail_start || plan.tail_start >= messages.len() {
         return None;
     }
-    Some((messages[plan.head_end].seq, messages[plan.tail_start].seq))
+    Some((
+        messages[plan.head_end].message().seq,
+        messages[plan.tail_start].message().seq,
+    ))
 }
 
 /// Build the summary transcript; the result is bounded to `SUMMARY_INPUT_MAX_CHARS`
 /// without ever splitting a UTF-8 sequence.
-pub fn transcript(messages: &[MessageRow]) -> String {
+pub fn transcript<M: MessageRef>(messages: &[M]) -> String {
     let mut out = String::new();
     for message in messages {
+        let message = message.message();
         out.push('[');
         out.push_str(&message.role);
         out.push_str("]\n");

@@ -1,5 +1,6 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent, ChatMessageContentPart};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -8,6 +9,7 @@ use crate::provider::{
     ToolCall, assistant_message, assistant_tool_calls_message, system_message, tool_message,
     user_message, user_message_with_image_refs,
 };
+use crate::reasoning::ReasoningCarrier;
 use crate::store::MessageRow;
 use crate::turn::ImageData;
 
@@ -17,11 +19,44 @@ pub(crate) const MISSING_TOOL_RESULT_NOTICE: &str =
 const ASSISTANT_SEPARATOR: &str = "[pish: previous assistant message]";
 const SUMMARY_PREFIX: &str = "[Earlier conversation summary]\n";
 
-#[derive(serde::Deserialize)]
-struct StoredToolCall {
-    id: String,
-    #[serde(default)]
-    name: String,
+/// Parsed `tool_calls` per message id. Every row is parsed once when it enters
+/// the session (load or write), so a turn's request rebuild never re-parses the
+/// whole transcript. The `Err` case preserves `build_api_messages`' hard error
+/// on malformed stored JSON.
+pub(crate) type ToolCallCache = HashMap<String, Arc<ParseCalls>>;
+
+pub(crate) type ParseCalls = std::result::Result<Vec<ToolCall>, String>;
+
+/// Parse one stored `tool_calls` value. `None` means the row never had calls.
+pub(crate) fn parse_tool_calls(raw: Option<&str>) -> ParseCalls {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    #[cfg(test)]
+    crate::perf::bump_tool_call_parse();
+    serde_json::from_str::<Vec<ToolCall>>(raw).map_err(|err| err.to_string())
+}
+
+/// Cache hit borrows; a miss parses for compatibility with callers that build
+/// rows by hand (tests, Kani proofs).
+fn calls_for<'a>(cache: &'a ToolCallCache, row: &'a MessageRow) -> Cow<'a, ParseCalls> {
+    match cache.get(&row.id) {
+        Some(calls) => Cow::Borrowed(calls.as_ref()),
+        None => Cow::Owned(parse_tool_calls(row.tool_calls.as_deref())),
+    }
+}
+
+fn reasoning_carrier(row: &MessageRow) -> Option<ReasoningCarrier> {
+    row.reasoning_carrier
+        .as_deref()
+        .and_then(ReasoningCarrier::parse)
+}
+
+fn call_ids(cache: &ToolCallCache, row: &MessageRow) -> Vec<String> {
+    match calls_for(cache, row).as_ref() {
+        Ok(calls) => calls.iter().map(|call| call.id.clone()).collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Rebuild the API message list from stored rows.
@@ -37,18 +72,21 @@ struct StoredToolCall {
 /// pictures instead of re-uploading its whole past on every request.
 pub(crate) fn build_api_messages(
     system_prompt: &str,
-    history: &[MessageRow],
+    history: &[Arc<MessageRow>],
     request_hint: Option<&str>,
     images: &HashMap<String, Arc<Vec<ImageData>>>,
     replay: ImageReplayPlan,
+    calls: &ToolCallCache,
 ) -> Result<Vec<ChatMessage>> {
-    let repaired = repair_sequence(history);
+    let repaired = repair_sequence(history, calls);
 
     let mut messages = Vec::with_capacity(repaired.len() + 1);
     messages.push(system_message(system_prompt));
     let mut last_visible_role: Option<&str> = None;
     let mut slot = 0usize;
-    for row in &repaired {
+    for row in repaired.iter() {
+        #[cfg(test)]
+        crate::perf::bump_api_message_build();
         match row.role.as_str() {
             "user" => {
                 let mut content = row.content.clone();
@@ -85,18 +123,23 @@ pub(crate) fn build_api_messages(
                 last_visible_role = Some("user");
             }
             "assistant" => {
-                if let Some(raw) = &row.tool_calls {
-                    let calls: Vec<ToolCall> =
-                        serde_json::from_str(raw).context("解析历史 tool_calls 失败")?;
+                if row.tool_calls.is_some() {
+                    let parsed = calls_for(calls, row);
+                    let parsed = parsed
+                        .as_ref()
+                        .as_ref()
+                        .map_err(|err| anyhow::anyhow!("解析历史 tool_calls 失败: {err}"))?;
                     messages.push(assistant_tool_calls_message(
                         &row.content,
-                        &calls,
+                        parsed,
                         row.reasoning_content.as_deref(),
+                        reasoning_carrier(row),
                     ));
                 } else {
                     messages.push(assistant_message(
                         &row.content,
                         row.reasoning_content.as_deref(),
+                        reasoning_carrier(row),
                     ));
                 }
                 last_visible_role = Some("assistant");
@@ -117,7 +160,7 @@ pub(crate) fn build_api_messages(
                 };
                 let content = format!("{SUMMARY_PREFIX}{}", row.content);
                 if role == "assistant" {
-                    messages.push(assistant_message(&content, None));
+                    messages.push(assistant_message(&content, None, None));
                 } else {
                     messages.push(user_message(&content));
                 }
@@ -161,9 +204,72 @@ fn append_request_hint(messages: &mut [ChatMessage], hint: &str) {
 
 /// Steps 1-4 of the rebuild: answers for every assistant tool call, no orphan
 /// tool rows, no empty assistant rows, and legal role alternation.
-pub(crate) fn repair_sequence(history: &[MessageRow]) -> Vec<MessageRow> {
-    let mut sequenced: Vec<MessageRow> = Vec::with_capacity(history.len());
-    let mut active: Vec<StoredToolCall> = Vec::new();
+///
+/// The common case returns the input borrowed: `needs_repair` is a dry run of
+/// the same state machine, so a healthy transcript costs no row clone and no
+/// content copy. A proptest asserts both paths agree.
+pub(crate) fn repair_sequence<'a>(
+    history: &'a [Arc<MessageRow>],
+    cache: &ToolCallCache,
+) -> Cow<'a, [Arc<MessageRow>]> {
+    if !needs_repair(history, cache) {
+        return Cow::Borrowed(history);
+    }
+    Cow::Owned(repair_owned(history, cache))
+}
+
+/// Dry-run equivalent of `repair_owned`: true when the repaired sequence would
+/// differ from the input (any row added, dropped, merged or separated).
+pub(crate) fn needs_repair(history: &[Arc<MessageRow>], cache: &ToolCallCache) -> bool {
+    fn unanswered(active: &[String], answered: &HashSet<String>) -> bool {
+        active.iter().any(|id| !answered.contains(id))
+    }
+
+    let mut active: Vec<String> = Vec::new();
+    let mut answered: HashSet<String> = HashSet::new();
+    let mut previous_role: Option<&str> = None;
+
+    for row in history {
+        if previous_role == Some(row.role.as_str())
+            && matches!(row.role.as_str(), "user" | "assistant")
+        {
+            return true;
+        }
+        previous_role = Some(row.role.as_str());
+        match row.role.as_str() {
+            "assistant" => {
+                if unanswered(&active, &answered) {
+                    return true;
+                }
+                if row.content.trim().is_empty() && row.tool_calls.is_none() {
+                    return true;
+                }
+                active = call_ids(cache, row);
+                answered.clear();
+            }
+            "tool" => {
+                let id = row.tool_call_id.as_deref().unwrap_or("");
+                if !active.iter().any(|candidate| candidate == id)
+                    || !answered.insert(id.to_string())
+                {
+                    return true;
+                }
+            }
+            _ => {
+                if unanswered(&active, &answered) {
+                    return true;
+                }
+                active.clear();
+                answered.clear();
+            }
+        }
+    }
+    unanswered(&active, &answered)
+}
+
+fn repair_owned(history: &[Arc<MessageRow>], cache: &ToolCallCache) -> Vec<Arc<MessageRow>> {
+    let mut sequenced: Vec<Arc<MessageRow>> = Vec::with_capacity(history.len());
+    let mut active: Vec<String> = Vec::new();
     let mut answered: HashSet<String> = HashSet::new();
     let session_id = history
         .first()
@@ -174,13 +280,13 @@ pub(crate) fn repair_sequence(history: &[MessageRow]) -> Vec<MessageRow> {
         match row.role.as_str() {
             "assistant" => {
                 flush_missing_tool_results(&mut sequenced, &session_id, &active, &answered);
-                active = parse_stored_calls(row.tool_calls.as_deref());
+                active = call_ids(cache, row);
                 answered.clear();
                 sequenced.push(row.clone());
             }
             "tool" => {
                 let id = row.tool_call_id.as_deref().unwrap_or("");
-                let belongs = active.iter().any(|call| call.id == id);
+                let belongs = active.iter().any(|candidate| candidate == id);
                 if belongs && answered.insert(id.to_string()) {
                     sequenced.push(row.clone());
                 }
@@ -197,7 +303,7 @@ pub(crate) fn repair_sequence(history: &[MessageRow]) -> Vec<MessageRow> {
     flush_missing_tool_results(&mut sequenced, &session_id, &active, &answered);
 
     // Drop empty assistant rows: they carry no signal and break alternation.
-    let sequenced: Vec<MessageRow> = sequenced
+    let sequenced: Vec<Arc<MessageRow>> = sequenced
         .into_iter()
         .filter(|row| {
             !(row.role == "assistant" && row.content.trim().is_empty() && row.tool_calls.is_none())
@@ -207,26 +313,25 @@ pub(crate) fn repair_sequence(history: &[MessageRow]) -> Vec<MessageRow> {
     merge_alternating_roles(sequenced, &session_id)
 }
 
-fn parse_stored_calls(raw: Option<&str>) -> Vec<StoredToolCall> {
-    raw.and_then(|raw| serde_json::from_str::<Vec<StoredToolCall>>(raw).ok())
-        .unwrap_or_default()
-}
-
 /// Whether a result of `tool` is already in the history in answered form, so the
 /// model can still read it. Mirrors `repair_sequence`: a tool row only counts when
 /// its call is active and this is its first answer.
-pub(crate) fn answered_tool_result_visible(history: &[MessageRow], tool: &str) -> bool {
-    let mut active: Vec<StoredToolCall> = Vec::new();
+pub(crate) fn answered_tool_result_visible(
+    history: &[Arc<MessageRow>],
+    tool: &str,
+    cache: &ToolCallCache,
+) -> bool {
+    let mut active: Vec<String> = Vec::new();
     let mut answered: HashSet<String> = HashSet::new();
     for row in history {
         match row.role.as_str() {
             "assistant" => {
-                active = parse_stored_calls(row.tool_calls.as_deref());
+                active = call_ids(cache, row);
                 answered.clear();
             }
             "tool" => {
                 let id = row.tool_call_id.as_deref().unwrap_or("");
-                if active.iter().any(|call| call.id == id)
+                if active.iter().any(|candidate| candidate == id)
                     && answered.insert(id.to_string())
                     && row.name.as_deref() == Some(tool)
                 {
@@ -243,26 +348,26 @@ pub(crate) fn answered_tool_result_visible(history: &[MessageRow], tool: &str) -
 }
 
 fn flush_missing_tool_results(
-    out: &mut Vec<MessageRow>,
+    out: &mut Vec<Arc<MessageRow>>,
     session_id: &str,
-    active: &[StoredToolCall],
+    active: &[String],
     answered: &HashSet<String>,
 ) {
     // A provider can repeat one call id in a single assistant turn; the model
     // needs one notice for it, not one per repetition.
     let mut seen: HashSet<&str> = answered.iter().map(String::as_str).collect();
-    for call in active {
-        if !seen.insert(call.id.as_str()) {
+    for id in active {
+        if !seen.insert(id.as_str()) {
             continue;
         }
-        out.push(MessageRow {
-            id: format!("missing-{}", call.id),
+        out.push(Arc::new(MessageRow {
+            id: format!("missing-{id}"),
             session_id: session_id.to_string(),
             role: "tool".to_string(),
             content: MISSING_TOOL_RESULT_NOTICE.to_string(),
             tool_calls: None,
-            tool_call_id: Some(call.id.clone()),
-            name: (!call.name.is_empty()).then(|| call.name.clone()),
+            tool_call_id: Some(id.clone()),
+            name: None,
             seq: 0,
             created_at: String::new(),
             finish_reason: None,
@@ -270,27 +375,34 @@ fn flush_missing_tool_results(
             tool_duration_ms: None,
             attachments_json: None,
             reasoning_content: None,
+            reasoning_carrier: None,
             rough_text_tokens: Some(crate::compress::estimate_message_rough(
                 "tool",
                 MISSING_TOOL_RESULT_NOTICE,
                 None,
             ) as i64),
             image_count: 0,
-        });
+        }));
     }
 }
 
-fn merge_alternating_roles(rows: Vec<MessageRow>, session_id: &str) -> Vec<MessageRow> {
-    let mut out: Vec<MessageRow> = Vec::with_capacity(rows.len());
+fn merge_alternating_roles(rows: Vec<Arc<MessageRow>>, session_id: &str) -> Vec<Arc<MessageRow>> {
+    let mut out: Vec<Arc<MessageRow>> = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(last) = out.last_mut() {
             if last.role == "user" && row.role == "user" {
-                last.content = format!("{}\n\n{}", last.content, row.content);
+                #[cfg(test)]
+                crate::perf::bump_history_content_copy();
+                let merged = Arc::make_mut(last);
+                merged.content = format!("{}\n\n{}", merged.content, row.content);
                 continue;
             }
             if last.role == "assistant" && row.role == "assistant" {
                 if last.tool_calls.is_none() && row.tool_calls.is_none() {
-                    last.content = format!("{}\n\n{}", last.content, row.content);
+                    #[cfg(test)]
+                    crate::perf::bump_history_content_copy();
+                    let merged = Arc::make_mut(last);
+                    merged.content = format!("{}\n\n{}", merged.content, row.content);
                     continue;
                 }
                 out.push(separator_row(session_id));
@@ -301,8 +413,8 @@ fn merge_alternating_roles(rows: Vec<MessageRow>, session_id: &str) -> Vec<Messa
     out
 }
 
-fn separator_row(session_id: &str) -> MessageRow {
-    MessageRow {
+fn separator_row(session_id: &str) -> Arc<MessageRow> {
+    Arc::new(MessageRow {
         id: "assistant-separator".to_string(),
         session_id: session_id.to_string(),
         role: "user".to_string(),
@@ -317,14 +429,18 @@ fn separator_row(session_id: &str) -> MessageRow {
         tool_duration_ms: None,
         attachments_json: None,
         ..MessageRow::default()
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn message(seq: i64, role: &str, content: &str) -> MessageRow {
+    fn cache() -> ToolCallCache {
+        ToolCallCache::new()
+    }
+
+    fn raw_message(seq: i64, role: &str, content: &str) -> MessageRow {
         MessageRow {
             id: format!("m{seq}"),
             session_id: "s".to_string(),
@@ -343,20 +459,24 @@ mod tests {
         }
     }
 
-    fn assistant_calls(seq: i64, content: &str, calls: &[(&str, &str)]) -> MessageRow {
-        let mut row = message(seq, "assistant", content);
+    fn message(seq: i64, role: &str, content: &str) -> Arc<MessageRow> {
+        Arc::new(raw_message(seq, role, content))
+    }
+
+    fn assistant_calls(seq: i64, content: &str, calls: &[(&str, &str)]) -> Arc<MessageRow> {
+        let mut row = raw_message(seq, "assistant", content);
         let calls = calls
             .iter()
             .map(|(id, name)| serde_json::json!({"id": id, "name": name, "arguments": "{}"}))
             .collect::<Vec<_>>();
         row.tool_calls = Some(serde_json::to_string(&calls).unwrap());
-        row
+        Arc::new(row)
     }
 
-    fn tool(seq: i64, id: &str, content: &str) -> MessageRow {
-        let mut row = message(seq, "tool", content);
+    fn tool(seq: i64, id: &str, content: &str) -> Arc<MessageRow> {
+        let mut row = raw_message(seq, "tool", content);
         row.tool_call_id = Some(id.to_string());
-        row
+        Arc::new(row)
     }
 
     fn no_images() -> HashMap<String, Arc<Vec<ImageData>>> {
@@ -389,6 +509,7 @@ mod tests {
             None,
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         assert_eq!(roles(&messages), vec!["system", "user", "assistant"]);
@@ -415,6 +536,7 @@ mod tests {
             None,
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         assert_eq!(
@@ -449,6 +571,7 @@ mod tests {
             None,
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         assert_eq!(roles(&messages), vec!["system", "user", "assistant"]);
@@ -468,6 +591,7 @@ mod tests {
             None,
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         assert_eq!(
@@ -489,6 +613,7 @@ mod tests {
             None,
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         assert_eq!(
@@ -509,6 +634,7 @@ mod tests {
             None,
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         assert_eq!(
@@ -538,6 +664,7 @@ mod tests {
             None,
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         assert_eq!(
@@ -553,8 +680,8 @@ mod tests {
         assert!(text.starts_with(SUMMARY_PREFIX));
     }
 
-    fn image_row(seq: i64, count: usize) -> MessageRow {
-        let mut row = message(seq, "user", "look");
+    fn image_row(seq: i64, count: usize) -> Arc<MessageRow> {
+        let mut row = raw_message(seq, "user", "look");
         let stored = (0..count)
             .map(|index| {
                 serde_json::json!({
@@ -565,7 +692,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         row.attachments_json = Some(serde_json::to_string(&stored).unwrap());
-        row
+        Arc::new(row)
     }
 
     fn image_map(row: &MessageRow, count: usize) -> HashMap<String, Arc<Vec<ImageData>>> {
@@ -607,6 +734,7 @@ mod tests {
             None,
             &image_map(&row, 1),
             ImageReplayPlan::new(1, 3),
+            &cache(),
         )
         .unwrap();
         assert_eq!(image_parts(&messages), 1);
@@ -636,7 +764,7 @@ mod tests {
         for row in &history[297..] {
             images.extend(image_map(row, 1));
         }
-        let messages = build_api_messages("sys", &history, None, &images, plan).unwrap();
+        let messages = build_api_messages("sys", &history, None, &images, plan, &cache()).unwrap();
         assert_eq!(image_parts(&messages), 3);
         let markers = messages
             .iter()
@@ -662,6 +790,7 @@ mod tests {
             None,
             &HashMap::new(),
             ImageReplayPlan::new(1, 3),
+            &cache(),
         )
         .unwrap();
         let ChatMessage::User { content, .. } = &messages[1] else {
@@ -683,6 +812,7 @@ mod tests {
             None,
             &image_map(&row, 1),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         assert_eq!(image_parts(&messages), 0);
@@ -697,14 +827,16 @@ mod tests {
 
     #[test]
     fn assistant_reasoning_replays_verbatim() {
-        let mut row = message(1, "assistant", "done");
+        let mut row = (*message(1, "assistant", "done")).clone();
         row.reasoning_content = Some("because".to_string());
+        let row = Arc::new(row);
         let messages = build_api_messages(
             "sys",
             &[row],
             None,
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         let ChatMessage::Assistant {
@@ -714,6 +846,33 @@ mod tests {
             panic!("expected assistant");
         };
         assert_eq!(reasoning_content.as_deref(), Some("because"));
+    }
+
+    #[test]
+    fn assistant_reasoning_replays_on_its_source_field() {
+        let mut row = (*message(1, "assistant", "done")).clone();
+        row.reasoning_content = Some("because".to_string());
+        row.reasoning_carrier = Some("reasoning".to_string());
+        let row = Arc::new(row);
+        let messages = build_api_messages(
+            "sys",
+            &[row],
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+            &cache(),
+        )
+        .unwrap();
+        let ChatMessage::Assistant {
+            reasoning,
+            reasoning_content,
+            ..
+        } = &messages[1]
+        else {
+            panic!("expected assistant");
+        };
+        assert_eq!(reasoning.as_deref(), Some("because"));
+        assert!(reasoning_content.is_none());
     }
 
     #[test]
@@ -737,6 +896,7 @@ mod tests {
             Some("hint"),
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         let second = build_api_messages(
@@ -745,6 +905,7 @@ mod tests {
             Some("hint"),
             &no_images(),
             ImageReplayPlan::new(0, 0),
+            &cache(),
         )
         .unwrap();
         assert_eq!(
@@ -758,6 +919,10 @@ mod tests {
 mod properties {
     use super::*;
     use proptest::prelude::*;
+
+    fn cache() -> ToolCallCache {
+        ToolCallCache::new()
+    }
 
     #[derive(Debug, Clone)]
     struct Spec {
@@ -782,7 +947,7 @@ mod properties {
             })
     }
 
-    fn rows(specs: &[Spec]) -> Vec<MessageRow> {
+    fn rows(specs: &[Spec]) -> Vec<Arc<MessageRow>> {
         specs
             .iter()
             .enumerate()
@@ -809,20 +974,21 @@ mod properties {
                 if role == "tool" {
                     row.tool_call_id = spec.answer.clone();
                 }
-                row
+                Arc::new(row)
             })
             .collect()
     }
 
     /// Every tool row in the repaired sequence answers a call of the assistant
     /// row directly above its group, exactly once.
-    fn assert_paired(repaired: &[MessageRow]) {
+    fn assert_paired(repaired: &[Arc<MessageRow>]) {
         let mut active: Vec<String> = Vec::new();
         let mut answered: HashSet<String> = HashSet::new();
         for row in repaired {
             match row.role.as_str() {
                 "assistant" => {
-                    active = parse_stored_calls(row.tool_calls.as_deref())
+                    active = parse_tool_calls(row.tool_calls.as_deref())
+                        .unwrap_or_default()
                         .into_iter()
                         .map(|call| call.id)
                         .collect();
@@ -847,7 +1013,7 @@ mod properties {
         }
     }
 
-    fn assert_alternating(repaired: &[MessageRow]) {
+    fn assert_alternating(repaired: &[Arc<MessageRow>]) {
         for pair in repaired.windows(2) {
             assert!(
                 !(pair[0].role == "user" && pair[1].role == "user"),
@@ -863,17 +1029,36 @@ mod properties {
         #[test]
         fn repair_pairs_every_tool_result(specs in proptest::collection::vec(spec(), 1..12)) {
             let history = rows(&specs);
-            let repaired = repair_sequence(&history);
+            let repaired = repair_sequence(&history, &cache());
             assert_paired(&repaired);
             assert_alternating(&repaired);
+        }
+
+        /// The borrowed fast path is byte-identical to the owned repair: on a
+        /// healthy history `needs_repair` is false and nothing is copied.
+        #[test]
+        fn fast_path_matches_the_owned_repair(specs in proptest::collection::vec(spec(), 1..12)) {
+            let history = rows(&specs);
+            let cache = cache();
+            let repaired = repair_sequence(&history, &cache);
+            if needs_repair(&history, &cache) {
+                assert!(matches!(repaired, Cow::Owned(_)));
+            } else {
+                assert!(matches!(repaired, Cow::Borrowed(_)));
+                assert_eq!(
+                    serde_json::to_string(&history).unwrap(),
+                    serde_json::to_string(&repaired).unwrap(),
+                    "the borrowed path must equal a no-op repair"
+                );
+            }
         }
 
         /// INV-TRANSCRIPT-1: repairing an already repaired sequence changes nothing.
         #[test]
         fn repair_is_idempotent(specs in proptest::collection::vec(spec(), 1..12)) {
             let history = rows(&specs);
-            let once = repair_sequence(&history);
-            let twice = repair_sequence(&once);
+            let once = repair_sequence(&history, &cache());
+            let twice = repair_sequence(once.as_ref(), &cache());
             assert_eq!(
                 serde_json::to_string(&once).unwrap(),
                 serde_json::to_string(&twice).unwrap()
@@ -886,8 +1071,8 @@ mod properties {
             let history = rows(&specs);
             let images = HashMap::new();
             let plan = ImageReplayPlan::new(0, 0);
-            let first = build_api_messages("sys", &history, Some("hint"), &images, plan).unwrap();
-            let second = build_api_messages("sys", &history, Some("hint"), &images, plan).unwrap();
+            let first = build_api_messages("sys", &history, Some("hint"), &images, plan, &cache()).unwrap();
+            let second = build_api_messages("sys", &history, Some("hint"), &images, plan, &cache()).unwrap();
             assert_eq!(
                 serde_json::to_string(&first).unwrap(),
                 serde_json::to_string(&second).unwrap()

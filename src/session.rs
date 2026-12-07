@@ -79,6 +79,10 @@ pub struct SessionInfo {
     pub active_turn: Option<String>,
     /// Session-level thinking budget override; `None` inherits the global one.
     pub reasoning_effort: Option<String>,
+    /// `user`, `cron` or `ephemeral`.
+    pub kind: String,
+    /// Newest active message sequence at the moment this snapshot was read.
+    pub last_seq: i64,
 }
 
 impl From<&SessionRow> for SessionInfo {
@@ -106,6 +110,8 @@ impl From<&SessionRow> for SessionInfo {
             compression_last_error: row.compression_last_error.clone(),
             active_turn: row.active_turn.clone(),
             reasoning_effort: row.reasoning_effort.clone(),
+            kind: row.kind.clone(),
+            last_seq: row.last_seq.max(0),
         }
     }
 }
@@ -297,7 +303,10 @@ pub struct Session {
     system_prompt: Mutex<String>,
     pub shell: tokio::sync::Mutex<ShellSession>,
     info: Mutex<SessionInfo>,
-    messages: Mutex<Vec<MessageRow>>,
+    messages: Mutex<Vec<Arc<MessageRow>>>,
+    /// Parsed `tool_calls` per message id, populated on load and on write so a
+    /// turn never re-parses the transcript (see `transcript::ToolCallCache`).
+    tool_calls: Mutex<crate::transcript::ToolCallCache>,
     state: Mutex<SessionState>,
     notices: Mutex<Vec<SessionNotice>>,
     current_turn: Mutex<Option<CurrentTurn>>,
@@ -313,13 +322,14 @@ pub struct Session {
     image_cache: Mutex<ImageCache>,
     workspace: PathBuf,
     toolsets: Option<Vec<String>>,
+    /// `user`, `cron` or `ephemeral`; persisted with the row.
+    kind: String,
     /// Skill names the current system prompt was built from; `None` until the
     /// first skill tool call establishes it.
     skills_baseline: Mutex<Option<std::collections::HashSet<String>>>,
     turns_since_memory_review: std::sync::atomic::AtomicU32,
     iters_since_skill_review: std::sync::atomic::AtomicU32,
     review_counters_seeded: std::sync::atomic::AtomicBool,
-    cron: std::sync::atomic::AtomicBool,
 }
 
 impl Session {
@@ -352,12 +362,26 @@ impl Session {
             .usage_anchor_json
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok());
+        let tool_calls = messages
+            .iter()
+            .filter_map(|message| {
+                message.tool_calls.as_ref().map(|_| {
+                    (
+                        message.id.clone(),
+                        Arc::new(crate::transcript::parse_tool_calls(
+                            message.tool_calls.as_deref(),
+                        )),
+                    )
+                })
+            })
+            .collect::<crate::transcript::ToolCallCache>();
         Self {
             id: row.id.clone(),
             system_prompt: Mutex::new(row.system_prompt.clone()),
             shell: tokio::sync::Mutex::new(ShellSession::new(workspace.clone(), shell_dir)),
             info: Mutex::new(SessionInfo::from(&row)),
-            messages: Mutex::new(messages),
+            messages: Mutex::new(messages.into_iter().map(Arc::new).collect()),
+            tool_calls: Mutex::new(tool_calls),
             state: Mutex::new(SessionState {
                 activity: SessionActivity::Idle,
                 queue: VecDeque::new(),
@@ -377,11 +401,11 @@ impl Session {
             image_cache: Mutex::new(ImageCache::default()),
             workspace,
             toolsets,
+            kind: row.kind.clone(),
             skills_baseline: Mutex::new(None),
             turns_since_memory_review: std::sync::atomic::AtomicU32::new(0),
             iters_since_skill_review: std::sync::atomic::AtomicU32::new(0),
             review_counters_seeded: std::sync::atomic::AtomicBool::new(false),
-            cron: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -397,11 +421,7 @@ impl Session {
 
     /// Whether this session was created by a cron run.
     pub fn cron(&self) -> bool {
-        self.cron.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn mark_cron(&self) {
-        self.cron.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.kind == "cron"
     }
 
     pub fn skills_baseline(&self) -> Option<std::collections::HashSet<String>> {
@@ -520,8 +540,48 @@ impl Session {
         self.shell.lock().await.seed_state(cwd, env);
     }
 
-    pub fn messages_snapshot(&self) -> Vec<MessageRow> {
+    /// A snapshot that clones only `Arc` pointers: the row bodies stay shared
+    /// with the session until a prune rewrites them.
+    pub fn messages_snapshot(&self) -> Vec<Arc<MessageRow>> {
         self.messages.lock().unwrap().clone()
+    }
+
+    /// Borrow the parsed-call cache for a synchronous request rebuild.
+    pub(crate) fn tool_call_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::transcript::ToolCallCache> {
+        self.tool_calls.lock().unwrap()
+    }
+
+    /// Rough prompt size of the stored history, without cloning it.
+    pub fn estimated_tokens(&self) -> usize {
+        let messages = self.messages.lock().unwrap();
+        messages
+            .iter()
+            .map(|message| crate::compress::message_tokens(message))
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// One page of the in-memory history for the wire/UI, without copying the
+    /// whole transcript. Returns `(rows, total, filtered_total)`.
+    pub fn page_messages(
+        &self,
+        limit: usize,
+        before_seq: Option<i64>,
+    ) -> (Vec<Arc<MessageRow>>, usize, usize) {
+        let messages = self.messages.lock().unwrap();
+        let total = messages.len();
+        let matching = messages
+            .iter()
+            .filter(|message| before_seq.is_none_or(|before| message.seq < before))
+            .collect::<Vec<_>>();
+        let filtered_total = matching.len();
+        let start = filtered_total.saturating_sub(limit);
+        let page = matching[start..]
+            .iter()
+            .map(|row| Arc::clone(row))
+            .collect();
+        (page, total, filtered_total)
     }
 
     /// Load the images the replay window asks for, cached per message.
@@ -533,7 +593,7 @@ impl Session {
     pub async fn load_replay_images(
         &self,
         paths: &crate::paths::PishPaths,
-        history: &[MessageRow],
+        history: &[Arc<MessageRow>],
         plan: crate::attachments::ImageReplayPlan,
     ) -> HashMap<String, Arc<Vec<ImageData>>> {
         let mut out: HashMap<String, Arc<Vec<ImageData>>> = HashMap::new();
@@ -585,7 +645,27 @@ impl Session {
 
     pub async fn reload_messages(&self, store: &Store) -> Result<()> {
         let messages = store.load_messages(&self.id).await?;
-        *self.messages.lock().unwrap() = messages;
+        let tool_calls = messages
+            .iter()
+            .filter_map(|message| {
+                message.tool_calls.as_ref().map(|_| {
+                    (
+                        message.id.clone(),
+                        Arc::new(crate::transcript::parse_tool_calls(
+                            message.tool_calls.as_deref(),
+                        )),
+                    )
+                })
+            })
+            .collect::<crate::transcript::ToolCallCache>();
+        let last_seq = messages
+            .iter()
+            .map(|message| message.seq)
+            .max()
+            .unwrap_or(0);
+        *self.messages.lock().unwrap() = messages.into_iter().map(Arc::new).collect();
+        *self.tool_calls.lock().unwrap() = tool_calls;
+        self.info.lock().unwrap().last_seq = last_seq;
         Ok(())
     }
 
@@ -628,6 +708,53 @@ impl Session {
 
     pub fn is_busy(&self) -> bool {
         self.state.lock().unwrap().activity != SessionActivity::Idle
+    }
+
+    pub fn messages_len(&self) -> usize {
+        self.messages.lock().unwrap().len()
+    }
+
+    /// A session the cache may drop without losing anything a caller could
+    /// observe: no turn, no compaction, no queued prompt, no live review.
+    pub fn is_evictable(&self) -> bool {
+        let (idle, queue_empty, paused) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.activity == SessionActivity::Idle,
+                state.queue.is_empty(),
+                state.paused,
+            )
+        };
+        idle && queue_empty
+            && !paused
+            && self.current_turn.lock().unwrap().is_none()
+            && self
+                .review
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|run| run.is_done())
+    }
+
+    /// Rough resident size of this session, used only for cache accounting.
+    /// It covers the replayable transcript, the decoded image cache and the
+    /// system prompt; per-row struct overhead is approximated.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = self.system_prompt.lock().unwrap().len();
+        {
+            let messages = self.messages.lock().unwrap();
+            for message in messages.iter() {
+                total = total
+                    .saturating_add(message.content.len())
+                    .saturating_add(message.tool_calls.as_deref().map_or(0, str::len))
+                    .saturating_add(message.tool_call_id.as_deref().map_or(0, str::len))
+                    .saturating_add(message.name.as_deref().map_or(0, str::len))
+                    .saturating_add(message.reasoning_content.as_deref().map_or(0, str::len))
+                    .saturating_add(message.attachments_json.as_deref().map_or(0, str::len))
+                    .saturating_add(96);
+            }
+        }
+        total.saturating_add(self.image_cache.lock().unwrap().bytes)
     }
 
     /// Pause the durable queue until an unknown turn is resolved (`/discard`).
@@ -1106,7 +1233,16 @@ impl Session {
                 meta,
             )
             .await?;
-        self.messages.lock().unwrap().push(row.clone());
+        self.messages.lock().unwrap().push(Arc::new(row.clone()));
+        self.info.lock().unwrap().last_seq = row.seq;
+        if row.tool_calls.is_some() {
+            self.tool_calls.lock().unwrap().insert(
+                row.id.clone(),
+                Arc::new(crate::transcript::parse_tool_calls(
+                    row.tool_calls.as_deref(),
+                )),
+            );
+        }
         Ok(row)
     }
 
@@ -1230,7 +1366,7 @@ impl Session {
     pub fn replace_message_content(&self, id: &str, content: &str) {
         let mut messages = self.messages.lock().unwrap();
         if let Some(message) = messages.iter_mut().find(|message| message.id == id) {
-            message.content = content.to_string();
+            Arc::make_mut(message).content = content.to_string();
         }
     }
 
@@ -1241,27 +1377,102 @@ impl Session {
     }
 }
 
+/// Defaults mirror `Config::default()`; tests and embedders that call
+/// `SessionManager::new` get the same bound as the daemon.
+#[cfg(test)]
+const DEFAULT_MAX_CACHED_SESSIONS: usize = 32;
+#[cfg(test)]
+const DEFAULT_MAX_CACHED_SESSION_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct CacheLimits {
+    max_sessions: usize,
+    max_bytes: usize,
+}
+
+#[derive(Default)]
+struct SessionCache {
+    entries: HashMap<String, Arc<Session>>,
+    /// Least-recently-used order; the front is the first eviction candidate.
+    order: VecDeque<String>,
+}
+
+impl SessionCache {
+    fn get(&mut self, id: &str) -> Option<Arc<Session>> {
+        let session = self.entries.get(id)?.clone();
+        self.touch(id);
+        Some(session)
+    }
+
+    fn touch(&mut self, id: &str) {
+        self.order.retain(|key| key != id);
+        self.order.push_back(id.to_string());
+    }
+
+    fn insert(&mut self, session: Arc<Session>) {
+        let id = session.id.clone();
+        self.entries.insert(id.clone(), session);
+        self.touch(&id);
+    }
+
+    fn remove(&mut self, id: &str) -> Option<Arc<Session>> {
+        self.order.retain(|key| key != id);
+        self.entries.remove(id)
+    }
+}
+
 pub struct SessionManager {
     store: Store,
     workspace: PathBuf,
     shell_dir: PathBuf,
     attachments_dir: PathBuf,
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    limits: CacheLimits,
+    sessions: Mutex<SessionCache>,
+    /// Serializes `resume` misses, so two callers can never materialize two
+    /// `Session` values for one id (their in-memory histories would diverge).
+    resume_lock: tokio::sync::Mutex<()>,
+    /// Serializes cron retention passes run by parallel cron jobs.
+    cron_prune: tokio::sync::Mutex<()>,
 }
 
 impl SessionManager {
+    #[cfg(test)]
     pub fn new(
         store: Store,
         workspace: PathBuf,
         shell_dir: PathBuf,
         attachments_dir: PathBuf,
     ) -> Self {
+        Self::new_with_limits(
+            store,
+            workspace,
+            shell_dir,
+            attachments_dir,
+            DEFAULT_MAX_CACHED_SESSIONS,
+            DEFAULT_MAX_CACHED_SESSION_BYTES,
+        )
+    }
+
+    pub fn new_with_limits(
+        store: Store,
+        workspace: PathBuf,
+        shell_dir: PathBuf,
+        attachments_dir: PathBuf,
+        max_cached_sessions: usize,
+        max_cached_session_bytes: usize,
+    ) -> Self {
         Self {
             store,
             workspace,
             shell_dir,
             attachments_dir,
-            sessions: Mutex::new(HashMap::new()),
+            limits: CacheLimits {
+                max_sessions: max_cached_sessions,
+                max_bytes: max_cached_session_bytes,
+            },
+            sessions: Mutex::new(SessionCache::default()),
+            resume_lock: tokio::sync::Mutex::new(()),
+            cron_prune: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1269,23 +1480,43 @@ impl SessionManager {
         &self.store
     }
 
+    /// Cached entry count; tests use this to assert the bound.
+    #[cfg(test)]
+    pub fn cached_len(&self) -> usize {
+        self.sessions.lock().unwrap().entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_cached(&self, id: &str) -> bool {
+        self.sessions.lock().unwrap().entries.contains_key(id)
+    }
+
     pub async fn create(&self, model: &str, system_prompt: String) -> Result<Arc<Session>> {
-        self.create_with(model, system_prompt, self.workspace.clone(), None, "")
+        self.create_kind(model, system_prompt, "user").await
+    }
+
+    pub async fn create_kind(
+        &self,
+        model: &str,
+        system_prompt: String,
+        kind: &str,
+    ) -> Result<Arc<Session>> {
+        self.create_with_kind(model, system_prompt, self.workspace.clone(), None, "", kind)
             .await
     }
 
-    /// Create a session with an explicit workspace, tool subset and title.
-    pub async fn create_with(
+    pub async fn create_with_kind(
         &self,
         model: &str,
         system_prompt: String,
         workspace: PathBuf,
         toolsets: Option<Vec<String>>,
         title: &str,
+        kind: &str,
     ) -> Result<Arc<Session>> {
         let id = Uuid::new_v4().to_string();
         self.store
-            .create_session(&id, "", model, &system_prompt)
+            .create_session_with_kind(&id, "", model, &system_prompt, kind)
             .await?;
         let row = self
             .store
@@ -1299,10 +1530,7 @@ impl SessionManager {
             self.shell_dir.join(&id),
             toolsets,
         ));
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(id.clone(), session.clone());
+        self.cache_session(session.clone());
         if !title.is_empty() {
             session.set_title(&self.store, title).await?;
         }
@@ -1318,15 +1546,19 @@ impl SessionManager {
         toolsets: Option<Vec<String>>,
         title: &str,
     ) -> Result<Arc<Session>> {
-        let session = self
-            .create_with(model, system_prompt, workspace, toolsets, title)
-            .await?;
-        session.mark_cron();
-        Ok(session)
+        self.create_with_kind(model, system_prompt, workspace, toolsets, title, "cron")
+            .await
     }
 
     pub async fn resume(&self, id: &str) -> Result<Arc<Session>> {
-        if let Some(session) = self.sessions.lock().unwrap().get(id).cloned() {
+        if let Some(session) = self.sessions.lock().unwrap().get(id) {
+            return Ok(session);
+        }
+        // A miss must load once: the second caller waits here and then finds
+        // the entry. Two live `Session`s for one id would each keep their own
+        // message snapshot and silently diverge.
+        let _loading = self.resume_lock.lock().await;
+        if let Some(session) = self.sessions.lock().unwrap().get(id) {
             return Ok(session);
         }
 
@@ -1342,10 +1574,7 @@ impl SessionManager {
             self.workspace.clone(),
             self.shell_dir.join(id),
         ));
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), session.clone());
+        self.cache_session(session.clone());
         Ok(session)
     }
 
@@ -1353,10 +1582,10 @@ impl SessionManager {
         self.resume(id).await
     }
 
-    pub async fn list(&self, limit: i64) -> Result<Vec<SessionInfo>> {
+    pub async fn list(&self, limit: i64, include_cron: bool) -> Result<Vec<SessionInfo>> {
         Ok(self
             .store
-            .list_sessions(limit)
+            .list_sessions(limit, include_cron)
             .await?
             .iter()
             .map(SessionInfo::from)
@@ -1370,12 +1599,127 @@ impl SessionManager {
             .sessions
             .lock()
             .unwrap()
+            .entries
             .values()
             .filter(|session| session.is_busy())
             .map(|session| session.id.clone())
             .collect();
         busy.sort();
         busy
+    }
+
+    /// Drop a cached session without touching its row or files. Used by cron
+    /// after a run: the caller owns the only remaining `Arc` by then, and the
+    /// durable transcript stays available through `resume`.
+    ///
+    /// The strong-count check that protects LRU eviction is intentionally not
+    /// applied here: a turn task may still hold a clone for a few instructions
+    /// after the terminal event, but it never mutates the session again.
+    pub fn forget(&self, id: &str) -> bool {
+        let mut cache = self.sessions.lock().unwrap();
+        let Some(session) = cache.entries.get(id) else {
+            return false;
+        };
+        if session.is_busy() || session.queued_len() > 0 {
+            return false;
+        }
+        cache.remove(id);
+        true
+    }
+
+    /// Delete cron sessions beyond the retention window, together with their
+    /// shell and attachment directories. A running session is left alone: the
+    /// next pass (or the next run) will catch it.
+    pub async fn prune_cron_sessions(&self, keep: usize) -> Result<usize> {
+        if keep == 0 {
+            return Ok(0);
+        }
+        let _guard = self.cron_prune.lock().await;
+        let ids = self.store.cron_session_ids_beyond(keep as i64).await?;
+        let mut removed = 0;
+        for id in ids {
+            let cached = self.sessions.lock().unwrap().entries.get(&id).cloned();
+            if cached.as_ref().is_some_and(|session| {
+                session.is_busy() || session.review_running() || session.queued_len() > 0
+            }) {
+                continue;
+            }
+            if let Err(err) = self
+                .store
+                .cancel_queued_admissions(&id, "cron session expired")
+                .await
+            {
+                log::warn!("取消过期 cron 会话的排队回合失败 {id}: {err:#}");
+            }
+            if let Err(err) = self.store.delete_session(&id).await {
+                log::warn!("删除过期 cron 会话失败 {id}: {err:#}");
+                continue;
+            }
+            self.sessions.lock().unwrap().remove(&id);
+            self.remove_session_dirs(&id);
+            removed += 1;
+        }
+        if removed > 0 {
+            log::info!("清理 {removed} 个超出保留窗口的 cron 会话");
+        }
+        Ok(removed)
+    }
+
+    fn cache_session(&self, session: Arc<Session>) {
+        let mut cache = self.sessions.lock().unwrap();
+        cache.insert(session);
+        self.evict_locked(&mut cache);
+    }
+
+    /// Evict idle, unreferenced sessions until both limits hold.
+    ///
+    /// `Arc::strong_count == 1` is the safety gate: while it holds, the map is
+    /// the only owner, so no request can be mid-turn on this value. A caller
+    /// that raced `get` either cloned before the removal (count > 1 → no
+    /// eviction) or arrives after it (fresh `resume` from the DB).
+    fn evict_locked(&self, cache: &mut SessionCache) {
+        if self.limits.max_sessions == 0 && self.limits.max_bytes == 0 {
+            return;
+        }
+        let mut bytes: usize = cache
+            .entries
+            .values()
+            .map(|session| session.estimated_bytes())
+            .sum();
+        loop {
+            let over_count =
+                self.limits.max_sessions > 0 && cache.entries.len() > self.limits.max_sessions;
+            let over_bytes = self.limits.max_bytes > 0 && bytes > self.limits.max_bytes;
+            if !over_count && !over_bytes {
+                return;
+            }
+            let victim = cache
+                .order
+                .iter()
+                .find(|id| {
+                    cache.entries.get(*id).is_some_and(|session| {
+                        Arc::strong_count(session) == 1 && session.is_evictable()
+                    })
+                })
+                .cloned();
+            let Some(id) = victim else {
+                return;
+            };
+            if let Some(session) = cache.remove(&id) {
+                bytes = bytes.saturating_sub(session.estimated_bytes());
+                log::debug!("逐出空闲会话 {id}（缓存 {} 个）", cache.entries.len());
+            }
+        }
+    }
+
+    fn remove_session_dirs(&self, id: &str) {
+        let _ = std::fs::remove_dir_all(self.shell_dir.join(id));
+        let attachments = self.attachments_dir.join(id);
+        if let Err(err) = std::fs::remove_dir_all(&attachments)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("删除会话附件失败 {}: {err}", attachments.display());
+        }
     }
 
     pub async fn resolve_unknown(&self, session_id: &str) -> Result<usize> {
@@ -1386,7 +1730,7 @@ impl SessionManager {
     }
 
     pub async fn delete(&self, id: &str) -> Result<()> {
-        let session = self.sessions.lock().unwrap().get(id).cloned();
+        let session = self.sessions.lock().unwrap().entries.get(id).cloned();
         if session.is_none() && self.store.get_session(id).await?.is_none() {
             bail!("会话不存在: {id}");
         }
@@ -1425,15 +1769,9 @@ impl SessionManager {
             return Err(err);
         }
         self.sessions.lock().unwrap().remove(id);
-        let _ = std::fs::remove_dir_all(self.shell_dir.join(id));
         // The row is already committed: file cleanup is best-effort, like Hermes'
         // post-delete retention work. A failure must not resurrect the session.
-        let attachments = self.attachments_dir.join(id);
-        if let Err(err) = std::fs::remove_dir_all(&attachments)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            log::warn!("删除会话附件失败 {}: {err}", attachments.display());
-        }
+        self.remove_session_dirs(id);
         Ok(())
     }
 
@@ -1739,5 +2077,248 @@ mod queue_tests {
         let items = harness.session.queue_snapshot();
         assert_eq!(items[0].kind, "notice");
         harness.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::turn_loop::test_support::{harness, spawn};
+
+    fn prompt(text: &str, events: &TurnEvents) -> QueuedPrompt {
+        QueuedPrompt {
+            admission_id: Uuid::new_v4().to_string(),
+            turn_id: Uuid::new_v4().to_string(),
+            input: TurnInput::text(text),
+            kind: PromptKind::User,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            cancel: CancellationToken::new(),
+            events: events.clone(),
+        }
+    }
+
+    fn manager(state: &crate::daemon::AppState, dir: &Path, max_sessions: usize) -> SessionManager {
+        SessionManager::new_with_limits(
+            state.sessions.store().clone(),
+            state.config.workspace.clone(),
+            dir.join("shell"),
+            dir.join("attachments"),
+            max_sessions,
+            0,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_bounds_idle_sessions_and_resume_restores_history() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let manager = manager(&harness.state, &harness.dir, 3);
+
+        let mut ids = Vec::new();
+        for index in 0..100 {
+            let session = manager
+                .create("m", format!("system-{index}"))
+                .await
+                .unwrap();
+            session
+                .push_message(manager.store(), "user", &format!("hello-{index}"))
+                .await
+                .unwrap();
+            ids.push(session.id.clone());
+            drop(session);
+        }
+        assert!(
+            manager.cached_len() <= 3,
+            "cache grew to {} entries",
+            manager.cached_len()
+        );
+
+        // The first ten sessions were evicted; their transcript comes back
+        // from the database on resume, not from memory.
+        let resumed = manager.resume(&ids[0]).await.unwrap();
+        assert_eq!(resumed.messages_len(), 1);
+        assert_eq!(resumed.messages_snapshot()[0].content, "hello-0");
+        assert_eq!(resumed.info().last_seq, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eviction_never_drops_a_running_or_queued_session() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let manager = manager(&harness.state, &harness.dir, 1);
+
+        let busy = manager.create("m", "busy".to_string()).await.unwrap();
+        let (events, _rx) = crate::turn::turn_events();
+        assert!(matches!(
+            busy.begin_or_enqueue(prompt("go", &events), QueuePlacement::Back, 8),
+            Ok(StartOutcome::Started(_))
+        ));
+        assert!(!busy.is_evictable(), "a running turn is not evictable");
+        let weak = Arc::downgrade(&busy);
+        drop(busy);
+
+        // Creating more sessions forces eviction passes.
+        for index in 0..5 {
+            let session = manager.create("m", format!("other-{index}")).await.unwrap();
+            drop(session);
+        }
+        assert!(
+            weak.upgrade().is_some(),
+            "a session with a live turn must stay in the cache"
+        );
+        assert!(manager.cached_len() <= 2, "busy entry plus the current one");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forget_only_removes_idle_sessions() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let manager = manager(&harness.state, &harness.dir, 0);
+
+        let session = manager.create("m", "idle".to_string()).await.unwrap();
+        let id = session.id.clone();
+        drop(session);
+        assert!(manager.forget(&id));
+        assert_eq!(manager.cached_len(), 0);
+        assert!(manager.resume(&id).await.is_ok());
+
+        let busy = manager.resume(&id).await.unwrap();
+        let (events, _rx) = crate::turn::turn_events();
+        assert!(
+            busy.begin_or_enqueue(prompt("go", &events), QueuePlacement::Back, 8)
+                .is_ok()
+        );
+        drop(busy);
+        assert!(!manager.forget(&id), "a running session is not forgotten");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cron_retention_trims_rows_and_directories() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let manager = manager(&harness.state, &harness.dir, 1);
+        let shell_root = harness.dir.join("shell");
+        let attachments_root = harness.dir.join("attachments");
+        let workspace = harness.state.config.workspace.clone();
+
+        let mut ids = Vec::new();
+        for index in 0..5 {
+            let session = manager
+                .create_cron(
+                    "m",
+                    "system".to_string(),
+                    workspace.clone(),
+                    None,
+                    &format!("cron: job-{index}"),
+                )
+                .await
+                .unwrap();
+            assert!(session.cron(), "cron kind must survive the DB round-trip");
+            std::fs::create_dir_all(shell_root.join(&session.id)).unwrap();
+            std::fs::create_dir_all(attachments_root.join(&session.id)).unwrap();
+            ids.push(session.id.clone());
+            drop(session);
+        }
+        assert!(
+            manager.cached_len() <= 1,
+            "idle sessions were evicted ({} left)",
+            manager.cached_len()
+        );
+
+        let removed = manager.prune_cron_sessions(2).await.unwrap();
+        assert_eq!(removed, 3);
+        let rows = manager.list(50, true).await.unwrap();
+        assert_eq!(rows.iter().filter(|row| row.kind == "cron").count(), 2);
+        assert!(
+            manager
+                .list(50, false)
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.kind != "cron"),
+            "cron rows stay hidden from the default picker"
+        );
+
+        let mut survivors = 0;
+        for id in &ids {
+            if manager.store().session_exists(id).await.unwrap() {
+                survivors += 1;
+            }
+        }
+        assert_eq!(survivors, 2);
+        let shell_dirs = std::fs::read_dir(&shell_root).unwrap().count();
+        let attachment_dirs = std::fs::read_dir(&attachments_root).unwrap().count();
+        assert_eq!(shell_dirs, 2);
+        assert_eq!(attachment_dirs, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pages_and_token_estimate_never_copy_the_whole_history() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        for index in 0..6 {
+            harness
+                .session
+                .push_message(
+                    harness.state.sessions.store(),
+                    "user",
+                    &format!("message-{index}"),
+                )
+                .await
+                .unwrap();
+        }
+        let info = harness.session.info();
+        assert_eq!(info.last_seq, 6, "info tracks the newest row");
+
+        let (page, total, filtered) = harness.session.page_messages(2, None);
+        assert_eq!((page.len(), total, filtered), (2, 6, 6));
+        assert_eq!(page[1].content, "message-5");
+        let (page, _, filtered) = harness.session.page_messages(10, Some(5));
+        assert_eq!(filtered, 4);
+        assert_eq!(page.last().unwrap().seq, 4);
+        assert!(harness.session.estimated_tokens() > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_rows_omit_the_system_prompt_and_filter_cron() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let store = harness.state.sessions.store().clone();
+
+        let user = haness_create_user(&store).await;
+        store
+            .create_session_with_kind(
+                &Uuid::new_v4().to_string(),
+                "cron: x",
+                "m",
+                "prompt",
+                "cron",
+            )
+            .await
+            .unwrap();
+
+        let rows = store.list_sessions(50, false).await.unwrap();
+        assert!(!rows.iter().any(|row| row.kind == "cron"));
+        let user_row = rows
+            .iter()
+            .find(|row| row.id == user)
+            .expect("the user session is listed");
+        assert!(
+            user_row.system_prompt.is_empty(),
+            "the summary query must not read the largest column"
+        );
+
+        let all = store.list_sessions(50, true).await.unwrap();
+        assert!(all.iter().any(|row| row.kind == "cron"));
+        assert_eq!(all.len(), rows.len() + 1);
+    }
+
+    async fn haness_create_user(store: &Store) -> String {
+        let id = Uuid::new_v4().to_string();
+        store
+            .create_session(&id, "", "m", "a very long system prompt")
+            .await
+            .unwrap();
+        id
     }
 }

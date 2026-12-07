@@ -9,6 +9,7 @@
 //! Run with `cargo test --release perf_ -- --nocapture`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::attachments::{ImageReplayPlan, StoredImage};
@@ -69,16 +70,16 @@ fn row(seq: i64, role: &str, content: &str) -> MessageRow {
     }
 }
 
-fn image_row(seq: i64, stored: &[StoredImage]) -> MessageRow {
+fn image_row(seq: i64, stored: &[StoredImage]) -> Arc<MessageRow> {
     let mut row = row(seq, "user", "[image attached]");
     row.attachments_json = Some(serde_json::to_string(stored).unwrap());
     row.image_count = stored.len() as i64;
-    row
+    Arc::new(row)
 }
 
 /// The pre-refactor builder: load every attachment of every row on every
 /// request, whether or not the model ever gets to see it.
-fn legacy_all_images(attachments: &Path, history: &[MessageRow]) -> usize {
+fn legacy_all_images(attachments: &Path, history: &[Arc<MessageRow>]) -> usize {
     let mut bytes = 0usize;
     for row in history {
         if let Some(json) = row.attachments_json.as_deref() {
@@ -126,7 +127,7 @@ async fn perf_image_replay_reads_only_the_window() {
         };
         let stored = crate::attachments::store_image(&paths, "s", &image).unwrap();
         history.push(image_row(seq as i64 + 1, &[stored]));
-        history.push(row(seq as i64 + 1, "assistant", "ok"));
+        history.push(Arc::new(row(seq as i64 + 1, "assistant", "ok")));
     }
 
     // Legacy: every request re-reads all 300 images. A turn makes more than one
@@ -153,8 +154,15 @@ async fn perf_image_replay_reads_only_the_window() {
     crate::perf::reset();
     let new_start = Instant::now();
     let images = session.load_replay_images(&paths, &history, plan).await;
-    let messages =
-        crate::transcript::build_api_messages("sys", &history, None, &images, plan).unwrap();
+    let messages = crate::transcript::build_api_messages(
+        "sys",
+        &history,
+        None,
+        &images,
+        plan,
+        &session.tool_call_cache(),
+    )
+    .unwrap();
     // The second request in the same turn comes from the cache.
     let again = session.load_replay_images(&paths, &history, plan).await;
     assert_eq!(again.len(), images.len());
@@ -190,7 +198,7 @@ async fn perf_image_replay_reads_only_the_window() {
 
 /// The pre-refactor budget: one full BPE encode of the whole transcript per
 /// request.
-fn legacy_full_bpe(system_prompt: &str, history: &[MessageRow]) -> usize {
+fn legacy_full_bpe(system_prompt: &str, history: &[Arc<MessageRow>]) -> usize {
     use tiktoken_rs::cl100k_base_singleton;
     let mut text = String::new();
     text.push_str(system_prompt);
@@ -220,11 +228,11 @@ fn perf_compression_budget_is_a_delta() {
             1 => "assistant",
             _ => "tool",
         };
-        history.push(row(
+        history.push(Arc::new(row(
             seq as i64 + 1,
             role,
             &format!("message {seq} about the deployment: {}", "x".repeat(120)),
-        ));
+        )));
     }
     let system_prompt = "system prompt";
 
@@ -243,7 +251,7 @@ fn perf_compression_budget_is_a_delta() {
     };
     // One appended row: the steady state of a long conversation.
     let mut extended = history.clone();
-    extended.push(row(MESSAGES as i64 + 1, "user", "next question"));
+    extended.push(Arc::new(row(MESSAGES as i64 + 1, "user", "next question")));
 
     crate::perf::reset();
     let new_start = Instant::now();
@@ -265,7 +273,10 @@ fn perf_compression_budget_is_a_delta() {
     // under-count relative to it.
     let full = crate::compression::budget_tokens(None, &extended, system_prompt, 1_000);
     let expected = estimate_tokens_rough(system_prompt)
-        + extended.iter().map(message_tokens).sum::<usize>()
+        + extended
+            .iter()
+            .map(|message| message_tokens(message))
+            .sum::<usize>()
         + 1_000;
     assert_eq!(full, expected);
     assert_eq!(
@@ -345,4 +356,84 @@ fn perf_telegram_renders_once_per_reply() {
         plain,
         crate::telegram_markdown::plain_squash(&crate::telegram_markdown::plain_text(&formatted))
     );
+}
+
+fn tool_history(rounds: usize) -> Vec<Arc<MessageRow>> {
+    let mut rows = Vec::with_capacity(rounds * 5);
+    for round in 0..rounds {
+        rows.push(Arc::new(row(
+            rows.len() as i64 + 1,
+            "user",
+            &format!("question {round}"),
+        )));
+        let calls = serde_json::json!([
+            {"id": format!("c{round}-a"), "name": "read_file", "arguments": "{\"path\":\"a\"}"},
+            {"id": format!("c{round}-b"), "name": "grep", "arguments": "{\"pattern\":\"x\"}"}
+        ]);
+        let mut assistant = row(rows.len() as i64 + 1, "assistant", "");
+        assistant.tool_calls = Some(serde_json::to_string(&calls).unwrap());
+        rows.push(Arc::new(assistant));
+        let mut first_tool = row(rows.len() as i64 + 1, "tool", "file body");
+        first_tool.tool_call_id = Some(format!("c{round}-a"));
+        rows.push(Arc::new(first_tool));
+        let mut second_tool = row(rows.len() as i64 + 1, "tool", "grep hits");
+        second_tool.tool_call_id = Some(format!("c{round}-b"));
+        rows.push(Arc::new(second_tool));
+        rows.push(Arc::new(row(
+            rows.len() as i64 + 1,
+            "assistant",
+            &format!("answer {round}"),
+        )));
+    }
+    rows
+}
+
+/// The request rebuild must not re-parse `tool_calls` or clone the transcript:
+/// the session's parse cache is reused and the healthy history stays borrowed.
+#[test]
+fn perf_transcript_review_parses_nothing_and_copies_once_per_row() {
+    use std::collections::HashMap;
+
+    use crate::transcript::{ToolCallCache, build_api_messages, needs_repair, parse_tool_calls};
+
+    let _perf = crate::perf::guard();
+    let history = tool_history(100);
+    let mut cache = ToolCallCache::new();
+    for message in &history {
+        if message.tool_calls.is_some() {
+            cache.insert(
+                message.id.clone(),
+                Arc::new(parse_tool_calls(message.tool_calls.as_deref())),
+            );
+        }
+    }
+    assert!(
+        !needs_repair(&history, &cache),
+        "the fixture must exercise the borrowed fast path"
+    );
+
+    let plan = ImageReplayPlan::new(0, 0);
+    let images = HashMap::new();
+    crate::perf::reset();
+    let first = build_api_messages("sys", &history, None, &images, plan, &cache).unwrap();
+    let once = crate::perf::snapshot();
+    let second = build_api_messages("sys", &history, None, &images, plan, &cache).unwrap();
+    let twice = crate::perf::snapshot();
+
+    println!(
+        "transcript rebuild: {} parses, {} content copies, {} message builds for {} rows x2",
+        twice.tool_call_parses,
+        twice.history_content_copies,
+        twice.api_message_builds,
+        history.len()
+    );
+    assert_eq!(twice.tool_call_parses, 0, "cache hits must not re-parse");
+    assert_eq!(twice.history_content_copies, 0, "no merge copies");
+    assert_eq!(
+        once.api_message_builds,
+        history.len() as u64,
+        "one owned message per row per rebuild"
+    );
+    assert_eq!(twice.api_message_builds, history.len() as u64 * 2);
+    assert_eq!(first.len(), second.len());
 }

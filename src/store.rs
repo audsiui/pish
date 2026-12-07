@@ -15,6 +15,8 @@ pub struct SessionRow {
     pub title: String,
     pub model: String,
     pub system_prompt: String,
+    /// `user`, `cron` or `ephemeral`; see `migrations/0017_session_kind.sql`.
+    pub kind: String,
     pub created_at: String,
     pub updated_at: String,
     pub prompt_tokens: i64,
@@ -36,6 +38,9 @@ pub struct SessionRow {
     pub reasoning_effort: Option<String>,
     /// Provider-reported prompt size anchored at a known history position.
     pub usage_anchor_json: Option<String>,
+    /// Newest active message sequence, so a caller can record a replay baseline
+    /// without fetching the last page of the transcript.
+    pub last_seq: i64,
 }
 
 #[derive(Debug, Clone, Default, FromRow, serde::Serialize, serde::Deserialize)]
@@ -56,6 +61,9 @@ pub struct MessageRow {
     /// Raw thinking-mode `reasoning_content` returned with this assistant turn.
     /// Replayed verbatim; DeepSeek/Kimi require the field on later requests.
     pub reasoning_content: Option<String>,
+    /// Wire field `reasoning_content` arrived on (`reasoning_content` or
+    /// `reasoning`); replayed on the same field. `None` on pre-migration rows.
+    pub reasoning_carrier: Option<String>,
     /// Rough token count of `role` + `content` + `tool_calls`, filled at write
     /// time so a budget never re-encodes the transcript. `None` on rows written
     /// before the column existed; the backfill fills those.
@@ -63,6 +71,24 @@ pub struct MessageRow {
     /// Number of images in `attachments_json`, cached so token accounting never
     /// parses the JSON on the hot path.
     pub image_count: i64,
+}
+
+/// Borrow a stored message whether the caller holds rows outright (tests,
+/// Kani proofs) or `Arc<MessageRow>` (a session snapshot).
+pub trait MessageRef {
+    fn message(&self) -> &MessageRow;
+}
+
+impl MessageRef for MessageRow {
+    fn message(&self) -> &MessageRow {
+        self
+    }
+}
+
+impl MessageRef for std::sync::Arc<MessageRow> {
+    fn message(&self) -> &MessageRow {
+        self
+    }
 }
 
 #[derive(Debug, Clone, FromRow, serde::Serialize)]
@@ -129,6 +155,7 @@ pub struct MessageMeta {
     pub tool_duration_ms: Option<i64>,
     pub attachments_json: Option<String>,
     pub reasoning_content: Option<String>,
+    pub reasoning_carrier: Option<crate::reasoning::ReasoningCarrier>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +291,7 @@ impl Store {
         Ok(store)
     }
 
+    #[cfg(test)]
     pub async fn create_session(
         &self,
         id: &str,
@@ -271,16 +299,29 @@ impl Store {
         model: &str,
         system_prompt: &str,
     ) -> Result<()> {
+        self.create_session_with_kind(id, title, model, system_prompt, "user")
+            .await
+    }
+
+    pub async fn create_session_with_kind(
+        &self,
+        id: &str,
+        title: &str,
+        model: &str,
+        system_prompt: &str,
+        kind: &str,
+    ) -> Result<()> {
         let now = now();
         sqlx::query(
             "INSERT INTO sessions
-             (id, title, model, system_prompt, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+             (id, title, model, system_prompt, kind, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(title)
         .bind(model)
         .bind(system_prompt)
+        .bind(kind)
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -290,12 +331,14 @@ impl Store {
 
     pub async fn get_session(&self, id: &str) -> Result<Option<SessionRow>> {
         let row = sqlx::query_as::<_, SessionRow>(
-            "SELECT id, title, model, system_prompt, created_at, updated_at,
+            "SELECT id, title, model, system_prompt, kind, created_at, updated_at,
                     prompt_tokens, completion_tokens, total_tokens, active_turn, interrupted_at,
                     cached_tokens, reasoning_tokens, estimated_cost_usd, last_exit_reason,
                     last_error, queue_paused, compression_failures, compression_cooldown_until,
                     compression_ineffective, compression_verdict_pending, compression_last_error,
-                    reasoning_effort, usage_anchor_json
+                    reasoning_effort, usage_anchor_json,
+                    COALESCE((SELECT MAX(seq) FROM messages
+                              WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq
              FROM sessions WHERE id = ?",
         )
         .bind(id)
@@ -304,20 +347,49 @@ impl Store {
         Ok(row)
     }
 
-    pub async fn list_sessions(&self, limit: i64) -> Result<Vec<SessionRow>> {
+    /// Newest sessions for the picker. `include_cron` is off by default: a
+    /// periodic job would otherwise push every real conversation out of the
+    /// list. The `system_prompt` column is intentionally not read here — a
+    /// summary row never needs it, and it is by far the largest column.
+    pub async fn list_sessions(&self, limit: i64, include_cron: bool) -> Result<Vec<SessionRow>> {
         let rows = sqlx::query_as::<_, SessionRow>(
-            "SELECT id, title, model, system_prompt, created_at, updated_at,
+            "SELECT id, title, model, '' AS system_prompt, kind, created_at, updated_at,
                     prompt_tokens, completion_tokens, total_tokens, active_turn, interrupted_at,
                     cached_tokens, reasoning_tokens, estimated_cost_usd, last_exit_reason,
                     last_error, queue_paused, compression_failures, compression_cooldown_until,
                     compression_ineffective, compression_verdict_pending, compression_last_error,
-                    reasoning_effort, usage_anchor_json
-             FROM sessions ORDER BY updated_at DESC LIMIT ?",
+                    reasoning_effort, usage_anchor_json,
+                    COALESCE((SELECT MAX(seq) FROM messages
+                              WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq
+             FROM sessions
+             WHERE (? = 1 OR kind <> 'cron')
+             ORDER BY updated_at DESC LIMIT ?",
         )
+        .bind(i64::from(include_cron))
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    /// Cron session ids beyond the retention window, oldest first.
+    pub async fn cron_session_ids_beyond(&self, keep: i64) -> Result<Vec<String>> {
+        let ids = sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE kind = 'cron'
+             ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?",
+        )
+        .bind(keep.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+
+    pub async fn session_exists(&self, id: &str) -> Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM sessions WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(found.is_some())
     }
 
     pub async fn session_count(&self) -> Result<i64> {
@@ -926,10 +998,10 @@ impl Store {
             "INSERT INTO messages
              (id, session_id, role, content, tool_calls, tool_call_id, name, seq, created_at,
               finish_reason, tool_status, tool_duration_ms, attachments_json,
-              reasoning_content, rough_text_tokens, image_count)
+              reasoning_content, reasoning_carrier, rough_text_tokens, image_count)
              VALUES (?, ?, ?, ?, ?, ?, ?,
                      (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?),
-                     ?, ?, ?, ?, ?, ?, ?, ?)
+                     ?, ?, ?, ?, ?, ?, ?, ?, ?)
              RETURNING seq",
         )
         .bind(id)
@@ -946,6 +1018,7 @@ impl Store {
         .bind(meta.tool_duration_ms)
         .bind(meta.attachments_json.as_deref())
         .bind(meta.reasoning_content.as_deref())
+        .bind(meta.reasoning_carrier.map(|carrier| carrier.as_str()))
         .bind(rough_text_tokens)
         .bind(image_count)
         .fetch_one(&self.pool)
@@ -966,6 +1039,9 @@ impl Store {
             tool_duration_ms: meta.tool_duration_ms,
             attachments_json: meta.attachments_json,
             reasoning_content: meta.reasoning_content,
+            reasoning_carrier: meta
+                .reasoning_carrier
+                .map(|carrier| carrier.as_str().to_string()),
             rough_text_tokens: Some(rough_text_tokens),
             image_count,
         })
@@ -975,7 +1051,7 @@ impl Store {
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
                     created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
-                    reasoning_content, rough_text_tokens, image_count
+                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count
              FROM messages WHERE session_id = ? AND archived = 0
              ORDER BY seq ASC, id ASC",
         )
@@ -1006,7 +1082,7 @@ impl Store {
         let row = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
                     created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
-                    reasoning_content, rough_text_tokens, image_count
+                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count
              FROM messages WHERE id = ?",
         )
         .bind(id)
@@ -1038,7 +1114,7 @@ impl Store {
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
                     created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
-                    reasoning_content, rough_text_tokens, image_count
+                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count
              FROM messages
              WHERE session_id = ? AND seq BETWEEN ? AND ? AND archived IN (0, 1)
              ORDER BY seq ASC, archived ASC, id ASC",
@@ -1065,7 +1141,7 @@ impl Store {
         let mut rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
                     created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
-                    reasoning_content, rough_text_tokens, image_count
+                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count
              FROM messages
              WHERE session_id = ? AND archived = 0 AND seq < ?
              ORDER BY seq DESC LIMIT ?",
@@ -2277,5 +2353,96 @@ mod tests {
         assert_eq!(store.count_compression_summaries("s1").await.unwrap(), 2);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod carrier_tests {
+    use super::*;
+    use crate::reasoning::ReasoningCarrier;
+    use std::path::Path;
+
+    fn test_paths(dir: &Path) -> PishPaths {
+        PishPaths {
+            home: dir.to_path_buf(),
+            config: dir.join("config.json"),
+            db: dir.join("state.db"),
+            lock: dir.join("pish.lock"),
+            socket: dir.join("pish.sock"),
+            logs: dir.join("logs"),
+            memories: dir.join("memories"),
+            skills: dir.join("skills"),
+            attachments: dir.join("attachments"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_carrier_round_trips_and_legacy_rows_stay_null() {
+        let dir = std::env::temp_dir().join(format!("pish-store-carrier-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        let store = Store::open(&paths).await.unwrap();
+        store
+            .create_session("s1", "Carrier", "mock", "system")
+            .await
+            .unwrap();
+
+        let insert = |id: &'static str, carrier: Option<ReasoningCarrier>| {
+            let store = store.clone();
+            async move {
+                store
+                    .insert_message_with_meta(
+                        id,
+                        "s1",
+                        NewMessage {
+                            role: "assistant",
+                            content: "answer",
+                            tool_calls: None,
+                            tool_call_id: None,
+                            name: None,
+                        },
+                        MessageMeta {
+                            reasoning_content: Some("because".to_string()),
+                            reasoning_carrier: carrier,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        insert("m1", Some(ReasoningCarrier::Reasoning)).await;
+        insert("m2", Some(ReasoningCarrier::Content)).await;
+        insert("m3", None).await;
+
+        let rows = store.load_messages("s1").await.unwrap();
+        assert_eq!(rows[0].reasoning_carrier.as_deref(), Some("reasoning"));
+        assert_eq!(
+            rows[1].reasoning_carrier.as_deref(),
+            Some("reasoning_content")
+        );
+        assert_eq!(
+            rows[2].reasoning_carrier, None,
+            "a pre-migration row keeps the legacy default"
+        );
+
+        // The other single-row read paths must carry the column too.
+        let by_id = store.load_message_by_id("m1").await.unwrap().unwrap();
+        assert_eq!(by_id.reasoning_carrier.as_deref(), Some("reasoning"));
+        let around = store.load_messages_around("s1", "m2", 1).await.unwrap();
+        assert!(
+            around
+                .iter()
+                .any(|row| row.reasoning_carrier.as_deref() == Some("reasoning_content")),
+            "{around:?}"
+        );
+        let before = store.load_messages_before("s1", 3, 10).await.unwrap();
+        assert!(
+            before
+                .iter()
+                .any(|row| row.reasoning_carrier.as_deref() == Some("reasoning")),
+            "{before:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -13,6 +13,9 @@ static MARKDOWN_RENDERS: AtomicU64 = AtomicU64::new(0);
 static BOT_CONSTRUCTIONS: AtomicU64 = AtomicU64::new(0);
 static BPE_ENCODES: AtomicU64 = AtomicU64::new(0);
 static TOOL_PAYLOAD_BUILDS: AtomicU64 = AtomicU64::new(0);
+static TOOL_CALL_PARSES: AtomicU64 = AtomicU64::new(0);
+static API_MESSAGE_BUILDS: AtomicU64 = AtomicU64::new(0);
+static HISTORY_CONTENT_COPIES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Snapshot {
@@ -22,6 +25,9 @@ pub(crate) struct Snapshot {
     pub(crate) bot_constructions: u64,
     pub(crate) bpe_encodes: u64,
     pub(crate) tool_payload_builds: u64,
+    pub(crate) tool_call_parses: u64,
+    pub(crate) api_message_builds: u64,
+    pub(crate) history_content_copies: u64,
 }
 
 pub(crate) fn bump_image_load(bytes: u64) {
@@ -45,6 +51,18 @@ pub(crate) fn bump_tool_payload_build() {
     TOOL_PAYLOAD_BUILDS.fetch_add(1, Ordering::Relaxed);
 }
 
+pub(crate) fn bump_tool_call_parse() {
+    TOOL_CALL_PARSES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn bump_api_message_build() {
+    API_MESSAGE_BUILDS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn bump_history_content_copy() {
+    HISTORY_CONTENT_COPIES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Serialize tests that read the shared counters: `cargo test` runs them in
 /// parallel threads, and one test's `reset` would otherwise zero another's
 /// measurement.
@@ -60,6 +78,9 @@ pub(crate) fn reset() {
     BOT_CONSTRUCTIONS.store(0, Ordering::Relaxed);
     BPE_ENCODES.store(0, Ordering::Relaxed);
     TOOL_PAYLOAD_BUILDS.store(0, Ordering::Relaxed);
+    TOOL_CALL_PARSES.store(0, Ordering::Relaxed);
+    API_MESSAGE_BUILDS.store(0, Ordering::Relaxed);
+    HISTORY_CONTENT_COPIES.store(0, Ordering::Relaxed);
 }
 
 pub(crate) fn snapshot() -> Snapshot {
@@ -70,5 +91,8 @@ pub(crate) fn snapshot() -> Snapshot {
         bot_constructions: BOT_CONSTRUCTIONS.load(Ordering::Relaxed),
         bpe_encodes: BPE_ENCODES.load(Ordering::Relaxed),
         tool_payload_builds: TOOL_PAYLOAD_BUILDS.load(Ordering::Relaxed),
+        tool_call_parses: TOOL_CALL_PARSES.load(Ordering::Relaxed),
+        api_message_builds: API_MESSAGE_BUILDS.load(Ordering::Relaxed),
+        history_content_copies: HISTORY_CONTENT_COPIES.load(Ordering::Relaxed),
     }
 }

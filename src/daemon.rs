@@ -82,7 +82,9 @@ pub(crate) struct AppState {
 
 /// The request-side tool surface and its token cost.
 pub(crate) struct ToolPayload {
-    pub definitions: Vec<openai_dive::v1::resources::chat::ChatCompletionTool>,
+    /// Shared with the request builder, which needs an owned `Vec`. The cache
+    /// hands the same `Arc` to every turn; only the per-request intake copies.
+    pub definitions: Arc<Vec<openai_dive::v1::resources::chat::ChatCompletionTool>>,
     pub tokens: usize,
 }
 
@@ -148,7 +150,7 @@ pub(crate) fn tool_payload_for(
         }
     };
     let payload = Arc::new(ToolPayload {
-        definitions,
+        definitions: Arc::new(definitions),
         tokens,
     });
     if let Ok(mut cache) = state.tool_payloads.lock() {
@@ -204,11 +206,13 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         AdapterHealth::disabled()
     });
     let state = Arc::new(AppState {
-        sessions: SessionManager::new(
+        sessions: SessionManager::new_with_limits(
             store,
             config.workspace.clone(),
             paths.home.join("shell"),
             paths.attachments.clone(),
+            config.max_cached_sessions,
+            config.max_cached_session_bytes,
         ),
         cron,
         config,
@@ -230,6 +234,16 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     start_update_check(state.clone());
     tokio::spawn(notice_consumer(state.clone(), notice_rx));
     restore_queued_admissions(state.clone(), recovery.queued).await?;
+    // Trim cron sessions left behind by a previous process before the
+    // scheduler starts issuing new runs.
+    if let Err(err) = state
+        .sessions
+        .prune_cron_sessions(state.config.cron.session_retention)
+        .await
+    {
+        log::warn!("清理旧 cron 会话失败: {err:#}");
+    }
+    tokio::spawn(crate::janitor::maintenance_loop(state.clone()));
     match state.cron.store.recover_interrupted().await {
         Ok(recovered) if recovered > 0 => {
             log::warn!("已将 {recovered} 个上次未完成的 cron 运行标记为 unknown");
@@ -567,7 +581,16 @@ async fn dispatch(
                 None,
                 None,
             );
-            let session = state.sessions.create(&model, system_prompt).await?;
+            // Only these two are client-selectable; `cron` is reserved for the
+            // scheduler so a caller cannot smuggle a session past retention.
+            let kind = match params.get("kind").and_then(Value::as_str) {
+                Some("ephemeral") => "ephemeral",
+                _ => "user",
+            };
+            let session = state
+                .sessions
+                .create_kind(&model, system_prompt, kind)
+                .await?;
             send_result(&tx, id, json!({"session": session.info()}));
         }
         "session.resume" => {
@@ -584,18 +607,10 @@ async fn dispatch(
                 .clamp(1, 100) as usize;
             let before_seq = params.get("before_seq").and_then(Value::as_i64);
             let session = state.sessions.get(session_id).await?;
-            let all = session.messages_snapshot();
-            let total = all.len();
-            let mut selected: Vec<&MessageRow> = all
-                .iter()
-                .filter(|message| before_seq.is_none_or(|before| message.seq < before))
-                .collect();
-            let filtered_total = selected.len();
-            let start = selected.len().saturating_sub(limit);
-            let selected = selected.split_off(start);
+            let (selected, total, filtered_total) = session.page_messages(limit, before_seq);
             let messages: Vec<Value> = selected
                 .iter()
-                .map(|message| message_payload(message))
+                .map(|message| message_payload(message.as_ref()))
                 .collect();
             send_result(
                 &tx,
@@ -609,7 +624,8 @@ async fn dispatch(
             );
         }
         "session.list" => {
-            let sessions = state.sessions.list(50).await?;
+            let include_cron = params.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let sessions = state.sessions.list(50, include_cron).await?;
             send_result(&tx, id, json!({"sessions": sessions}));
         }
         "session.search" => {
@@ -2312,7 +2328,7 @@ mod cancel_tests {
                 None,
                 &CancellationToken::new(),
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await
             .unwrap();
@@ -4015,11 +4031,15 @@ mod cron_tests {
             "recurring job stays scheduled"
         );
 
-        let sessions = state.sessions.list(50).await.unwrap();
+        let sessions = state.sessions.list(50, true).await.unwrap();
         let session = sessions
             .iter()
             .find(|info| info.title == format!("cron: {}", job.name))
             .expect("cron session exists");
+        assert!(
+            !state.sessions.is_cached(&session.id),
+            "a finished cron run must leave the in-memory cache"
+        );
         let messages = state
             .sessions
             .resume(&session.id)
@@ -4253,7 +4273,7 @@ mod cron_tests {
             2,
             "changed output runs again"
         );
-        let sessions = state.sessions.list(50).await.unwrap();
+        let sessions = state.sessions.list(50, true).await.unwrap();
         let session = sessions
             .iter()
             .find(|info| info.title == format!("cron: {}", job.name))

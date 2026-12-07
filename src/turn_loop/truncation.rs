@@ -48,6 +48,7 @@ pub(crate) async fn handle_text(
             &content,
             "length",
             turn.reasoning_content.as_deref(),
+            turn.reasoning_carrier,
         )
         .await;
     }
@@ -71,6 +72,7 @@ pub(crate) async fn handle_incomplete_tool_calls(
             &turn.text,
             "length",
             turn.reasoning_content.as_deref(),
+            turn.reasoning_carrier,
         )
         .await;
     }
@@ -108,10 +110,12 @@ async fn persist_final(
     content: &str,
     reason: &str,
     reasoning: Option<&str>,
+    carrier: Option<crate::reasoning::ReasoningCarrier>,
 ) {
     let meta = MessageMeta {
         finish_reason: Some(reason.to_string()),
         reasoning_content: reasoning.map(str::to_string),
+        reasoning_carrier: carrier,
         ..Default::default()
     };
     match ctx

@@ -78,10 +78,10 @@ impl RuntimeReport {
 
 pub(crate) async fn session_report(state: &AppState, session: &Session) -> Result<SessionReport> {
     let info = session.info();
-    let history = session.messages_snapshot();
-    let used = compress::estimate_tokens(&session.system_prompt(), &history) as u64;
+    let used = (compress::estimate_tokens_rough(&session.system_prompt())
+        .saturating_add(session.estimated_tokens())) as u64;
     Ok(SessionReport {
-        messages: history.len(),
+        messages: session.messages_len(),
         compressions: state
             .sessions
             .store()
@@ -458,6 +458,8 @@ mod tests {
             compression_last_error: None,
             active_turn: None,
             reasoning_effort: Some("high".to_string()),
+            kind: "user".to_string(),
+            last_seq: 0,
         }
     }
 

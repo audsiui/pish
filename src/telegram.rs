@@ -798,7 +798,7 @@ async fn handle_command(
         }
         "/resume" => {
             if arg.is_empty() {
-                let sessions = state.sessions.list(20).await?;
+                let sessions = state.sessions.list(20, false).await?;
                 if sessions.is_empty() {
                     reply(bot, chat_id, "没有会话。").await?;
                 } else {
@@ -817,7 +817,7 @@ async fn handle_command(
                 }
             } else {
                 let target = if let Ok(index) = arg.parse::<usize>() {
-                    let sessions = state.sessions.list(20).await?;
+                    let sessions = state.sessions.list(20, false).await?;
                     sessions
                         .get(index.saturating_sub(1))
                         .map(|item| item.id.clone())
@@ -852,7 +852,7 @@ async fn handle_command(
             } else if let Ok(index) = arg.parse::<usize>() {
                 state
                     .sessions
-                    .list(20)
+                    .list(20, false)
                     .await?
                     .get(index.saturating_sub(1))
                     .map(|item| item.id.clone())

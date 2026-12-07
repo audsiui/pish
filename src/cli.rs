@@ -300,7 +300,11 @@ pub enum ConfigCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum SessionsCmd {
-    List,
+    List {
+        /// Include cron run sessions (hidden by default).
+        #[arg(long)]
+        all: bool,
+    },
     Show {
         id: String,
         #[arg(long, default_value_t = 100)]
@@ -771,8 +775,8 @@ fn sessions_cmd(paths: &PishPaths, rt: &Runtime, cmd: SessionsCmd) -> Result<()>
         .block_on(IpcClient::connect(paths))
         .context("pish daemon 未运行")?;
     match cmd {
-        SessionsCmd::List => {
-            let result = rt.block_on(client.call("session.list", json!({})))?;
+        SessionsCmd::List { all } => {
+            let result = rt.block_on(client.call("session.list", json!({"all": all})))?;
             for line in format_sessions(&result)? {
                 println!("{line}");
             }
@@ -1209,48 +1213,38 @@ async fn headless(
     let mut client = IpcClient::connect(paths)
         .await
         .context("pish daemon 未运行，请先运行 `pish daemon`")?;
-    let session_id = init_session(&mut client, continue_session, session, model).await?;
-    let baseline_seq = fetch_messages(&mut client, &session_id, 100, None)
-        .await
-        .ok()
-        .and_then(|page| page.messages.last().cloned())
-        .and_then(|message| message.get("seq").and_then(Value::as_i64));
+    let init = init_session(&mut client, continue_session, session, model, "ephemeral").await?;
+    let session_id = init.id;
+    let baseline_seq = init.last_seq;
     match submit_and_stream(&mut client, &session_id, prompt).await {
         Ok(()) => Ok(()),
         Err(err) => {
             eprintln!("错误: {err:#}");
             match IpcClient::connect(paths).await {
-                Ok(mut fresh) => match baseline_seq {
-                    Some(baseline_seq) => {
-                        let mut recovered = false;
-                        if let Ok(page) = fetch_messages(&mut fresh, &session_id, 100, None).await {
-                            for message in &page.messages {
-                                let seq = message.get("seq").and_then(Value::as_i64).unwrap_or(0);
-                                if seq <= baseline_seq
-                                    || message.get("role").and_then(Value::as_str)
-                                        != Some("assistant")
-                                {
-                                    continue;
-                                }
-                                if let Some(content) =
-                                    message.get("content").and_then(Value::as_str)
-                                    && !content.trim().is_empty()
-                                {
-                                    println!("{content}");
-                                    recovered = true;
-                                }
+                Ok(mut fresh) => {
+                    let mut recovered = false;
+                    if let Ok(page) = fetch_messages(&mut fresh, &session_id, 100, None).await {
+                        for message in &page.messages {
+                            let seq = message.get("seq").and_then(Value::as_i64).unwrap_or(0);
+                            if seq <= baseline_seq
+                                || message.get("role").and_then(Value::as_str) != Some("assistant")
+                            {
+                                continue;
+                            }
+                            if let Some(content) = message.get("content").and_then(Value::as_str)
+                                && !content.trim().is_empty()
+                            {
+                                println!("{content}");
+                                recovered = true;
                             }
                         }
-                        if !recovered {
-                            eprintln!(
-                                "已重连，但还没有看到新的助手消息；可运行 `pish sessions show {session_id}` 查看。"
-                            );
-                        }
                     }
-                    None => eprintln!(
-                        "已重连，但无法读取本轮之前的消息基线；可运行 `pish sessions show {session_id}` 查看。"
-                    ),
-                },
+                    if !recovered {
+                        eprintln!(
+                            "已重连，但还没有看到新的助手消息；可运行 `pish sessions show {session_id}` 查看。"
+                        );
+                    }
+                }
                 Err(reconnect) => eprintln!("重连失败: {reconnect:#}"),
             }
             Err(err)
@@ -1658,8 +1652,8 @@ async fn repl(
     let mut client = IpcClient::connect(paths)
         .await
         .context("pish daemon 未运行，请先运行 `pish daemon`")?;
-    let mut driver =
-        CliDriver::new(init_session(&mut client, continue_session, session, model).await?);
+    let init = init_session(&mut client, continue_session, session, model, "user").await?;
+    let mut driver = CliDriver::new(init.id);
 
     let mut editor = rustyline::DefaultEditor::new()?;
     let history_path = paths.home.join("history.txt");
@@ -1752,13 +1746,32 @@ async fn repl(
     Ok(())
 }
 
+struct SessionInit {
+    id: String,
+    /// Active message sequence at the moment the session was created or
+    /// resumed; the headless client uses it as the replay baseline.
+    last_seq: i64,
+}
+
+fn session_init(result: &Value) -> Result<SessionInit> {
+    let session = result.get("session").context("daemon 返回缺少 session")?;
+    let id = session
+        .get("id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .context("daemon 返回缺少 session.id")?;
+    let last_seq = session.get("last_seq").and_then(Value::as_i64).unwrap_or(0);
+    Ok(SessionInit { id, last_seq })
+}
+
 async fn init_session(
     client: &mut IpcClient,
     continue_session: bool,
     session: Option<&str>,
     model: Option<&str>,
-) -> Result<String> {
-    let (session_id, resumed) = if let Some(id) = session {
+    kind: &str,
+) -> Result<SessionInit> {
+    let (init, resumed) = if let Some(id) = session {
         (resume_session(client, id).await?, true)
     } else if continue_session {
         let result = client.call("session.list", json!({})).await?;
@@ -1771,26 +1784,26 @@ async fn init_session(
             .map(ToString::to_string);
         match id {
             Some(id) => (resume_session(client, &id).await?, true),
-            None => (create_session(client).await?, false),
+            None => (create_session(client, kind).await?, false),
         }
     } else {
-        (create_session(client).await?, false)
+        (create_session(client, kind).await?, false)
     };
 
     if let Some(model) = model {
         client
             .call(
                 "session.set_model",
-                json!({"session_id": session_id, "model": model}),
+                json!({"session_id": init.id, "model": model}),
             )
             .await?;
     }
 
-    for line in interrupted_notice(client, &session_id).await {
+    for line in interrupted_notice(client, &init.id).await {
         println!("{line}");
     }
     if resumed {
-        match resume_recap_lines(client, &session_id).await {
+        match resume_recap_lines(client, &init.id).await {
             Ok(lines) => {
                 for line in lines {
                     println!("{line}");
@@ -1799,7 +1812,7 @@ async fn init_session(
             Err(err) => eprintln!("读取历史失败: {err:#}"),
         }
     }
-    Ok(session_id)
+    Ok(init)
 }
 
 async fn interrupted_notice(client: &mut IpcClient, session_id: &str) -> Vec<String> {
@@ -1833,26 +1846,16 @@ async fn interrupted_notice(client: &mut IpcClient, session_id: &str) -> Vec<Str
     lines
 }
 
-async fn create_session(client: &mut IpcClient) -> Result<String> {
-    let result = client.call("session.create", json!({})).await?;
-    result
-        .get("session")
-        .and_then(|session| session.get("id"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .context("daemon 返回缺少 session.id")
+async fn create_session(client: &mut IpcClient, kind: &str) -> Result<SessionInit> {
+    let result = client.call("session.create", json!({"kind": kind})).await?;
+    session_init(&result)
 }
 
-async fn resume_session(client: &mut IpcClient, id: &str) -> Result<String> {
+async fn resume_session(client: &mut IpcClient, id: &str) -> Result<SessionInit> {
     let result = client
         .call("session.resume", json!({"session_id": id}))
         .await?;
-    result
-        .get("session")
-        .and_then(|session| session.get("id"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .context("daemon 返回缺少 session.id")
+    session_init(&result)
 }
 
 const RESUME_EXCHANGES: usize = 10;
@@ -2245,13 +2248,13 @@ async fn handle_command_async(
 /quit             退出",
             );
         }
-        "/new" => match create_session(client).await {
-            Ok(id) => {
-                driver.session_id = id.clone();
+        "/new" => match create_session(client, "user").await {
+            Ok(init) => {
+                driver.session_id = init.id.clone();
                 driver.active_turn = None;
                 driver.active_compaction = None;
                 driver.submissions.clear();
-                say!("新会话: {id}");
+                say!("新会话: {}", init.id);
             }
             Err(err) => say!("错误: {err:#}"),
         },
@@ -2272,16 +2275,16 @@ async fn handle_command_async(
             } else {
                 match resolve_session_arg(client, arg).await {
                     Ok(id) => match resume_session(client, &id).await {
-                        Ok(id) => {
-                            driver.session_id = id.clone();
+                        Ok(init) => {
+                            driver.session_id = init.id.clone();
                             driver.active_turn = None;
                             driver.active_compaction = None;
                             driver.submissions.clear();
-                            say!("已恢复会话: {id}");
-                            for line in interrupted_notice(client, &id).await {
+                            say!("已恢复会话: {}", init.id);
+                            for line in interrupted_notice(client, &init.id).await {
                                 out.line(&line);
                             }
-                            match resume_recap_lines(client, &id).await {
+                            match resume_recap_lines(client, &init.id).await {
                                 Ok(lines) => {
                                     for line in lines {
                                         out.line(&line);
@@ -2319,13 +2322,13 @@ async fn handle_command_async(
                 Ok(_) => {
                     say!("已删除会话: {target}");
                     if target == driver.session_id {
-                        match create_session(client).await {
-                            Ok(id) => {
-                                driver.session_id = id.clone();
+                        match create_session(client, "user").await {
+                            Ok(init) => {
+                                driver.session_id = init.id.clone();
                                 driver.active_turn = None;
                                 driver.active_compaction = None;
                                 driver.submissions.clear();
-                                say!("已新建会话: {id}");
+                                say!("已新建会话: {}", init.id);
                             }
                             Err(err) => {
                                 driver.session_id.clear();
@@ -2835,7 +2838,13 @@ fn format_sessions(result: &Value) -> Result<Vec<String>> {
         } else {
             title
         };
-        lines.push(format!("{:>2}. {title}  {id}  {updated}", index + 1));
+        let kind = session.get("kind").and_then(Value::as_str).unwrap_or("");
+        let kind = match kind {
+            "cron" => " [cron]",
+            "ephemeral" => " [ephemeral]",
+            _ => "",
+        };
+        lines.push(format!("{:>2}. {title}{kind}  {id}  {updated}", index + 1));
     }
     Ok(lines)
 }

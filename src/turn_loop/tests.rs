@@ -82,6 +82,39 @@ async fn reasoning_content_is_persisted_and_replayed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_field_is_persisted_and_replayed_on_the_same_field() {
+    let mut server = spawn(vec![
+        stop_stream(&reasoning_only_stream("why", "ok")),
+        stop_stream(&text_stream("next")),
+    ])
+    .await;
+    let harness = harness(server.port, |_| {}).await;
+    let (outcome, _) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    let rows = harness.session.messages_snapshot();
+    let assistant = rows
+        .iter()
+        .find(|row| row.role == "assistant")
+        .expect("assistant row");
+    assert_eq!(assistant.reasoning_content.as_deref(), Some("why"));
+    assert_eq!(assistant.reasoning_carrier.as_deref(), Some("reasoning"));
+
+    let (outcome, _) = harness.run_text("again").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    let _first = server.requests.recv().await.expect("first request");
+    let second = server.requests.recv().await.expect("second request");
+    assert!(
+        second.contains("\"reasoning\":\"why\""),
+        "replayed reasoning missing: {second}"
+    );
+    assert!(
+        !second.contains("\"reasoning_content\""),
+        "a reasoning-source turn must not be echoed as reasoning_content: {second}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_images_are_persisted_and_replayed() {
     let mut server = spawn(vec![stop_stream(&text_stream("seen"))]).await;
     let harness = harness(server.port, |_| {}).await;
@@ -137,6 +170,37 @@ async fn config_reasoning_effort_reaches_the_request() {
     assert!(
         request.contains("\"reasoning_effort\":\"high\""),
         "the configured thinking budget never reached the request: {request}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_effort_rejection_retries_without_the_field() {
+    let bad = r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort","type":"invalid_request_error"}}"#;
+    let mut server = spawn(vec![
+        (
+            "400 Bad Request".to_string(),
+            "application/json".to_string(),
+            bad.to_string(),
+        ),
+        stop_stream(&text_stream("ok")),
+    ])
+    .await;
+    let harness = harness(server.port, |config| {
+        config.reasoning_effort = Some(crate::reasoning::ReasoningLevel::High);
+    })
+    .await;
+    let (outcome, _events) = harness.run_text("hi").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    let first = server.requests.recv().await.unwrap();
+    let second = server.requests.recv().await.unwrap();
+    assert!(
+        first.contains("\"reasoning_effort\":\"high\""),
+        "the first attempt must carry the configured budget: {first}"
+    );
+    assert!(
+        !second.contains("reasoning_effort"),
+        "the retry must omit the rejected field: {second}"
     );
     harness.cleanup();
 }

@@ -23,6 +23,7 @@ use crate::compress;
 use crate::compression::{self, CompactionPhase};
 use crate::daemon::{self, AppState};
 use crate::provider::{AssistantTurn, ChatErrorKind, FinishReason};
+use crate::reasoning::ReasoningCarrier;
 use crate::session::Session;
 use crate::store::{MessageMeta, Store};
 use crate::tools::{self, ToolRuntime};
@@ -79,6 +80,7 @@ pub(crate) struct TurnState {
     pub final_response: Option<String>,
     pub round_text: String,
     pub round_reasoning: String,
+    pub round_reasoning_carrier: Option<ReasoningCarrier>,
     pub request_hint: Option<String>,
     /// Tool rounds executed this turn; drives the skill-review cadence.
     pub tool_iterations: u32,
@@ -117,6 +119,7 @@ impl TurnState {
             final_response: None,
             round_text: String::new(),
             round_reasoning: String::new(),
+            round_reasoning_carrier: None,
             request_hint: None,
             tool_iterations: 0,
             skill_manage_written: false,
@@ -140,7 +143,7 @@ impl TurnState {
     /// Prompt size for the next request, from the anchor when it still fits.
     fn budget(
         &self,
-        history: &[crate::store::MessageRow],
+        history: &[std::sync::Arc<crate::store::MessageRow>],
         system_prompt: &str,
         tool_tokens: usize,
     ) -> usize {
@@ -478,7 +481,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             && let Some(last) = history.last_mut()
             && last.role == "tool"
         {
-            last.content.push_str(&format!(
+            Arc::make_mut(last).content.push_str(&format!(
                 "\n\n[SYSTEM NOTICE — iteration budget checkpoint] You have used {} of {} iterations. Checkpoint durable progress now, then continue.",
                 state.iteration, state.max_iterations
             ));
@@ -490,7 +493,11 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             base_last_seq: row.seq,
         });
         let mut hints: Vec<String> = Vec::new();
-        if !transcript::answered_tool_result_visible(&history, "todo_list") {
+        let todo_visible = {
+            let calls = session.tool_call_cache();
+            transcript::answered_tool_result_visible(&history, "todo_list", &calls)
+        };
+        if !todo_visible {
             match store.list_todos(&session.id).await {
                 Ok(rows) => {
                     if let Some(block) = crate::tools::todo::format_for_injection(&rows) {
@@ -512,6 +519,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             hints.push(note);
         }
         let hint = (!hints.is_empty()).then(|| hints.join("\n\n"));
+        let replay_recent = ctx.state.config.vision.replay_recent_images;
         let replay = crate::attachments::ImageReplayPlan::new(
             crate::attachments::count_history_images(&history),
             ctx.state.config.vision.replay_recent_images,
@@ -519,27 +527,32 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         let images = session
             .load_replay_images(&ctx.state.paths, &history, replay)
             .await;
-        let messages = match transcript::build_api_messages(
-            &system_prompt,
-            &history,
-            hint.as_deref(),
-            &images,
-            replay,
-        ) {
-            Ok(messages) => messages,
-            Err(err) => {
-                break 'turn (
-                    TurnExit::Failed {
-                        error: format!("{err:#}"),
-                    },
-                    TurnExitReason::Failed,
-                );
+        let messages = {
+            let calls = session.tool_call_cache();
+            match transcript::build_api_messages(
+                &system_prompt,
+                &history,
+                hint.as_deref(),
+                &images,
+                replay,
+                &calls,
+            ) {
+                Ok(messages) => messages,
+                Err(err) => {
+                    break 'turn (
+                        TurnExit::Failed {
+                            error: format!("{err:#}"),
+                        },
+                        TurnExitReason::Failed,
+                    );
+                }
             }
         };
 
         let provider = daemon::provider_for(&ctx.state, &session.model());
         state.round_text.clear();
         state.round_reasoning.clear();
+        state.round_reasoning_carrier = None;
         state.touch();
         let max_tokens = state
             .max_tokens_override
@@ -559,14 +572,16 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 let history = session.messages_snapshot();
                 let replay = crate::attachments::ImageReplayPlan::new(
                     crate::attachments::count_history_images(&history),
-                    ctx.state.config.vision.replay_recent_images,
+                    replay_recent,
                 );
+                let calls = session.tool_call_cache();
                 transcript::build_api_messages(
                     &session.system_prompt(),
                     &history,
-                    None,
-                    &std::collections::HashMap::new(),
+                    hint.as_deref(),
+                    &images,
                     replay,
+                    &calls,
                 )
             },
             |delta| {
@@ -578,7 +593,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                     },
                 );
             },
-            |delta| {
+            |delta, _| {
                 emit(
                     &ctx,
                     TurnEvent::Reasoning {
@@ -732,6 +747,7 @@ async fn handle_assistant_turn(
                     MessageMeta {
                         finish_reason: Some("content_filter".to_string()),
                         reasoning_content: turn.reasoning_content.clone(),
+                        reasoning_carrier: turn.reasoning_carrier,
                         ..Default::default()
                     },
                 )
@@ -786,6 +802,7 @@ async fn handle_assistant_turn(
                 MessageMeta {
                     finish_reason: Some("tool_calls".to_string()),
                     reasoning_content: turn.reasoning_content.clone(),
+                    reasoning_carrier: turn.reasoning_carrier,
                     ..Default::default()
                 },
             )
@@ -970,6 +987,7 @@ async fn handle_assistant_turn(
     let meta = MessageMeta {
         finish_reason: Some(turn.finish_reason.as_str().to_string()),
         reasoning_content: turn.reasoning_content.clone(),
+        reasoning_carrier: turn.reasoning_carrier,
         ..Default::default()
     };
     match session
@@ -1012,21 +1030,25 @@ async fn budget_exhausted(
     let images = session
         .load_replay_images(&ctx.state.paths, &history, replay)
         .await;
-    let mut messages = match transcript::build_api_messages(
-        &session.system_prompt(),
-        &history,
-        None,
-        &images,
-        replay,
-    ) {
-        Ok(messages) => messages,
-        Err(err) => {
-            return (
-                TurnExit::Failed {
-                    error: format!("{err:#}"),
-                },
-                TurnExitReason::MaxIterations,
-            );
+    let mut messages = {
+        let calls = session.tool_call_cache();
+        match transcript::build_api_messages(
+            &session.system_prompt(),
+            &history,
+            None,
+            &images,
+            replay,
+            &calls,
+        ) {
+            Ok(messages) => messages,
+            Err(err) => {
+                return (
+                    TurnExit::Failed {
+                        error: format!("{err:#}"),
+                    },
+                    TurnExitReason::MaxIterations,
+                );
+            }
         }
     };
     messages.push(crate::provider::user_message(format!(

@@ -302,10 +302,10 @@ pub fn count_images(json: Option<&str>) -> usize {
 }
 
 /// Images across the whole replayed history, computed without touching disk.
-pub fn count_history_images(history: &[crate::store::MessageRow]) -> usize {
+pub fn count_history_images<M: crate::store::MessageRef>(history: &[M]) -> usize {
     history
         .iter()
-        .map(|row| count_images(row.attachments_json.as_deref()))
+        .map(|row| count_images(row.message().attachments_json.as_deref()))
         .sum()
 }
 

@@ -8,6 +8,7 @@ mod daemon;
 mod defaults;
 mod doctor;
 mod ipc;
+mod janitor;
 #[cfg(kani)]
 mod kani_proofs;
 mod learn;

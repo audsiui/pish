@@ -44,8 +44,14 @@ pub struct ShellSession {
 impl ShellSession {
     pub fn new(workspace: PathBuf, state_dir: PathBuf) -> Self {
         prune_spills(&state_dir.join("spill"));
+        // A daemon restart or a cache eviction must not silently reset the
+        // working directory. Only `cwd` is persisted: `env` holds the whole
+        // process environment (tokens included), so it stays in memory.
+        let cwd = load_persisted_cwd(&state_dir)
+            .filter(|cwd| cwd.is_dir())
+            .unwrap_or_else(|| workspace.clone());
         Self {
-            cwd: workspace.clone(),
+            cwd,
             workspace,
             state_dir,
             env: None,
@@ -67,6 +73,7 @@ impl ShellSession {
     pub fn seed_state(&mut self, cwd: PathBuf, env: Option<HashMap<String, String>>) {
         if cwd.is_dir() {
             self.cwd = cwd;
+            persist_cwd(&self.state_dir, &self.cwd);
         }
         if env.is_some() {
             self.env = env;
@@ -248,6 +255,7 @@ impl ShellSession {
             let text = text.trim();
             if !text.is_empty() {
                 self.cwd = PathBuf::from(text);
+                persist_cwd(&self.state_dir, &self.cwd);
             }
         }
         let Some(env) = read_env(env_path) else {
@@ -699,7 +707,37 @@ pub(crate) async fn kill_process_tree(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 }
 
-fn prune_spills(dir: &Path) {
+const SHELL_STATE_FILE: &str = "state.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedShellState {
+    cwd: String,
+}
+
+fn load_persisted_cwd(state_dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read(state_dir.join(SHELL_STATE_FILE)).ok()?;
+    let state: PersistedShellState = serde_json::from_slice(&raw).ok()?;
+    let cwd = state.cwd.trim();
+    (!cwd.is_empty()).then(|| PathBuf::from(cwd))
+}
+
+fn persist_cwd(state_dir: &Path, cwd: &Path) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    restrict_dir(state_dir);
+    let state = PersistedShellState {
+        cwd: cwd.to_string_lossy().into_owned(),
+    };
+    let Ok(raw) = serde_json::to_vec(&state) else {
+        return;
+    };
+    if let Err(err) = write_private(&state_dir.join(SHELL_STATE_FILE), &raw) {
+        log::warn!("保存 shell 工作目录失败: {err:#}");
+    }
+}
+
+pub(crate) fn prune_spills(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -984,6 +1022,34 @@ mod tests {
 
         assert_eq!(shell.cwd(), parent_cwd);
         assert_eq!(shell.env_snapshot(), Some(env));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cwd_survives_reload_but_env_does_not() {
+        let dir = std::env::temp_dir().join(format!("pish-shell-state-{}", uuid::Uuid::new_v4()));
+        let workspace = dir.join("workspace");
+        let moved = dir.join("moved");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&moved).unwrap();
+
+        let mut shell = ShellSession::new(workspace.clone(), state_dir.clone());
+        let mut env = HashMap::new();
+        env.insert("PISH_TEST_SECRET".to_string(), "hunter2".to_string());
+        shell.seed_state(moved.clone(), Some(env));
+        drop(shell);
+
+        // A daemon restart or an LRU eviction rebuilds the session from disk.
+        let reloaded = ShellSession::new(workspace, state_dir.clone());
+        assert_eq!(reloaded.cwd(), moved);
+        assert!(
+            reloaded.env_snapshot().is_none(),
+            "the environment can contain credentials and must stay in memory"
+        );
+        let state = std::fs::read_to_string(state_dir.join(SHELL_STATE_FILE)).unwrap();
+        assert!(state.contains("moved"));
+        assert!(!state.contains("hunter2"), "secret leaked into state.json");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

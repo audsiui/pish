@@ -79,7 +79,7 @@ fn repair_sequence_leaves_no_orphan_tool_row() {
             1 => ("assistant", Some(format!("call{id}"))),
             _ => ("tool", None),
         };
-        history.push(crate::store::MessageRow {
+        history.push(std::sync::Arc::new(crate::store::MessageRow {
             id: format!("m{index}"),
             session_id: "s".to_string(),
             role: role.to_string(),
@@ -90,9 +90,10 @@ fn repair_sequence_leaves_no_orphan_tool_row() {
             tool_call_id: (role == "tool").then(|| format!("call{id}")),
             seq: index as i64,
             ..crate::store::MessageRow::default()
-        });
+        }));
     }
-    let repaired = crate::transcript::repair_sequence(&history);
+    let repaired =
+        crate::transcript::repair_sequence(&history, &crate::transcript::ToolCallCache::new());
 
     let mut active: Vec<String> = Vec::new();
     let mut answered: Vec<String> = Vec::new();

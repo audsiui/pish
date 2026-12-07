@@ -215,7 +215,43 @@ pub async fn execute(
         }
     };
     session.seed_shell(workspace, None).await;
+    let session_id = session.id.clone();
+    let outcome = run_agent_turn(
+        state, job, ctx, &session, prompt, origin, inactivity, &cancel,
+    )
+    .await;
 
+    // `run_queue` flips the session back to idle right after the terminal
+    // event; give it a bounded moment so the cache entry can actually go.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while session.is_busy() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    drop(session);
+    if state.sessions.forget(&session_id) {
+        log::debug!("cron 会话 {session_id} 已离开内存缓存");
+    }
+    if let Err(err) = state
+        .sessions
+        .prune_cron_sessions(state.config.cron.session_retention)
+        .await
+    {
+        log::warn!("清理过期 cron 会话失败: {err:#}");
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_turn(
+    state: &Arc<AppState>,
+    job: &CronJob,
+    ctx: &RunContext<'_>,
+    session: &Arc<Session>,
+    prompt: String,
+    origin: Option<String>,
+    inactivity: Option<std::time::Duration>,
+    cancel: &CancellationToken,
+) -> RunOutcome {
     let (events, mut rx) = crate::turn::turn_events();
     let turn_cancel = cancel.child_token();
     let outcome = match crate::daemon::submit_turn(
@@ -259,14 +295,14 @@ pub async fn execute(
         .await;
     }
 
-    let end = drive_turn(&session, &mut rx, inactivity, &turn_cancel, &cancel).await;
-    let session_ref = Some(&session);
+    let end = drive_turn(session, &mut rx, inactivity, &turn_cancel, cancel).await;
+    let session_ref = Some(session);
     match end {
         TurnEnd::Completed(text) => {
             handle_agent_response(state, job, ctx, &prompt, &text, session_ref).await
         }
         TurnEnd::Interrupted(partial) => {
-            let partial = partial.or_else(|| last_assistant_text(&session));
+            let partial = partial.or_else(|| last_assistant_text(session));
             cancelled_outcome(state, job, ctx, partial).await
         }
         TurnEnd::Failed(error) => {
@@ -847,7 +883,7 @@ fn last_assistant_text(session: &Arc<Session>) -> Option<String> {
         .into_iter()
         .rev()
         .find(|message| message.role == "assistant" && !message.content.trim().is_empty())
-        .map(|message| message.content)
+        .map(|message| message.content.clone())
 }
 
 #[derive(Debug, PartialEq, Eq)]

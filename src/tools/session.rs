@@ -120,7 +120,7 @@ async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {
         }
         (None, None) => {
             let sessions = store
-                .list_sessions(limit as i64)
+                .list_sessions(limit as i64, false)
                 .await?
                 .into_iter()
                 .map(|row| {

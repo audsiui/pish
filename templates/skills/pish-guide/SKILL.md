@@ -77,6 +77,8 @@ API key 明文保存；环境变量优先于文件。
 | `compression_timeout_seconds` | 手动压缩超时秒数，0 关闭 |
 | `max_queued_prompts` | 单会话最多排队用户消息数 |
 | `turn_inactivity_timeout_seconds` | 回合无活动超时秒数，0 禁用 |
+| `max_cached_sessions` | daemon 内存会话上限，默认 32，0 不限 |
+| `max_cached_session_bytes` | 会话缓存近似内存预算，默认 256MiB，0 不限 |
 
 ### 记忆、技能、复盘与 cron
 
@@ -95,6 +97,7 @@ API key 明文保存；环境变量优先于文件。
 | `cron.wrap_response` | 是否用统一包装发送 cron 结果 |
 | `cron.max_parallel_jobs` | 最大并行 cron 任务数；不填不限 |
 | `cron.output_retention` | cron 输出保留份数 |
+| `cron.session_retention` | cron 会话保留个数，0 全部保留；超出后连同 shell/附件目录删除 |
 | `cron.script_timeout_seconds` | cron 脚本/监控超时 |
 | `cron.failure_repeat_alert_hours` | 连续失败提醒间隔 |
 | `cron.failure_nudge_threshold` | 连续失败多少次后提醒 |

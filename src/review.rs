@@ -197,7 +197,7 @@ struct ReviewInput {
     session: Arc<Session>,
     origin: Option<String>,
     kind: ReviewKind,
-    history: Vec<MessageRow>,
+    history: Vec<Arc<MessageRow>>,
     system_prompt: String,
     model: String,
     reasoning: Option<ReasoningLevel>,
@@ -370,19 +370,24 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
         .session
         .load_replay_images(&input.state.paths, &input.history, replay)
         .await;
-    let mut messages = transcript::build_api_messages(
-        &input.system_prompt,
-        &input.history,
-        None,
-        &images,
-        replay,
-    )?;
+    let mut messages = {
+        let calls = input.session.tool_call_cache();
+        transcript::build_api_messages(
+            &input.system_prompt,
+            &input.history,
+            None,
+            &images,
+            replay,
+            &calls,
+        )?
+    };
     messages.push(provider::user_message(prompt_for(input.kind)));
     let toolsets = vec!["skills".to_string(), "memory".to_string()];
     let tools = tools::definitions_for(Some(&toolsets), &[]).map_err(anyhow::Error::msg)?;
     if tools.is_empty() {
         return Ok(());
     }
+    let tools = Arc::new(tools);
     let provider = crate::daemon::provider_for(&input.state, &input.model);
     let mut viewed: HashSet<(String, String)> = HashSet::new();
     let mut total = TokenUsage::default();
@@ -394,12 +399,12 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
         let turn = match provider
             .stream_chat(
                 messages.clone(),
-                Some(tools.clone()),
+                Some(Arc::clone(&tools)),
                 None,
                 input.reasoning.and_then(|level| level.to_effort()),
                 &input.cancel,
                 |_| {},
-                |_| {},
+                |_, _| {},
             )
             .await
         {
@@ -423,6 +428,7 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
             &turn.text,
             &turn.tool_calls,
             turn.reasoning_content.as_deref(),
+            turn.reasoning_carrier,
         ));
         for call in &turn.tool_calls {
             if input.cancel.is_cancelled() {

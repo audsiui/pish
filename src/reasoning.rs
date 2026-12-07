@@ -16,15 +16,30 @@ pub enum ReasoningLevel {
     Max,
 }
 
-/// Thinking-mode families that require the previous assistant turns'
-/// `reasoning_content` to be replayed. DeepSeek enforces this whenever the
-/// request carries tools; Kimi/Moonshot's preserved-thinking models always
-/// replay it. Other OpenAI-compatible models do not need the field.
-pub fn echo_required(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    ["deepseek", "kimi", "moonshot"]
-        .iter()
-        .any(|family| model.contains(family))
+/// Wire field a turn's reasoning text arrived on. Replaying it on the same
+/// field keeps OpenRouter-style endpoints (`reasoning`) and DeepSeek/Kimi
+/// (`reasoning_content`) on the carrier each one actually emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningCarrier {
+    Content,
+    Reasoning,
+}
+
+impl ReasoningCarrier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Content => "reasoning_content",
+            Self::Reasoning => "reasoning",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "reasoning_content" => Some(Self::Content),
+            "reasoning" => Some(Self::Reasoning),
+            _ => None,
+        }
+    }
 }
 
 impl ReasoningLevel {

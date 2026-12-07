@@ -63,6 +63,10 @@ pub struct CronConfig {
     /// Output documents kept per job; 0 keeps everything.
     #[serde(default = "default_output_retention")]
     pub output_retention: usize,
+    /// Cron agent sessions kept after their run; older rows and their
+    /// `shell/`+`attachments/` directories are deleted. 0 keeps every one.
+    #[serde(default = "default_cron_session_retention")]
+    pub session_retention: usize,
     /// Hard limit for a single script/monitor execution, in seconds.
     #[serde(default = "default_script_timeout")]
     pub script_timeout_seconds: u64,
@@ -93,6 +97,10 @@ fn default_output_retention() -> usize {
     50
 }
 
+fn default_cron_session_retention() -> usize {
+    20
+}
+
 fn default_script_timeout() -> u64 {
     3600
 }
@@ -115,6 +123,7 @@ impl Default for CronConfig {
             wrap_response: true,
             max_parallel_jobs: None,
             output_retention: default_output_retention(),
+            session_retention: default_cron_session_retention(),
             script_timeout_seconds: default_script_timeout(),
             failure_repeat_alert_hours: default_failure_repeat_alert_hours(),
             failure_nudge_threshold: default_failure_nudge_threshold(),
@@ -283,6 +292,14 @@ pub struct Config {
     /// Hard cap on user prompts waiting in one session queue.
     #[serde(default = "default_max_queued_prompts")]
     pub max_queued_prompts: usize,
+    /// Sessions kept in memory; 0 disables the count limit. Only idle sessions
+    /// no other caller holds are ever evicted.
+    #[serde(default = "default_max_cached_sessions")]
+    pub max_cached_sessions: usize,
+    /// Approximate in-memory budget for cached session histories and decoded
+    /// replay images; 0 disables the byte limit.
+    #[serde(default = "default_max_cached_session_bytes")]
+    pub max_cached_session_bytes: usize,
     /// Abort a manual compaction after this many seconds; 0 disables the timeout.
     #[serde(default = "default_compression_timeout_seconds")]
     pub compression_timeout_seconds: u64,
@@ -345,6 +362,14 @@ fn default_max_queued_prompts() -> usize {
     32
 }
 
+fn default_max_cached_sessions() -> usize {
+    32
+}
+
+fn default_max_cached_session_bytes() -> usize {
+    256 * 1024 * 1024
+}
+
 fn default_compression_timeout_seconds() -> u64 {
     600
 }
@@ -388,6 +413,8 @@ impl Default for Config {
             max_compression_attempts: default_max_compression_attempts(),
             max_output_tokens: None,
             max_queued_prompts: default_max_queued_prompts(),
+            max_cached_sessions: default_max_cached_sessions(),
+            max_cached_session_bytes: default_max_cached_session_bytes(),
             compression_timeout_seconds: default_compression_timeout_seconds(),
             compression_threshold: default_compression_threshold(),
             compression_keep_last_messages: default_compression_keep_last_messages(),
@@ -611,6 +638,9 @@ impl Config {
                     .unwrap_or_default(),
             ),
             "max_queued_prompts" => Some(self.max_queued_prompts.to_string()),
+            "max_cached_sessions" => Some(self.max_cached_sessions.to_string()),
+            "max_cached_session_bytes" => Some(self.max_cached_session_bytes.to_string()),
+            "cron.session_retention" => Some(self.cron.session_retention.to_string()),
             "compression_timeout_seconds" => Some(self.compression_timeout_seconds.to_string()),
             "compression_threshold" => Some(self.compression_threshold.to_string()),
             "compression_keep_last_messages" => {
@@ -725,6 +755,24 @@ impl Config {
                     bail!("max_queued_prompts 必须大于 0");
                 }
                 self.max_queued_prompts = parsed;
+            }
+            "max_cached_sessions" => {
+                self.max_cached_sessions = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("max_cached_sessions 必须是整数: {value}"))?;
+            }
+            "max_cached_session_bytes" => {
+                self.max_cached_session_bytes = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("max_cached_session_bytes 必须是整数: {value}"))?;
+            }
+            "cron.session_retention" => {
+                self.cron.session_retention = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("cron.session_retention 必须是整数: {value}"))?;
             }
             "compression_timeout_seconds" => {
                 self.compression_timeout_seconds = value

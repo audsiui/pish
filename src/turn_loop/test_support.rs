@@ -272,6 +272,17 @@ pub(crate) fn reasoning_stream(reasoning: &str, text: &str) -> String {
     ])
 }
 
+pub(crate) fn reasoning_only_stream(reasoning: &str, text: &str) -> String {
+    let reasoning_delta = serde_json::json!({ "reasoning": reasoning }).to_string();
+    let text_delta = serde_json::json!({ "content": text }).to_string();
+    sse(&[
+        &chunk(&reasoning_delta, "null"),
+        &chunk(&text_delta, "null"),
+        &chunk("{}", "\"stop\""),
+        &usage_chunk(10, 5, 2, 3),
+    ])
+}
+
 pub(crate) fn empty_stream() -> String {
     sse(&[
         &chunk("{}", "null"),

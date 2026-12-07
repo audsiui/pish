@@ -34,9 +34,10 @@ chunker, the per-message image reader, the BPE estimators, the per-message
 
 | Gate | Before (reference implementation in the test) | After | Ratio |
 |---|---|---|---|
-| Image replay, 300 images, keep=3, two requests in one turn | 600 disk reads / 808,644 B / 120 ms | 3 reads / 4,044 B / 2.7 ms | **200× loads, 200× bytes**, 44× wall clock |
-| Compression budget, 10k messages, anchor hit | 162 ms per call, 1 BPE encode | 715 ns per call, 0 encodes | **227,000×** |
-| Telegram reply needing 114 messages | 318 renders (2 per chunk), 41.8 ms | **1 render**, 32.8 ms | **318× renders**, 1.3× wall clock |
+| Image replay, 300 images, keep=3, two requests in one turn | 600 disk reads / 808,644 B / 163 ms | 3 reads / 4,044 B / 3.1 ms | **200× loads, 200× bytes**, ~52× wall clock |
+| Compression budget, 10k messages, anchor hit | 230 ms per call, 1 BPE encode | 935 ns per call, 0 encodes | **~246,000×** |
+| Telegram reply needing 114 messages | 318 renders (2 per chunk), 54.0 ms | **1 render**, 46.0 ms | **318× renders**, 1.2× wall clock |
+| Transcript rebuild, 500 rows (100 tool rounds), two rebuilds | 500 content copies + 300 tool-call parses per rebuild | 0 parses, 0 content copies, 1 message build per row | parse/copy work removed on the warm path |
 
 Wall-clock numbers move with machine load (earlier runs of the same gates gave
 854 ms / 680 ms / 172 ms for the "before" column); the counters do not. The
@@ -48,6 +49,9 @@ Counter variants (no wall clock involved, so they are stable):
 - `BPE_ENCODES`: 1 → 0 per budget.
 - `MARKDOWN_RENDERS`: 318 → 1 per reply.
 - `BOT_CONSTRUCTIONS`: 1 per process (`TelegramClient` is a `OnceLock`).
+- `TOOL_CALL_PARSES`: 0 per rebuild once the session cache is warm;
+  `HISTORY_CONTENT_COPIES`: 0 on a healthy transcript; `API_MESSAGE_BUILDS`:
+  exactly one owned message per row per rebuild.
 
 Telegram wall clock cannot improve 100×: the send itself is network-bound. The
 100× claim is therefore stated on renders and connection constructions, and the
@@ -56,8 +60,8 @@ wall-clock floor is recorded here instead of being faked.
 ## Test suite
 
 ```
-cargo test                                    # 424 passed, 0 failed
-cargo test --release perf_ -- --nocapture      # 3 passed
+cargo test                                    # 465 passed, 0 failed
+cargo test --release perf_ -- --nocapture      # 4 passed
 ```
 
 Property tests (`proptest`, 96–256 cases each) live next to the modules they
@@ -71,6 +75,35 @@ cover: `attachments`, `compress`, `compression`, `telegram_chunk`,
    MarkdownV2 on its own; the property forced the piece model
    (`prefix`/`body`/`suffix`) and the boundary rules. Seeds:
    `proptest-regressions/telegram_chunk.txt`.
+
+## Session lifecycle limits
+
+`cargo test lifecycle_tests janitor shell::tests` (all green) covers the
+resource bounds added on top of the transcript work:
+
+- `sessions.kind` (`user` / `cron` / `ephemeral`) is persisted; resuming a cron
+  session keeps `cron() == true`, so cron-only behaviour (no self-review, no
+  platform note) survives a restart. `pish sessions list` hides cron rows and
+  `--all` shows them; `session.messages` no longer reads `system_prompt`.
+- `SessionManager` keeps at most `max_cached_sessions` / approximately
+  `max_cached_session_bytes`; eviction requires an idle session, an empty
+  queue, no live review, and `Arc::strong_count == 1`, so an in-flight turn can
+  never be torn out from under its caller. Resume is single-flight, so two
+  callers cannot materialise divergent copies of one session.
+- A cron run leaves the cache (`forget`) and rows beyond
+  `cron.session_retention` are deleted together with their `shell/<id>` and
+  `attachments/<id>` trees; the cron execution ledger never referenced those
+  rows, so it is unaffected.
+- The janitor prunes aged `spill/` files, stale crash leftovers
+  (`cmd-*`/`cwd-*`/`env-*`, the last of which contains the process
+  environment), and session directories whose row no longer exists.
+- `shell/<id>/state.json` persists the working directory across daemon
+  restarts and cache eviction. The environment is deliberately not persisted:
+  it contains provider credentials, and the test asserts the secret never
+  reaches the file.
+
+`pish sessions list` now prints `[cron]` / `[ephemeral]` markers, and
+`session.list` accepts `--all` (`{"all": true}` over IPC).
 
 ## Formal verification
 
