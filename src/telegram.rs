@@ -18,12 +18,35 @@ use crate::memory::{self, MemoryTarget};
 use crate::paths::PishPaths;
 use crate::prompt::build_system_prompt;
 use crate::session::Session;
-use crate::telegram_chunk::{ENTITY_CARRY_RESERVE, carry_raw_emphasis, utf16_len};
+use crate::telegram_chunk::utf16_len;
 use crate::telegram_markdown::{strip_markdown_v2, to_markdown_v2};
 use crate::telegram_rich;
 use crate::telegram_send_errors::{SendError, fallback_allowed};
 use crate::tools::skills;
 use crate::turn::{ImageData, TurnEvent, TurnInput};
+
+/// The process-wide Telegram client: one `Bot`, one HTTP connection pool.
+///
+/// Building a `Bot` per send threw away the connection pool on every message, so
+/// a multi-part reply opened a fresh TLS connection per part. One client per
+/// daemon reuses the pool and keeps the token binding explicit.
+pub struct TelegramClient {
+    pub(crate) bot: Bot,
+}
+
+impl TelegramClient {
+    pub fn new(config: &TelegramConfig) -> Result<Arc<Self>> {
+        let client = teloxide::net::default_reqwest_settings()
+            .pool_max_idle_per_host(8)
+            .build()
+            .context("构建 Telegram HTTP 客户端失败")?;
+        #[cfg(test)]
+        crate::perf::bump_bot_construction();
+        Ok(Arc::new(Self {
+            bot: Bot::with_client(config.bot_token.trim().to_string(), client),
+        }))
+    }
+}
 
 const HELP: &str = "\
 /start            欢迎
@@ -79,7 +102,7 @@ const COMMANDS: &[(&str, &str)] = &[
 ];
 
 pub async fn run(state: Arc<AppState>, config: TelegramConfig) -> Result<()> {
-    let bot = Bot::new(config.bot_token.trim().to_string());
+    let bot = state.telegram_client()?.bot.clone();
     state.set_telegram_health("running", None);
     log::info!("telegram long-poll starting");
     register_commands(&bot, config.allowed_user_id.is_none()).await;
@@ -566,52 +589,44 @@ async fn deliver_text(state: &AppState, chat_id: ChatId, text: &str) {
     };
     if let Err(err) = crate::telegram_outbox::enqueue_and_send(state, chat_id.0, final_text).await {
         log::warn!("telegram outbox enqueue failed, direct fallback: {err:#}");
-        if let Err(err) = send_text_with_id(&state.config.telegram, chat_id.0, final_text).await {
-            log::warn!("telegram direct fallback failed: {err:#}");
+        match state.telegram_client() {
+            Ok(client) => {
+                if let Err(err) =
+                    send_text_with_id(client, &state.config.telegram, chat_id.0, final_text).await
+                {
+                    log::warn!("telegram direct fallback failed: {err:#}");
+                }
+            }
+            Err(err) => log::warn!("telegram direct fallback unavailable: {err:#}"),
         }
     }
 }
 
-/// Split a reply into MarkdownV2 chunks, closing and reopening any inline entity
-/// the cut splits. Escaping grows a raw chunk, so the raw budget shrinks until
-/// every formatted chunk fits; the flag reports a reply that never fits.
-fn markdown_chunks(text: &str) -> (Vec<String>, bool) {
-    let mut raw_budget = MAX_MESSAGE_UTF16 - ENTITY_CARRY_RESERVE;
-    let mut carried = Vec::new();
-    let mut oversized = true;
-    for _ in 0..16 {
-        let chunks = crate::telegram_chunk::chunk_markdown_message(text, raw_budget);
-        carried = carry_raw_emphasis(text, &chunks, MAX_MESSAGE_UTF16);
-        let worst = carried
-            .iter()
-            .map(|chunk| utf16_len(&to_markdown_v2(chunk)))
-            .max()
-            .unwrap_or(0);
-        if worst <= MAX_MESSAGE_UTF16 {
-            oversized = false;
-            break;
-        }
-        // The overshoot is in formatted units, the budget in raw ones: scale by
-        // the escape ratio instead of subtracting the difference.
-        let next = (raw_budget * MAX_MESSAGE_UTF16 / worst).max(1);
-        if next >= raw_budget {
-            break;
-        }
-        raw_budget = next;
-    }
-    (carried, oversized)
+/// Render a reply once, then split the rendered text.
+///
+/// Rendering per chunk was the expensive half of the old path: every chunk was
+/// re-parsed from raw markdown (twice, once to measure and once to send), so a
+/// long reply paid the full CommonMark walk several times and could still lose
+/// an entity the renderer had emitted across a cut.
+fn render_markdown_chunks(text: &str) -> (Vec<String>, bool) {
+    let formatted = to_markdown_v2(text);
+    let chunks = crate::telegram_chunk::split_formatted_markdown(&formatted, MAX_MESSAGE_UTF16);
+    let oversized = chunks
+        .iter()
+        .any(|chunk| utf16_len(chunk) > MAX_MESSAGE_UTF16);
+    (chunks, oversized)
 }
 
 /// Deliver a reply as MarkdownV2 messages, or as one `.md` document when it does
 /// not fit the message protocol (too many parts, or a part no split can shrink).
 async fn send_markdown_path(bot: &Bot, chat_id: ChatId, text: &str) -> Result<Option<i32>> {
-    let (chunks, oversized) = markdown_chunks(text);
+    let (chunks, oversized) = render_markdown_chunks(text);
     if oversized || chunks.len() > MAX_SPLIT_MESSAGES {
         return send_document(bot, chat_id, text).await;
     }
     let mut last_id = None;
     for chunk in &chunks {
-        last_id = send_markdown_or_plain(bot, chat_id, chunk).await?;
+        last_id = send_formatted_or_plain(bot, chat_id, chunk).await?;
     }
     Ok(last_id)
 }
@@ -632,20 +647,36 @@ fn rich_ok(config: &TelegramConfig, text: &str) -> bool {
         && !telegram_rich::has_details_math_crash_shape(text)
 }
 
+/// One rich part: the raw markdown a fallback sends, plus the normalized text it
+/// was measured with. Normalizing once here keeps the send path from redoing the
+/// whole normalization just to measure the same part again.
+#[derive(Debug)]
+struct RenderedRichPart {
+    raw: String,
+    normalized: String,
+}
+
 /// Split a rich-eligible reply into raw parts whose *normalized* text still fits
 /// one `sendRichMessage`; the raw part is what a MarkdownV2 fallback sends, so a
 /// rich refusal never loses the table it was made for.
-fn prepare_rich_parts(text: &str) -> Vec<String> {
+fn prepare_rich_parts(text: &str) -> Vec<RenderedRichPart> {
     let mut limit = telegram_rich::RICH_MAX_CHARS;
     for _ in 0..8 {
         let raw = telegram_rich::split_rich_markdown(text, limit);
-        let worst = raw
+        let rendered = raw
+            .into_iter()
+            .map(|raw| {
+                let normalized = telegram_rich::normalize_rich(&raw);
+                RenderedRichPart { raw, normalized }
+            })
+            .collect::<Vec<_>>();
+        let worst = rendered
             .iter()
-            .map(|part| telegram_rich::normalize_rich(part).chars().count())
+            .map(|part| part.normalized.chars().count())
             .max()
             .unwrap_or(0);
         if worst <= telegram_rich::RICH_MAX_CHARS {
-            return raw;
+            return rendered;
         }
         let next = (limit * telegram_rich::RICH_MAX_CHARS / worst).max(1);
         if next >= limit {
@@ -654,6 +685,12 @@ fn prepare_rich_parts(text: &str) -> Vec<String> {
         limit = next;
     }
     telegram_rich::split_rich_markdown(text, telegram_rich::RICH_MAX_CHARS / 2)
+        .into_iter()
+        .map(|raw| {
+            let normalized = telegram_rich::normalize_rich(&raw);
+            RenderedRichPart { raw, normalized }
+        })
+        .collect()
 }
 
 /// Send one rich part; a refusal falls back to the same raw markdown through the
@@ -662,11 +699,10 @@ async fn send_one_rich_or_fallback(
     bot: &Bot,
     config: &TelegramConfig,
     chat_id: ChatId,
-    raw_part: &str,
+    part: &RenderedRichPart,
 ) -> Result<Option<i32>> {
-    let normalized = telegram_rich::normalize_rich(raw_part);
-    if normalized.chars().count() <= telegram_rich::RICH_MAX_CHARS {
-        match telegram_rich::send_rich_message(config, chat_id.0, &normalized).await {
+    if part.normalized.chars().count() <= telegram_rich::RICH_MAX_CHARS {
+        match telegram_rich::send_rich_message(config, chat_id.0, &part.normalized).await {
             Ok(id) => return Ok(id),
             Err(error) => {
                 log::warn!(
@@ -680,7 +716,7 @@ async fn send_one_rich_or_fallback(
             }
         }
     }
-    send_markdown_path(bot, chat_id, raw_part).await
+    send_markdown_path(bot, chat_id, &part.raw).await
 }
 
 /// Send one chunk as MarkdownV2; a refusal the formatting caused is resent as
@@ -689,7 +725,7 @@ async fn send_one_rich_or_fallback(
 async fn send_markdown_or_plain(bot: &Bot, chat_id: ChatId, text: &str) -> Result<Option<i32>> {
     let markdown = to_markdown_v2(text);
     match bot
-        .send_message(chat_id, &markdown)
+        .send_message(chat_id, markdown)
         .parse_mode(ParseMode::MarkdownV2)
         .await
     {
@@ -704,7 +740,7 @@ async fn send_markdown_or_plain(bot: &Bot, chat_id: ChatId, text: &str) -> Resul
             if !fallback_allowed(error.kind) {
                 return Err(anyhow::Error::new(error));
             }
-            let plain = strip_markdown_v2(&markdown);
+            let plain = strip_markdown_v2(markdown);
             match bot.send_message(chat_id, &plain).await {
                 Ok(message) => Ok(Some(message.id.0)),
                 Err(err) => Err(anyhow::Error::new(SendError::from_teloxide(&err))),
@@ -1551,32 +1587,40 @@ async fn cron_command(state: &Arc<AppState>, arg: &str) -> String {
     }
 }
 
-pub async fn send_text(config: &TelegramConfig, chat_id: i64, text: &str) -> Result<()> {
-    send_text_with_id(config, chat_id, text).await.map(|_| ())
+pub async fn send_text(
+    client: &TelegramClient,
+    config: &TelegramConfig,
+    chat_id: i64,
+    text: &str,
+) -> Result<()> {
+    send_text_with_id(client, config, chat_id, text)
+        .await
+        .map(|_| ())
 }
 
 /// Send one message and return its Telegram id, so the outbox can record the
 /// delivery. Large replies become a document; both paths return the id.
 pub async fn send_text_with_id(
+    client: &TelegramClient,
     config: &TelegramConfig,
     chat_id: i64,
     text: &str,
 ) -> Result<Option<i32>> {
     ensure_allowed_chat(config, chat_id)?;
-    let bot = Bot::new(config.bot_token.trim().to_string());
+    let bot = &client.bot;
     let chat = ChatId(chat_id);
     if rich_ok(config, text) {
         let parts = prepare_rich_parts(text);
         if parts.len() <= MAX_SPLIT_MESSAGES {
             let mut last_id = None;
             for part in &parts {
-                last_id = send_one_rich_or_fallback(&bot, config, chat, part).await?;
+                last_id = send_one_rich_or_fallback(bot, config, chat, part).await?;
             }
             return Ok(last_id);
         }
-        return send_document(&bot, chat, text).await;
+        return send_document(bot, chat, text).await;
     }
-    send_markdown_path(&bot, chat, text).await
+    send_markdown_path(bot, chat, text).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1605,7 +1649,12 @@ fn media_kind(path: &Path) -> TelegramMediaKind {
     }
 }
 
-pub async fn send_file(config: &TelegramConfig, chat_id: i64, path: &Path) -> Result<()> {
+pub async fn send_file(
+    client: &TelegramClient,
+    config: &TelegramConfig,
+    chat_id: i64,
+    path: &Path,
+) -> Result<()> {
     ensure_allowed_chat(config, chat_id)?;
     let metadata =
         std::fs::metadata(path).with_context(|| format!("读取文件失败: {}", path.display()))?;
@@ -1613,7 +1662,7 @@ pub async fn send_file(config: &TelegramConfig, chat_id: i64, path: &Path) -> Re
         bail!("不是普通文件: {}", path.display());
     }
     ensure_file_size(metadata.len(), MAX_UPLOAD_BYTES, "Telegram 上传")?;
-    let bot = Bot::new(config.bot_token.trim().to_string());
+    let bot = &client.bot;
     let chat = ChatId(chat_id);
     let kind = media_kind(path);
     let result = match kind {
@@ -1995,33 +2044,43 @@ mod tests {
         let parts = prepare_rich_parts(&text);
         assert!(parts.len() > 1, "{parts:?}");
         for part in &parts {
-            let normalized = telegram_rich::normalize_rich(part).chars().count();
+            let normalized = part.normalized.chars().count();
             assert!(
                 normalized <= telegram_rich::RICH_MAX_CHARS,
                 "normalized part over the cap: {normalized}"
             );
             // The raw part is what a MarkdownV2 fallback sends.
-            assert!(part.contains("abcdefghij"), "{part}");
+            assert!(part.raw.contains("abcdefghij"), "{}", part.raw);
         }
     }
 
     #[test]
-    fn markdown_chunks_respect_the_formatted_ceiling() {
-        // Every `.` escapes to `\.`, so a raw chunk grows past 4096 once formatted.
+    fn render_markdown_chunks_stays_under_the_ceiling_in_one_render() {
+        // The counters are process-global; hold the perf guard so a concurrent
+        // test cannot reset them mid-measurement.
+        let _perf = crate::perf::guard();
+        crate::perf::reset();
+        // Every `.` escapes to `\.`, so the rendered text is much longer than
+        // the raw markdown.
         let text = format!("**{}**", "a. ".repeat(3000));
-        let (chunks, oversized) = markdown_chunks(&text);
+        let (chunks, oversized) = render_markdown_chunks(&text);
         assert!(
             !oversized,
             "a scalable reply must not need the document fallback"
         );
         assert!(chunks.len() > 1);
         for chunk in &chunks {
-            let formatted = utf16_len(&to_markdown_v2(chunk));
             assert!(
-                formatted <= MAX_MESSAGE_UTF16,
-                "formatted chunk over the ceiling: {formatted}"
+                utf16_len(chunk) <= MAX_MESSAGE_UTF16,
+                "formatted chunk over the ceiling: {}",
+                utf16_len(chunk)
             );
         }
+        assert_eq!(
+            crate::perf::snapshot().markdown_renders,
+            1,
+            "the whole reply is rendered exactly once"
+        );
     }
 
     #[test]

@@ -96,7 +96,7 @@ async fn persist_final(ctx: &TurnContext, state: &mut TurnState, content: &str, 
     match ctx
         .session
         .push_message_meta(
-            &ctx.state.sessions.store(),
+            ctx.state.sessions.store(),
             "assistant",
             content,
             None,

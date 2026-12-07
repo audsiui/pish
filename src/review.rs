@@ -261,11 +261,20 @@ async fn run_review(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = 0;
     let history = ctx.session.messages_snapshot();
+    let replay = crate::attachments::ImageReplayPlan::new(
+        crate::attachments::count_history_images(&history),
+        ctx.state.config.vision.replay_recent_images,
+    );
+    let images = ctx
+        .session
+        .load_replay_images(&ctx.state.paths, &history, replay)
+        .await;
     let mut messages = transcript::build_api_messages(
         &ctx.session.system_prompt(),
         &history,
         None,
-        &ctx.state.paths.attachments,
+        &images,
+        replay,
     )?;
     messages.push(provider::user_message(prompt_for(kind)));
     let toolsets = vec!["skills".to_string(), "memory".to_string()];

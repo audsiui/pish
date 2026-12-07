@@ -54,7 +54,7 @@ pub(crate) async fn persist_partial(
     match ctx
         .session
         .push_message_meta(
-            &ctx.state.sessions.store(),
+            ctx.state.sessions.store(),
             "assistant",
             &content,
             None,

@@ -12,6 +12,10 @@ mod learn;
 mod logging;
 mod memory;
 mod paths;
+#[cfg(test)]
+mod perf;
+#[cfg(test)]
+mod perf_tests;
 mod process;
 mod prompt;
 mod prompt_text;

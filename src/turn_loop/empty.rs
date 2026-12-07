@@ -41,7 +41,7 @@ pub(crate) async fn handle(
     match ctx
         .session
         .push_message_meta(
-            &ctx.state.sessions.store(),
+            ctx.state.sessions.store(),
             "assistant",
             content,
             None,

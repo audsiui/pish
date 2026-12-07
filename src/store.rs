@@ -34,9 +34,11 @@ pub struct SessionRow {
     pub compression_verdict_pending: i64,
     pub compression_last_error: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Provider-reported prompt size anchored at a known history position.
+    pub usage_anchor_json: Option<String>,
 }
 
-#[derive(Debug, Clone, FromRow, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct MessageRow {
     pub id: String,
     pub session_id: String,
@@ -51,6 +53,13 @@ pub struct MessageRow {
     pub tool_status: Option<String>,
     pub tool_duration_ms: Option<i64>,
     pub attachments_json: Option<String>,
+    /// Rough token count of `role` + `content` + `tool_calls`, filled at write
+    /// time so a budget never re-encodes the transcript. `None` on rows written
+    /// before the column existed; the backfill fills those.
+    pub rough_text_tokens: Option<i64>,
+    /// Number of images in `attachments_json`, cached so token accounting never
+    /// parses the JSON on the hot path.
+    pub image_count: i64,
 }
 
 #[derive(Debug, Clone, FromRow, serde::Serialize)]
@@ -218,6 +227,9 @@ pub struct Store {
     pool: SqlitePool,
 }
 
+/// `(id, role, content, tool_calls, attachments_json)` for the token backfill.
+type BackfillRow = (String, String, String, Option<String>, Option<String>);
+
 impl Store {
     pub async fn open(paths: &PishPaths) -> Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -239,7 +251,13 @@ impl Store {
             .context("运行数据库迁移失败")?;
         crate::paths::restrict_path(&paths.db);
 
-        Ok(Self { pool })
+        let store = Self { pool };
+        // A stale token cache only costs accuracy, never correctness: a failed
+        // backfill falls back to computing the count on demand.
+        if let Err(err) = store.backfill_message_token_metadata().await {
+            log::warn!("回填消息 token 元数据失败: {err:#}");
+        }
+        Ok(store)
     }
 
     pub async fn create_session(
@@ -273,7 +291,7 @@ impl Store {
                     cached_tokens, reasoning_tokens, estimated_cost_usd, last_exit_reason,
                     last_error, queue_paused, compression_failures, compression_cooldown_until,
                     compression_ineffective, compression_verdict_pending, compression_last_error,
-                    reasoning_effort
+                    reasoning_effort, usage_anchor_json
              FROM sessions WHERE id = ?",
         )
         .bind(id)
@@ -289,7 +307,7 @@ impl Store {
                     cached_tokens, reasoning_tokens, estimated_cost_usd, last_exit_reason,
                     last_error, queue_paused, compression_failures, compression_cooldown_until,
                     compression_ineffective, compression_verdict_pending, compression_last_error,
-                    reasoning_effort
+                    reasoning_effort, usage_anchor_json
              FROM sessions ORDER BY updated_at DESC LIMIT ?",
         )
         .bind(limit)
@@ -893,10 +911,11 @@ impl Store {
         let seq: i64 = sqlx::query_scalar(
             "INSERT INTO messages
              (id, session_id, role, content, tool_calls, tool_call_id, name, seq, created_at,
-              finish_reason, tool_status, tool_duration_ms, attachments_json)
+              finish_reason, tool_status, tool_duration_ms, attachments_json,
+              rough_text_tokens, image_count)
              VALUES (?, ?, ?, ?, ?, ?, ?,
                      (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?),
-                     ?, ?, ?, ?, ?)
+                     ?, ?, ?, ?, ?, ?, ?)
              RETURNING seq",
         )
         .bind(id)
@@ -912,6 +931,8 @@ impl Store {
         .bind(meta.tool_status.as_deref())
         .bind(meta.tool_duration_ms)
         .bind(meta.attachments_json.as_deref())
+        .bind(rough_text_tokens)
+        .bind(image_count)
         .fetch_one(&self.pool)
         .await?;
 
@@ -929,13 +950,16 @@ impl Store {
             tool_status: meta.tool_status,
             tool_duration_ms: meta.tool_duration_ms,
             attachments_json: meta.attachments_json,
+            rough_text_tokens: Some(rough_text_tokens),
+            image_count,
         })
     }
 
     pub async fn load_messages(&self, session_id: &str) -> Result<Vec<MessageRow>> {
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
-                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                    rough_text_tokens, image_count
              FROM messages WHERE session_id = ? AND archived = 0
              ORDER BY seq ASC, id ASC",
         )
@@ -945,9 +969,17 @@ impl Store {
         Ok(rows)
     }
 
-    pub async fn update_message_content(&self, id: &str, content: &str) -> Result<()> {
-        sqlx::query("UPDATE messages SET content = ? WHERE id = ?")
+    /// Rewrite a message body together with its cached rough token count, so a
+    /// request budget never has to fall back to re-encoding the row.
+    pub async fn update_message_content(
+        &self,
+        id: &str,
+        content: &str,
+        rough_text_tokens: usize,
+    ) -> Result<()> {
+        sqlx::query("UPDATE messages SET content = ?, rough_text_tokens = ? WHERE id = ?")
             .bind(content)
+            .bind(rough_text_tokens as i64)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -957,7 +989,8 @@ impl Store {
     pub async fn load_message_by_id(&self, id: &str) -> Result<Option<MessageRow>> {
         let row = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
-                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                    rough_text_tokens, image_count
              FROM messages WHERE id = ?",
         )
         .bind(id)
@@ -988,7 +1021,8 @@ impl Store {
         let window = window.clamp(1, 20) as i64;
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
-                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                    rough_text_tokens, image_count
              FROM messages
              WHERE session_id = ? AND seq BETWEEN ? AND ? AND archived IN (0, 1)
              ORDER BY seq ASC, archived ASC, id ASC",
@@ -1014,7 +1048,8 @@ impl Store {
     ) -> Result<Vec<MessageRow>> {
         let mut rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
-                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                    rough_text_tokens, image_count
              FROM messages
              WHERE session_id = ? AND archived = 0 AND seq < ?
              ORDER BY seq DESC LIMIT ?",
@@ -1172,15 +1207,19 @@ impl Store {
 
         let id = uuid::Uuid::new_v4().to_string();
         let created_at = now();
+        let rough_text_tokens =
+            crate::compress::estimate_message_rough("summary", summary, None) as i64;
         sqlx::query(
-            "INSERT INTO messages (id, session_id, role, content, seq, created_at)
-             VALUES (?, ?, 'summary', ?, ?, ?)",
+            "INSERT INTO messages
+             (id, session_id, role, content, seq, created_at, rough_text_tokens, image_count)
+             VALUES (?, ?, 'summary', ?, ?, ?, ?, 0)",
         )
         .bind(&id)
         .bind(session_id)
         .bind(summary)
         .bind(start_seq)
         .bind(&created_at)
+        .bind(rough_text_tokens)
         .execute(&mut *tx)
         .await?;
 
@@ -1236,6 +1275,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)] // The send path takes the row it already has.
     pub async fn get_telegram_message(&self, id: &str) -> Result<Option<TelegramOutboxRow>> {
         let row = sqlx::query_as::<_, TelegramOutboxRow>(
             "SELECT id, chat_id, text, kind, status, attempts, recovered, next_attempt_at,

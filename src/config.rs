@@ -219,6 +219,28 @@ impl Default for ReviewSettings {
     }
 }
 
+/// Vision replay settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisionSettings {
+    /// How many of the newest images are re-sent to the model as pixels. Every
+    /// older image stays in the transcript as a text marker. `0` disables
+    /// replay, so every attachment becomes a marker.
+    #[serde(default = "default_replay_recent_images")]
+    pub replay_recent_images: usize,
+}
+
+impl Default for VisionSettings {
+    fn default() -> Self {
+        Self {
+            replay_recent_images: default_replay_recent_images(),
+        }
+    }
+}
+
+fn default_replay_recent_images() -> usize {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub api_base: String,
@@ -274,6 +296,9 @@ pub struct Config {
     /// conversation instead of describing them out-of-band.
     #[serde(default)]
     pub vision_model: Option<String>,
+    /// Image replay settings for the request builder.
+    #[serde(default)]
+    pub vision: VisionSettings,
     /// Per-million-token prices keyed by exact model name.
     #[serde(default)]
     pub pricing: std::collections::HashMap<String, crate::usage::ModelPrice>,
@@ -361,6 +386,7 @@ impl Default for Config {
             compression_model: None,
             reasoning_effort: None,
             vision_model: None,
+            vision: VisionSettings::default(),
             pricing: std::collections::HashMap::new(),
             turn_inactivity_timeout_seconds: default_turn_inactivity_timeout_seconds(),
             memory: MemorySettings::default(),
@@ -748,7 +774,7 @@ impl Config {
                     })?;
             }
             _ => bail!(
-                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, turn_inactivity_timeout_seconds"
+                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, vision.replay_recent_images, turn_inactivity_timeout_seconds"
             ),
         }
         Ok(())

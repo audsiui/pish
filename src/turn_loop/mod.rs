@@ -89,8 +89,11 @@ pub(crate) struct TurnState {
     pub max_tokens_override: Option<u32>,
     pub truncated_text: String,
     pub activity: Arc<Mutex<Instant>>,
-    pub last_prompt_tokens: Option<u64>,
-    pub last_request_seq: Option<i64>,
+    /// Where the request currently in flight sits in the history, so the
+    /// response's usage can be turned into a budget anchor.
+    pub request_anchor: Option<compression::RequestAnchor>,
+    /// Provider-reported prompt size of the last answered request.
+    pub usage_anchor: Option<compression::UsageAnchor>,
 }
 
 impl TurnState {
@@ -117,8 +120,8 @@ impl TurnState {
             max_tokens_override: None,
             truncated_text: String::new(),
             activity: Arc::new(Mutex::new(Instant::now())),
-            last_prompt_tokens: None,
-            last_request_seq: None,
+            request_anchor: None,
+            usage_anchor: None,
         }
     }
 
@@ -345,15 +348,15 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     let _ = store.touch_session(&session.id).await;
 
     let runtime = build_runtime(&ctx, &session, state.activity.clone());
-    let tool_definitions =
-        tools::definitions_for(session.toolsets().as_deref(), &ctx.options.excluded_tools)
-            .unwrap_or_else(|err| {
-                log::warn!("toolset 解析失败，回退到全部工具: {err}");
-                tools::definitions_for(None, &ctx.options.excluded_tools).unwrap_or_default()
-            });
+    let payload = daemon::tool_payload_for(
+        &ctx.state,
+        session.toolsets().as_deref(),
+        &ctx.options.excluded_tools,
+    );
     let allowed_tool_names: HashSet<String> =
-        tool_definitions.iter().filter_map(tool_name).collect();
-    let tool_payload = (!tool_definitions.is_empty()).then_some(tool_definitions);
+        payload.definitions.iter().filter_map(tool_name).collect();
+    let tool_tokens = payload.tokens;
+    let tool_payload = (!payload.definitions.is_empty()).then_some(payload.clone());
 
     let watchdog = {
         let activity = state.activity.clone();
@@ -408,21 +411,29 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             },
         );
 
-        let tool_tokens =
-            compress::estimate_tool_tokens(tool_payload.as_deref().unwrap_or_default());
-        if let Err(err) = compression::maybe_prune(
+        // One snapshot per round: prune, compress, and the request itself all
+        // budget against the same view of the history.
+        let system_prompt = session.system_prompt();
+        let mut history = session.messages_snapshot();
+        let mut tokens = state.budget(&history, &system_prompt, tool_tokens);
+        match compression::maybe_prune(
             &ctx.state,
             &session,
             &ctx.cancel,
             CompactionPhase::PreApi,
-            tool_tokens,
-            state.anchor(),
+            tokens,
+            &history,
             &ctx.events,
             Some(&turn_id),
         )
         .await
         {
-            log::warn!("裁剪工具结果失败，继续本轮: {err:#}");
+            Ok(outcome) if outcome.pruned > 0 => {
+                history = session.messages_snapshot();
+                tokens = tokens.saturating_sub(outcome.reclaimed_tokens);
+            }
+            Ok(_) => {}
+            Err(err) => log::warn!("裁剪工具结果失败，继续本轮: {err:#}"),
         }
         match compression::maybe_compress(compression::CompressionRequest {
             state: &ctx.state,
@@ -432,7 +443,8 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             force: false,
             attempt: state.compression_attempts,
             max_attempts: config.max_compression_attempts,
-            anchor: state.anchor(),
+            tokens,
+            history: &history,
             tool_tokens,
             events: &ctx.events,
             turn_id: Some(&turn_id),
@@ -442,12 +454,11 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             Ok(outcome) if outcome.compressed => {
                 record_compaction_usage(&ctx, &mut state, &outcome).await;
                 state.compression_attempts += 1;
+                history = session.messages_snapshot();
             }
             Ok(_) => {}
             Err(err) => log::warn!("压缩失败，继续本轮: {err:#}"),
         }
-
-        let mut history = session.messages_snapshot();
         if !checkpoint_injected
             && state.iteration.saturating_mul(10) >= state.max_iterations.saturating_mul(9)
             && let Some(last) = history.last_mut()
@@ -459,7 +470,11 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             ));
             checkpoint_injected = true;
         }
-        state.last_request_seq = history.last().map(|row| row.seq);
+        state.request_anchor = history.last().map(|row| compression::RequestAnchor {
+            base_len: history.len(),
+            base_last_id: row.id.clone(),
+            base_last_seq: row.seq,
+        });
         let mut hints: Vec<String> = Vec::new();
         if !transcript::answered_tool_result_visible(&history, "todo_list") {
             match store.list_todos(&session.id).await {
@@ -483,11 +498,19 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             hints.push(note);
         }
         let hint = (!hints.is_empty()).then(|| hints.join("\n\n"));
+        let replay = crate::attachments::ImageReplayPlan::new(
+            crate::attachments::count_history_images(&history),
+            ctx.state.config.vision.replay_recent_images,
+        );
+        let images = session
+            .load_replay_images(&ctx.state.paths, &history, replay)
+            .await;
         let messages = match transcript::build_api_messages(
-            &session.system_prompt(),
+            &system_prompt,
             &history,
             hint.as_deref(),
-            &ctx.state.paths.attachments,
+            &images,
+            replay,
         ) {
             Ok(messages) => messages,
             Err(err) => {
@@ -519,11 +542,17 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 .and_then(|level| level.to_effort()),
             &ctx.cancel,
             || {
+                let history = session.messages_snapshot();
+                let replay = crate::attachments::ImageReplayPlan::new(
+                    crate::attachments::count_history_images(&history),
+                    ctx.state.config.vision.replay_recent_images,
+                );
                 transcript::build_api_messages(
                     &session.system_prompt(),
-                    &session.messages_snapshot(),
+                    &history,
                     None,
-                    &ctx.state.paths.attachments,
+                    &std::collections::HashMap::new(),
+                    replay,
                 )
             },
             |delta| {
@@ -612,14 +641,19 @@ fn build_runtime(
     activity: Arc<Mutex<Instant>>,
 ) -> ToolRuntime {
     let telegram_config = ctx.state.config.telegram.clone();
+    let file_client = ctx.state.telegram_client.get().cloned();
     let file_sender: tools::FileSender = Arc::new(move |origin, path| {
         let config = telegram_config.clone();
+        let client = file_client.clone();
         Box::pin(async move {
+            let client = client.ok_or_else(|| {
+                anyhow::anyhow!("Telegram 客户端未初始化（daemon 启动时 telegram 未启用）")
+            })?;
             let chat = origin
                 .strip_prefix("telegram:")
                 .ok_or_else(|| anyhow::anyhow!("只有 Telegram 入口支持发送文件"))?;
             let chat_id = chat.parse::<i64>().context("无效的 Telegram chat id")?;
-            crate::telegram::send_file(&config, chat_id, &path).await?;
+            crate::telegram::send_file(&client, &config, chat_id, &path).await?;
             Ok(format!("已发送文件: {}", path.display()))
         })
     });
@@ -664,7 +698,7 @@ async fn handle_assistant_turn(
         for call in &turn.tool_calls {
             completion.push_str(&call.arguments);
         }
-        TokenUsage::new(prompt, compress::estimate_text_tokens(&completion) as u64)
+        TokenUsage::new(prompt, compress::estimate_tokens_rough(&completion) as u64)
     });
     record_response_usage(ctx, session, state, usage).await;
     state.touch();
@@ -791,9 +825,9 @@ async fn handle_assistant_turn(
 
         let pending = runtime.take_pending_images();
         if !pending.is_empty() {
-            let paths = pending
+            let markers = pending
                 .iter()
-                .map(|stored| stored.path.as_str())
+                .map(|stored| stored.marker())
                 .collect::<Vec<_>>()
                 .join(", ");
             match serde_json::to_string(&pending) {
@@ -802,7 +836,7 @@ async fn handle_assistant_turn(
                         .push_message_meta(
                             store,
                             "user",
-                            &format!("[image attached: {paths}]"),
+                            &markers,
                             None,
                             None,
                             None,
@@ -814,13 +848,9 @@ async fn handle_assistant_turn(
                         .await
                     {
                         log::warn!("保存图片附件消息失败: {err:#}");
-                        crate::attachments::delete_images(&ctx.state.paths, &session.id, &pending);
                     }
                 }
-                Err(err) => {
-                    log::warn!("序列化图片附件失败: {err:#}");
-                    crate::attachments::delete_images(&ctx.state.paths, &session.id, &pending);
-                }
+                Err(err) => log::warn!("序列化图片附件失败: {err:#}"),
             }
         }
         state.touch();
@@ -834,14 +864,19 @@ async fn handle_assistant_turn(
             session,
             &ctx.cancel,
             CompactionPhase::PostTool,
-            tool_tokens,
-            state.anchor(),
+            tokens,
+            &history,
             &ctx.events,
             Some(&ctx.turn_id),
         )
         .await
         {
-            log::warn!("裁剪工具结果失败，继续本轮: {err:#}");
+            Ok(outcome) if outcome.pruned > 0 => {
+                history = session.messages_snapshot();
+                tokens = tokens.saturating_sub(outcome.reclaimed_tokens);
+            }
+            Ok(_) => {}
+            Err(err) => log::warn!("裁剪工具结果失败，继续本轮: {err:#}"),
         }
         match compression::maybe_compress(compression::CompressionRequest {
             state: &ctx.state,
@@ -851,7 +886,8 @@ async fn handle_assistant_turn(
             force: false,
             attempt: state.compression_attempts,
             max_attempts: ctx.state.config.max_compression_attempts,
-            anchor: state.anchor(),
+            tokens,
+            history: &history,
             tool_tokens,
             events: &ctx.events,
             turn_id: Some(&ctx.turn_id),
@@ -937,11 +973,19 @@ async fn budget_exhausted(
     state: &mut TurnState,
 ) -> (TurnExit, TurnExitReason) {
     let history = session.messages_snapshot();
+    let replay = crate::attachments::ImageReplayPlan::new(
+        crate::attachments::count_history_images(&history),
+        ctx.state.config.vision.replay_recent_images,
+    );
+    let images = session
+        .load_replay_images(&ctx.state.paths, &history, replay)
+        .await;
     let mut messages = match transcript::build_api_messages(
         &session.system_prompt(),
         &history,
         None,
-        &ctx.state.paths.attachments,
+        &images,
+        replay,
     ) {
         Ok(messages) => messages,
         Err(err) => {
@@ -966,7 +1010,7 @@ async fn budget_exhausted(
                         &session.system_prompt(),
                         &session.messages_snapshot(),
                     ) as u64,
-                    compress::estimate_text_tokens(&summary) as u64,
+                    compress::estimate_tokens_rough(&summary) as u64,
                 )
             });
             record_response_usage(ctx, session, state, usage).await;
@@ -980,7 +1024,7 @@ async fn budget_exhausted(
                 );
                 match session
                     .push_message_meta(
-                        &ctx.state.sessions.store(),
+                        ctx.state.sessions.store(),
                         "assistant",
                         &summary,
                         None,
@@ -1024,7 +1068,7 @@ async fn record_response_usage(
     state.estimated_cost_usd += cost;
     state.last_prompt_tokens = Some(usage.prompt_tokens);
     if let Err(err) = session
-        .add_usage(&ctx.state.sessions.store(), &usage, cost)
+        .add_usage(ctx.state.sessions.store(), &usage, cost)
         .await
     {
         log::warn!("累计会话 usage 失败: {err:#}");
@@ -1071,12 +1115,18 @@ pub(crate) async fn record_compaction_usage(
     );
     state.usage.add(outcome.usage);
     state.estimated_cost_usd += outcome.estimated_cost_usd;
-    state.last_prompt_tokens = None;
-    state.last_request_seq = None;
+    state.usage_anchor = None;
+    if let Err(err) = ctx
+        .session
+        .clear_usage_anchor(ctx.state.sessions.store())
+        .await
+    {
+        log::warn!("清除 usage anchor 失败: {err:#}");
+    }
     if let Err(err) = ctx
         .session
         .add_usage(
-            &ctx.state.sessions.store(),
+            ctx.state.sessions.store(),
             &outcome.usage,
             outcome.estimated_cost_usd,
         )

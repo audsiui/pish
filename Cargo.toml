@@ -42,13 +42,19 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 strip-ansi-escapes = "0.2.1"
 teloxide = "0.17.0"
 thiserror = "2.0.21"
-tiktoken-rs = "0.12.1"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [dev-dependencies]
+# Only the perf test's legacy reference encoder uses this; production code does
+# not encode with BPE at all any more.
+proptest = "1"
+tiktoken-rs = "0.12.1"
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 # The profile that 'dist' will build with
 [profile.dist]

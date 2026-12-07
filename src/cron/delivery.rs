@@ -15,6 +15,7 @@ pub trait CronDelivery: Send + Sync {
 }
 
 pub struct TelegramDelivery {
+    client: Arc<crate::telegram::TelegramClient>,
     config: TelegramConfig,
 }
 
@@ -26,7 +27,9 @@ impl TelegramDelivery {
 
 impl CronDelivery for TelegramDelivery {
     fn send<'a>(&'a self, chat_id: i64, text: &'a str) -> DeliveryFuture<'a> {
-        Box::pin(async move { crate::telegram::send_text(&self.config, chat_id, text).await })
+        Box::pin(async move {
+            crate::telegram::send_text(&self.client, &self.config, chat_id, text).await
+        })
     }
 }
 
@@ -127,8 +130,26 @@ pub fn failure_text(
     text
 }
 
-pub fn delivery(telegram: &TelegramConfig) -> Arc<dyn CronDelivery> {
-    Arc::new(TelegramDelivery::new(telegram.clone()))
+/// Delivery used when no channel is configured: a cron run still records its
+/// output in the ledger, it just does not push it anywhere.
+pub struct NoopDelivery;
+
+impl CronDelivery for NoopDelivery {
+    fn send<'a>(&'a self, _chat_id: i64, _text: &'a str) -> DeliveryFuture<'a> {
+        Box::pin(async { Err(anyhow::anyhow!("未配置投递通道")) })
+    }
+}
+
+/// Delivery over the daemon's shared client. Cron never builds its own `Bot`:
+/// the connection pool belongs to the process, not to one delivery.
+pub fn delivery(
+    client: Option<&Arc<crate::telegram::TelegramClient>>,
+    telegram: &TelegramConfig,
+) -> Arc<dyn CronDelivery> {
+    match client.filter(|_| telegram.enabled()) {
+        Some(client) => Arc::new(TelegramDelivery::new(client.clone(), telegram.clone())),
+        None => Arc::new(NoopDelivery),
+    }
 }
 
 #[cfg(test)]

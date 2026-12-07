@@ -56,7 +56,7 @@ flowchart LR
 
 `pish config` 支持的 key：
 
-`api_base`、`api_key`、`model`、`context_window`、`workspace`、`telegram.bot_token`、`telegram.allowed_user_id`、`telegram.rich_messages`、`telegram.allow_cjk_rich_messages`、`update_repo`、`max_turn_iterations`、`empty_response_retries`、`truncation_retries`、`max_compression_attempts`、`compression_threshold`、`compression_keep_last_messages`、`compression_model`、`reasoning_effort`、`vision_model`、`turn_inactivity_timeout_seconds`。`pricing` 只从 `config.json` 读取。
+`api_base`、`api_key`、`model`、`context_window`、`workspace`、`telegram.bot_token`、`telegram.allowed_user_id`、`telegram.rich_messages`、`telegram.allow_cjk_rich_messages`、`update_repo`、`max_turn_iterations`、`empty_response_retries`、`truncation_retries`、`max_compression_attempts`、`compression_threshold`、`compression_keep_last_messages`、`compression_model`、`reasoning_effort`、`vision_model`、`vision.replay_recent_images`、`turn_inactivity_timeout_seconds`。`pricing` 只从 `config.json` 读取。
 
 ---
 
@@ -132,6 +132,7 @@ REPL 斜杠命令：
 ### 上下文压缩
 
 - 每轮 API 调用前、每次工具批次结束后检查；阈值是 `(context_window - max_output_tokens) * compression_threshold`，默认窗口 50%，并计入工具 schema token。
+- 预算不再每轮全量 BPE 编码：每条消息写入时缓存 `rough_text_tokens`（ASCII 约 4 字节/token，CJK 等宽字符 1 token/字符）与 `image_count`；上一次请求的 provider usage 记成锚点（`usage_anchor_json`，含历史位置 + 该位置的 message id/seq），命中锚点时预算 = prompt + completion + 新增行的 rough 之和，首行为 assistant 时跳过（已计入 completion）。系统提示变更、prune、压缩提交都会清除锚点；锚点失效时退回全量 rough 求和（仍不做 BPE）。
 - **head**：首个 user 请求原文保留；**tail**：token 预算窗口（窗口 2.5%，10K–25K，且 ≤50% 阈值、≤20% 窗口），`compression_keep_last_messages`（默认 20）只是尾部初始目标，预算不足会收缩；最后一条消息永远不进摘要，尾部不会以孤立的 tool 结果开头。
 - 当前 user 行被卷入摘要时，提交后原样追加 `[Active request restated after context compaction]`，保证模型仍看到当前请求（图片附件一并复制）。
 - 摘要输入上限 160,000 字符：超长时保留头 45% + 尾 55%，中间插入省略标记；切割按 UTF-8 字符边界。
@@ -166,10 +167,11 @@ REPL 斜杠命令：
 - 中断/失败时保存已生成的部分文本。
 - 回合以 `completed` 结束后，按计数触发**后台自我复盘**（`review.enabled`，cron 会话不触发）：每 N 个完成的用户回合复盘记忆，每 N 次工具迭代复盘技能；计数器在会话重新载入时从持久化历史恢复，重启不会把下一次复盘无限推迟；本回合已调用 `memory`/`skill_manage` 会重置对应计数。复盘期间模型只能调用 `memory/skill_manage/skill_view/skills_list`，最多 8 轮，写现有技能前必须在本次复盘中先 `skill_view`（读前写）。成功写入后向 Telegram 发一条 `[自审] ...` 摘要（直写 outbox，不再触发 agent 回合）；CLI 无展示通道，只记日志。复盘失败只记日志，永不影响回合结果。
 - 历史重放独立为 `transcript` 模块：丢弃 orphan tool 行、补齐缺失的工具结果、丢弃空 assistant、修复角色交替，并对相同输入产生逐字节稳定的消息列表。
-- 图片从每条 user 消息自己的 `attachments_json` 重放；附件缺失时降级为文本并追加 `[image attachment unavailable: …]`，不阻断回合。
+- 图片按内容寻址存放：`attachments/<session>/images/<sha256>.<ext>`，同一份字节只落一个文件，删除某条消息不会让别的消息丢图；`attachments_json` 记录 `sha256`/`bytes`/`width`/`height`（旧行仍带 `path`，继续兼容读取）。读取时重算 sha256，不一致或缺失都降级为文本标记，不阻断回合。
+- 请求只回放最近 `vision.replay_recent_images`（默认 3）张图，窗口按整批推进（`frontier = ((total-keep)/keep)*keep`），其余图片在原文位置留 `[image attached: sha256:…]` 标记；回放窗口按消息缓存在会话内（上限 64MB/64 条），同一回合的后续请求不再读盘。
 - `view_image` 把图片压缩到 ≤2048 边长、≤2MiB 后落盘并发给下一轮；配置 `vision_model` 时改为调用该模型描述图片，只把文字描述返回给主模型（不落盘、不挂图）。
 - 回合开始时收到的图片（Telegram 等）在写入 user 消息前压缩并保存到 `attachments/<session>/images/`，`attachments_json` 随消息落库。
-- 无 usage 时用 `tiktoken` cl100k 估算并记账；有 usage 时记录 cached/reasoning token，并按 `pricing` 估算成本。
+- 无 usage 时用同一套 rough 估算记账（不再引入 BPE）；有 usage 时记录 cached/reasoning token 并刷新锚点，按 `pricing` 估算成本。
 - 回合事件新增 step/tool/retry/compaction/usage/failed 等；CLI 只在 stdout 输出正文，进度写 stderr。
 
 ---
@@ -317,13 +319,14 @@ REPL 斜杠命令：
 
 - 回合中每 4 秒发送 typing 状态。
 - 多迭代回合的正文按迭代分段：新迭代开始或工具调用前先发出已缓冲的正文，每段作为独立消息按顺序发送。分段按**内容归一化去重**（空白折叠后比对已发集合），不依赖迭代序号，因此事件重复或乱序都不会重发或漏发；整回合没有任何正文时才发送「完成」占位。
+- 全进程只建一个 `TelegramClient`（`OnceLock` + 复用连接池），outbox、cron 投递、`send_file`、后台通知共用它；改 `telegram.bot_token` 需要重启 daemon。
 - 最终回复、中断/失败提示、后台进程通知先写 `telegram_outbox` 账本再发送：失败按 30s/120s（或 `retry after Ns`）重试，最多 3 次或 24 小时后放弃；daemon 重启时把残留 `sending` 改为待发并加 `♻️ Recovered reply — may be a duplicate` 前缀。cron 投递仍走 `CronService` 自己的台账。
 - 入站消息用 `telegram:<chat_id>:<message_id>` 作为 admission 的 `submission_id`，Telegram 重投不会产生第二个回合。
 - 最终文本按内容选择发送形态：含 **rich 可渲染构造**（管道表格、任务列表、`<details>`、`$$` 块级公式）时优先走 Bot API 10.1 `sendRichMessage`（`telegram.rich_messages`，默认开启），其余回复继续用 MarkdownV2，保证字体与间距一致。CJK 内容默认仍走 MarkdownV2（Telegram Mac/Desktop 的 rich 渲染有字形重叠），需要时用 `telegram.allow_cjk_rich_messages=true` 打开；`<details>` 内嵌公式会让 Telegram Desktop 6.9.1 崩溃，这类消息直接跳过 rich。端点不存在（404/unknown method）时一次性关闭 rich，之后全部回落。
 - MarkdownV2 没有表格语法：管道表格重写成 `**行标题**` + `• 列: 值` 分组。数据行比表头多一列时用第一列做标题（row-label 列），否则用第一个非空单元格做标题并跳过与之重复的列值。单元格只在未转义、且不在行内代码里的 `|` 上切分，`` `ls | grep` ``、`\|`、`` don`t | it`s `` 都不会错列；围栏代码里的 `|` 原样保留；重写漏掉的表格（例如引用块内的）渲染时也输出 `\|` 而不是裸分隔符。
 - 发送失败按类别处理：Telegram 拒绝（`can't parse entities` 等）或本机错误时，把 MarkdownV2 标记剥离成纯文本重发，读者不会看到裸 `**`、反引号或 `|`；可能已到达的失败（超时、连接中断、Telegram 5xx、429 限流）不换形态重发，交给 outbox 用同一原文重试，错误文本里的 `retry after Ns` 直接成为重试延迟。
-- 超过 4096 UTF-16 单元的回复按 Markdown 安全规则切块发送：在段落/换行/空格边界切分，行内代码与 `[链接](...)` 不切在中间，围栏代码块自动闭合并在下一块用相同语言标签重开，管道表格能整块移走就移走、否则按行切并重复表头；多块时追加 `(n/m)` 指示。超过 8 块改为整份发送 `reply.md` 文件，避免连续 `sendMessage` 触发限流。
-- 跨块的强调实体自动闭合/重开：`**粗体**`、`*斜体*`、`_斜体_`、`~~删除~~`、`||剧透||` 被切开后，前一块补闭合、后一块补打开成对标记；转义过的标记与 `* 列表项` 的星号不算实体，intraword 下划线（`snake_case`）也不配对。切完还要按转义后的长度复检，仍超 4096 就缩小原始预算重切，实在装不下才落 `reply.md`。
+- 回复只渲染一次 MarkdownV2，再按 UTF-16 单元切块：切点在原子单元之间（转义对、行内代码、围栏、`[链接](...)` 都不会被切开），每块在尾部补齐它打断的实体/围栏，下一块开头重新打开；超过 8 块改为整份发送 `reply.md` 文件，避免连续 `sendMessage` 触发限流。
+- 跨块的实体自动闭合/重开：`*粗体*`、`_斜体_`、`~删除~`、`||剧透||` 被切开后，前一块补闭合、后一块补打开；转义过的标记与代码里的标记不参与配对。单块仍装不下（例如一段超过 4096 的整块代码）才落 `reply.md`。
 - Telegram 专有 MarkdownV2 构造：`||...||` 渲染为折叠剧透；prose 里常见 LaTeX 宏（`\rightarrow`、`\leq`、`\alpha` 等）转成 Unicode 符号，`$x \leq y$` 这种只含宏的行内公式连美元号一起去掉；代码、路径（`C:\in`）、URL 里的反斜杠原样保留。rich 消息额外转义货币 `$`（`$5`、`US$ 10`），保留 `$$...$$` 与公式型 `$...$` 交给客户端排版。
 - `send_file` 按扩展名选择 photo/animation/voice/audio/video/document，失败降级 document。
 - `pish status` 中暴露 `telegram_health`：`starting/running/stopped/error/disabled`。
@@ -489,6 +492,7 @@ REPL 斜杠命令：
 - `review.enabled`（默认 true）：关闭后台自我复盘（`/learn` 不受影响）
 - `reasoning_effort`：全局默认思考等级（auto/none/minimal/low/medium/high/xhigh/max），会话可覆盖
 - `vision_model`：`view_image` 的辅助 vision 模型；不配置时不做“关闭”，而是把图片挂到会话，由当前会话模型直接看图（默认模型）
+- `vision.replay_recent_images`（默认 3，0 关闭回放）：每次请求把最近几张图以像素回放给模型，更早的图片只留 `[image attached: sha256:…]` 文本标记
 
 `pish setup` 会交互式写入这些配置，并在结束时安装/启动系统服务；API key 明文写盘。配置已存在时，选择 `n` 不会退出：会加载现有配置作为默认值继续走一遍，直接回车保留当前值；API key / Telegram token 不回显，输入 `-` 可清除。选择 `y` 则重新填写。
 

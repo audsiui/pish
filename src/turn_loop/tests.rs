@@ -81,7 +81,15 @@ async fn turn_images_are_persisted_and_replayed() {
         .expect("the image must be recorded on the user row");
     let stored: Vec<crate::attachments::StoredImage> = serde_json::from_str(json).unwrap();
     assert_eq!(stored.len(), 1);
-    assert!(std::path::Path::new(&stored[0].path).is_file());
+    assert!(stored[0].path.is_none(), "new rows carry no path");
+    let loaded = crate::attachments::load_images(
+        &harness.state.paths.attachments,
+        &harness.session.id,
+        Some(json),
+    )
+    .expect("the image is stored under its content hash");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].mime, "image/png");
 
     let request = server.requests.recv().await.unwrap();
     assert!(request.contains("image_url"), "{request}");
@@ -350,6 +358,13 @@ async fn compression_failure_sets_cooldown_and_skips_next_time() {
     }
     let cancel = CancellationToken::new();
     let (events, _events_rx) = crate::turn::turn_events();
+    let history = harness.session.messages_snapshot();
+    let tokens = compression::budget_tokens(
+        harness.session.usage_anchor().as_ref(),
+        &history,
+        &harness.session.system_prompt(),
+        0,
+    );
     let result = compression::maybe_compress(compression::CompressionRequest {
         state: &harness.state,
         session: &harness.session,
@@ -358,7 +373,8 @@ async fn compression_failure_sets_cooldown_and_skips_next_time() {
         force: false,
         attempt: 0,
         max_attempts: 3,
-        anchor: None,
+        tokens,
+        history: &history,
         tool_tokens: 0,
         events: &events,
         turn_id: None,
@@ -379,7 +395,8 @@ async fn compression_failure_sets_cooldown_and_skips_next_time() {
         force: false,
         attempt: 1,
         max_attempts: 3,
-        anchor: None,
+        tokens,
+        history: &history,
         tool_tokens: 0,
         events: &events,
         turn_id: None,

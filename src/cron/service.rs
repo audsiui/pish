@@ -52,8 +52,9 @@ impl CronService {
         paths: &PishPaths,
         config: &Config,
         notice_tx: UnboundedSender<SessionNotice>,
+        telegram_client: Option<&Arc<crate::telegram::TelegramClient>>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CronTrigger>)> {
-        let delivery = delivery::delivery(&config.telegram);
+        let delivery = delivery::delivery(telegram_client, &config.telegram);
         Self::build(paths, config, notice_tx, delivery).await
     }
 

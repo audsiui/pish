@@ -564,6 +564,16 @@ pub fn user_message_with_images(
     text: impl Into<String>,
     images: &[ImageData],
 ) -> ChatCompletionRequestMessage {
+    let images = images.iter().collect::<Vec<_>>();
+    user_message_with_image_refs(text, &images)
+}
+
+/// Same as [`user_message_with_images`] over borrowed images, so a caller that
+/// already holds the pixels (a replay cache) never copies them to build a part.
+pub fn user_message_with_image_refs(
+    text: impl Into<String>,
+    images: &[&ImageData],
+) -> ChatCompletionRequestMessage {
     if images.is_empty() {
         return user_message(text);
     }

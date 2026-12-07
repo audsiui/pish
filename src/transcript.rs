@@ -3,14 +3,16 @@ use async_openai::types::chat::{
     ChatCompletionRequestMessage, ChatCompletionRequestToolMessageContent,
     ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
 };
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use crate::attachments::ImageReplayPlan;
 use crate::provider::{
     ToolCall, assistant_message, assistant_tool_calls_message, system_message, tool_message,
-    user_message, user_message_with_images,
+    user_message, user_message_with_image_refs,
 };
 use crate::store::MessageRow;
+use crate::turn::ImageData;
 
 pub(crate) const MISSING_TOOL_RESULT_NOTICE: &str =
     "[pish 通知] 该工具调用在回合中断时没有返回结果；副作用未知，请先检查当前状态再重试。";
@@ -31,17 +33,24 @@ struct StoredToolCall {
 /// function only repairs the replay shape (orphan tool rows, missing tool
 /// results, empty messages, role alternation) so every request with the same
 /// input produces the same bytes — prompt prefixes stay stable.
+///
+/// Images follow `replay`: only the slots it selects are sent as pixels, and
+/// each one must already be loaded into `images` (keyed by message id). Every
+/// other image is a text marker, so a long session replays a bounded number of
+/// pictures instead of re-uploading its whole past on every request.
 pub(crate) fn build_api_messages(
     system_prompt: &str,
     history: &[MessageRow],
     request_hint: Option<&str>,
-    attachments_dir: &Path,
+    images: &HashMap<String, Arc<Vec<ImageData>>>,
+    replay: ImageReplayPlan,
 ) -> Result<Vec<ChatCompletionRequestMessage>> {
     let repaired = repair_sequence(history);
 
     let mut messages = Vec::with_capacity(repaired.len() + 1);
     messages.push(system_message(system_prompt));
     let mut last_visible_role: Option<&str> = None;
+    let mut slot = 0usize;
     for row in &repaired {
         match row.role.as_str() {
             "user" => {
@@ -63,7 +72,7 @@ pub(crate) fn build_api_messages(
                 if images.is_empty() {
                     messages.push(user_message(&content));
                 } else {
-                    messages.push(user_message_with_images(&content, &images));
+                    messages.push(user_message_with_image_refs(&content, &attached));
                 }
                 last_visible_role = Some("user");
             }
@@ -142,7 +151,7 @@ fn append_request_hint(messages: &mut [ChatCompletionRequestMessage], hint: &str
 
 /// Steps 1-4 of the rebuild: answers for every assistant tool call, no orphan
 /// tool rows, no empty assistant rows, and legal role alternation.
-fn repair_sequence(history: &[MessageRow]) -> Vec<MessageRow> {
+pub(crate) fn repair_sequence(history: &[MessageRow]) -> Vec<MessageRow> {
     let mut sequenced: Vec<MessageRow> = Vec::with_capacity(history.len());
     let mut active: Vec<StoredToolCall> = Vec::new();
     let mut answered: HashSet<String> = HashSet::new();
@@ -229,8 +238,11 @@ fn flush_missing_tool_results(
     active: &[StoredToolCall],
     answered: &HashSet<String>,
 ) {
+    // A provider can repeat one call id in a single assistant turn; the model
+    // needs one notice for it, not one per repetition.
+    let mut seen: HashSet<&str> = answered.iter().map(String::as_str).collect();
     for call in active {
-        if answered.contains(&call.id) {
+        if !seen.insert(call.id.as_str()) {
             continue;
         }
         out.push(MessageRow {
@@ -287,6 +299,7 @@ fn separator_row(session_id: &str) -> MessageRow {
         tool_status: None,
         tool_duration_ms: None,
         attachments_json: None,
+        ..MessageRow::default()
     }
 }
 
@@ -309,6 +322,7 @@ mod tests {
             tool_status: None,
             tool_duration_ms: None,
             attachments_json: None,
+            ..MessageRow::default()
         }
     }
 
@@ -326,6 +340,10 @@ mod tests {
         let mut row = message(seq, "tool", content);
         row.tool_call_id = Some(id.to_string());
         row
+    }
+
+    fn no_images() -> HashMap<String, Arc<Vec<ImageData>>> {
+        HashMap::new()
     }
 
     fn roles(messages: &[ChatCompletionRequestMessage]) -> Vec<&'static str> {
@@ -471,27 +489,34 @@ mod tests {
         assert!(text.starts_with(SUMMARY_PREFIX));
     }
 
-    fn attachments_dir_with_png(name: &str) -> (std::path::PathBuf, String) {
-        let dir = std::env::temp_dir().join(format!("pish-transcript-{}", uuid::Uuid::new_v4()));
-        let images = dir.join("s").join("images");
-        std::fs::create_dir_all(&images).unwrap();
-        let path = images.join(name);
-        std::fs::write(&path, b"\x89PNG\r\n\x1a\nfake").unwrap();
-        let json = serde_json::json!([{
-            "mime": "image/png",
-            "path": path.display().to_string(),
-        }])
-        .to_string();
-        (dir, json)
+    fn image_row(seq: i64, count: usize) -> MessageRow {
+        let mut row = message(seq, "user", "look");
+        let stored = (0..count)
+            .map(|index| {
+                serde_json::json!({
+                    "mime": "image/png",
+                    "sha256": format!("{index:064x}"),
+                    "bytes": 4,
+                })
+            })
+            .collect::<Vec<_>>();
+        row.attachments_json = Some(serde_json::to_string(&stored).unwrap());
+        row
     }
 
     #[test]
     fn images_replay_from_message_attachments() {
-        let (dir, json) = attachments_dir_with_png("a.png");
-        let mut row = message(1, "user", "look");
-        row.attachments_json = Some(json);
-        let history = vec![row, message(2, "assistant", "ok")];
-        let messages = build_api_messages("sys", &history, None, &dir).unwrap();
+        let row = image_row(1, 1);
+        let history = vec![row.clone(), message(2, "assistant", "ok")];
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            None,
+            &image_map(&row, 1),
+            ImageReplayPlan::new(1, 3),
+        )
+        .unwrap();
+        assert_eq!(image_parts(&messages), 1);
         let ChatCompletionRequestMessage::User(user) = &messages[1] else {
             panic!("expected user");
         };
@@ -505,21 +530,48 @@ mod tests {
             )),
             "expected an image part"
         );
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_long_history_replays_only_the_newest_images() {
+        let mut history = Vec::new();
+        for index in 0..300 {
+            history.push(image_row(index as i64 + 1, 1));
+            history.push(message(index as i64 + 1, "assistant", "ok"));
+        }
+        let plan = ImageReplayPlan::new(300, 3);
+        let mut images = HashMap::new();
+        for row in &history[297..] {
+            images.extend(image_map(row, 1));
+        }
+        let messages = build_api_messages("sys", &history, None, &images, plan).unwrap();
+        assert_eq!(image_parts(&messages), 3);
+        let markers = messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatCompletionRequestMessage::User(user) => Some(&user.content),
+                _ => None,
+            })
+            .filter_map(|content| match content {
+                ChatCompletionRequestUserMessageContent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .filter(|text| text.contains("[image attached: sha256:"))
+            .count();
+        assert_eq!(markers, 297);
     }
 
     #[test]
     fn missing_attachments_degrade_to_text() {
-        let (dir, json) = attachments_dir_with_png("gone.png");
-        std::fs::remove_file(
-            serde_json::from_str::<serde_json::Value>(&json).unwrap()[0]["path"]
-                .as_str()
-                .unwrap(),
+        let row = image_row(1, 1);
+        let messages = build_api_messages(
+            "sys",
+            std::slice::from_ref(&row),
+            None,
+            &HashMap::new(),
+            ImageReplayPlan::new(1, 3),
         )
         .unwrap();
-        let mut row = message(1, "user", "look");
-        row.attachments_json = Some(json);
-        let messages = build_api_messages("sys", &[row], None, &dir).unwrap();
         let ChatCompletionRequestMessage::User(user) = &messages[1] else {
             panic!("expected user");
         };
@@ -528,7 +580,27 @@ mod tests {
         };
         assert!(text.contains("look"), "{text}");
         assert!(text.contains("image attachment unavailable"), "{text}");
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn markers_replace_images_outside_the_replay_window() {
+        let row = image_row(1, 1);
+        let messages = build_api_messages(
+            "sys",
+            std::slice::from_ref(&row),
+            None,
+            &image_map(&row, 1),
+            ImageReplayPlan::new(0, 0),
+        )
+        .unwrap();
+        assert_eq!(image_parts(&messages), 0);
+        let ChatCompletionRequestMessage::User(user) = &messages[1] else {
+            panic!("expected user");
+        };
+        let ChatCompletionRequestUserMessageContent::Text(text) = &user.content else {
+            panic!("expected marker text");
+        };
+        assert!(text.contains("[image attached: sha256:"), "{text}");
     }
 
     #[test]
@@ -550,19 +622,170 @@ mod tests {
             "sys",
             &history,
             Some("hint"),
-            std::path::Path::new("unused"),
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
         )
         .unwrap();
         let second = build_api_messages(
             "sys",
             &history,
             Some("hint"),
-            std::path::Path::new("unused"),
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
         )
         .unwrap();
         assert_eq!(
             serde_json::to_string(&first).unwrap(),
             serde_json::to_string(&second).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Debug, Clone)]
+    struct Spec {
+        role: usize,
+        content: String,
+        calls: Vec<String>,
+        answer: Option<String>,
+    }
+
+    fn spec() -> impl Strategy<Value = Spec> {
+        (
+            0usize..4,
+            "[a-z ]{0,12}",
+            proptest::collection::vec("[a-z]{1,4}", 0..3),
+            proptest::option::of("[a-z]{1,4}"),
+        )
+            .prop_map(|(role, content, calls, answer)| Spec {
+                role,
+                content,
+                calls,
+                answer,
+            })
+    }
+
+    fn rows(specs: &[Spec]) -> Vec<MessageRow> {
+        specs
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| {
+                let role = ["user", "assistant", "tool", "summary"][spec.role % 4];
+                let mut row = MessageRow {
+                    id: format!("m{index}"),
+                    session_id: "s".into(),
+                    role: role.into(),
+                    content: spec.content.clone(),
+                    seq: index as i64,
+                    ..MessageRow::default()
+                };
+                if role == "assistant" && !spec.calls.is_empty() {
+                    let calls = spec
+                        .calls
+                        .iter()
+                        .map(|id| {
+                            serde_json::json!({"id": id, "name": "read_file", "arguments": "{}"})
+                        })
+                        .collect::<Vec<_>>();
+                    row.tool_calls = Some(serde_json::to_string(&calls).unwrap());
+                }
+                if role == "tool" {
+                    row.tool_call_id = spec.answer.clone();
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// Every tool row in the repaired sequence answers a call of the assistant
+    /// row directly above its group, exactly once.
+    fn assert_paired(repaired: &[MessageRow]) {
+        let mut active: Vec<String> = Vec::new();
+        let mut answered: HashSet<String> = HashSet::new();
+        for row in repaired {
+            match row.role.as_str() {
+                "assistant" => {
+                    active = parse_stored_calls(row.tool_calls.as_deref())
+                        .into_iter()
+                        .map(|call| call.id)
+                        .collect();
+                    answered.clear();
+                }
+                "tool" => {
+                    let id = row.tool_call_id.clone().unwrap_or_default();
+                    assert!(active.contains(&id), "orphan tool row {id} in {repaired:?}");
+                    assert!(answered.insert(id), "duplicate answer in {repaired:?}");
+                }
+                _ => {
+                    for call in &active {
+                        assert!(
+                            answered.contains(call),
+                            "call {call} has no result before the role switch"
+                        );
+                    }
+                    active.clear();
+                    answered.clear();
+                }
+            }
+        }
+    }
+
+    fn assert_alternating(repaired: &[MessageRow]) {
+        for pair in repaired.windows(2) {
+            assert!(
+                !(pair[0].role == "user" && pair[1].role == "user"),
+                "consecutive user rows survived: {repaired:?}"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
+
+        /// INV-TRANSCRIPT-2 / B05: no orphan tool rows, every call answered.
+        #[test]
+        fn repair_pairs_every_tool_result(specs in proptest::collection::vec(spec(), 1..12)) {
+            let history = rows(&specs);
+            let repaired = repair_sequence(&history);
+            assert_paired(&repaired);
+            assert_alternating(&repaired);
+        }
+
+        /// INV-TRANSCRIPT-1: repairing an already repaired sequence changes nothing.
+        #[test]
+        fn repair_is_idempotent(specs in proptest::collection::vec(spec(), 1..12)) {
+            let history = rows(&specs);
+            let once = repair_sequence(&history);
+            let twice = repair_sequence(&once);
+            assert_eq!(
+                serde_json::to_string(&once).unwrap(),
+                serde_json::to_string(&twice).unwrap()
+            );
+        }
+
+        /// INV-TRANSCRIPT-3: the same history always rebuilds the same bytes.
+        #[test]
+        fn rebuild_is_deterministic(specs in proptest::collection::vec(spec(), 1..12)) {
+            let history = rows(&specs);
+            let images = HashMap::new();
+            let plan = ImageReplayPlan::new(0, 0);
+            let first = build_api_messages("sys", &history, Some("hint"), &images, plan).unwrap();
+            let second = build_api_messages("sys", &history, Some("hint"), &images, plan).unwrap();
+            assert_eq!(
+                serde_json::to_string(&first).unwrap(),
+                serde_json::to_string(&second).unwrap()
+            );
+            // A summary never becomes a system row in the middle.
+            let roles = first
+                .iter()
+                .skip(1)
+                .map(|message| matches!(message, ChatCompletionRequestMessage::System(_)))
+                .collect::<Vec<_>>();
+            assert!(!roles.iter().any(|is_system| *is_system));
+        }
     }
 }

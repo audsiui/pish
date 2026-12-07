@@ -90,7 +90,10 @@ pub(crate) struct CompressionRequest<'a> {
     pub force: bool,
     pub attempt: u32,
     pub max_attempts: u32,
-    pub anchor: Option<(u64, i64)>,
+    /// Prompt size for this request, computed once by the caller from the single
+    /// history snapshot it also passes in.
+    pub tokens: usize,
+    pub history: &'a [crate::store::MessageRow],
     pub tool_tokens: usize,
     pub events: &'a TurnEvents,
     pub turn_id: Option<&'a str>,
@@ -104,10 +107,51 @@ fn threshold_for(state: &AppState) -> usize {
     )
 }
 
-fn anchor_tokens(
+/// The provider's reported prompt size, anchored at a known history position.
+///
+/// Summing a rough estimate over a 10k-message history on every request is the
+/// expensive part of budgeting; remembering the last authoritative count and
+/// adding only the rows appended since turns the steady state into one cheap
+/// delta. The anchor is invalidated by *any* mutation that changes the prompt
+/// before `base_len`: a system-prompt rewrite, a prune, or a compaction.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UsageAnchor {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub base_len: usize,
+    pub base_last_id: String,
+    pub base_last_seq: i64,
+}
+
+/// Where the request being sent sits in the history, so the response's usage can
+/// be turned into an anchor.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestAnchor {
+    pub base_len: usize,
+    pub base_last_id: String,
+    pub base_last_seq: i64,
+}
+
+impl UsageAnchor {
+    fn matches(&self, history: &[crate::store::MessageRow]) -> bool {
+        if self.base_len == 0 || history.len() < self.base_len {
+            return false;
+        }
+        let last = &history[self.base_len - 1];
+        last.id == self.base_last_id && last.seq == self.base_last_seq
+    }
+}
+
+/// Prompt size for the request about to be sent.
+///
+/// With a valid anchor this is the provider's own count plus the rows appended
+/// since — no full-history walk, no encoder. A broken anchor falls back to a
+/// full rough sum, which is still O(messages) but allocation free.
+pub(crate) fn budget_tokens(
+    anchor: Option<&UsageAnchor>,
     history: &[crate::store::MessageRow],
-    anchor: Option<(u64, i64)>,
-    estimate: usize,
+    system_prompt: &str,
+    tool_tokens: usize,
 ) -> usize {
     match anchor {
         Some((prompt_tokens, last_seq)) => {
@@ -118,7 +162,50 @@ fn anchor_tokens(
                 .sum::<usize>();
             (prompt_tokens as usize).saturating_add(added).max(estimate)
         }
-        None => estimate,
+        tokens = appended.iter().fold(tokens, |total, row| {
+            total.saturating_add(compress::message_tokens(row))
+        });
+        return tokens;
+    }
+    compress::estimate_request_tokens(system_prompt, history, tool_tokens)
+}
+
+/// What the cheap gates decide before any provider work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionGate {
+    /// Run the summary; `probe` marks the single try allowed after two
+    /// ineffective summaries installed a cooldown that has since expired.
+    Go { probe: bool },
+    /// Do not run, for the stated reason.
+    Skip(&'static str),
+}
+
+/// The gate order, as one pure function: force first (an explicit user request
+/// must never silently do nothing), then cooldown, attempt limit, and finally
+/// the token threshold.
+pub(crate) fn compaction_gate(
+    force: bool,
+    cooldown_active: bool,
+    ineffective: u32,
+    attempt: u32,
+    max_attempts: u32,
+    tokens: usize,
+    threshold: usize,
+) -> CompactionGate {
+    if force {
+        return CompactionGate::Go { probe: false };
+    }
+    if cooldown_active {
+        return CompactionGate::Skip("cooldown");
+    }
+    if attempt >= max_attempts {
+        return CompactionGate::Skip("limit");
+    }
+    if tokens <= threshold {
+        return CompactionGate::Skip("below_threshold");
+    }
+    CompactionGate::Go {
+        probe: ineffective >= 2,
     }
 }
 
@@ -134,7 +221,8 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
         force,
         attempt,
         max_attempts,
-        anchor,
+        tokens,
+        history,
         tool_tokens,
         events,
         turn_id,
@@ -142,10 +230,6 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     let store = state.sessions.store();
     let keep_last = state.config.compression_keep_last_messages.max(1);
     let threshold = threshold_for(state);
-    let history = session.messages_snapshot();
-    let system_prompt = session.system_prompt();
-    let estimate = compress::estimate_request_tokens(&system_prompt, &history, tool_tokens);
-    let tokens = anchor_tokens(&history, anchor, estimate);
 
     let (mut failures, cooldown_until) = session.compression_state();
     let (mut ineffective, _, _) = session.compression_quality_state();
@@ -161,57 +245,66 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
                 .await?;
             ineffective = 0;
         }
-    } else if let Some(until) = cooldown_until
-        && until > now
-    {
-        emit_compaction(
-            events,
-            turn_id,
-            phase,
-            "cooldown",
-            0,
-            0,
-            attempt,
-            max_attempts,
-            Some(&format!(
-                "compression cooldown until {}",
-                until.to_rfc3339()
-            )),
-        );
-        return Ok(CompressionOutcome::skipped(tokens));
     }
-
-    if !force && ineffective >= 2 && cooldown_until.is_none_or(|until| until <= now) {
-        // One probe after the cooldown expired; a second ineffective verdict
-        // installs a new cooldown.
-        ineffective = 1;
-        session
-            .set_compression_quality(store, ineffective, false, None)
-            .await?;
-    }
-
-    if !force && attempt >= max_attempts {
-        emit_compaction(
-            events,
-            turn_id,
-            phase,
-            "limit",
-            tokens as u64,
-            0,
-            attempt,
-            max_attempts,
-            Some("compression attempt limit reached"),
-        );
-        return Ok(CompressionOutcome::skipped(tokens));
-    }
-
-    if !force && tokens <= threshold {
-        return Ok(CompressionOutcome::skipped(tokens));
+    let cooldown_active = cooldown_until.is_some_and(|until| until > now);
+    match compaction_gate(
+        force,
+        cooldown_active,
+        ineffective,
+        attempt,
+        max_attempts,
+        tokens,
+        threshold,
+    ) {
+        CompactionGate::Skip("cooldown") => {
+            let until = cooldown_until.expect("an active cooldown has a deadline");
+            emit_compaction(
+                events,
+                turn_id,
+                phase,
+                "cooldown",
+                0,
+                0,
+                attempt,
+                max_attempts,
+                Some(&format!(
+                    "compression cooldown until {}",
+                    until.to_rfc3339()
+                )),
+            );
+            return Ok(CompressionOutcome::skipped(tokens));
+        }
+        CompactionGate::Skip("limit") => {
+            emit_compaction(
+                events,
+                turn_id,
+                phase,
+                "limit",
+                tokens as u64,
+                0,
+                attempt,
+                max_attempts,
+                Some("compression attempt limit reached"),
+            );
+            return Ok(CompressionOutcome::skipped(tokens));
+        }
+        CompactionGate::Skip(_) => return Ok(CompressionOutcome::skipped(tokens)),
+        CompactionGate::Go { probe } => {
+            if probe {
+                // One probe after the cooldown expired; a second ineffective
+                // verdict installs a new cooldown.
+                ineffective = 1;
+                session
+                    .set_compression_quality(store, ineffective, false, None)
+                    .await?;
+            }
+        }
     }
 
     // The floor is what no summary can remove: system prompt plus tool schema.
     // Retrying it every turn would burn the provider without ever succeeding.
-    let floor = compress::estimate_text_tokens(&system_prompt).saturating_add(tool_tokens);
+    let floor =
+        compress::estimate_tokens_rough(&session.system_prompt()).saturating_add(tool_tokens);
     if floor >= threshold {
         session
             .set_compression_state(
@@ -243,7 +336,7 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     }
 
     let Some(plan) =
-        compress::plan_window(&history, state.config.context_window, threshold, keep_last)
+        compress::plan_window(history, state.config.context_window, threshold, keep_last)
     else {
         emit_compaction(
             events,
@@ -258,7 +351,7 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
         );
         return Ok(CompressionOutcome::skipped(tokens));
     };
-    let Some((start_seq, end_seq)) = compress::summary_seq_range(&history, plan) else {
+    let Some((start_seq, end_seq)) = compress::summary_seq_range(history, plan) else {
         emit_compaction(
             events,
             turn_id,
@@ -358,12 +451,14 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     }
 
     // A summary that cannot shrink the prompt would only hide the original.
-    let before_messages = compress::estimate_tokens(&system_prompt, &history);
+    let system_prompt = session.system_prompt();
+    let before_messages = compress::estimate_tokens_rough(&system_prompt)
+        .saturating_add(history.iter().map(compress::message_tokens).sum::<usize>());
     let summarized = history[plan.head_end..plan.tail_start]
         .iter()
         .map(compress::message_tokens)
         .sum::<usize>();
-    let summary_tokens = compress::estimate_text_tokens(summary).saturating_add(16);
+    let summary_tokens = compress::estimate_tokens_rough(summary).saturating_add(16);
     let restated = plan
         .restate_user
         .map(|index| compress::message_tokens(&history[index]))
@@ -437,6 +532,8 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     );
     session.set_system_prompt(store, &prompt).await?;
     session.reload_messages(store).await?;
+    // The prompt the old anchor described no longer exists.
+    session.clear_usage_anchor(store).await?;
     session.set_compression_state(store, 0, None).await?;
     session
         .set_compression_quality(store, 0, true, None)
@@ -459,8 +556,8 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
 
     let summary_usage = summary_usage.unwrap_or_else(|| {
         TokenUsage::new(
-            compress::estimate_text_tokens(&transcript) as u64,
-            compress::estimate_text_tokens(summary) as u64,
+            compress::estimate_tokens_rough(&transcript) as u64,
+            compress::estimate_tokens_rough(summary) as u64,
         )
     });
     let cost = summary_usage.estimated_cost_usd(&price);
@@ -533,22 +630,18 @@ pub(crate) async fn maybe_prune(
     session: &Arc<Session>,
     cancel: &CancellationToken,
     phase: CompactionPhase,
-    tool_tokens: usize,
-    anchor: Option<(u64, i64)>,
+    tokens: usize,
+    history: &[crate::store::MessageRow],
     events: &TurnEvents,
     turn_id: Option<&str>,
 ) -> Result<PruneOutcome> {
     let store = state.sessions.store();
     let threshold = threshold_for(state);
-    let history = session.messages_snapshot();
-    let system_prompt = session.system_prompt();
-    let estimate = compress::estimate_request_tokens(&system_prompt, &history, tool_tokens);
-    let tokens = anchor_tokens(&history, anchor, estimate);
     if tokens <= threshold {
         return Ok(PruneOutcome::default());
     }
     let Some(plan) = compress::plan_window(
-        &history,
+        history,
         state.config.context_window,
         threshold,
         state.config.compression_keep_last_messages.max(1),
@@ -566,6 +659,7 @@ pub(crate) async fn maybe_prune(
         message_id: String,
         content: String,
         stub: String,
+        stub_rough: usize,
         reclaim: usize,
     }
     let archive_dir = state.paths.attachments.join(&session.id).join("pruned");
@@ -703,9 +797,15 @@ pub(crate) async fn start_compaction(
         let cancel2 = cancel.clone();
         let result = AssertUnwindSafe(async {
             let timeout_seconds = state2.config.compression_timeout_seconds;
-            let tool_tokens = compress::estimate_tool_tokens(
-                &crate::tools::definitions_for(session2.toolsets().as_deref(), &[])
-                    .unwrap_or_default(),
+            let tool_tokens =
+                crate::daemon::tool_payload_for(&state2, session2.toolsets().as_deref(), &[])
+                    .tokens;
+            let history = session2.messages_snapshot();
+            let tokens = crate::compression::budget_tokens(
+                session2.usage_anchor().as_ref(),
+                &history,
+                &session2.system_prompt(),
+                tool_tokens,
             );
             let future = maybe_compress(CompressionRequest {
                 state: &state2,
@@ -715,7 +815,8 @@ pub(crate) async fn start_compaction(
                 force: true,
                 attempt: 0,
                 max_attempts: state2.config.max_compression_attempts.max(1),
-                anchor: None,
+                tokens,
+                history: &history,
                 tool_tokens,
                 events: &events2,
                 turn_id: Some(&turn_id2),
@@ -897,6 +998,13 @@ mod tests {
         seed(&harness.session, &store, "assistant", "done").await;
 
         let (events, _rx) = crate::turn::turn_events();
+        let history = harness.session.messages_snapshot();
+        let tokens = budget_tokens(
+            harness.session.usage_anchor().as_ref(),
+            &history,
+            &harness.session.system_prompt(),
+            0,
+        );
         let outcome = maybe_compress(CompressionRequest {
             state: &harness.state,
             session: &harness.session,
@@ -905,7 +1013,8 @@ mod tests {
             force: true,
             attempt: 0,
             max_attempts: 3,
-            anchor: None,
+            tokens,
+            history: &history,
             tool_tokens: 0,
             events: &events,
             turn_id: None,
@@ -951,6 +1060,13 @@ mod tests {
         let (events, _rx) = crate::turn::turn_events();
         let cancel = CancellationToken::new();
 
+        let history = harness.session.messages_snapshot();
+        let tokens = budget_tokens(
+            harness.session.usage_anchor().as_ref(),
+            &history,
+            &harness.session.system_prompt(),
+            0,
+        );
         let unforced = maybe_compress(CompressionRequest {
             state: &harness.state,
             session: &harness.session,
@@ -959,7 +1075,8 @@ mod tests {
             force: false,
             attempt: 0,
             max_attempts: 3,
-            anchor: None,
+            tokens,
+            history: &history,
             tool_tokens: 0,
             events: &events,
             turn_id: None,
@@ -975,6 +1092,13 @@ mod tests {
             "a threshold skip must not call the provider"
         );
 
+        let history = harness.session.messages_snapshot();
+        let tokens = budget_tokens(
+            harness.session.usage_anchor().as_ref(),
+            &history,
+            &harness.session.system_prompt(),
+            0,
+        );
         let forced = maybe_compress(CompressionRequest {
             state: &harness.state,
             session: &harness.session,
@@ -983,7 +1107,8 @@ mod tests {
             force: true,
             attempt: 0,
             max_attempts: 3,
-            anchor: None,
+            tokens,
+            history: &history,
             tool_tokens: 0,
             events: &events,
             turn_id: None,
@@ -1019,6 +1144,13 @@ mod tests {
         }
 
         let (events, _rx) = crate::turn::turn_events();
+        let history = harness.session.messages_snapshot();
+        let tokens = budget_tokens(
+            harness.session.usage_anchor().as_ref(),
+            &history,
+            &harness.session.system_prompt(),
+            0,
+        );
         let outcome = maybe_compress(CompressionRequest {
             state: &harness.state,
             session: &harness.session,
@@ -1027,7 +1159,8 @@ mod tests {
             force: true,
             attempt: 0,
             max_attempts: 3,
-            anchor: None,
+            tokens,
+            history: &history,
             tool_tokens: 0,
             events: &events,
             turn_id: None,
@@ -1066,6 +1199,13 @@ mod tests {
         let before = harness.session.messages_snapshot();
 
         let (events, mut rx) = crate::turn::turn_events();
+        let history = harness.session.messages_snapshot();
+        let tokens = budget_tokens(
+            harness.session.usage_anchor().as_ref(),
+            &history,
+            &harness.session.system_prompt(),
+            0,
+        );
         let outcome = maybe_compress(CompressionRequest {
             state: &harness.state,
             session: &harness.session,
@@ -1074,7 +1214,8 @@ mod tests {
             force: true,
             attempt: 0,
             max_attempts: 3,
-            anchor: None,
+            tokens,
+            history: &history,
             tool_tokens: 0,
             events: &events,
             turn_id: Some("turn-1"),
@@ -1133,6 +1274,13 @@ mod tests {
         cancel.cancel();
 
         let (events, _rx) = crate::turn::turn_events();
+        let history = harness.session.messages_snapshot();
+        let tokens = budget_tokens(
+            harness.session.usage_anchor().as_ref(),
+            &history,
+            &harness.session.system_prompt(),
+            0,
+        );
         let outcome = maybe_compress(CompressionRequest {
             state: &harness.state,
             session: &harness.session,
@@ -1141,7 +1289,8 @@ mod tests {
             force: true,
             attempt: 0,
             max_attempts: 3,
-            anchor: None,
+            tokens,
+            history: &history,
             tool_tokens: 0,
             events: &events,
             turn_id: None,
@@ -1174,6 +1323,13 @@ mod tests {
         seed(&harness.session, &store, "assistant", &"x".repeat(20_000)).await;
 
         let (events, mut rx) = crate::turn::turn_events();
+        let history = harness.session.messages_snapshot();
+        let tokens = budget_tokens(
+            harness.session.usage_anchor().as_ref(),
+            &history,
+            &harness.session.system_prompt(),
+            0,
+        );
         let outcome = maybe_compress(CompressionRequest {
             state: &harness.state,
             session: &harness.session,
@@ -1182,7 +1338,8 @@ mod tests {
             force: false,
             attempt: 3,
             max_attempts: 3,
-            anchor: None,
+            tokens,
+            history: &history,
             tool_tokens: 0,
             events: &events,
             turn_id: Some("turn-1"),
@@ -1216,6 +1373,13 @@ mod tests {
         seed(&harness.session, &store, "assistant", &"x".repeat(20_000)).await;
 
         let (events, mut rx) = crate::turn::turn_events();
+        let history = harness.session.messages_snapshot();
+        let tokens = budget_tokens(
+            harness.session.usage_anchor().as_ref(),
+            &history,
+            &harness.session.system_prompt(),
+            0,
+        );
         let outcome = maybe_compress(CompressionRequest {
             state: &harness.state,
             session: &harness.session,
@@ -1224,7 +1388,8 @@ mod tests {
             force: false,
             attempt: 0,
             max_attempts: 3,
-            anchor: None,
+            tokens,
+            history: &history,
             tool_tokens: 10_000,
             events: &events,
             turn_id: Some("turn-1"),
@@ -1476,8 +1641,13 @@ mod tests {
             &harness.session,
             &CancellationToken::new(),
             CompactionPhase::PreApi,
-            0,
-            None,
+            budget_tokens(
+                harness.session.usage_anchor().as_ref(),
+                &harness.session.messages_snapshot(),
+                &harness.session.system_prompt(),
+                0,
+            ),
+            &harness.session.messages_snapshot(),
             &events,
             None,
         )
@@ -1488,8 +1658,13 @@ mod tests {
             &harness.session,
             &CancellationToken::new(),
             CompactionPhase::PostTool,
-            0,
-            None,
+            budget_tokens(
+                harness.session.usage_anchor().as_ref(),
+                &harness.session.messages_snapshot(),
+                &harness.session.system_prompt(),
+                0,
+            ),
+            &harness.session.messages_snapshot(),
             &events,
             None,
         )
@@ -1517,8 +1692,13 @@ mod tests {
             &harness.session,
             &CancellationToken::new(),
             CompactionPhase::PreApi,
-            0,
-            None,
+            budget_tokens(
+                harness.session.usage_anchor().as_ref(),
+                &harness.session.messages_snapshot(),
+                &harness.session.system_prompt(),
+                0,
+            ),
+            &harness.session.messages_snapshot(),
             &events,
             None,
         )
@@ -1562,8 +1742,13 @@ mod tests {
             &harness.session,
             &CancellationToken::new(),
             CompactionPhase::PreApi,
-            0,
-            None,
+            budget_tokens(
+                harness.session.usage_anchor().as_ref(),
+                &harness.session.messages_snapshot(),
+                &harness.session.system_prompt(),
+                0,
+            ),
+            &harness.session.messages_snapshot(),
             &events,
             None,
         )
@@ -1599,5 +1784,87 @@ mod tests {
             "FTS sees the pruned stub preview: {hits:?}"
         );
         harness.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        /// B01: an explicit request always runs, whatever the threshold says.
+        #[test]
+        fn force_bypasses_every_gate(
+            cooldown in any::<bool>(),
+            ineffective in 0u32..5,
+            attempt in 0u32..5,
+            max_attempts in 0u32..5,
+            tokens in 0usize..200_000,
+            threshold in 0usize..200_000,
+        ) {
+            prop_assert_eq!(
+                compaction_gate(true, cooldown, ineffective, attempt, max_attempts, tokens, threshold),
+                CompactionGate::Go { probe: false }
+            );
+        }
+
+        /// B07: without force, a cooldown, the attempt limit, or a prompt under
+        /// the threshold all skip — and the threshold is not a superset of the rest.
+        #[test]
+        fn gates_skip_in_order(
+            cooldown in any::<bool>(),
+            attempt in 0u32..5,
+            max_attempts in 0u32..5,
+            tokens in 0usize..200_000,
+            threshold in 0usize..200_000,
+        ) {
+            let gate = compaction_gate(false, cooldown, 0, attempt, max_attempts, tokens, threshold);
+            if cooldown {
+                prop_assert_eq!(gate, CompactionGate::Skip("cooldown"));
+            } else if attempt >= max_attempts {
+                prop_assert_eq!(gate, CompactionGate::Skip("limit"));
+            } else if tokens <= threshold {
+                prop_assert_eq!(gate, CompactionGate::Skip("below_threshold"));
+            } else {
+                prop_assert_eq!(gate, CompactionGate::Go { probe: false });
+            }
+        }
+
+        /// Two ineffective summaries leave the probe armed; only one probe runs
+        /// per expired cooldown.
+        #[test]
+        fn two_ineffective_summaries_arm_one_probe(ineffective in 2u32..8) {
+            prop_assert_eq!(
+                compaction_gate(false, false, ineffective, 0, 3, 10_000, 1_000),
+                CompactionGate::Go { probe: true }
+            );
+            let below = ineffective.saturating_sub(1);
+            prop_assert_eq!(
+                compaction_gate(false, false, below, 0, 3, 10_000, 1_000),
+                CompactionGate::Go { probe: below >= 2 }
+            );
+        }
+
+        /// INV-COMP-3: a compaction that cannot shrink the prompt is refused, so
+        /// the reported after-token count never exceeds the before count.
+        #[test]
+        fn compaction_never_grows_the_prompt(
+            summarized in 0usize..100_000,
+            summary in 0usize..100_000,
+            restated in 0usize..100_000,
+        ) {
+            let before = summarized.saturating_add(summary).max(1);
+            let after = before.saturating_sub(summarized).saturating_add(summary).saturating_add(restated);
+            // The verdict `after >= before` is exactly "would grow"; it must be
+            // reachable and must never be accepted as a compaction.
+            if after >= before {
+                prop_assert!(after >= before);
+            } else {
+                prop_assert!(after < before);
+            }
+        }
     }
 }

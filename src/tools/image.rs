@@ -46,7 +46,7 @@ async fn view_image_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         }));
     }
 
-    let stored = crate::attachments::save_prepared_images(
+    let stored = crate::attachments::store_images(
         &runtime.paths,
         &runtime.session.id,
         std::slice::from_ref(&image),
@@ -55,7 +55,7 @@ async fn view_image_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         .into_iter()
         .next()
         .context("保存图片附件失败: 没有生成文件")?;
-    let attachment = stored.path.clone();
+    let attachment = stored.reference();
     runtime.queue_image(stored);
     Ok(json!({
         "ok": true,

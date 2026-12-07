@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use crate::paths::PishPaths;
@@ -6,10 +7,48 @@ use crate::turn::ImageData;
 
 /// Where an image the model was shown lives on disk, so a restored session can
 /// replay the same pixels instead of a dead `[image attached]` marker.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+///
+/// New rows are content addressed (`sha256`); `path` survives only so rows
+/// written by older builds still replay. Storing bytes under their hash means
+/// two messages that attached the same picture share one file and deleting one
+/// message can never blank the other's image.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct StoredImage {
     pub mime: String,
-    pub path: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// Legacy rows only; new rows never write a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl StoredImage {
+    /// Text marker left in the transcript when the pixels are not replayed.
+    pub fn marker(&self) -> String {
+        if !self.sha256.is_empty() {
+            format!("[image attached: sha256:{}]", self.sha256)
+        } else if let Some(path) = &self.path {
+            format!("[image attached: {path}]")
+        } else {
+            "[image attached]".to_string()
+        }
+    }
+
+    /// Stable identity for the message payload: `sha256:<hex>` for new rows,
+    /// the legacy path otherwise.
+    pub fn reference(&self) -> String {
+        if !self.sha256.is_empty() {
+            format!("sha256:{}", self.sha256)
+        } else {
+            self.path.clone().unwrap_or_default()
+        }
+    }
 }
 
 pub const MAX_IMAGE_SIDE: u32 = 2048;
@@ -55,9 +94,62 @@ fn encode_jpeg(image: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
     Ok(buffer.into_inner())
 }
 
+/// Read the pixel dimensions straight from the header. Cheap enough to run on
+/// every attachment, unlike a full decode. `None` means "unknown format or
+/// malformed header" and the caller must decode to learn the size.
+pub fn probe_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if data.len() >= 24 && data[..8] == PNG_SIGNATURE {
+        let width = u32::from_be_bytes(data[16..20].try_into().ok()?);
+        let height = u32::from_be_bytes(data[20..24].try_into().ok()?);
+        return (width > 0 && height > 0).then_some((width, height));
+    }
+    if data.len() >= 10 && (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        let width = u16::from_le_bytes(data[6..8].try_into().ok()?) as u32;
+        let height = u16::from_le_bytes(data[8..10].try_into().ok()?) as u32;
+        return (width > 0 && height > 0).then_some((width, height));
+    }
+    if data.len() >= 4 && data[0] == 0xff && data[1] == 0xd8 {
+        return probe_jpeg(data);
+    }
+    None
+}
+
+/// Walk the JPEG marker chain to the frame header, which carries the size.
+fn probe_jpeg(data: &[u8]) -> Option<(u32, u32)> {
+    let mut offset = 2usize;
+    while offset + 9 <= data.len() {
+        if data[offset] != 0xff {
+            return None;
+        }
+        let marker = data[offset + 1];
+        // Standalone markers carry no length.
+        if (0xd0..=0xd9).contains(&marker) || marker == 0x01 {
+            offset += 2;
+            continue;
+        }
+        let length = u16::from_be_bytes(data[offset + 2..offset + 4].try_into().ok()?) as usize;
+        if length < 2 {
+            return None;
+        }
+        // SOF0..SOF15 minus the DHT/JPG/DAC markers.
+        let is_sof = matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf);
+        if is_sof {
+            let height = u16::from_be_bytes(data[offset + 5..offset + 7].try_into().ok()?) as u32;
+            let width = u16::from_be_bytes(data[offset + 7..offset + 9].try_into().ok()?) as u32;
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        offset = offset.checked_add(2 + length)?;
+    }
+    None
+}
+
 /// Decode, downscale and re-encode one image so it always fits the provider's
 /// per-image byte budget. A format the decoder cannot read is an error, never a
 /// silent pass-through of the original bytes.
+///
+/// An image already inside both limits is returned untouched: decoding and
+/// re-encoding costs milliseconds per picture and changes the bytes for no gain.
 pub fn prepare_image(image: ImageData) -> Result<ImageData> {
     let format =
         image::guess_format(&image.data).map_err(|err| anyhow::anyhow!("图片解码失败: {err}"))?;
@@ -106,65 +198,161 @@ pub fn prepare_image(image: ImageData) -> Result<ImageData> {
     bail!("图片压缩后仍超过 {} MiB", MAX_IMAGE_BYTES / (1024 * 1024))
 }
 
-pub fn prepare_images(images: &[ImageData]) -> Result<Vec<ImageData>> {
-    images
-        .iter()
-        .map(|image| {
-            prepare_image(ImageData {
-                mime: image.mime.clone(),
-                data: image.data.clone(),
-            })
-        })
-        .collect()
+fn extension_for(mime: &str) -> Result<&'static str> {
+    match mime {
+        "image/png" => Ok("png"),
+        "image/jpeg" => Ok("jpg"),
+        "image/webp" => Ok("webp"),
+        "image/gif" => Ok("gif"),
+        other => bail!("不支持的图片类型: {other}"),
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    crate::cron::store::hex(&hasher.finalize())
 }
 
 fn image_dir(attachments_dir: &Path, session_id: &str) -> PathBuf {
     attachments_dir.join(session_id).join("images")
 }
 
-pub fn save_prepared_images(
-    paths: &PishPaths,
-    session_id: &str,
-    images: &[ImageData],
-) -> Result<Vec<StoredImage>> {
-    if images.is_empty() {
-        return Ok(Vec::new());
-    }
+/// Persist one already-prepared image under its content hash. Writing the same
+/// bytes twice is a no-op.
+pub fn store_image(paths: &PishPaths, session_id: &str, image: &ImageData) -> Result<StoredImage> {
     let dir = image_dir(&paths.attachments, session_id);
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("创建图片附件目录失败: {}", dir.display()))?;
     crate::paths::restrict_dir(&dir);
-    let mut stored = Vec::with_capacity(images.len());
-    for image in images {
-        let extension = match image.mime.as_str() {
-            "image/png" => "png",
-            "image/jpeg" => "jpg",
-            "image/webp" => "webp",
-            "image/gif" => "gif",
-            other => bail!("不支持的图片类型: {other}"),
-        };
-        let path = dir.join(format!("{}.{extension}", uuid::Uuid::new_v4()));
+    let sha256 = sha256_hex(&image.data);
+    let extension = extension_for(&image.mime)?;
+    let path = dir.join(format!("{sha256}.{extension}"));
+    if !path.is_file() {
         crate::paths::write_private(&path, &image.data)
             .with_context(|| format!("写入图片附件失败: {}", path.display()))?;
-        stored.push(StoredImage {
-            mime: image.mime.clone(),
-            path: path.display().to_string(),
-        });
     }
-    Ok(stored)
+    let (width, height) = probe_dimensions(&image.data).unwrap_or((0, 0));
+    Ok(StoredImage {
+        mime: image.mime.clone(),
+        sha256,
+        bytes: image.data.len() as u64,
+        width,
+        height,
+        path: None,
+    })
 }
 
+/// Persist images that already satisfy the provider limits.
+pub fn store_images(
+    paths: &PishPaths,
+    session_id: &str,
+    images: &[ImageData],
+) -> Result<Vec<StoredImage>> {
+    images
+        .iter()
+        .map(|image| store_image(paths, session_id, image))
+        .collect()
+}
+
+/// Persist images, shrinking only the ones that exceed the provider limits.
 pub fn save_images(
     paths: &PishPaths,
     session_id: &str,
     images: &[ImageData],
 ) -> Result<Vec<StoredImage>> {
-    let prepared = prepare_images(images)?;
-    save_prepared_images(paths, session_id, &prepared)
+    let mut stored = Vec::with_capacity(images.len());
+    for image in images {
+        let image = prepare_image(image.clone())?;
+        stored.push(store_image(paths, session_id, &image)?);
+    }
+    Ok(stored)
 }
 
-/// Read the images attached to one stored message. Paths are confined to the
-/// session's image directory; anything else is refused.
+/// Parse one stored attachment list. Malformed JSON still yields one placeholder
+/// entry so the token accounting and the transcript marker agree on the count.
+pub fn parse_stored_images(json: Option<&str>) -> Vec<StoredImage> {
+    let Some(raw) = json else {
+        return Vec::new();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Vec::new();
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .map(|item| serde_json::from_value(item).unwrap_or_default())
+            .collect(),
+        Ok(_) => vec![StoredImage::default()],
+        Err(_) => vec![StoredImage::default()],
+    }
+}
+
+/// How many images one stored attachment list holds. Pure JSON parsing: no disk
+/// access, so a 300-image session can budget a whole request in microseconds.
+pub fn count_images(json: Option<&str>) -> usize {
+    parse_stored_images(json).len()
+}
+
+/// Images across the whole replayed history, computed without touching disk.
+pub fn count_history_images(history: &[crate::store::MessageRow]) -> usize {
+    history
+        .iter()
+        .map(|row| count_images(row.attachments_json.as_deref()))
+        .sum()
+}
+
+/// Read one content-addressed image and verify its hash before handing the bytes
+/// to the model; a truncated file must never be sent as a different picture.
+fn load_by_sha_in(attachments_dir: &Path, session_id: &str, sha: &str) -> Result<ImageData> {
+    if sha.is_empty() || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("图片附件哈希非法: {sha}");
+    }
+    let dir = image_dir(attachments_dir, session_id);
+    let entries = std::fs::read_dir(&dir)
+        .with_context(|| format!("图片附件目录不存在: {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("读取图片附件目录失败: {}", dir.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(stem) = name.split('.').next() else {
+            continue;
+        };
+        if !stem.eq_ignore_ascii_case(sha) {
+            continue;
+        }
+        let path = entry.path();
+        let data = std::fs::read(&path)
+            .with_context(|| format!("读取图片附件失败: {}", path.display()))?;
+        if sha256_hex(&data) != sha.to_ascii_lowercase() {
+            bail!("图片附件损坏: {}", path.display());
+        }
+        let mime = mime_for_extension(&name).unwrap_or("image/png");
+        #[cfg(test)]
+        crate::perf::bump_image_load(data.len() as u64);
+        return Ok(ImageData {
+            mime: mime.to_string(),
+            data,
+        });
+    }
+    bail!("图片附件不存在: {sha}")
+}
+
+fn mime_for_extension(name: &str) -> Option<&'static str> {
+    let extension = name.rsplit('.').next()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Read the images attached to one stored message. Content-addressed rows are
+/// hash-verified; legacy path rows stay confined to the session's image
+/// directory. Anything else is refused.
 pub fn load_images(
     attachments_dir: &Path,
     session_id: &str,
@@ -180,18 +368,24 @@ pub fn load_images(
     if stored.is_empty() {
         return Ok(Vec::new());
     }
-    let expected = image_dir(attachments_dir, session_id);
-    let expected = expected
-        .canonicalize()
-        .with_context(|| format!("图片附件目录不存在: {}", expected.display()))?;
     let mut images = Vec::with_capacity(stored.len());
     for item in stored {
-        let path = PathBuf::from(&item.path);
-        let canonical = path
+        if !item.sha256.is_empty() {
+            images.push(load_by_sha_in(attachments_dir, session_id, &item.sha256)?);
+            continue;
+        }
+        let Some(path) = &item.path else {
+            bail!("图片附件缺少定位信息");
+        };
+        let expected = image_dir(attachments_dir, session_id);
+        let expected = expected
             .canonicalize()
-            .with_context(|| format!("图片附件不存在: {}", item.path))?;
+            .with_context(|| format!("图片附件目录不存在: {}", expected.display()))?;
+        let canonical = PathBuf::from(path)
+            .canonicalize()
+            .with_context(|| format!("图片附件不存在: {path}"))?;
         if !canonical.starts_with(&expected) {
-            bail!("图片附件路径越界: {}", item.path);
+            bail!("图片附件路径越界: {path}");
         }
         let data = std::fs::read(&canonical)
             .with_context(|| format!("读取图片附件失败: {}", item.path))?;
@@ -203,40 +397,67 @@ pub fn load_images(
     Ok(images)
 }
 
-/// Best-effort cleanup; a missing file is not an error.
-pub fn delete_images(paths: &PishPaths, session_id: &str, stored: &[StoredImage]) {
-    let expected = image_dir(&paths.attachments, session_id);
-    let expected = match expected.canonicalize() {
-        Ok(dir) => dir,
-        Err(_) => return,
-    };
-    for item in stored {
-        let path = PathBuf::from(&item.path);
-        if let Ok(canonical) = path.canonicalize()
-            && canonical.starts_with(&expected)
-        {
-            let _ = std::fs::remove_file(canonical);
+/// Which image slots of a history get replayed to the model.
+///
+/// Every image stays in the transcript as a text marker; only a rolling window
+/// of the newest `keep` images is sent as pixels. The window is aligned to whole
+/// batches of `keep` images so a growing history does not reshuffle the request
+/// bytes in the middle of a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageReplayPlan {
+    pub total: usize,
+    pub keep: usize,
+    pub frontier: usize,
+}
+
+impl ImageReplayPlan {
+    /// `frontier` is the first slot that is replayed; every earlier slot is a
+    /// marker. `keep == 0` disables replay entirely.
+    pub fn new(total: usize, keep: usize) -> Self {
+        let frontier = if keep == 0 {
+            total
+        } else if total <= keep {
+            0
+        } else {
+            ((total - keep) / keep) * keep
+        };
+        Self {
+            total,
+            keep,
+            frontier,
         }
+    }
+
+    pub fn should_replay(&self, slot: usize) -> bool {
+        self.keep > 0 && slot >= self.frontier && slot < self.total
+    }
+
+    /// How many images the plan replays: `keep..=2*keep-1` (or `total` when the
+    /// history is still short).
+    #[cfg(test)]
+    pub fn replay_count(&self) -> usize {
+        self.total.saturating_sub(self.frontier)
+    }
+}
+
+#[cfg(test)]
+fn test_paths(dir: &Path) -> PishPaths {
+    PishPaths {
+        home: dir.to_path_buf(),
+        config: dir.join("config.json"),
+        db: dir.join("state.db"),
+        lock: dir.join("pish.lock"),
+        socket: dir.join("pish.sock"),
+        logs: dir.join("logs"),
+        memories: dir.join("memories"),
+        skills: dir.join("skills"),
+        attachments: dir.join("attachments"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_paths(dir: &Path) -> PishPaths {
-        PishPaths {
-            home: dir.to_path_buf(),
-            config: dir.join("config.json"),
-            db: dir.join("state.db"),
-            lock: dir.join("pish.lock"),
-            socket: dir.join("pish.sock"),
-            logs: dir.join("logs"),
-            memories: dir.join("memories"),
-            skills: dir.join("skills"),
-            attachments: dir.join("attachments"),
-        }
-    }
 
     fn sample_png(width: u32, height: u32) -> Vec<u8> {
         let mut buffer = image::RgbaImage::new(width, height);
@@ -283,6 +504,34 @@ mod tests {
     }
 
     #[test]
+    fn prepare_fast_path_keeps_small_images_byte_identical() {
+        let data = sample_png(16, 16);
+        let prepared = prepare_image(ImageData {
+            mime: "image/png".to_string(),
+            data: data.clone(),
+        })
+        .unwrap();
+        assert_eq!(prepared.data, data);
+        assert_eq!(prepared.mime, "image/png");
+    }
+
+    #[test]
+    fn probe_reads_png_gif_and_jpeg_headers() {
+        assert_eq!(probe_dimensions(&sample_png(7, 5)), Some((7, 5)));
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&9u16.to_le_bytes());
+        gif.extend_from_slice(&4u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(probe_dimensions(&gif), Some((9, 4)));
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08];
+        jpeg.extend_from_slice(&12u16.to_be_bytes());
+        jpeg.extend_from_slice(&34u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(probe_dimensions(&jpeg), Some((34, 12)));
+        assert_eq!(probe_dimensions(b"not an image"), None);
+    }
+
+    #[test]
     fn attachments_save_and_load_round_trip() {
         let dir = std::env::temp_dir().join(format!("pish-attach-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -291,9 +540,12 @@ mod tests {
             mime: "image/png".to_string(),
             data: sample_png(16, 16),
         };
-        let stored = save_images(&paths, "s1", &[image.clone()]).unwrap();
+        let stored = save_images(&paths, "s1", std::slice::from_ref(&image)).unwrap();
         assert_eq!(stored.len(), 1);
-        assert!(std::path::Path::new(&stored[0].path).is_file());
+        assert!(stored[0].path.is_none());
+        assert!(!stored[0].sha256.is_empty());
+        assert_eq!(stored[0].bytes, image.data.len() as u64);
+        assert_eq!((stored[0].width, stored[0].height), (16, 16));
         let json = serde_json::to_string(&stored).unwrap();
 
         let loaded = load_images(&paths.attachments, "s1", Some(&json)).unwrap();
@@ -301,8 +553,46 @@ mod tests {
         assert_eq!(loaded[0].mime, "image/png");
         assert_eq!(loaded[0].data, image.data);
 
-        delete_images(&paths, "s1", &stored);
-        assert!(!std::path::Path::new(&stored[0].path).exists());
+        // Content addressing: storing the same bytes twice reuses one file.
+        let again = save_images(&paths, "s1", std::slice::from_ref(&image)).unwrap();
+        assert_eq!(again[0].sha256, stored[0].sha256);
+        let files = std::fs::read_dir(paths.attachments.join("s1").join("images"))
+            .unwrap()
+            .count();
+        assert_eq!(files, 1);
+
+        // Content addressing means one message's cleanup never removes a file
+        // another message still points at; the session directory owns it.
+        assert_eq!(
+            load_images(&paths.attachments, "s1", Some(&json))
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_by_sha_rejects_corrupted_bytes() {
+        let dir = std::env::temp_dir().join(format!("pish-attach-bad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        let image = ImageData {
+            mime: "image/png".to_string(),
+            data: sample_png(8, 8),
+        };
+        let stored = store_image(&paths, "s1", &image).unwrap();
+        std::fs::write(
+            paths
+                .attachments
+                .join("s1")
+                .join("images")
+                .join(format!("{}.png", stored.sha256)),
+            b"corrupted",
+        )
+        .unwrap();
+        let err = load_by_sha_in(&paths.attachments, "s1", &stored.sha256).unwrap_err();
+        assert!(err.to_string().contains("损坏"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -332,5 +622,91 @@ mod tests {
         let err = load_images(&paths.attachments, "s1", Some(&missing)).unwrap_err();
         assert!(err.to_string().contains("图片附件不存在"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+        /// INV-IMAGE-1 / INV-IMAGE-3: the frontier is a whole multiple of the
+        /// window, the replayed slots are a suffix, and the count stays bounded.
+        #[test]
+        fn replay_plan_is_a_bounded_suffix(total in 0usize..600, keep in 0usize..8) {
+            let plan = ImageReplayPlan::new(total, keep);
+            prop_assert!(plan.frontier <= total);
+            let replayed = (0..total).filter(|slot| plan.should_replay(*slot)).count();
+            prop_assert_eq!(replayed, plan.replay_count());
+            if keep == 0 {
+                prop_assert_eq!(replayed, 0);
+            } else if total <= keep {
+                prop_assert_eq!(plan.frontier, 0);
+                prop_assert_eq!(replayed, total);
+            } else {
+                prop_assert_eq!(plan.frontier % keep, 0);
+                prop_assert!(replayed >= keep && replayed < 2 * keep);
+            }
+            // Whatever is replayed is the newest contiguous run.
+            let first = (0..total).find(|slot| plan.should_replay(*slot));
+            if let Some(first) = first {
+                prop_assert!(first == plan.frontier);
+                prop_assert!((first..total).all(|slot| plan.should_replay(slot)));
+            }
+        }
+
+        /// INV-IMAGE-2: parsing never panics and the cached count agrees with the
+        /// list the builder walks, whatever the stored JSON looks like.
+        #[test]
+        fn attachment_parsing_is_total(json in proptest::option::of(".{0,80}")) {
+            let stored = parse_stored_images(json.as_deref());
+            prop_assert_eq!(stored.len(), count_images(json.as_deref()));
+            for item in &stored {
+                let marker = item.marker();
+                prop_assert!(marker.starts_with("[image attached"));
+            }
+        }
+
+        /// A content-addressed image round-trips through disk unchanged.
+        #[test]
+        fn stored_images_round_trip(data in proptest::collection::vec(any::<u8>(), 1..2048)) {
+            let dir = std::env::temp_dir().join(format!("pish-sha-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths = test_paths(&dir);
+            let image = ImageData { mime: "image/png".to_string(), data };
+            let bytes = image.data.clone();
+            let stored = store_image(&paths, "s", &image).unwrap();
+            prop_assert!(stored.path.is_none());
+            prop_assert_eq!(stored.bytes, image.data.len() as u64);
+            let loaded =
+                load_by_sha_in(&paths.attachments, "s", &stored.sha256).unwrap();
+            prop_assert_eq!(loaded.data, bytes.clone());
+            // The same bytes twice never write a second file.
+            let again = store_image(&paths, "s", &image).unwrap();
+            prop_assert_eq!(again.sha256, stored.sha256);
+            let files = std::fs::read_dir(paths.attachments.join("s").join("images"))
+                .unwrap()
+                .count();
+            prop_assert_eq!(files, 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// INV-IMAGE-2: a hash that is not a hash is refused, never a panic.
+        #[test]
+        fn non_hex_hashes_are_refused(sha in ".{0,20}") {
+            let dir = std::env::temp_dir().join(format!("pish-sha-bad-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths = test_paths(&dir);
+            let result = load_by_sha_in(&paths.attachments, "s", &sha);
+            if !sha.is_empty() && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                prop_assert!(result.is_err(), "no file for a hex hash that was never stored");
+            } else {
+                prop_assert!(result.is_err(), "non-hex hashes must be refused");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

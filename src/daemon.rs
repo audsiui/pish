@@ -69,13 +69,31 @@ pub(crate) struct AppState {
     pub(crate) update: Arc<std::sync::Mutex<UpdateInfo>>,
     pub(crate) instance_id: String,
     pub(crate) providers: std::sync::Mutex<HashMap<String, Arc<Provider>>>,
+    /// Tool definitions and their token cost, keyed by toolsets + exclusions.
+    /// Built once per distinct tool surface instead of once per round-trip.
+    pub(crate) tool_payloads: std::sync::Mutex<HashMap<String, Arc<ToolPayload>>>,
+    /// Process-wide Telegram client: one connection pool, one `Bot`.
+    pub(crate) telegram_client: std::sync::OnceLock<Arc<crate::telegram::TelegramClient>>,
     pub(crate) telegram_health: std::sync::Mutex<AdapterHealth>,
     #[cfg_attr(unix, allow(dead_code))]
     pub(crate) ipc_token: Option<String>,
     pub(crate) restart_requested: AtomicBool,
 }
 
+/// The request-side tool surface and its token cost.
+pub(crate) struct ToolPayload {
+    pub definitions: Vec<async_openai::types::chat::ChatCompletionTools>,
+    pub tokens: usize,
+}
+
 impl AppState {
+    /// Shared Telegram client, built once when the daemon starts.
+    pub(crate) fn telegram_client(&self) -> anyhow::Result<&Arc<crate::telegram::TelegramClient>> {
+        self.telegram_client.get().ok_or_else(|| {
+            anyhow::anyhow!("Telegram 客户端未初始化（daemon 启动时 telegram 未启用）")
+        })
+    }
+
     pub(crate) fn begin_restart(&self) -> bool {
         self.restart_requested
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -153,10 +171,15 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         update: Arc::new(std::sync::Mutex::new(update::load_info(&paths))),
         instance_id: Uuid::new_v4().to_string(),
         providers: std::sync::Mutex::new(HashMap::new()),
+        tool_payloads: std::sync::Mutex::new(HashMap::new()),
+        telegram_client: std::sync::OnceLock::new(),
         telegram_health,
         ipc_token,
         restart_requested: AtomicBool::new(false),
     });
+    if let Some(client) = telegram_client {
+        let _ = state.telegram_client.set(client);
+    }
     start_update_check(state.clone());
     tokio::spawn(notice_consumer(state.clone(), notice_rx));
     restore_queued_admissions(state.clone(), recovery.queued).await?;
@@ -1618,7 +1641,15 @@ pub(crate) async fn telegram_queue_delivery(
     chat_id: i64,
     rx: tokio::sync::broadcast::Receiver<TurnEvent>,
 ) {
+    let client = match state.telegram_client() {
+        Ok(client) => client.clone(),
+        Err(err) => {
+            log::warn!("Telegram 队列投递不可用: {err:#}");
+            return;
+        }
+    };
     let sender = telegram_outbox::BotSender {
+        client,
         config: state.config.telegram.clone(),
     };
     telegram_queue_delivery_with(state, chat_id, rx, &sender).await
@@ -1752,9 +1783,13 @@ async fn deliver_notice_events(
 async fn deliver_notice(state: &AppState, chat_id: i64, text: &str) {
     if let Err(err) = crate::telegram_outbox::enqueue_and_send(state, chat_id, text).await {
         log::warn!("后台通知入队失败，直接发送: {err:#}");
-        if let Err(err) =
-            crate::telegram::send_text_with_id(&state.config.telegram, chat_id, text).await
-        {
+        if let Err(err) = match state.telegram_client() {
+            Ok(client) => {
+                crate::telegram::send_text_with_id(client, &state.config.telegram, chat_id, text)
+                    .await
+            }
+            Err(err) => Err(err),
+        } {
             log::warn!("发送后台进程通知失败: {err:#}");
         }
     }
@@ -3590,9 +3625,8 @@ mod cancel_tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].mime, "image/png");
         assert!(
-            pending[0].path.contains("images"),
-            "stored under the session image dir: {}",
-            pending[0].path
+            !pending[0].sha256.is_empty(),
+            "stored under its content hash"
         );
         assert!(std::path::Path::new(&pending[0].path).is_file());
         state.sessions.delete(&session.id).await.unwrap();

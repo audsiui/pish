@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::shell::ShellSession;
 use crate::store::{MessageMeta, MessageRow, NewMessage, SessionRow, Store};
-use crate::turn::{TurnEvents, TurnInput};
+use crate::turn::{ImageData, TurnEvents, TurnInput};
 use crate::usage::TokenUsage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +197,51 @@ pub enum StartOutcome {
     Queued,
 }
 
+/// Bounded cache of decoded replay images, keyed by message id.
+///
+/// One turn builds its request once per iteration, and every iteration replays
+/// the same few newest images. Caching them turns that into one disk read per
+/// image per session instead of one per request.
+#[derive(Default)]
+struct ImageCache {
+    entries: HashMap<String, (Arc<Vec<ImageData>>, usize)>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const IMAGE_CACHE_MAX_ENTRIES: usize = 64;
+
+impl ImageCache {
+    fn get(&mut self, id: &str) -> Option<Arc<Vec<ImageData>>> {
+        let (images, _) = self.entries.get(id)?;
+        let images = images.clone();
+        self.order.retain(|key| key != id);
+        self.order.push_back(id.to_string());
+        Some(images)
+    }
+
+    fn insert(&mut self, id: String, images: Vec<ImageData>) -> Arc<Vec<ImageData>> {
+        let size = images.iter().map(|image| image.data.len()).sum::<usize>();
+        if let Some((old, old_size)) = self.entries.remove(&id) {
+            self.bytes = self.bytes.saturating_sub(old_size);
+            drop(old);
+            self.order.retain(|key| key != &id);
+        }
+        let images = Arc::new(images);
+        self.entries.insert(id.clone(), (images.clone(), size));
+        self.order.push_back(id);
+        self.bytes = self.bytes.saturating_add(size);
+        while (self.bytes > IMAGE_CACHE_MAX_BYTES || self.entries.len() > IMAGE_CACHE_MAX_ENTRIES)
+            && let Some(victim) = self.order.pop_front()
+            && let Some((_, freed)) = self.entries.remove(&victim)
+        {
+            self.bytes = self.bytes.saturating_sub(freed);
+        }
+        images
+    }
+}
+
 pub struct Session {
     pub id: String,
     system_prompt: Mutex<String>,
@@ -212,6 +257,8 @@ pub struct Session {
     compression_ineffective: Mutex<u32>,
     compression_verdict_pending: Mutex<bool>,
     compression_last_error: Mutex<Option<String>>,
+    usage_anchor: Mutex<Option<crate::compression::UsageAnchor>>,
+    image_cache: Mutex<ImageCache>,
     workspace: PathBuf,
     toolsets: Option<Vec<String>>,
     /// Skill names the current system prompt was built from; `None` until the
@@ -249,6 +296,10 @@ impl Session {
         let compression_ineffective = row.compression_ineffective.max(0) as u32;
         let compression_verdict_pending = row.compression_verdict_pending != 0;
         let compression_last_error = row.compression_last_error.clone();
+        let usage_anchor = row
+            .usage_anchor_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
         Self {
             id: row.id.clone(),
             system_prompt: Mutex::new(row.system_prompt.clone()),
@@ -268,6 +319,8 @@ impl Session {
             compression_ineffective: Mutex::new(compression_ineffective),
             compression_verdict_pending: Mutex::new(compression_verdict_pending),
             compression_last_error: Mutex::new(compression_last_error),
+            usage_anchor: Mutex::new(usage_anchor),
+            image_cache: Mutex::new(ImageCache::default()),
             workspace,
             toolsets,
             skills_baseline: Mutex::new(None),
@@ -409,6 +462,65 @@ impl Session {
         self.messages.lock().unwrap().clone()
     }
 
+    /// Load the images the replay window asks for, cached per message.
+    ///
+    /// The returned map is keyed by message id; `transcript::build_api_messages`
+    /// takes the slots the plan replays and leaves a text marker for the rest. A
+    /// failed load is logged and skipped — a broken attachment never fails a
+    /// turn, the model just sees the marker.
+    pub async fn load_replay_images(
+        &self,
+        paths: &crate::paths::PishPaths,
+        history: &[MessageRow],
+        plan: crate::attachments::ImageReplayPlan,
+    ) -> HashMap<String, Arc<Vec<ImageData>>> {
+        let mut out: HashMap<String, Arc<Vec<ImageData>>> = HashMap::new();
+        let mut wanted: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut cache = self.image_cache.lock().unwrap();
+            let mut slot = 0usize;
+            for row in history {
+                let count = crate::attachments::count_images(row.attachments_json.as_deref());
+                if count == 0 {
+                    continue;
+                }
+                let start = slot;
+                slot += count;
+                if !(start..slot).any(|index| plan.should_replay(index)) {
+                    continue;
+                }
+                if let Some(images) = cache.get(&row.id) {
+                    out.insert(row.id.clone(), images);
+                } else if let Some(json) = row.attachments_json.clone() {
+                    wanted.push((row.id.clone(), row.session_id.clone(), json));
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return out;
+        }
+        let attachments = paths.attachments.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let mut loaded = Vec::with_capacity(wanted.len());
+            for (id, session_id, json) in wanted {
+                match crate::attachments::load_images(&attachments, &session_id, Some(&json)) {
+                    Ok(images) if !images.is_empty() => loaded.push((id, images)),
+                    Ok(_) => {}
+                    Err(err) => log::warn!("加载图片附件失败: {err:#}"),
+                }
+            }
+            loaded
+        })
+        .await
+        .unwrap_or_default();
+        let mut cache = self.image_cache.lock().unwrap();
+        for (id, images) in loaded {
+            let images = cache.insert(id.clone(), images);
+            out.insert(id, images);
+        }
+        out
+    }
+
     pub async fn reload_messages(&self, store: &Store) -> Result<()> {
         let messages = store.load_messages(&self.id).await?;
         *self.messages.lock().unwrap() = messages;
@@ -419,6 +531,36 @@ impl Session {
         store.update_system_prompt(&self.id, prompt).await?;
         *self.system_prompt.lock().unwrap() = prompt.to_string();
         self.clear_skills_baseline();
+        // The cached prompt size described the previous system prompt.
+        self.clear_usage_anchor(store).await?;
+        Ok(())
+    }
+
+    /// The provider prompt-size anchor for this session, if any.
+    pub fn usage_anchor(&self) -> Option<crate::compression::UsageAnchor> {
+        self.usage_anchor.lock().unwrap().clone()
+    }
+
+    /// Record the provider's authoritative prompt size for the request that was
+    /// just answered, so the next budget is a delta instead of a full walk.
+    pub async fn set_usage_anchor(
+        &self,
+        store: &Store,
+        anchor: &crate::compression::UsageAnchor,
+    ) -> Result<()> {
+        let json = serde_json::to_string(anchor).context("序列化 usage anchor 失败")?;
+        store.set_usage_anchor(&self.id, Some(&json)).await?;
+        *self.usage_anchor.lock().unwrap() = Some(anchor.clone());
+        Ok(())
+    }
+
+    /// Any mutation of the prompt before the anchor position invalidates it.
+    pub async fn clear_usage_anchor(&self, store: &Store) -> Result<()> {
+        if self.usage_anchor.lock().unwrap().is_none() {
+            return Ok(());
+        }
+        store.set_usage_anchor(&self.id, None).await?;
+        *self.usage_anchor.lock().unwrap() = None;
         Ok(())
     }
 

@@ -1,6 +1,3 @@
-use async_openai::types::chat::ChatCompletionTools;
-use tiktoken_rs::cl100k_base_singleton;
-
 use crate::store::MessageRow;
 
 /// Hard ceiling for the transcript handed to the summary model.
@@ -17,35 +14,65 @@ const TAIL_TOKEN_CAP: usize = 25_000;
 const TAIL_CONTEXT_FRACTION: f64 = 0.025;
 const TAIL_CONTEXT_CAP_FRACTION: f64 = 0.20;
 
-pub fn estimate_tokens(system_prompt: &str, messages: &[MessageRow]) -> usize {
-    let mut text = String::new();
-    text.push_str(system_prompt);
-    for message in messages {
-        text.push_str(&message.role);
-        text.push('\n');
-        text.push_str(&message.content);
-        text.push('\n');
-        if let Some(tool_calls) = &message.tool_calls {
-            text.push_str(tool_calls);
-            text.push('\n');
+/// Characters that cost roughly one token each: CJK, Hangul, Kana and the other
+/// East Asian wide blocks. Everything else averages a quarter token per byte.
+fn is_wide_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0x1100..=0x11ff // Hangul Jamo
+        | 0x2e80..=0x303f // CJK radicals, punctuation
+        | 0x3040..=0x30ff // Kana
+        | 0x3400..=0x4dbf // CJK ext A
+        | 0x4e00..=0x9fff // CJK unified
+        | 0xa960..=0xa97f // Hangul Jamo ext A
+        | 0xac00..=0xd7af // Hangul syllables
+        | 0xd7b0..=0xd7ff // Hangul Jamo ext B
+        | 0xf900..=0xfaff // CJK compatibility
+        | 0xfe30..=0xfe4f // CJK compatibility forms
+        | 0xff00..=0xffef // Half/full width forms
+        | 0x20000..=0x3ffff // CJK ext B and beyond
+    )
+}
+
+/// O(n) token estimate with no allocation and no BPE table.
+///
+/// Within ~±25% of the provider's count for mixed prose, which is all a budget
+/// needs: the compression verdict is a threshold, and the authoritative prompt
+/// size comes from the provider's usage on the next response.
+pub fn estimate_tokens_rough(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut narrow = 0usize;
+    let mut wide = 0usize;
+    for ch in text.chars() {
+        if is_wide_char(ch) {
+            wide += 1;
+        } else {
+            narrow += ch.len_utf8();
         }
     }
-    cl100k_base_singleton()
-        .encode_with_special_tokens(&text)
-        .len()
+    wide + narrow.div_ceil(4)
 }
 
-pub fn estimate_text_tokens(text: &str) -> usize {
-    cl100k_base_singleton()
-        .encode_with_special_tokens(text)
-        .len()
+/// Rough count of one stored message exactly as it is rebuilt for the API.
+pub fn estimate_message_rough(role: &str, content: &str, tool_calls: Option<&str>) -> usize {
+    let mut total = estimate_tokens_rough(role);
+    total = total.saturating_add(estimate_tokens_rough(content));
+    total = total.saturating_add(2); // the newlines between the parts
+    if let Some(tool_calls) = tool_calls {
+        total = total.saturating_add(estimate_tokens_rough(tool_calls));
+    }
+    total
 }
 
-pub fn estimate_tool_tokens(tools: &[ChatCompletionTools]) -> usize {
-    let Ok(json) = serde_json::to_string(tools) else {
-        return 0;
-    };
-    estimate_text_tokens(&json)
+/// Whole-request estimate: system prompt plus every replayed message.
+pub fn estimate_tokens(system_prompt: &str, messages: &[MessageRow]) -> usize {
+    messages
+        .iter()
+        .map(message_tokens)
+        .fold(estimate_tokens_rough(system_prompt), |total, tokens| {
+            total.saturating_add(tokens)
+        })
 }
 
 /// Prompt estimate covering every request component, so a compression verdict
@@ -58,32 +85,24 @@ pub fn estimate_request_tokens(
     estimate_tokens(system_prompt, messages).saturating_add(tool_tokens)
 }
 
+/// Tokens one stored row contributes to a request, from the cached metadata.
+/// A row written before the cache existed is counted on the spot — still without
+/// BPE, so the hot path never regresses to a full encode.
 pub fn message_tokens(message: &MessageRow) -> usize {
-    let mut text = String::new();
-    text.push_str(&message.role);
-    text.push('\n');
-    text.push_str(&message.content);
-    text.push('\n');
-    if let Some(tool_calls) = &message.tool_calls {
-        text.push_str(tool_calls);
-        text.push('\n');
-    }
-    estimate_text_tokens(&text).saturating_add(image_tokens(message.attachments_json.as_deref()))
-}
-
-fn image_tokens(attachments_json: Option<&str>) -> usize {
-    let Some(raw) = attachments_json else {
-        return 0;
+    let text = match message.rough_text_tokens {
+        Some(value) => value.max(0) as usize,
+        None => estimate_message_rough(
+            &message.role,
+            &message.content,
+            message.tool_calls.as_deref(),
+        ),
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "[]" {
-        return 0;
-    }
-    match serde_json::from_str::<serde_json::Value>(trimmed) {
-        Ok(serde_json::Value::Array(items)) => items.len().saturating_mul(IMAGE_TOKEN_ESTIMATE),
-        Ok(_) => IMAGE_TOKEN_ESTIMATE,
-        Err(_) => IMAGE_TOKEN_ESTIMATE,
-    }
+    let images = if message.image_count > 0 {
+        message.image_count as usize
+    } else {
+        crate::attachments::count_images(message.attachments_json.as_deref())
+    };
+    text.saturating_add(images.saturating_mul(IMAGE_TOKEN_ESTIMATE))
 }
 
 /// Trigger point: the window minus the reserved output budget, scaled by the
@@ -271,21 +290,32 @@ mod tests {
     use super::*;
 
     fn message(seq: i64, role: &str, tool_calls: Option<&str>) -> MessageRow {
-        MessageRow {
+        let content = format!("{role}-{seq}");
+        let row = MessageRow {
             id: format!("m{seq}"),
             session_id: "s".to_string(),
             role: role.to_string(),
-            content: format!("{role}-{seq}"),
+            content,
             tool_calls: tool_calls.map(str::to_string),
-            tool_call_id: None,
-            name: None,
             seq,
-            created_at: String::new(),
-            finish_reason: None,
-            tool_status: None,
-            tool_duration_ms: None,
-            attachments_json: None,
+            rough_text_tokens: None,
+            ..MessageRow::default()
+        };
+        MessageRow {
+            rough_text_tokens: Some(estimate_message_rough(
+                &row.role,
+                &row.content,
+                row.tool_calls.as_deref(),
+            ) as i64),
+            ..row
         }
+    }
+
+    /// Rewrite a row's body and keep its cached token count honest.
+    fn set_content(row: &mut MessageRow, content: String) {
+        row.rough_text_tokens =
+            Some(estimate_message_rough(&row.role, &content, row.tool_calls.as_deref()) as i64);
+        row.content = content;
     }
 
     #[test]
@@ -345,12 +375,12 @@ mod tests {
         for seq in 3..12 {
             let role = if seq % 2 == 0 { "assistant" } else { "tool" };
             let mut row = message(seq, role, None);
-            row.content = "x".repeat(6_000);
+            set_content(&mut row, "x".repeat(6_000));
             messages.push(row);
         }
         for seq in 12..30 {
             let mut row = message(seq, if seq % 2 == 0 { "assistant" } else { "tool" }, None);
-            row.content = "y".repeat(20);
+            set_content(&mut row, "y".repeat(20));
             messages.push(row);
         }
         let plan = plan_window(&messages, 1_000, 500, 20).expect("plan");
@@ -388,10 +418,204 @@ mod tests {
             message(4, "assistant", None),
             message(5, "user", None),
         ];
-        for row in &mut messages[2..4] {
-            row.content = "z".repeat(6_000);
+        for row in messages.iter_mut().take(4).skip(2) {
+            set_content(row, "z".repeat(6_000));
         }
         let plan = plan_window(&messages, 1_000, 500, 1).expect("plan");
         assert_ne!(messages[plan.tail_start].role, "tool");
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use crate::compression::{UsageAnchor, budget_tokens};
+    use proptest::prelude::*;
+
+    fn spec() -> impl Strategy<Value = (usize, usize, bool)> {
+        (0usize..4, 0usize..3, any::<bool>())
+    }
+
+    fn mk(
+        index: usize,
+        role: &str,
+        content: &str,
+        tool_calls: Option<String>,
+        tool_call_id: Option<String>,
+    ) -> MessageRow {
+        MessageRow {
+            id: format!("m{index}"),
+            session_id: "s".into(),
+            role: role.into(),
+            content: content.to_string(),
+            tool_calls,
+            tool_call_id,
+            seq: index as i64,
+            rough_text_tokens: Some(estimate_message_rough(role, content, None) as i64),
+            ..MessageRow::default()
+        }
+    }
+
+    /// Build a *well formed* history: a tool result only ever appears directly
+    /// after the assistant turn that requested it. A history with a tool row out
+    /// of place is malformed input, not a planning question.
+    fn build(specs: &[(usize, usize, bool)]) -> Vec<MessageRow> {
+        let mut rows: Vec<MessageRow> = Vec::with_capacity(specs.len() * 2);
+        for (role, size, calls) in specs {
+            let role = ["user", "assistant", "tool", "summary"][role % 4];
+            let content = "x".repeat(match size {
+                0 => 0,
+                1 => 40,
+                _ => 4_000,
+            });
+            let index = rows.len();
+            if role == "assistant" && *calls {
+                let call = format!("c{index}");
+                rows.push(mk(
+                    index,
+                    "assistant",
+                    &content,
+                    Some(
+                        serde_json::json!([{ "id": call, "name": "read_file", "arguments": "{}" }])
+                            .to_string(),
+                    ),
+                    None,
+                ));
+                let tool_index = rows.len();
+                rows.push(mk(tool_index, "tool", &content, None, Some(call)));
+            } else if role == "tool" {
+                // A lone tool row would be malformed; every other role is fine.
+                rows.push(mk(index, "user", &content, None, None));
+            } else {
+                rows.push(mk(index, role, &content, None, None));
+            }
+        }
+        rows
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        /// INV-COMP-1: the window is legal and never starts inside a tool group.
+        #[test]
+        fn plan_window_bounds_are_legal(specs in proptest::collection::vec(spec(), 2..14), keep in 1usize..5) {
+            let rows = build(&specs);
+            if let Some(plan) = plan_window(&rows, 8_000, 1_000, keep) {
+                prop_assert!(plan.head_end < plan.tail_start);
+                prop_assert!(plan.tail_start < rows.len());
+                prop_assert!(plan.head_end <= 1, "only the first request is protected");
+                // No tool result in the tail may answer a summarised call.
+                let mut active: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for row in &rows[plan.tail_start..] {
+                    match row.role.as_str() {
+                        "assistant" => {
+                            active = row
+                                .tool_calls
+                                .as_deref()
+                                .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
+                                .map(|calls| {
+                                    calls
+                                        .iter()
+                                        .filter_map(|call| {
+                                            call.get("id").and_then(|id| id.as_str()).map(str::to_string)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        }
+                        "tool" => prop_assert!(
+                            active.contains(row.tool_call_id.as_deref().unwrap_or_default()),
+                            "orphan tool result in the tail at seq {}",
+                            row.seq
+                        ),
+                        _ => active.clear(),
+                    }
+                }
+                prop_assert!(plan.restate_user.is_none() || plan.restate_user.unwrap() < plan.tail_start);
+            }
+        }
+
+        /// INV-ANCHOR-1: a valid anchor costs exactly the provider's count plus the delta.
+        #[test]
+        fn anchor_budget_is_the_delta(
+            base in proptest::collection::vec(spec(), 1..10),
+            extra in proptest::collection::vec(spec(), 0..4),
+            prompt in 0u64..80_000u64,
+            completion in 0u64..4_000u64,
+        ) {
+            let base = build(&base);
+            let mut history = base.clone();
+            history.extend(build(&extra));
+            let anchor = UsageAnchor {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                base_len: base.len(),
+                base_last_id: base.last().unwrap().id.clone(),
+                base_last_seq: base.last().unwrap().seq,
+            };
+            let got = budget_tokens(Some(&anchor), &history, "sys", 500);
+            let mut delta = &history[base.len()..];
+            if delta.first().is_some_and(|row| row.role == "assistant") {
+                delta = &delta[1..];
+            }
+            let expected = (prompt + completion) as usize
+                + delta.iter().map(message_tokens).sum::<usize>();
+            prop_assert_eq!(got, expected);
+            prop_assert!(got >= prompt as usize, "the provider count is a floor");
+        }
+
+        /// INV-ANCHOR-2: an anchor that no longer matches falls back to the full sum.
+        #[test]
+        fn invalid_anchor_uses_the_full_sum(
+            base in proptest::collection::vec(spec(), 1..10),
+            extra in proptest::collection::vec(spec(), 0..4),
+        ) {
+            let base = build(&base);
+            let mut history = base.clone();
+            history.extend(build(&extra));
+            let anchor = UsageAnchor {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                base_len: base.len(),
+                base_last_id: "gone".to_string(),
+                base_last_seq: -1,
+            };
+            let got = budget_tokens(Some(&anchor), &history, "sys", 500);
+            let expected = estimate_request_tokens("sys", &history, 500);
+            prop_assert_eq!(got, expected);
+
+            // The same anchor against a truncated history is stale too.
+            let short = budget_tokens(Some(&anchor), &base[..1], "sys", 0);
+            prop_assert_eq!(short, estimate_request_tokens("sys", &base[..1], 0));
+        }
+
+        /// Appending a message never shrinks the budget.
+        #[test]
+        fn budget_is_monotonic(
+            base in proptest::collection::vec(spec(), 1..10),
+            extra in proptest::collection::vec(spec(), 1..5),
+        ) {
+            let base = build(&base);
+            let anchor = UsageAnchor {
+                prompt_tokens: 1_000,
+                completion_tokens: 10,
+                base_len: base.len(),
+                base_last_id: base.last().unwrap().id.clone(),
+                base_last_seq: base.last().unwrap().seq,
+            };
+            let mut history = base.clone();
+            let mut previous = budget_tokens(Some(&anchor), &history, "sys", 0);
+            for spec in &extra {
+                let start = history.len();
+                history.extend(build(std::slice::from_ref(spec)).into_iter().map(|mut row| {
+                    row.id = format!("{}-{start}", row.id);
+                    row.seq = start as i64;
+                    row
+                }));
+                let next = budget_tokens(Some(&anchor), &history, "sys", 0);
+                prop_assert!(next >= previous, "{next} < {previous}");
+                previous = next;
+            }
+        }
     }
 }

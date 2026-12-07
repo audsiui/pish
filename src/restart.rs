@@ -155,20 +155,42 @@ fn spawn_helper(paths: &PishPaths, parent_pid: u32) -> Result<()> {
     Ok(())
 }
 
+/// The `systemd-run` argv for the restart helper.
+///
+/// Deliberately OS independent so the scope it asks for is testable on any host:
+/// without `--scope`/`--collect` the helper would die with the daemon's own unit
+/// and the restart would never complete.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_run_argv(
+    exe: &std::path::Path,
+    home: &std::path::Path,
+    parent_pid: u32,
+    unit: &str,
+) -> Vec<std::ffi::OsString> {
+    let mut argv: Vec<std::ffi::OsString> = [
+        "--quiet".into(),
+        "--collect".into(),
+        "--unit".into(),
+        unit.into(),
+        format!("--setenv=PISH_HOME={}", home.display()).into(),
+        "--".into(),
+        exe.as_os_str().to_os_string(),
+        "__restart-helper".into(),
+        "--pid".into(),
+        parent_pid.to_string().into(),
+    ]
+    .to_vec();
+    argv.insert(0, "systemd-run".into());
+    argv
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_helper_systemd(paths: &PishPaths, parent_pid: u32) -> Result<()> {
     let exe = current_exe_for_restart()?;
     let unit = format!("pish-restart-{}", uuid::Uuid::new_v4().simple());
-    let setenv = format!("--setenv=PISH_HOME={}", paths.home.display());
-    let pid = parent_pid.to_string();
-    let output = Command::new("systemd-run")
-        .args(["--quiet", "--collect", "--unit"])
-        .arg(&unit)
-        .arg(&setenv)
-        .arg("--")
-        .arg(&exe)
-        .args(["__restart-helper", "--pid"])
-        .arg(&pid)
+    let argv = systemd_run_argv(&exe, &paths.home, parent_pid, &unit);
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
         .output()
         .context("执行 systemd-run 失败")?;
     if !output.status.success() {

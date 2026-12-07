@@ -89,6 +89,8 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
         update: Arc::new(Mutex::new(UpdateInfo::default())),
         instance_id: Uuid::new_v4().to_string(),
         providers: Mutex::new(std::collections::HashMap::new()),
+        tool_payloads: std::sync::Mutex::new(std::collections::HashMap::new()),
+        telegram_client: std::sync::OnceLock::new(),
         telegram_health: Mutex::new(AdapterHealth::disabled()),
         ipc_token: None,
         restart_requested: AtomicBool::new(false),

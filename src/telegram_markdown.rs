@@ -7,6 +7,8 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 /// This renderer walks pulldown-cmark events and emits the subset Telegram
 /// understands; unsupported blocks (tables, task lists) degrade to text.
 pub fn to_markdown_v2(input: &str) -> String {
+    #[cfg(test)]
+    crate::perf::bump_markdown_render();
     let input = crate::telegram_table::wrap_tables(input);
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
@@ -295,6 +297,32 @@ fn is_word_char(ch: char) -> bool {
 /// `snake_case` survives.
 pub(crate) fn strip_markdown_v2(text: &str) -> String {
     strip_mdv2_chars(&text.chars().collect::<Vec<_>>())
+}
+
+/// The reader-visible text: [`strip_markdown_v2`] with block-level fence lines
+/// dropped too. Splitting a reply legitimately duplicates fence markers (it must
+/// close and reopen the code block), and a fence is structure, not content.
+#[cfg(test)]
+pub(crate) fn plain_text(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            continue;
+        }
+        kept.push_str(line);
+    }
+    strip_markdown_v2(&kept)
+}
+
+/// Reader-visible text with every whitespace run collapsed to one space.
+///
+/// Splitting inside a fenced block must close the block on its own line and
+/// reopen it on the next, which adds exactly one line break to the visible code.
+/// Collapsing whitespace is what lets the no-content-lost property be stated
+/// without pretending structure is content.
+#[cfg(test)]
+pub(crate) fn plain_squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn strip_mdv2_chars(chars: &[char]) -> String {

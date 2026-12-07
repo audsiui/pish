@@ -1,6 +1,5 @@
-use async_openai::types::chat::{
-    ChatCompletionRequestMessage, ChatCompletionTools, ReasoningEffort,
-};
+use async_openai::types::chat::{ChatCompletionRequestMessage, ReasoningEffort};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -158,7 +157,7 @@ pub(crate) async fn stream_with_retry<F, G, R>(
     state: &mut TurnState,
     provider: &Provider,
     messages: Vec<ChatCompletionRequestMessage>,
-    tools: Option<Vec<ChatCompletionTools>>,
+    tools: Option<Arc<crate::daemon::ToolPayload>>,
     max_tokens: Option<u32>,
     reasoning: Option<ReasoningEffort>,
     cancel: &CancellationToken,
@@ -172,7 +171,7 @@ where
     R: Fn() -> anyhow::Result<Vec<ChatCompletionRequestMessage>>,
 {
     let mut messages = messages;
-    let tool_tokens = crate::compress::estimate_tool_tokens(tools.as_deref().unwrap_or_default());
+    let tool_tokens = tools.as_ref().map(|payload| payload.tokens).unwrap_or(0);
     let mut attempt = 1;
     loop {
         if cancel.is_cancelled() {
@@ -186,7 +185,7 @@ where
         let result = provider
             .stream_chat(
                 messages.clone(),
-                tools.clone(),
+                tools.as_ref().map(|payload| payload.definitions.clone()),
                 max_tokens,
                 reasoning.clone(),
                 cancel,
@@ -234,7 +233,12 @@ where
                         force: true,
                         attempt,
                         max_attempts: MAX_API_ATTEMPTS,
-                        anchor: state.anchor(),
+                        tokens: state.budget(
+                            &ctx.session.messages_snapshot(),
+                            &ctx.session.system_prompt(),
+                            tool_tokens,
+                        ),
+                        history: &ctx.session.messages_snapshot(),
                         tool_tokens,
                         events: &ctx.events,
                         turn_id: Some(&ctx.turn_id),
@@ -244,8 +248,14 @@ where
                         Ok(outcome) if outcome.compressed => {
                             super::record_compaction_usage(ctx, state, &outcome).await;
                             state.compression_attempts += 1;
-                            state.last_prompt_tokens = None;
-                            state.last_request_seq = None;
+                            state.usage_anchor = None;
+                            if let Err(clear_err) = ctx
+                                .session
+                                .clear_usage_anchor(ctx.state.sessions.store())
+                                .await
+                            {
+                                log::warn!("清除 usage anchor 失败: {clear_err:#}");
+                            }
                             match rebuild() {
                                 Ok(fresh) => messages = fresh,
                                 Err(rebuild_err) => {
