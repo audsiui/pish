@@ -73,7 +73,7 @@ impl Store {
                     COALESCE((SELECT MAX(seq) FROM messages
                               WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq
              FROM sessions
-             WHERE (? = 1 OR kind <> 'cron')
+             WHERE kind <> 'subagent' AND (? = 1 OR kind <> 'cron')
              ORDER BY updated_at DESC LIMIT ?",
         )
         .bind(i64::from(include_cron))

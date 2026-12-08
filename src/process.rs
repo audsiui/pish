@@ -612,6 +612,7 @@ async fn notify(
             session_id: session.id.clone(),
             origin,
             text: text.clone(),
+            delivery_id: None,
         };
         if tx.send(notice).is_ok() {
             return;

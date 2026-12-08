@@ -35,6 +35,29 @@ fn cli_driver_ignores_other_session_events() {
 }
 
 #[test]
+fn cli_driver_headers_only_subagent_notice_turns() {
+    let mut driver = CliDriver::new("s1".to_string());
+    let mut out: Vec<String> = Vec::new();
+    driver.on_event(
+        "turn.started",
+        &json!({"session_id": "s1", "turn_id": "n", "notice": true}),
+        &mut out,
+    );
+    assert_eq!(out, vec!["[后台子代理]".to_string()]);
+    assert!(
+        driver.active_turn.is_none(),
+        "a notice turn must not become the user's turn"
+    );
+
+    driver.on_event(
+        "turn.completed",
+        &json!({"session_id": "s1", "turn_id": "n", "notice": true}),
+        &mut out,
+    );
+    assert!(driver.active_turn.is_none());
+}
+
+#[test]
 fn cli_driver_stale_completed_does_not_clear_new_turn() {
     let mut driver = CliDriver::new("s1".to_string());
     driver.active_turn = Some("B".to_string());

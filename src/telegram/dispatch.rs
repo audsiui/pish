@@ -52,7 +52,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("model", "切换当前会话模型"),
     ("reasoning", "查看或设置思考等级"),
     ("title", "设置会话标题"),
-    ("stop", "中断当前回合"),
+    ("stop", "中断当前回合并停止后台子代理"),
     ("restart", "重启 daemon"),
     ("update", "更新 pish 到最新版本"),
     ("status", "显示状态"),

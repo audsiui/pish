@@ -8,6 +8,7 @@ use super::repl::attach_current_turn;
 use super::repl::restore_pending_clarify;
 use super::repl::stop_current;
 use super::repl::submit_prompt;
+use super::repl::watch_notices;
 use super::session_view::clip_text;
 use super::session_view::compaction_text;
 use super::session_view::create_session;
@@ -171,7 +172,7 @@ pub(crate) async fn handle_command_async(
 /refresh          按当前 AGENTS/SOUL/技能/记忆重建系统提示（下一次回合生效）
 /reasoning [level] 查看或设置思考等级（auto/none/minimal/low/medium/high/xhigh/max；auto = 不发送该字段，用提供商默认）
 /title <text>     设置会话标题
-/stop             中断当前回合并停止本会话后台进程
+/stop             中断当前回合并停止本会话后台进程与子代理
 /steer <text>     不中断当前回合，把纠正插入下一次模型请求
 /restart [force]  重启 daemon（忙时拒绝；force 强制）
 /status           显示 daemon 与会话状态
@@ -197,6 +198,7 @@ pub(crate) async fn handle_command_async(
                     driver.active_compaction = None;
                     driver.submissions.clear();
                     driver.pending_clarify = None;
+                    watch_notices(client, driver, &init.id).await;
                     say!("新会话: {}", init.id);
                 }
                 Err(err) => say!("错误: {err:#}"),
@@ -244,6 +246,7 @@ pub(crate) async fn handle_command_async(
                             if let Err(err) = attach_current_turn(client, driver, out).await {
                                 log::debug!("重挂回合事件失败: {err:#}");
                             }
+                            watch_notices(client, driver, &init.id).await;
                             if let Err(err) = restore_pending_clarify(client, driver, out).await {
                                 log::debug!("读取待回答问题失败: {err:#}");
                             }

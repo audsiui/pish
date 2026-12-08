@@ -91,6 +91,10 @@ pub(crate) struct CliDriver {
     /// round, the user needs to read it once.
     compaction_warned: bool,
     pub(crate) submissions: std::collections::HashSet<String>,
+    /// Notice streams this connection already subscribed to. Re-subscribing on
+    /// the same connection would spawn a second forwarder and print every
+    /// result twice, so repeated `/resume` of one session is a no-op.
+    watched_notices: std::collections::HashSet<String>,
     pub(crate) pending_clarify: Option<PendingPrompt>,
     line: String,
     at_line_start: bool,
@@ -104,6 +108,7 @@ impl CliDriver {
             active_compaction: None,
             compaction_warned: false,
             submissions: std::collections::HashSet::new(),
+            watched_notices: std::collections::HashSet::new(),
             pending_clarify: None,
             line: String::new(),
             at_line_start: true,
@@ -221,6 +226,13 @@ impl CliDriver {
         if killed > 0 {
             out.line(&format!("已停止 {killed} 个后台进程"));
         }
+        let subagents = response
+            .get("subagents_cancelled")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if subagents > 0 {
+            out.line(&format!("已停止 {subagents} 个后台子代理"));
+        }
         match status {
             "interrupted" | "not_running" | "review_cancelled" => {
                 self.active_turn = None;
@@ -246,10 +258,17 @@ impl CliDriver {
         if data.get("session_id").and_then(Value::as_str) != Some(self.session_id.as_str()) {
             return;
         }
+        // A notice turn carries a background subagent result: it must not
+        // overwrite the user's own turn state or look like their reply.
+        let notice = data.get("notice").and_then(Value::as_bool).unwrap_or(false);
         match event {
             "turn.started" => {
                 if !self.line.is_empty() {
                     self.flush_line(out);
+                }
+                if notice {
+                    out.line("[后台子代理]");
+                    return;
                 }
                 // A new turn cannot inherit the previous question; the settle
                 // event normally cleared it already (lagged streams can lose it).
@@ -420,6 +439,10 @@ impl CliDriver {
             }
             "turn.completed" => {
                 self.flush_line(out);
+                if notice {
+                    out.line("");
+                    return;
+                }
                 let turn_id = data.get("turn_id").and_then(Value::as_str).unwrap_or("");
                 if self.active_turn.as_deref() == Some(turn_id) {
                     self.active_turn = None;
@@ -629,6 +652,27 @@ pub(crate) async fn restore_pending_clarify(
     Ok(true)
 }
 
+/// Subscribe to the session's notice-turn stream, so background subagent
+/// results are rendered as they stream instead of only showing up in history.
+/// Idempotent per connection: a reconnected client is a new channel and must
+/// subscribe again, but a repeat on this one would duplicate every event.
+pub(crate) async fn watch_notices(
+    client: &mut IpcClient,
+    driver: &mut CliDriver,
+    session_id: &str,
+) {
+    if !driver.watched_notices.insert(session_id.to_string()) {
+        return;
+    }
+    if let Err(err) = client
+        .call("session.watch_notices", json!({"session_id": session_id}))
+        .await
+    {
+        driver.watched_notices.remove(session_id);
+        eprintln!("[warn] 无法订阅后台子代理结果: {err:#}");
+    }
+}
+
 /// Reconnect to a live turn's event stream. Without this the CLI shows the
 /// recap but no output from the turn it is still attached to.
 pub(crate) async fn attach_current_turn(
@@ -731,6 +775,8 @@ pub(crate) async fn repl(
     // A session resumed from the daemon's own state may be blocked on a
     // question asked before this terminal started.
     let _ = attach_current_turn(&mut client, &mut driver, &mut printer).await;
+    let session_id = driver.session_id.clone();
+    watch_notices(&mut client, &mut driver, &session_id).await;
     let _ = restore_pending_clarify(&mut client, &mut driver, &mut printer).await;
 
     println!("pish · 输入 /help 查看命令");
@@ -798,6 +844,11 @@ pub(crate) async fn repl(
                         {
                             eprintln!("重挂回合事件失败: {err:#}");
                         }
+                        // The old connection's forwarders died with it; the new
+                        // channel must subscribe again.
+                        driver.watched_notices.clear();
+                        let session_id = driver.session_id.clone();
+                        watch_notices(&mut client, &mut driver, &session_id).await;
                         if let Err(err) =
                             restore_pending_clarify(&mut client, &mut driver, &mut printer).await
                         {

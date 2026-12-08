@@ -71,6 +71,7 @@ impl Session {
             notices: Mutex::new(Vec::new()),
             steering: Mutex::new(Vec::new()),
             current_turn: Mutex::new(None),
+            notice_events: crate::turn::turn_events().0,
             pending_clarify: Mutex::new(None),
             clarify_available: std::sync::atomic::AtomicBool::new(false),
             review: Mutex::new(None),

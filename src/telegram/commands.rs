@@ -357,10 +357,11 @@ pub(crate) async fn handle_command(
             if let Some(session) = current_route_session(&state, route).await? {
                 let outcome = session.interrupt(None);
                 let killed = state.processes.kill_session(&session.id).await;
+                let subagents = state.subagents.cancel_session(&session.id).await;
                 reply(
                     bot,
                     chat_id,
-                    &interrupt_message(&outcome, killed),
+                    &interrupt_message(&outcome, killed, subagents),
                     Some(trigger),
                 )
                 .await?;

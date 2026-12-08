@@ -354,6 +354,7 @@ pub(crate) async fn telegram_compaction_events(
 pub(crate) fn interrupt_message(
     outcome: &crate::session::InterruptOutcome,
     killed: usize,
+    subagents: usize,
 ) -> String {
     let mut text = match outcome {
         crate::session::InterruptOutcome::Interrupted { turn_id } => {
@@ -370,6 +371,9 @@ pub(crate) fn interrupt_message(
     };
     if killed > 0 {
         text.push_str(&format!("\n已停止 {killed} 个后台进程"));
+    }
+    if subagents > 0 {
+        text.push_str(&format!("\n已停止 {subagents} 个后台子代理"));
     }
     text
 }

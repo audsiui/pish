@@ -205,6 +205,8 @@ fn review_runtime(input: &ReviewInput) -> ToolRuntime {
         workspace: input.session.workspace(),
         store: input.state.sessions.store().clone(),
         session: input.session.clone(),
+        state: input.state.clone(),
+        excluded_tools: Vec::new(),
         origin: input.origin.clone(),
         cancel: input.cancel.clone(),
         processes: input.state.processes.clone(),

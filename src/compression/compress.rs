@@ -445,14 +445,26 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
             .await?;
     }
 
-    let prompt = build_system_prompt(
-        &state.paths,
-        &state.config,
-        &session.workspace(),
-        &session.model(),
-        session.toolsets().as_deref(),
-        Some(&session.info().created_at),
-    );
+    // A subagent keeps its focused prompt: rebuilding with the parent builder
+    // would hand a compacting child the SOUL, memory and runtime blocks it is
+    // deliberately scoped out of.
+    let prompt = if session.is_subagent() {
+        crate::prompt::build_subagent_system_prompt(
+            &state.paths,
+            &session.workspace(),
+            &session.model(),
+            session.toolsets().as_deref(),
+        )
+    } else {
+        build_system_prompt(
+            &state.paths,
+            &state.config,
+            &session.workspace(),
+            &session.model(),
+            session.toolsets().as_deref(),
+            Some(&session.info().created_at),
+        )
+    };
     session.set_system_prompt(store, &prompt).await?;
     session.reload_messages(store).await?;
     // The prompt the old anchor described no longer exists.

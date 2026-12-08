@@ -397,7 +397,7 @@ fn truncate_counts_utf16_units() {
 #[test]
 fn stop_reports_no_running_turn() {
     assert_eq!(
-        super::interrupt_message(&crate::session::InterruptOutcome::NotRunning, 0),
+        super::interrupt_message(&crate::session::InterruptOutcome::NotRunning, 0, 0),
         "没有正在运行的回合"
     );
     assert!(
@@ -405,7 +405,8 @@ fn stop_reports_no_running_turn() {
             &crate::session::InterruptOutcome::Interrupted {
                 turn_id: "turn-1".to_string()
             },
-            2
+            2,
+            0
         )
         .contains("已停止 2 个后台进程")
     );
@@ -414,6 +415,7 @@ fn stop_reports_no_running_turn() {
             &crate::session::InterruptOutcome::ReviewCancelled {
                 review_id: "review-1".to_string()
             },
+            0,
             0
         ),
         "已取消后台自审 review-1"

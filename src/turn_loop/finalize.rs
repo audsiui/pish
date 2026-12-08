@@ -242,5 +242,6 @@ pub(crate) async fn finish(
         message_id: state.final_message_id.clone(),
         usage: state.usage,
         estimated_cost_usd: state.estimated_cost_usd,
+        iterations: state.iteration,
     }
 }

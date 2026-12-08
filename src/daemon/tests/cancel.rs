@@ -159,6 +159,8 @@ pub(crate) fn test_runtime(state: &Arc<AppState>, session: &Arc<Session>) -> Too
         workspace: state.config.workspace.clone(),
         store: state.sessions.store().clone(),
         session: session.clone(),
+        state: state.clone(),
+        excluded_tools: Vec::new(),
         origin: None,
         cancel: CancellationToken::new(),
         processes: state.processes.clone(),
@@ -203,6 +205,7 @@ async fn test_app_with(api_port: u16, telegram: TelegramConfig) -> (Arc<AppState
         paths,
         shutdown: CancellationToken::new(),
         processes: ProcessRegistry::default(),
+        subagents: crate::subagent::registry::SubagentRegistry::default(),
         update: Arc::new(std::sync::Mutex::new(UpdateInfo::default())),
         instance_id: Uuid::new_v4().to_string(),
         providers: std::sync::Mutex::new(HashMap::new()),
@@ -247,6 +250,7 @@ async fn stop_interrupts_running_turn() {
         paths: paths.clone(),
         shutdown: CancellationToken::new(),
         processes: ProcessRegistry::default(),
+        subagents: crate::subagent::registry::SubagentRegistry::default(),
         update: Arc::new(std::sync::Mutex::new(UpdateInfo::default())),
         instance_id: Uuid::new_v4().to_string(),
         providers: std::sync::Mutex::new(HashMap::new()),
@@ -427,6 +431,7 @@ async fn notice_turn_is_admitted() {
         paths: paths.clone(),
         shutdown: CancellationToken::new(),
         processes: ProcessRegistry::default(),
+        subagents: crate::subagent::registry::SubagentRegistry::default(),
         update: Arc::new(std::sync::Mutex::new(UpdateInfo::default())),
         instance_id: Uuid::new_v4().to_string(),
         providers: std::sync::Mutex::new(HashMap::new()),
@@ -446,8 +451,9 @@ async fn notice_turn_is_admitted() {
         session_id: session.id.clone(),
         origin: None,
         text: "[IMPORTANT: test notice]".to_string(),
+        delivery_id: None,
     });
-    start_notice_turn(state.clone(), session.clone()).await;
+    let _ = start_notice_turn(state.clone(), session.clone()).await;
 
     // Generous: the full suite runs many timing-sensitive tests in parallel.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -1381,8 +1387,9 @@ async fn notice_preempts_user_queue() {
         session_id: session.id.clone(),
         origin: None,
         text: "background done".to_string(),
+        delivery_id: None,
     });
-    start_notice_turn(state.clone(), session.clone()).await;
+    let _ = start_notice_turn(state.clone(), session.clone()).await;
     let items = session.queue_snapshot();
     assert_eq!(items.len(), 2, "{items:?}");
     assert_eq!(items[0].kind, "notice");

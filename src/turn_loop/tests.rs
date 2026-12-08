@@ -1123,6 +1123,7 @@ async fn steering_during_the_final_answer_runs_one_more_round() {
         events,
         clarify_available: true,
         options: TurnOptions::default(),
+        notice: false,
     };
     let runtime = harness.runtime();
     let mut state = super::TurnState::new("turn".to_string(), None, 4);
@@ -1180,6 +1181,7 @@ async fn persisted_tool_calls_are_normalized_before_validation() {
         events,
         clarify_available: true,
         options: TurnOptions::default(),
+        notice: false,
     };
     let runtime = harness.runtime();
     let mut state = super::TurnState::new("turn".to_string(), None, 4);

@@ -137,7 +137,7 @@ impl Session {
                         let index = state
                             .queue
                             .iter()
-                            .position(|queued| queued.kind != PromptKind::Notice)
+                            .position(|queued| !queued.kind.is_notice())
                             .unwrap_or(state.queue.len());
                         state.queue.insert(index, prompt);
                     }

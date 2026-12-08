@@ -361,6 +361,17 @@ impl SessionManager {
         }
         // Queued admissions leave only through deletion; the FK cascade would
         // otherwise drop them silently without a terminal state.
+        let child_ids = match self.store.subagent_child_session_ids(id).await {
+            Ok(ids) => ids,
+            Err(err) => {
+                // The session is already marked `Deleted`; without the rollback
+                // it stays unusable and undeletable for the life of the cache.
+                if let Some(session) = &session {
+                    session.restore_after_failed_delete();
+                }
+                return Err(err);
+            }
+        };
         if let Err(err) = self
             .store
             .cancel_queued_admissions(id, "session deleted")
@@ -378,6 +389,18 @@ impl SessionManager {
             return Err(err);
         }
         self.sessions.lock().expect("lock poisoned").remove(id);
+        // Child sessions are unreachable once the parent is gone; drop their
+        // rows and directories explicitly so nothing is left orphaned on disk.
+        for child_id in child_ids {
+            self.sessions
+                .lock()
+                .expect("lock poisoned")
+                .remove(&child_id);
+            match self.store.delete_session(&child_id).await {
+                Ok(()) => self.remove_session_dirs(&child_id),
+                Err(err) => log::warn!("删除子代理会话失败 {child_id}: {err:#}"),
+            }
+        }
         // The row is already committed: file cleanup is best-effort, like Hermes'
         // post-delete retention work. A failure must not resurrect the session.
         self.remove_session_dirs(id);

@@ -8,8 +8,10 @@ mod wire;
 mod tests;
 
 pub(crate) use dispatch::dispatch;
+#[cfg(test)]
+pub(crate) use notices::start_notice_turn;
 pub(crate) use notices::{
-    deliver_review_summary, notice_consumer, start_notice_turn, telegram_queue_delivery_owned,
+    deliver_pending_notices, deliver_review_summary, notice_consumer, telegram_queue_delivery_owned,
 };
 pub(crate) use queue::{
     restore_queued_admissions, spawn_run_queue, start_next_queued, submit_turn,
@@ -20,7 +22,9 @@ pub(crate) use turn::run_turn_once;
 pub(crate) use queue::run_queue;
 #[cfg(test)]
 pub(crate) use turn::finish_turn_panic;
-pub(crate) use wire::{WireClarify, message_payload, required_str, send_result, wire_forward};
+pub(crate) use wire::{
+    WireClarify, message_payload, required_str, send_result, wire_forward, wire_forward_notice,
+};
 
 use anyhow::{Context, Result, bail};
 use futures::FutureExt;
@@ -90,6 +94,8 @@ pub(crate) struct AppState {
     pub(crate) cron: Arc<CronService>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) processes: ProcessRegistry,
+    /// Live background subagents plus their concurrency gate.
+    pub(crate) subagents: crate::subagent::registry::SubagentRegistry,
     pub(crate) update: Arc<std::sync::Mutex<UpdateInfo>>,
     pub(crate) instance_id: String,
     pub(crate) providers: std::sync::Mutex<HashMap<String, Arc<Provider>>>,
@@ -146,6 +152,30 @@ impl AppState {
             .map(|health| health.clone())
             .unwrap_or_else(|_| AdapterHealth::new("error", Some("健康状态锁已损坏".to_string())))
     }
+
+    /// Delete one session, stopping its background subagents first. The registry
+    /// owns the cancel tokens and child processes, so every frontend must delete
+    /// through here: removing the rows underneath a running child loses its work
+    /// and leaves a process nobody can stop.
+    pub(crate) async fn delete_session(&self, session_id: &str) -> Result<()> {
+        // Refuse before cancelling anything when the session has its own turn
+        // running: the delete would fail anyway, and the children would have
+        // been killed for nothing.
+        if let Ok(session) = self.sessions.get(session_id).await
+            && session.is_busy()
+        {
+            bail!("会话正忙，请先停止当前回合或等待压缩结束");
+        }
+        self.subagents.cancel_session(session_id).await;
+        if !self
+            .subagents
+            .wait_empty(session_id, std::time::Duration::from_secs(5))
+            .await
+        {
+            bail!("子代理仍在停止中，请稍后再删除会话");
+        }
+        self.sessions.delete(session_id).await
+    }
 }
 
 /// Tool definitions for one tool surface, cached with their token cost.
@@ -201,14 +231,23 @@ pub(crate) fn provider_for(state: &AppState, model: &str) -> Arc<Provider> {
 /// memory and model. The next turn reads the new prompt without resetting the
 /// transcript, so the prefix cache is broken once, not every turn.
 pub(crate) async fn refresh_system_prompt(state: &AppState, session: &Arc<Session>) -> Result<()> {
-    let prompt = build_system_prompt(
-        &state.paths,
-        &state.config,
-        &session.workspace(),
-        &session.model(),
-        session.toolsets().as_deref(),
-        Some(&session.info().created_at),
-    );
+    let prompt = if session.is_subagent() {
+        crate::prompt::build_subagent_system_prompt(
+            &state.paths,
+            &session.workspace(),
+            &session.model(),
+            session.toolsets().as_deref(),
+        )
+    } else {
+        build_system_prompt(
+            &state.paths,
+            &state.config,
+            &session.workspace(),
+            &session.model(),
+            session.toolsets().as_deref(),
+            Some(&session.info().created_at),
+        )
+    };
     let store = state.sessions.store();
     session.set_system_prompt(store, &prompt).await?;
     session.clear_usage_anchor(store).await?;
@@ -238,6 +277,12 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         log::info!("恢复 {} 个排队的回合", recovery.queued.len());
     }
     let (notice_tx, notice_rx) = mpsc::unbounded_channel::<SessionNotice>();
+    let processes = ProcessRegistry::with_notice_sender(notice_tx.clone());
+    let subagents = crate::subagent::registry::SubagentRegistry::new(
+        config.delegation.max_concurrent_children,
+        Some(notice_tx.clone()),
+    )
+    .with_processes(processes.clone());
     crate::cron::legacy::remove_os_tick_tasks(&paths);
     // One Telegram client for the whole process: cron delivery, the outbox
     // worker, and the adapter all share its connection pool.
@@ -266,7 +311,8 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         config,
         paths: paths.clone(),
         shutdown: CancellationToken::new(),
-        processes: ProcessRegistry::with_notice_sender(notice_tx),
+        processes,
+        subagents,
         update: Arc::new(std::sync::Mutex::new(update::load_info(&paths))),
         instance_id: Uuid::new_v4().to_string(),
         providers: std::sync::Mutex::new(HashMap::new()),
@@ -282,6 +328,9 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     }
     start_update_check(state.clone());
     tokio::spawn(notice_consumer(state.clone(), notice_rx));
+    // Re-deliver subagent results that were never handed to the parent before
+    // the last shutdown; the consumer must be running first.
+    crate::subagent::recovery::recover(state.clone()).await;
     restore_queued_admissions(state.clone(), recovery.queued).await?;
     // Trim cron sessions left behind by a previous process before the
     // scheduler starts issuing new runs.
@@ -364,6 +413,9 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     }
 
     log::info!("daemon stopped");
+    // Ask every live child to stop. Anything that cannot finish is marked
+    // `unknown` by the next startup's recovery, not re-run.
+    state.subagents.cancel_all().await;
     let _ = std::fs::remove_file(paths.pid_file());
     #[cfg(windows)]
     let _ = std::fs::remove_file(paths.ipc_token());

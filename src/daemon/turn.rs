@@ -9,13 +9,9 @@ pub(crate) async fn run_turn_once(
     events: TurnEvents,
     turn_id: String,
     admission_id: Option<String>,
+    options: turn_loop::TurnOptions,
+    notice: bool,
 ) -> turn_loop::TurnOutcome {
-    let scheduling = state.config.cron.allow_agent_scheduling;
-    let excluded_tools: Vec<&'static str> = if scheduling {
-        Vec::new()
-    } else {
-        vec!["cronjob_manage"]
-    };
     // Snapshot before the move: both the runtime and the input need it.
     let clarify = input.clarify && session.clarify_available();
     let ctx = TurnContext {
@@ -28,10 +24,8 @@ pub(crate) async fn run_turn_once(
         cancel_reason: Arc::new(std::sync::Mutex::new(None)),
         events: events.clone(),
         clarify_available: clarify,
-        options: TurnOptions {
-            max_iterations: state.config.max_turn_iterations,
-            excluded_tools,
-        },
+        options,
+        notice,
     };
     let result = AssertUnwindSafe(turn_loop::run_turn(ctx))
         .catch_unwind()
@@ -106,5 +100,6 @@ pub(crate) async fn finish_turn_panic(
         message_id: None,
         usage: Default::default(),
         estimated_cost_usd: 0.0,
+        iterations: 0,
     }
 }

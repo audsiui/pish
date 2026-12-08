@@ -248,7 +248,7 @@ pub async fn handle_callback(
                 .get_route(&route)
                 .await?
                 .is_some_and(|current| current == session_id);
-            match state.sessions.delete(&session_id).await {
+            match state.delete_session(&session_id).await {
                 Ok(()) => {
                     if was_current {
                         let _ = state.sessions.store().delete_route(&route).await;

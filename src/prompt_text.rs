@@ -213,6 +213,17 @@ commands, or needed pitfalls you discovered, update it before finishing.";
 pub const SKILLS_INDEX_TRAILER: &str =
     "Only proceed without loading a skill if genuinely none are relevant to the task.";
 
+/// How a subagent closes its task: a tight summary for the parent, not a replay
+/// of the process.
+pub const SUBAGENT_COMPLETION_GUIDANCE: &str = "\
+Complete this task using the tools available to you. When finished, provide a clear, concise summary of:
+- What you did
+- What you found or accomplished
+- Any files you created or modified
+- Any issues encountered
+
+Keep your final summary tight: lead with outcomes, prefer bullet points over paragraphs, and do not replay your whole process. Your response is returned to the parent agent as a summary; overlong summaries crowd out the parent's context window.";
+
 /// Per-turn note for the terminal CLI surface (pish prints raw text).
 pub const CLI_PLATFORM_HINT: &str = "You are in a terminal-based CLI. Prefer plain text; avoid Markdown tables and wide layouts; keep answers compact.";
 

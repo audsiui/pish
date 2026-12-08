@@ -561,6 +561,7 @@ async fn run_and_finish(
             session_id,
             origin,
             text,
+            delivery_id: None,
         }) {
             log::warn!("发送 cron 运行摘要失败: {err}");
         }

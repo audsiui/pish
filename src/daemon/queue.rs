@@ -17,6 +17,17 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
         if kind == PromptKind::User {
             session.preempt_review(crate::review::CANCEL_TIMEOUT).await;
         }
+        let excluded_tools: Vec<&'static str> = if state.config.cron.allow_agent_scheduling {
+            Vec::new()
+        } else {
+            vec!["cronjob_manage"]
+        };
+        let options = TurnOptions {
+            max_iterations: state.config.max_turn_iterations,
+            excluded_tools,
+            inactivity_timeout_seconds: None,
+        };
+        let notice = kind == PromptKind::SubagentNotice;
         let outcome = AssertUnwindSafe(run_turn_once(
             state.clone(),
             session.clone(),
@@ -25,6 +36,8 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
             events,
             turn_id,
             Some(admission_id),
+            options,
+            notice,
         ))
         .catch_unwind()
         .await;
@@ -38,7 +51,7 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
         }
         next = session.finish_turn();
     }
-    start_notice_turn(state, session).await;
+    deliver_pending_notices(state, session).await;
 }
 
 /// Type-erased spawn for `run_queue`.
@@ -258,7 +271,7 @@ pub(crate) async fn restore_queued_admissions_with(
         }
         let kind = PromptKind::parse(&admission.kind);
         let placement = match kind {
-            PromptKind::Notice => QueuePlacement::FrontNotice,
+            PromptKind::Notice | PromptKind::SubagentNotice => QueuePlacement::FrontNotice,
             PromptKind::User => QueuePlacement::Back,
         };
         // Restored turns come from a durable queue: only a Telegram origin has a

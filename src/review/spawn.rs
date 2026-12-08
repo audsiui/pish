@@ -74,6 +74,9 @@ impl Drop for ReviewGuard {
 /// due. The turn returns immediately; the review owns its cancellation and
 /// never touches message history.
 pub(crate) fn maybe_spawn(ctx: &TurnContext, state: &TurnState, outcome: &TurnOutcome) {
+    if ctx.session.is_subagent() {
+        return;
+    }
     if outcome.status != TurnStatus::Completed {
         return;
     }

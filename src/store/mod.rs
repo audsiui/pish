@@ -9,6 +9,7 @@ mod routes;
 mod search;
 mod search_query;
 mod sessions;
+mod subagent;
 mod todos;
 mod usage;
 
@@ -24,5 +25,6 @@ pub use model::{
     NewTodo, RecoveryReport, SearchNeighbors, SearchOptions, SearchRow, SearchSort, SessionLease,
     SessionRow, Store, SubmitAdmission, TelegramOutboxRow, TodoRow, UsageTotals,
 };
+pub use subagent::{SubagentDelegationRow, SubagentRunRow};
 
 pub(crate) use model::{RECOVERY_NOTICE, lease_expiry, now};

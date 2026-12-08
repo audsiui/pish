@@ -257,6 +257,58 @@ impl Default for ReviewSettings {
     }
 }
 
+/// Background subagent delegation settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegationSettings {
+    /// 关闭后台子代理（`delegate_task` 会直接报错）。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 同时在跑的子代理数量上限，daemon 启动时建成信号量。
+    #[serde(default = "default_delegation_max_children")]
+    pub max_concurrent_children: usize,
+    /// 一次 `delegate_task` 最多派发的任务数。
+    #[serde(default = "default_delegation_max_tasks")]
+    pub max_tasks: usize,
+    /// 每个子代理回合的模型往返上限。
+    #[serde(default = "default_delegation_max_iterations")]
+    pub max_iterations: u32,
+    /// 回传给父对话的 summary 字符上限（也会按父上下文预算收紧）。
+    #[serde(default = "default_delegation_max_summary_chars")]
+    pub max_summary_chars: usize,
+    /// 子代理回合的空闲超时（秒）；0 沿用全局 `turn_inactivity_timeout_seconds`。
+    #[serde(default)]
+    pub child_timeout_seconds: u64,
+}
+
+fn default_delegation_max_children() -> usize {
+    4
+}
+
+fn default_delegation_max_tasks() -> usize {
+    8
+}
+
+fn default_delegation_max_iterations() -> u32 {
+    250
+}
+
+fn default_delegation_max_summary_chars() -> usize {
+    24_000
+}
+
+impl Default for DelegationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_concurrent_children: default_delegation_max_children(),
+            max_tasks: default_delegation_max_tasks(),
+            max_iterations: default_delegation_max_iterations(),
+            max_summary_chars: default_delegation_max_summary_chars(),
+            child_timeout_seconds: 0,
+        }
+    }
+}
+
 /// Vision replay settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisionSettings {
@@ -362,6 +414,9 @@ pub struct Config {
     pub skills: SkillsSettings,
     #[serde(default)]
     pub review: ReviewSettings,
+    /// Background subagent delegation (`delegate_task`).
+    #[serde(default)]
+    pub delegation: DelegationSettings,
 }
 
 pub(crate) const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
@@ -460,6 +515,7 @@ impl Default for Config {
             memory: MemorySettings::default(),
             skills: SkillsSettings::default(),
             review: ReviewSettings::default(),
+            delegation: DelegationSettings::default(),
         }
     }
 }
@@ -509,6 +565,15 @@ impl Config {
             bail!("config.max_queued_prompts 必须大于 0");
         }
         config.skills.index_desc_limit = config.skills.index_desc_limit.clamp(60, 1024);
+        config.delegation.max_concurrent_children =
+            config.delegation.max_concurrent_children.clamp(1, 32);
+        config.delegation.max_tasks = config.delegation.max_tasks.clamp(1, 32);
+        if config.delegation.max_iterations == 0 {
+            config.delegation.max_iterations = default_delegation_max_iterations();
+        }
+        if config.delegation.max_summary_chars < 2_000 {
+            config.delegation.max_summary_chars = 2_000;
+        }
         config.telegram.album_debounce_ms =
             config.telegram.album_debounce_ms.min(ALBUM_DEBOUNCE_MAX_MS);
         if let Some(repo) = config.update_repo.as_deref() {
@@ -647,6 +712,36 @@ impl Config {
         {
             self.clarify_timeout_seconds = n;
         }
+        if let Ok(value) = std::env::var("PISH_DELEGATION_ENABLED")
+            && let Some(enabled) = parse_bool_value(&value)
+        {
+            self.delegation.enabled = enabled;
+        }
+        if let Ok(value) = std::env::var("PISH_DELEGATION_MAX_CHILDREN")
+            && let Ok(n) = value.trim().parse::<usize>()
+        {
+            self.delegation.max_concurrent_children = n;
+        }
+        if let Ok(value) = std::env::var("PISH_DELEGATION_MAX_TASKS")
+            && let Ok(n) = value.trim().parse::<usize>()
+        {
+            self.delegation.max_tasks = n;
+        }
+        if let Ok(value) = std::env::var("PISH_DELEGATION_MAX_ITERATIONS")
+            && let Ok(n) = value.trim().parse::<u32>()
+        {
+            self.delegation.max_iterations = n;
+        }
+        if let Ok(value) = std::env::var("PISH_DELEGATION_MAX_SUMMARY_CHARS")
+            && let Ok(n) = value.trim().parse::<usize>()
+        {
+            self.delegation.max_summary_chars = n;
+        }
+        if let Ok(value) = std::env::var("PISH_DELEGATION_CHILD_TIMEOUT")
+            && let Ok(n) = value.trim().parse::<u64>()
+        {
+            self.delegation.child_timeout_seconds = n;
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -700,6 +795,16 @@ impl Config {
                 Some(self.turn_inactivity_timeout_seconds.to_string())
             }
             "clarify_timeout_seconds" => Some(self.clarify_timeout_seconds.to_string()),
+            "delegation.enabled" => Some(self.delegation.enabled.to_string()),
+            "delegation.max_concurrent_children" => {
+                Some(self.delegation.max_concurrent_children.to_string())
+            }
+            "delegation.max_tasks" => Some(self.delegation.max_tasks.to_string()),
+            "delegation.max_iterations" => Some(self.delegation.max_iterations.to_string()),
+            "delegation.max_summary_chars" => Some(self.delegation.max_summary_chars.to_string()),
+            "delegation.child_timeout_seconds" => {
+                Some(self.delegation.child_timeout_seconds.to_string())
+            }
             _ => None,
         }
     }
@@ -897,8 +1002,54 @@ impl Config {
                     .with_context(|| format!("clarify_timeout_seconds 必须是整数: {value}"))?
                     .clamp(30, 1800);
             }
+            "delegation.enabled" => {
+                self.delegation.enabled = parse_bool_value(value)
+                    .with_context(|| format!("delegation.enabled 必须是布尔值: {value}"))?;
+            }
+            "delegation.max_concurrent_children" => {
+                let parsed = value.trim().parse::<usize>().ok();
+                match parsed {
+                    Some(n) if (1..=32).contains(&n) => {
+                        self.delegation.max_concurrent_children = n;
+                    }
+                    _ => bail!("delegation.max_concurrent_children 必须是 1-32 的整数"),
+                }
+            }
+            "delegation.max_tasks" => {
+                let parsed = value.trim().parse::<usize>().ok();
+                match parsed {
+                    Some(n) if (1..=32).contains(&n) => self.delegation.max_tasks = n,
+                    _ => bail!("delegation.max_tasks 必须是 1-32 的整数"),
+                }
+            }
+            "delegation.max_iterations" => {
+                let parsed = value
+                    .trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("delegation.max_iterations 必须是整数: {value}"))?;
+                if parsed == 0 {
+                    bail!("delegation.max_iterations 必须大于 0");
+                }
+                self.delegation.max_iterations = parsed;
+            }
+            "delegation.max_summary_chars" => {
+                let parsed = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("delegation.max_summary_chars 必须是整数: {value}"))?;
+                if parsed < 2_000 {
+                    bail!("delegation.max_summary_chars 必须大于等于 2000");
+                }
+                self.delegation.max_summary_chars = parsed;
+            }
+            "delegation.child_timeout_seconds" => {
+                self.delegation.child_timeout_seconds =
+                    value.trim().parse::<u64>().with_context(|| {
+                        format!("delegation.child_timeout_seconds 必须是整数: {value}")
+                    })?;
+            }
             _ => bail!(
-                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, telegram.reactions, telegram.album_debounce_ms, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, vision.replay_recent_images, turn_inactivity_timeout_seconds, clarify_timeout_seconds"
+                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, telegram.reactions, telegram.album_debounce_ms, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, vision.replay_recent_images, turn_inactivity_timeout_seconds, clarify_timeout_seconds, delegation.enabled, delegation.max_concurrent_children, delegation.max_tasks, delegation.max_iterations, delegation.max_summary_chars, delegation.child_timeout_seconds"
             ),
         }
         Ok(())
@@ -960,6 +1111,49 @@ mod tests {
         assert!(telegram.enabled());
         telegram.bot_token.clear();
         assert!(!telegram.enabled());
+    }
+
+    #[test]
+    fn delegation_config_set_and_get() {
+        let mut config = Config::default();
+        assert_eq!(
+            config.get("delegation.max_concurrent_children").unwrap(),
+            "4"
+        );
+        config
+            .set("delegation.max_concurrent_children", "8")
+            .unwrap();
+        assert_eq!(
+            config.get("delegation.max_concurrent_children").unwrap(),
+            "8"
+        );
+        // The loader's clamp is what `config get` must promise.
+        assert!(
+            config
+                .set("delegation.max_concurrent_children", "0")
+                .is_err()
+        );
+        assert!(
+            config
+                .set("delegation.max_concurrent_children", "33")
+                .is_err()
+        );
+        assert!(
+            config
+                .set("delegation.max_concurrent_children", "nope")
+                .is_err()
+        );
+        config.set("delegation.enabled", "off").unwrap();
+        assert_eq!(config.get("delegation.enabled").unwrap(), "false");
+        config.set("delegation.max_summary_chars", "2000").unwrap();
+        assert!(config.set("delegation.max_summary_chars", "1999").is_err());
+        config
+            .set("delegation.child_timeout_seconds", "600")
+            .unwrap();
+        assert_eq!(
+            config.get("delegation.child_timeout_seconds").unwrap(),
+            "600"
+        );
     }
 
     #[test]

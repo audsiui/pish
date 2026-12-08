@@ -88,6 +88,32 @@ pub fn build_system_prompt(
         .join("\n\n")
 }
 
+/// System prompt for a delegated child session. It carries no SOUL, memory or
+/// runtime blocks: the child is scoped to one task and its output is a summary.
+pub fn build_subagent_system_prompt(
+    _paths: &PishPaths,
+    workspace: &Path,
+    _model: &str,
+    toolsets: Option<&[String]>,
+) -> String {
+    let mut blocks =
+        vec!["You are a focused subagent working on a specific delegated task.".to_string()];
+    if !workspace.as_os_str().is_empty() {
+        blocks.push(format!(
+            "WORKSPACE PATH:\n{}\nUse this exact path for local repository/workdir operations unless the task explicitly says otherwise.",
+            workspace.display()
+        ));
+    }
+    if let Some(block) = project_context(workspace) {
+        blocks.push(block);
+    }
+    blocks.push(text::SUBAGENT_COMPLETION_GUIDANCE.to_string());
+    if toolsets::allows(toolsets, "skill_view") {
+        blocks.push(text::SKILLS_GUIDANCE.to_string());
+    }
+    blocks.join("\n\n")
+}
+
 /// Per-turn surface note. Cron has its own prompt hint, so it gets none.
 pub fn platform_note(origin: Option<&str>, cron: bool) -> Option<&'static str> {
     if cron {

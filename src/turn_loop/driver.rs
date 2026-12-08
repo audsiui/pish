@@ -95,6 +95,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                     message_id: None,
                     usage: TokenUsage::default(),
                     estimated_cost_usd: 0.0,
+                    iterations: 0,
                 };
             }
         }
@@ -188,8 +189,13 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         let activity = state.activity.clone();
         let cancel = ctx.cancel.clone();
         let reason = ctx.cancel_reason.clone();
-        (config.turn_inactivity_timeout_seconds > 0).then(move || {
-            let timeout = Duration::from_secs(config.turn_inactivity_timeout_seconds);
+        let timeout_seconds = ctx
+            .options
+            .inactivity_timeout_seconds
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(config.turn_inactivity_timeout_seconds);
+        let timeout = Duration::from_secs(timeout_seconds);
+        (timeout_seconds > 0).then(move || {
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(WATCHDOG_INTERVAL);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -532,6 +538,8 @@ pub(crate) fn build_runtime(
         workspace: session.workspace(),
         store: ctx.state.sessions.store().clone(),
         session: session.clone(),
+        state: ctx.state.clone(),
+        excluded_tools: ctx.options.excluded_tools.clone(),
         origin: ctx.input.origin.clone(),
         cancel: ctx.cancel.clone(),
         processes: ctx.state.processes.clone(),

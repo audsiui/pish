@@ -24,6 +24,11 @@ impl Session {
         self.kind == "cron"
     }
 
+    /// Whether this session runs a delegated background task.
+    pub fn is_subagent(&self) -> bool {
+        self.kind == "subagent"
+    }
+
     pub fn skills_baseline(&self) -> Option<std::collections::HashSet<String>> {
         self.skills_baseline.lock().expect("lock poisoned").clone()
     }

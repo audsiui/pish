@@ -17,6 +17,10 @@ use tokio_util::sync::CancellationToken;
 pub enum PromptKind {
     User,
     Notice,
+    /// A notice turn that carries background subagent results. Only this kind
+    /// is mirrored to the session's notice stream: a CLI renders it as a
+    /// subagent result, while a plain notice stays in history.
+    SubagentNotice,
 }
 
 impl PromptKind {
@@ -24,14 +28,22 @@ impl PromptKind {
         match self {
             Self::User => "user",
             Self::Notice => "notice",
+            Self::SubagentNotice => "subagent_notice",
         }
     }
 
     pub fn parse(value: &str) -> Self {
         match value {
             "notice" => Self::Notice,
+            "subagent_notice" => Self::SubagentNotice,
             _ => Self::User,
         }
+    }
+
+    /// Both notice kinds jump the queue and batch together; only
+    /// `SubagentNotice` is mirrored to the CLI stream.
+    pub fn is_notice(self) -> bool {
+        matches!(self, Self::Notice | Self::SubagentNotice)
     }
 }
 
@@ -165,6 +177,10 @@ pub struct SessionNotice {
     pub session_id: String,
     pub origin: Option<String>,
     pub text: String,
+    /// Set when the notice carries a durable result (a subagent delegation):
+    /// the daemon marks the row delivered only after the notice turn starts, so
+    /// a restart re-delivers at most once.
+    pub delivery_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,6 +353,9 @@ pub struct Session {
     /// user row can never split an assistant tool-call group.
     pub(super) steering: Mutex<Vec<String>>,
     pub(super) current_turn: Mutex<Option<CurrentTurn>>,
+    /// Mirrors the notice-turn event stream so a late-joining CLI can render
+    /// subagent result turns that started before it connected.
+    pub(super) notice_events: TurnEvents,
     /// The one question a live turn may be blocked on (see `PendingClarify`).
     pub(super) pending_clarify: Mutex<Option<PendingClarify>>,
     /// True while an interactive client is attached to this session's turns.

@@ -56,6 +56,8 @@ pub(crate) struct Harness {
     pub state: Arc<AppState>,
     pub session: Arc<Session>,
     pub dir: std::path::PathBuf,
+    /// Notices the daemon would have handed to `notice_consumer`.
+    pub notice_rx: mpsc::UnboundedReceiver<crate::session::SessionNotice>,
 }
 
 pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> Harness {
@@ -74,11 +76,12 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
     };
     tweak(&mut config);
     let store = Store::open(&paths).await.unwrap();
-    let (notice_tx, _notice_rx) = mpsc::unbounded_channel();
+    let (notice_tx, notice_rx) = mpsc::unbounded_channel();
     let delivery = Arc::new(RecordingDelivery::default());
-    let (cron, _trigger_rx) = CronService::new_with_delivery(&paths, &config, notice_tx, delivery)
-        .await
-        .unwrap();
+    let (cron, _trigger_rx) =
+        CronService::new_with_delivery(&paths, &config, notice_tx.clone(), delivery)
+            .await
+            .unwrap();
     let state = Arc::new(AppState {
         sessions: SessionManager::new(store, workspace, dir.join("shell"), dir.join("attachments")),
         cron,
@@ -86,6 +89,7 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
         paths,
         shutdown: CancellationToken::new(),
         processes: ProcessRegistry::default(),
+        subagents: crate::subagent::registry::SubagentRegistry::new(4, Some(notice_tx)),
         update: Arc::new(Mutex::new(UpdateInfo::default())),
         instance_id: Uuid::new_v4().to_string(),
         providers: Mutex::new(std::collections::HashMap::new()),
@@ -105,6 +109,7 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
         state,
         session,
         dir,
+        notice_rx,
     }
 }
 
@@ -115,6 +120,8 @@ impl Harness {
             workspace: self.session.workspace(),
             store: self.state.sessions.store().clone(),
             session: self.session.clone(),
+            state: self.state.clone(),
+            excluded_tools: Vec::new(),
             origin: None,
             cancel: CancellationToken::new(),
             processes: self.state.processes.clone(),
@@ -148,6 +155,7 @@ impl Harness {
             events,
             clarify_available: true,
             options,
+            notice: false,
         };
         let outcome = turn_loop::run_turn(ctx).await;
         let mut events = Vec::new();

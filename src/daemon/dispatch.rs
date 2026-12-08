@@ -239,15 +239,20 @@ pub(crate) async fn dispatch(
             let expected = params.get("turn_id").and_then(Value::as_str);
             let outcome = session.interrupt(expected);
             let killed = state.processes.kill_session(&session.id).await;
+            let subagents_cancelled = state.subagents.cancel_session(&session.id).await;
             send_result(
                 &tx,
                 id,
-                json!({"interrupt": outcome, "background_killed": killed}),
+                json!({
+                    "interrupt": outcome,
+                    "background_killed": killed,
+                    "subagents_cancelled": subagents_cancelled,
+                }),
             );
         }
         "session.delete" => {
             let session_id = required_str(&params, "session_id")?;
-            state.sessions.delete(session_id).await?;
+            state.delete_session(session_id).await?;
             send_result(&tx, id, json!({"ok": true}));
         }
         "session.clarify_respond" => {
@@ -312,6 +317,13 @@ pub(crate) async fn dispatch(
                     "queued": queued_ids,
                 }),
             );
+        }
+        "session.watch_notices" => {
+            let session_id = required_str(&params, "session_id")?.to_string();
+            let session = state.sessions.get(&session_id).await?;
+            let rx = session.notice_events().subscribe();
+            tokio::spawn(wire_forward_notice(session_id, rx, tx.clone()));
+            send_result(&tx, id, json!({"watching": true}));
         }
         "session.pending_clarify" => {
             let session_id = required_str(&params, "session_id")?;

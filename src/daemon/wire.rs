@@ -20,9 +20,29 @@ impl WireClarify {
 
 pub(crate) async fn wire_forward(
     session_id: String,
+    rx: tokio::sync::broadcast::Receiver<TurnEvent>,
+    tx: UnboundedSender<WireMsg>,
+    clarify: WireClarify,
+) {
+    wire_forward_with(session_id, rx, tx, clarify, false).await
+}
+
+/// Forwards the session's notice-turn stream, tagging every event so the CLI
+/// can render it as a background subagent result instead of the user's turn.
+pub(crate) async fn wire_forward_notice(
+    session_id: String,
+    rx: tokio::sync::broadcast::Receiver<TurnEvent>,
+    tx: UnboundedSender<WireMsg>,
+) {
+    wire_forward_with(session_id, rx, tx, WireClarify::Unavailable, true).await
+}
+
+async fn wire_forward_with(
+    session_id: String,
     mut rx: tokio::sync::broadcast::Receiver<TurnEvent>,
     tx: UnboundedSender<WireMsg>,
     clarify: WireClarify,
+    notice: bool,
 ) {
     loop {
         let event = match rx.recv().await {
@@ -38,7 +58,7 @@ pub(crate) async fn wire_forward(
             }
             Err(RecvError::Closed) => break,
         };
-        let message = match event {
+        let mut message = match event {
             TurnEvent::Started {
                 turn_id,
                 admission_id,
@@ -229,6 +249,14 @@ pub(crate) async fn wire_forward(
                 json!({"turn_id": turn_id, "error": error, "exit_reason": exit_reason}),
             ),
         };
+        if notice
+            && let WireMsg::Event {
+                data: Value::Object(map),
+                ..
+            } = &mut message
+        {
+            map.insert("notice".to_string(), Value::Bool(true));
+        }
         if tx.send(message).is_err() {
             break;
         }

@@ -183,7 +183,8 @@ impl Store {
              FROM {index}
              JOIN messages m ON m.rowid = {index}.rowid
              JOIN sessions s ON s.id = m.session_id
-             WHERE {index} MATCH ? AND (? IS NULL OR m.session_id = ?)
+             WHERE {index} MATCH ? AND s.kind <> 'subagent'
+               AND (? IS NULL OR m.session_id = ?)
              ORDER BY {order}
              LIMIT ? OFFSET ?"
         );
@@ -218,7 +219,7 @@ impl Store {
                     m.seq, m.created_at
              FROM messages m
              JOIN sessions s ON s.id = m.session_id
-             WHERE (? IS NULL OR m.session_id = ?) AND (",
+             WHERE s.kind <> 'subagent' AND (? IS NULL OR m.session_id = ?) AND (",
         );
         for (index, _) in terms.iter().enumerate() {
             if index > 0 {

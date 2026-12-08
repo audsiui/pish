@@ -56,11 +56,18 @@ pub(crate) struct TurnContext {
     /// unavailable instead of blocking for the timeout.
     pub clarify_available: bool,
     pub options: TurnOptions,
+    /// Set for a notice turn that delivers background subagent results: its
+    /// events are also mirrored to the session's notice stream, which a CLI
+    /// renders as a subagent result rather than the user's own turn.
+    pub notice: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct TurnOptions {
     pub max_iterations: u32,
     pub excluded_tools: Vec<&'static str>,
+    /// Override the global inactivity timeout for this turn; `None` inherits it.
+    pub inactivity_timeout_seconds: Option<u64>,
 }
 
 impl Default for TurnOptions {
@@ -68,6 +75,7 @@ impl Default for TurnOptions {
         Self {
             max_iterations: 500,
             excluded_tools: Vec::new(),
+            inactivity_timeout_seconds: None,
         }
     }
 }
@@ -115,7 +123,7 @@ pub(crate) struct TurnState {
 }
 
 impl TurnState {
-    fn new(turn_id: String, admission_id: Option<String>, max_iterations: u32) -> Self {
+    pub(crate) fn new(turn_id: String, admission_id: Option<String>, max_iterations: u32) -> Self {
         Self {
             turn_id,
             admission_id,
@@ -222,6 +230,8 @@ pub(crate) struct TurnOutcome {
     pub usage: TokenUsage,
     #[allow(dead_code)]
     pub estimated_cost_usd: f64,
+    /// Model round-trips spent this turn (a subagent reports it as `api_calls`).
+    pub iterations: u32,
 }
 
 pub(crate) enum TurnStep {
@@ -233,6 +243,9 @@ pub(crate) enum TurnStep {
 }
 
 pub(crate) fn emit(ctx: &TurnContext, event: TurnEvent) {
+    if ctx.notice {
+        let _ = ctx.session.notice_events().send(event.clone());
+    }
     let _ = ctx.events.send(event);
 }
 

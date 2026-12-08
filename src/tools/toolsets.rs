@@ -2,7 +2,7 @@
 
 /// Every tool belongs to exactly one toolset. `cron` jobs may select a subset;
 /// plain sessions always get all of them.
-pub const TOOLSETS: [(&str, &[&str]); 10] = [
+pub const TOOLSETS: [(&str, &[&str]); 11] = [
     ("terminal", &["terminal", "process"]),
     (
         "file",
@@ -21,6 +21,7 @@ pub const TOOLSETS: [(&str, &[&str]); 10] = [
     ("vision", &["view_image"]),
     ("messaging", &["send_file"]),
     ("cronjob", &["cronjob_manage"]),
+    ("delegation", &["delegate_task"]),
     ("clarify", &["clarify"]),
 ];
 
@@ -78,7 +79,7 @@ mod tests {
             assert!(!tools.is_empty(), "{name} has no tools");
         }
         assert_eq!(names().len(), TOOLSETS.len());
-        assert!(!names().contains(&"delegation"));
+        assert!(names().contains(&"delegation"));
     }
 
     #[test]

@@ -8,22 +8,95 @@ pub(crate) async fn notice_consumer(
         let session = match state.sessions.get(&notice.session_id).await {
             Ok(session) => session,
             Err(err) => {
+                // The parent is gone: the result can never be delivered, so
+                // mark it so recovery does not re-send it forever.
+                if let Some(id) = notice.delivery_id.as_deref()
+                    && let Err(err) = state
+                        .sessions
+                        .store()
+                        .mark_subagent_delegation_delivered(id)
+                        .await
+                {
+                    log::warn!("子代理父会话不存在，标记结果已丢弃失败 {id}: {err:#}");
+                }
                 log::warn!("后台通知找不到会话 {}: {err:#}", notice.session_id);
                 continue;
             }
         };
         session.push_notice(notice);
-        start_notice_turn(state.clone(), session).await;
+        let delivery_ids = match start_notice_turn(state.clone(), session).await {
+            Ok(ids) => ids,
+            Err(err) => {
+                log::warn!("启动后台通知回合失败: {err}");
+                continue;
+            }
+        };
+        for id in delivery_ids {
+            if let Err(err) = state
+                .sessions
+                .store()
+                .mark_subagent_delegation_delivered(&id)
+                .await
+            {
+                log::warn!("标记子代理结果已投递失败 {id}: {err:#}");
+            }
+        }
     }
 }
 
-pub(crate) async fn start_notice_turn(state: Arc<AppState>, session: Arc<Session>) {
+/// Deliver whatever notices the session is holding and mark every delegation
+/// they represent as delivered. The queue drain and compaction both end a turn
+/// outside the consumer, so they use this too instead of dropping the ids.
+pub(crate) async fn deliver_pending_notices(state: Arc<AppState>, session: Arc<Session>) {
+    let delivery_ids = match start_notice_turn(state.clone(), session).await {
+        Ok(ids) => ids,
+        Err(err) => {
+            log::warn!("启动后台通知回合失败: {err}");
+            return;
+        }
+    };
+    for id in delivery_ids {
+        if let Err(err) = state
+            .sessions
+            .store()
+            .mark_subagent_delegation_delivered(&id)
+            .await
+        {
+            log::warn!("标记子代理结果已投递失败 {id}: {err:#}");
+        }
+    }
+}
+
+/// Start one notice turn for the session's pending notices. Returns the
+/// delegation ids that this turn delivers, so the caller can mark them only
+/// after the turn is durably admitted.
+pub(crate) async fn start_notice_turn(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+) -> Result<Vec<String>, String> {
     let notices = session.take_notices();
     if notices.is_empty() {
-        return;
+        return Ok(Vec::new());
     }
+    let mut delivery_ids = notices
+        .iter()
+        .filter_map(|notice| notice.delivery_id.clone())
+        .collect::<Vec<_>>();
+    delivery_ids.sort();
+    delivery_ids.dedup();
+    // A stable submission id makes a second delivery of the same batch a
+    // duplicate admission instead of a second notice turn.
+    let submission_id =
+        (!delivery_ids.is_empty()).then(|| format!("subagent-delivery:{}", delivery_ids.join(",")));
     let origin = notices.iter().find_map(|notice| notice.origin.clone());
     let text = format_notice_batch(&notices);
+    // Only a delegation result is mirrored to the notice stream; a background
+    // process or cron notice stays a history row and keeps no CLI header.
+    let kind = if delivery_ids.is_empty() {
+        PromptKind::Notice
+    } else {
+        PromptKind::SubagentNotice
+    };
     let input = TurnInput {
         text: text.clone(),
         images: Vec::new(),
@@ -42,18 +115,18 @@ pub(crate) async fn start_notice_turn(state: Arc<AppState>, session: Arc<Session
             input,
             CancellationToken::new(),
             events,
-            PromptKind::Notice,
+            kind,
             QueuePlacement::FrontNotice,
-            None,
+            submission_id,
         )
         .await
         {
-            log::warn!("后台通知入队失败: {err}");
             for notice in notices {
                 session.push_notice(notice);
             }
+            return Err(err);
         }
-        return;
+        return Ok(delivery_ids);
     }
     let (events, rx) = turn_events();
     tokio::spawn(deliver_notice_events(state.clone(), origin, text, rx));
@@ -63,17 +136,18 @@ pub(crate) async fn start_notice_turn(state: Arc<AppState>, session: Arc<Session
         input,
         CancellationToken::new(),
         events,
-        PromptKind::Notice,
+        kind,
         QueuePlacement::FrontNotice,
-        None,
+        submission_id,
     )
     .await
     {
-        log::warn!("启动后台通知回合失败: {err}");
         for notice in notices {
             session.push_notice(notice);
         }
+        return Err(err);
     }
+    Ok(delivery_ids)
 }
 
 pub(crate) fn format_notice_batch(notices: &[SessionNotice]) -> String {
@@ -85,7 +159,7 @@ pub(crate) fn format_notice_batch(notices: &[SessionNotice]) -> String {
         return bodies[0].to_string();
     }
     format!(
-        "[IMPORTANT: {} 个后台进程已完成。请把这些结果作为一个批次处理，保留失败和可执行的输出。]\n\n{}",
+        "[IMPORTANT: {} 个后台任务已完成。请把这些结果作为一个批次处理，保留失败和可执行的输出。]\n\n{}",
         bodies.len(),
         bodies.join("\n\n")
     )

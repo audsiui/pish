@@ -34,6 +34,7 @@ mod session;
 mod shell;
 mod skill_usage;
 mod store;
+mod subagent;
 mod telegram;
 mod tools;
 mod transcript;

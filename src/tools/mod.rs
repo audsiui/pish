@@ -21,6 +21,7 @@ use crate::store::Store;
 
 pub mod clarify;
 pub mod cron;
+pub mod delegation;
 pub mod fs;
 pub mod image;
 pub mod memory;
@@ -40,6 +41,10 @@ pub struct ToolRuntime {
     pub workspace: PathBuf,
     pub store: Store,
     pub session: Arc<Session>,
+    /// Daemon state; tools that spawn background work (delegation) need it.
+    pub state: Arc<crate::daemon::AppState>,
+    /// Tool names this turn's surface excludes; a spawned child inherits them.
+    pub excluded_tools: Vec<&'static str>,
     pub origin: Option<String>,
     pub cancel: CancellationToken,
     pub processes: ProcessRegistry,
@@ -254,6 +259,11 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
             schema::<skills_manage::SkillManageArgs>(),
         ),
         tool(
+            "delegate_task",
+            "Spawn background subagents. Each gets its own conversation, terminal session, and toolset; only its final summary returns. Use for independent parallel work or work that would flood this conversation with intermediate output. Do NOT use for a single tool call, mechanical multi-step work, or tasks needing user interaction: children cannot ask questions. Results arrive as a new message after you end your turn; do not poll. Pass every needed file path, error, and constraint in context. Child summaries are self-reports; verify external side effects yourself.",
+            schema::<delegation::DelegateTaskArgs>(),
+        ),
+        tool(
             "cronjob_manage",
             "Manage scheduled cron jobs. Actions: create, list, update, pause, resume, remove, run, cancel. Jobs run in this same daemon on their own schedule and their final response is delivered automatically; never use this to schedule one-off work you could do now.",
             schema::<cron::CronJobArgs>(),
@@ -332,6 +342,7 @@ pub async fn execute(runtime: &ToolRuntime, name: &str, args: Value) -> String {
         "skills_list" => skills::skills_list(runtime, args).await,
         "skill_manage" => skills_manage::skill_manage(runtime, args).await,
         "cronjob_manage" => cron::cronjob_manage(runtime, args).await,
+        "delegate_task" => delegation::delegate_task(runtime, args).await,
         "clarify" => clarify::clarify(runtime, args).await,
         _ => tool_error(format!("未知工具: {name}")),
     }
@@ -641,7 +652,7 @@ mod schema_tests {
         let all = definitions_for(None, &[]).unwrap();
         assert!(all.len() > file_tools.len());
         assert!(tool_names(&all).contains(&"cronjob_manage".to_string()));
-        assert!(!tool_names(&all).contains(&"delegate_task".to_string()));
+        assert!(tool_names(&all).contains(&"delegate_task".to_string()));
 
         let excluded = definitions_for(None, &["terminal", "cronjob_manage"]).unwrap();
         let names = tool_names(&excluded);

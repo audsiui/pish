@@ -31,6 +31,9 @@ pub(crate) struct SessionReport {
     pub review_running: bool,
     #[serde(default)]
     pub review_last_summary: Option<String>,
+    /// Tokens and cost spent by this session's background subagents.
+    #[serde(default)]
+    pub subagent_usage: UsageTotals,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +101,7 @@ pub(crate) async fn session_report(state: &AppState, session: &Session) -> Resul
         model_priced: state.config.pricing.contains_key(&info.model),
         review_running: session.review_running(),
         review_last_summary: session.last_review_summary(),
+        subagent_usage: state.sessions.store().subagent_usage(&session.id).await?,
         session: info,
     })
 }
@@ -216,8 +220,16 @@ fn update_text(update: &UpdateInfo) -> String {
 
 fn usage_rows(report: &SessionReport) -> Rows {
     let info = &report.session;
-    let prompt = info.prompt_tokens;
-    let cached = info.cached_tokens.min(prompt);
+    let sub = &report.subagent_usage;
+    // Subagents are an implementation detail of this conversation, so their
+    // spend belongs on the same bill. The "子代理" row below is a breakdown of
+    // that part, not an extra line: these totals already include it.
+    let prompt = info.prompt_tokens + sub.prompt_tokens.max(0) as u64;
+    let cached = (info.cached_tokens + sub.cached_tokens.max(0) as u64).min(prompt);
+    let completion = info.completion_tokens + sub.completion_tokens.max(0) as u64;
+    let reasoning = info.reasoning_tokens + sub.reasoning_tokens.max(0) as u64;
+    let total = info.total_tokens + sub.total_tokens.max(0) as u64;
+    let cost = info.estimated_cost_usd + sub.estimated_cost_usd;
     let mut rows = vec![
         (
             "输入".to_string(),
@@ -231,19 +243,29 @@ fn usage_rows(report: &SessionReport) -> Rows {
         ),
         (
             "输出".to_string(),
-            if info.reasoning_tokens > 0 {
+            if reasoning > 0 {
                 format!(
                     "{} · 其中思考 {}",
-                    thousands(info.completion_tokens),
-                    thousands(info.reasoning_tokens)
+                    thousands(completion),
+                    thousands(reasoning)
                 )
             } else {
-                thousands(info.completion_tokens)
+                thousands(completion)
             },
         ),
-        ("合计".to_string(), thousands(info.total_tokens)),
-        ("估算费用".to_string(), money(info.estimated_cost_usd)),
+        ("合计".to_string(), thousands(total)),
+        ("估算费用".to_string(), money(cost)),
     ];
+    if sub.total_tokens > 0 || sub.estimated_cost_usd > 0.0 {
+        rows.push((
+            "子代理".to_string(),
+            format!(
+                "{} tokens · {}（已计入合计）",
+                thousands(sub.total_tokens.max(0) as u64),
+                money(sub.estimated_cost_usd)
+            ),
+        ));
+    }
     if !report.model_priced {
         rows.push((
             "注意".to_string(),
@@ -300,6 +322,12 @@ fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows
         };
     };
     let info = &report.session;
+    let sub = &report.subagent_usage;
+    // Same bill as `/usage`: child sessions are this conversation's work.
+    let prompt_tokens = info.prompt_tokens + sub.prompt_tokens.max(0) as u64;
+    let completion_tokens = info.completion_tokens + sub.completion_tokens.max(0) as u64;
+    let total_tokens = info.total_tokens + sub.total_tokens.max(0) as u64;
+    let session_cost = info.estimated_cost_usd + sub.estimated_cost_usd;
     let mut rows = vec![
         (
             "会话".to_string(),
@@ -346,9 +374,9 @@ fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows
             "用量".to_string(),
             format!(
                 "输入 {} · 输出 {} · 合计 {}",
-                thousands(info.prompt_tokens),
-                thousands(info.completion_tokens),
-                thousands(info.total_tokens)
+                thousands(prompt_tokens),
+                thousands(completion_tokens),
+                thousands(total_tokens)
             ),
         ),
         (
@@ -379,7 +407,7 @@ fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows
     }
     let mut cost = format!(
         "{}（全局 {}）",
-        money(info.estimated_cost_usd),
+        money(session_cost),
         money(runtime.usage.estimated_cost_usd)
     );
     if !report.model_priced {
@@ -479,6 +507,7 @@ mod tests {
             model_priced: true,
             review_running: false,
             review_last_summary: None,
+            subagent_usage: UsageTotals::default(),
         }
     }
 
@@ -611,6 +640,38 @@ mod tests {
         let usage = usage_text(&report);
         assert!(usage.contains("自审 运行中（token 已计入合计）"), "{usage}");
         assert!(usage.contains("最近自审 [自审] 记忆 +1 条"), "{usage}");
+    }
+
+    #[test]
+    fn usage_and_status_include_subagent_spend() {
+        let mut report = sample_session_report();
+        report.subagent_usage = UsageTotals {
+            prompt_tokens: 2_000,
+            completion_tokens: 500,
+            total_tokens: 2_500,
+            cached_tokens: 1_000,
+            reasoning_tokens: 100,
+            estimated_cost_usd: 0.5,
+        };
+
+        let usage = usage_text(&report);
+        assert!(usage.contains("合计 19,535"), "{usage}");
+        assert!(usage.contains("估算费用 $0.512345"), "{usage}");
+        assert!(
+            usage.contains("子代理 2,500 tokens · $0.500000（已计入合计）"),
+            "{usage}"
+        );
+
+        let runtime = sample_runtime_report();
+        let status = status_text(&runtime, Some(&report));
+        assert!(
+            status.contains("用量 输入 17,801 · 输出 1,734 · 合计 19,535"),
+            "{status}"
+        );
+        assert!(
+            status.contains("费用 $0.512345（全局 $1.234567）"),
+            "{status}"
+        );
     }
 
     #[test]

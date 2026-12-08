@@ -1,0 +1,224 @@
+use super::*;
+use crate::store::UsageTotals;
+use anyhow::Result;
+
+/// One `delegate_task` call: the parent-visible batch that results are
+/// delivered as exactly once.
+/// Mirrors `subagent_delegations`; not every column is read by the daemon, but
+/// keeping the full row avoids a second struct when one is needed.
+#[allow(dead_code)]
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SubagentDelegationRow {
+    pub delegation_id: String,
+    pub parent_session_id: String,
+    pub origin: Option<String>,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub delivered_at: Option<String>,
+}
+
+/// One child task inside a delegation.
+/// Mirrors `subagent_runs`; `result_json` is the replayed result, the rest is
+/// ledger state for recovery and tests.
+#[allow(dead_code)]
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SubagentRunRow {
+    pub subagent_id: String,
+    pub delegation_id: String,
+    pub child_session_id: String,
+    pub task_index: i64,
+    pub goal: String,
+    pub status: String,
+    pub result_json: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl Store {
+    pub async fn create_subagent_delegation(
+        &self,
+        delegation_id: &str,
+        parent_session_id: &str,
+        origin: Option<&str>,
+    ) -> Result<()> {
+        let timestamp = now();
+        sqlx::query(
+            "INSERT INTO subagent_delegations
+             (delegation_id, parent_session_id, origin, status, created_at, updated_at)
+             VALUES (?, ?, ?, 'running', ?, ?)",
+        )
+        .bind(delegation_id)
+        .bind(parent_session_id)
+        .bind(origin)
+        .bind(&timestamp)
+        .bind(&timestamp)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn create_subagent_run(
+        &self,
+        subagent_id: &str,
+        delegation_id: &str,
+        child_session_id: &str,
+        task_index: i64,
+        goal: &str,
+    ) -> Result<()> {
+        let timestamp = now();
+        sqlx::query(
+            "INSERT INTO subagent_runs
+             (subagent_id, delegation_id, child_session_id, task_index, goal, status,
+              created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'running', ?, ?)",
+        )
+        .bind(subagent_id)
+        .bind(delegation_id)
+        .bind(child_session_id)
+        .bind(task_index)
+        .bind(goal)
+        .bind(&timestamp)
+        .bind(&timestamp)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn finish_subagent_run(
+        &self,
+        subagent_id: &str,
+        status: &str,
+        result_json: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE subagent_runs SET status = ?, result_json = ?, updated_at = ?
+             WHERE subagent_id = ?",
+        )
+        .bind(status)
+        .bind(result_json)
+        .bind(now())
+        .bind(subagent_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn finish_subagent_delegation(
+        &self,
+        delegation_id: &str,
+        status: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE subagent_delegations SET status = ?, updated_at = ? WHERE delegation_id = ?",
+        )
+        .bind(status)
+        .bind(now())
+        .bind(delegation_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_subagent_delegation_delivered(&self, delegation_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE subagent_delegations SET delivered_at = ?, updated_at = ?
+             WHERE delegation_id = ? AND delivered_at IS NULL",
+        )
+        .bind(now())
+        .bind(now())
+        .bind(delegation_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_subagent_delegation(&self, delegation_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM subagent_delegations WHERE delegation_id = ?")
+            .bind(delegation_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_subagent_runs(&self, delegation_id: &str) -> Result<Vec<SubagentRunRow>> {
+        let rows = sqlx::query_as::<_, SubagentRunRow>(
+            "SELECT subagent_id, delegation_id, child_session_id, task_index, goal, status,
+                    result_json, created_at, updated_at
+             FROM subagent_runs WHERE delegation_id = ? ORDER BY task_index",
+        )
+        .bind(delegation_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Child sessions a parent owns, read before the parent row is deleted so
+    /// the FK cascade cannot orphan their files on disk.
+    pub async fn subagent_child_session_ids(&self, parent_session_id: &str) -> Result<Vec<String>> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT r.child_session_id FROM subagent_runs r
+             JOIN subagent_delegations d ON d.delegation_id = r.delegation_id
+             WHERE d.parent_session_id = ?",
+        )
+        .bind(parent_session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn subagent_usage(&self, parent_session_id: &str) -> Result<UsageTotals> {
+        let row: (i64, i64, i64, i64, i64, f64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(s.prompt_tokens), 0),
+                    COALESCE(SUM(s.completion_tokens), 0),
+                    COALESCE(SUM(s.total_tokens), 0),
+                    COALESCE(SUM(s.cached_tokens), 0),
+                    COALESCE(SUM(s.reasoning_tokens), 0),
+                    CAST(COALESCE(SUM(s.estimated_cost_usd), 0) AS REAL)
+             FROM sessions s
+             JOIN subagent_runs r ON r.child_session_id = s.id
+             JOIN subagent_delegations d ON d.delegation_id = r.delegation_id
+             WHERE d.parent_session_id = ?",
+        )
+        .bind(parent_session_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(UsageTotals {
+            prompt_tokens: row.0,
+            completion_tokens: row.1,
+            total_tokens: row.2,
+            cached_tokens: row.3,
+            reasoning_tokens: row.4,
+            estimated_cost_usd: row.5,
+        })
+    }
+
+    /// Startup recovery: nothing can still be running in this process, so every
+    /// `running` row becomes `unknown`, and the undelivered delegations are
+    /// returned for one re-delivery attempt.
+    pub async fn recover_subagent_delegations(&self) -> Result<Vec<SubagentDelegationRow>> {
+        let mut tx = self.pool.begin().await?;
+        let timestamp = now();
+        sqlx::query(
+            "UPDATE subagent_runs SET status = 'unknown', updated_at = ? WHERE status = 'running'",
+        )
+        .bind(&timestamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE subagent_delegations SET status = 'unknown', updated_at = ? WHERE status = 'running'",
+        )
+        .bind(&timestamp)
+        .execute(&mut *tx)
+        .await?;
+        let pending = sqlx::query_as::<_, SubagentDelegationRow>(
+            "SELECT delegation_id, parent_session_id, origin, status, created_at, updated_at,
+                    delivered_at
+             FROM subagent_delegations WHERE delivered_at IS NULL ORDER BY created_at",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(pending)
+    }
+}

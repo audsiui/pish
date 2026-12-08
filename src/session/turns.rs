@@ -20,6 +20,17 @@ impl Session {
         std::mem::take(&mut *self.notices.lock().expect("lock poisoned"))
     }
 
+    /// Drain corrections a finished subagent turn never consumed.
+    pub fn take_steering(&self) -> Vec<String> {
+        std::mem::take(&mut *self.steering.lock().expect("lock poisoned"))
+    }
+
+    /// The session's notice-turn stream; a CLI subscribes to it to render
+    /// background subagent results.
+    pub fn notice_events(&self) -> TurnEvents {
+        self.notice_events.clone()
+    }
+
     pub fn register_turn(
         &self,
         turn_id: &str,

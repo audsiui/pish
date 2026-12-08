@@ -120,7 +120,7 @@ pub(crate) async fn start_compaction(
         if let Some(queued) = session2.finish_compaction() {
             crate::daemon::spawn_run_queue(state2.clone(), session2.clone(), queued);
         } else {
-            crate::daemon::start_notice_turn(state2.clone(), session2.clone()).await;
+            crate::daemon::deliver_pending_notices(state2.clone(), session2.clone()).await;
         }
     });
     Ok(turn_id)
