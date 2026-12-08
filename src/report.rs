@@ -536,7 +536,7 @@ mod tests {
             markdown.contains("- **输入**：15,801 · 缓存命中 3,456（21.9%）· 未命中计费 12,345"),
             "{markdown}"
         );
-        let v2 = crate::telegram_markdown::to_markdown_v2(&markdown);
+        let v2 = crate::telegram::markdown::to_markdown_v2(&markdown);
         assert!(v2.contains("*输入*"), "{v2}");
         assert!(!v2.contains("**"), "{v2}");
     }

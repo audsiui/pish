@@ -236,7 +236,7 @@ impl ShellSession {
         let _ = std::fs::remove_file(&env_path);
 
         let (output, truncated, full_output_path, total_chars) = {
-            let mut collector = collector.lock().unwrap();
+            let mut collector = collector.lock().expect("lock poisoned");
             collector.render(&suffix)
         };
         Ok(ShellOutput {
@@ -285,10 +285,10 @@ pub(crate) fn powershell_exe() -> &'static OsStr {
 
 #[cfg(windows)]
 fn resolve_powershell() -> OsString {
-    if let Some(value) = std::env::var_os("PISH_POWERSHELL") {
-        if !value.to_string_lossy().trim().is_empty() {
-            return value;
-        }
+    if let Some(value) = std::env::var_os("PISH_POWERSHELL")
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
+    {
+        return value;
     }
     find_pwsh()
         .map(PathBuf::into_os_string)
@@ -435,13 +435,13 @@ async fn read_output<R: AsyncRead + Unpin>(mut reader: R, collector: Arc<Mutex<S
         text.clear();
         decode_utf8(&mut decoder, &buf[..n], &mut text, false);
         if !text.is_empty() {
-            collector.lock().unwrap().append(&text);
+            collector.lock().expect("lock poisoned").append(&text);
         }
     }
     text.clear();
     decode_utf8(&mut decoder, &[], &mut text, true);
     if !text.is_empty() {
-        collector.lock().unwrap().append(&text);
+        collector.lock().expect("lock poisoned").append(&text);
     }
 }
 

@@ -1,0 +1,317 @@
+use super::*;
+
+pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first: QueuedPrompt) {
+    let mut next = Some(first);
+    while let Some(queued) = next {
+        let QueuedPrompt {
+            admission_id,
+            turn_id,
+            input,
+            cancel,
+            events,
+            kind,
+            ..
+        } = queued;
+        // Foreground priority: a user turn preempts a review from the previous
+        // turn, bounded so a wedged provider call cannot delay the prompt.
+        if kind == PromptKind::User {
+            session.preempt_review(crate::review::CANCEL_TIMEOUT).await;
+        }
+        let outcome = AssertUnwindSafe(run_turn_once(
+            state.clone(),
+            session.clone(),
+            input,
+            cancel,
+            events,
+            turn_id,
+            Some(admission_id),
+        ))
+        .catch_unwind()
+        .await;
+        if outcome.is_err() {
+            log::error!("run_queue panicked for session {}", session.id);
+            let _ = state
+                .sessions
+                .store()
+                .set_active_turn(&session.id, None)
+                .await;
+        }
+        next = session.finish_turn();
+    }
+    start_notice_turn(state, session).await;
+}
+
+/// Type-erased spawn for `run_queue`.
+///
+/// `run_queue -> start_notice_turn -> submit_turn -> run_queue` is a real
+/// cycle; erasing the future at this boundary keeps the auto-trait/opaque-type
+/// computation finite without changing behavior.
+pub(crate) fn spawn_run_queue(state: Arc<AppState>, session: Arc<Session>, prompt: QueuedPrompt) {
+    let future: futures::future::BoxFuture<'static, ()> =
+        Box::pin(run_queue(state, session, prompt));
+    tokio::spawn(future);
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SubmitOutcome {
+    pub admission_id: String,
+    pub turn_id: String,
+    pub started: bool,
+    pub queued: bool,
+    pub paused: bool,
+    pub position: usize,
+    pub attached: bool,
+    pub already_attached: bool,
+    pub status: String,
+}
+
+/// Persist the admission before it enters the in-memory queue, so a crash keeps
+/// the prompt and a duplicate `submission_id` is idempotent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn submit_turn(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    input: TurnInput,
+    cancel: CancellationToken,
+    events: TurnEvents,
+    kind: PromptKind,
+    placement: QueuePlacement,
+    submission_id: Option<String>,
+) -> std::result::Result<SubmitOutcome, String> {
+    let submission_id = submission_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let admission_id = Uuid::new_v4().to_string();
+    let turn_id = Uuid::new_v4().to_string();
+    let images_json = if input.images.is_empty() {
+        "[]".to_string()
+    } else {
+        turn_loop::admission::persist_queue_images(
+            &state.paths,
+            &session.id,
+            &admission_id,
+            &input.images,
+        )
+        .map_err(|err| format!("{err:#}"))?
+    };
+    let paused = session.is_queue_paused();
+    let (row, created) = state
+        .sessions
+        .store()
+        .enqueue_admission(SubmitAdmission {
+            id: &admission_id,
+            session_id: &session.id,
+            submission_id: &submission_id,
+            text: &input.text,
+            origin: input.origin.as_deref(),
+            kind: kind.as_str(),
+            images_json: &images_json,
+        })
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    if !created {
+        if images_json != "[]" {
+            turn_loop::admission::delete_queue_images(&state.paths, &session.id, &admission_id);
+        }
+        let (already_attached, attached_turn) =
+            match session.attach(Some(&row.id), row.turn_id.as_deref()) {
+                crate::session::AttachResult::Attached {
+                    receiver_count,
+                    turn_id,
+                    ..
+                } => (receiver_count > 0, turn_id),
+                _ => (false, row.turn_id.clone().unwrap_or_default()),
+            };
+        return Ok(SubmitOutcome {
+            admission_id: row.id.clone(),
+            turn_id: attached_turn,
+            started: row.status == "started",
+            queued: row.status == "queued",
+            paused,
+            position: session.queued_len(),
+            attached: false,
+            already_attached,
+            status: row.status.clone(),
+        });
+    }
+
+    let prompt = QueuedPrompt {
+        admission_id: row.id.clone(),
+        turn_id: turn_id.clone(),
+        input,
+        kind,
+        created_at: row.created_at.clone(),
+        cancel,
+        events,
+    };
+    match session.begin_or_enqueue(prompt, placement, state.config.max_queued_prompts) {
+        Ok(StartOutcome::Started(prompt)) => {
+            spawn_run_queue(state, session.clone(), prompt);
+            Ok(SubmitOutcome {
+                admission_id: row.id,
+                turn_id,
+                started: true,
+                queued: false,
+                paused,
+                position: 0,
+                attached: true,
+                already_attached: false,
+                status: "started".to_string(),
+            })
+        }
+        Ok(StartOutcome::Queued) => Ok(SubmitOutcome {
+            admission_id: row.id,
+            turn_id,
+            started: false,
+            queued: true,
+            paused,
+            position: session.queued_len(),
+            attached: true,
+            already_attached: false,
+            status: "queued".to_string(),
+        }),
+        Err(err) => {
+            let _ = state
+                .sessions
+                .store()
+                .finish_admission(
+                    &row.id,
+                    AdmissionStatus::Cancelled,
+                    "enqueue_failed",
+                    Some(&err),
+                )
+                .await;
+            if images_json != "[]" {
+                turn_loop::admission::delete_queue_images(&state.paths, &session.id, &row.id);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Rebuild the in-memory queue from durable admissions after a restart.
+pub(crate) async fn restore_queued_admissions(
+    state: Arc<AppState>,
+    admissions: Vec<AdmissionRow>,
+) -> Result<()> {
+    restore_queued_admissions_with(state, admissions, None).await
+}
+
+/// `sender` lets tests inject the Telegram transport; production passes `None`
+/// and the delivery path uses `BotSender`.
+pub(crate) async fn restore_queued_admissions_with(
+    state: Arc<AppState>,
+    admissions: Vec<AdmissionRow>,
+    sender: Option<Arc<dyn outbox::TelegramSender>>,
+) -> Result<()> {
+    for admission in admissions {
+        let session = match state.sessions.resume(&admission.session_id).await {
+            Ok(session) => session,
+            Err(err) => {
+                log::warn!("恢复排队回合失败（会话 {}）: {err:#}", admission.session_id);
+                let _ = state
+                    .sessions
+                    .store()
+                    .finish_admission(
+                        &admission.id,
+                        AdmissionStatus::Failed,
+                        "missing_queued_session",
+                        Some(&format!("{err:#}")),
+                    )
+                    .await;
+                continue;
+            }
+        };
+        let images = match turn_loop::admission::load_queue_images(
+            &state.paths,
+            &admission.session_id,
+            &admission.images_json,
+        ) {
+            Ok(images) => images,
+            Err(err) => {
+                log::warn!("恢复排队图片失败: {err:#}");
+                let _ = state
+                    .sessions
+                    .store()
+                    .finish_admission(
+                        &admission.id,
+                        AdmissionStatus::Failed,
+                        "missing_queued_image",
+                        Some(&format!("{err:#}")),
+                    )
+                    .await;
+                continue;
+            }
+        };
+        let (events, rx) = turn_events();
+        if let Some(chat_id) = admission
+            .origin
+            .as_deref()
+            .and_then(|origin| origin.strip_prefix("telegram:"))
+            .and_then(|chat| chat.parse::<i64>().ok())
+            && state.config.telegram.enabled()
+        {
+            tokio::spawn(telegram_queue_delivery_owned(
+                state.clone(),
+                chat_id,
+                rx,
+                sender.clone(),
+            ));
+        }
+        let kind = PromptKind::parse(&admission.kind);
+        let placement = match kind {
+            PromptKind::Notice => QueuePlacement::FrontNotice,
+            PromptKind::User => QueuePlacement::Back,
+        };
+        // Restored turns come from a durable queue: only a Telegram origin has a
+        // live surface (the bot), and only while it is enabled.
+        let restored_interactive = admission
+            .origin
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("telegram:"))
+            && state.config.telegram.enabled();
+        if restored_interactive {
+            session.set_clarify_available(true);
+        }
+        let prompt = QueuedPrompt {
+            admission_id: admission.id.clone(),
+            turn_id: Uuid::new_v4().to_string(),
+            input: TurnInput {
+                text: admission.text.clone(),
+                images,
+                origin: admission.origin.clone(),
+                clarify: restored_interactive,
+            },
+            kind,
+            created_at: admission.created_at.clone(),
+            cancel: CancellationToken::new(),
+            events,
+        };
+        match session.begin_or_enqueue(prompt, placement, state.config.max_queued_prompts) {
+            Ok(StartOutcome::Started(prompt)) => {
+                spawn_run_queue(state.clone(), session.clone(), prompt);
+            }
+            Ok(StartOutcome::Queued) => {}
+            Err(err) => {
+                let _ = state
+                    .sessions
+                    .store()
+                    .finish_admission(
+                        &admission.id,
+                        AdmissionStatus::Cancelled,
+                        "enqueue_failed",
+                        Some(&err),
+                    )
+                    .await;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn start_next_queued(state: &Arc<AppState>, session: &Arc<Session>) {
+    if session.is_queue_paused() {
+        return;
+    }
+    if let Some(next) = session.take_next_if_idle() {
+        spawn_run_queue(state.clone(), session.clone(), next);
+    }
+}

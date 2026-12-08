@@ -195,7 +195,7 @@ pub(crate) fn patch_skill(
     let label = relative.unwrap_or("SKILL.md");
     let target = match relative {
         // The model may name SKILL.md explicitly after a read-before-write check.
-        Some(relative) if relative == "SKILL.md" => meta.dir.join("SKILL.md"),
+        Some("SKILL.md") => meta.dir.join("SKILL.md"),
         Some(relative) => target_file(&meta.dir, relative)?,
         None => meta.dir.join("SKILL.md"),
     };

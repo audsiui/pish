@@ -1,0 +1,1020 @@
+use super::*;
+use crate::config::CronConfig;
+use crate::cron::delivery::RecordingDelivery;
+use crate::cron::jobs::{self, NewJob};
+use crate::cron::scheduler;
+use crate::cron::service::{CronService, CronTrigger};
+use crate::tools::{self, ToolRuntime};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+
+fn test_paths(dir: &std::path::Path) -> PishPaths {
+    PishPaths {
+        home: dir.to_path_buf(),
+        config: dir.join("config.json"),
+        db: dir.join("state.db"),
+        lock: dir.join("pish.lock"),
+        socket: dir.join("pish.sock"),
+        logs: dir.join("logs"),
+        memories: dir.join("memories"),
+        skills: dir.join("skills"),
+        attachments: dir.join("attachments"),
+    }
+}
+
+/// AppState with a recording delivery so tests can assert what was sent.
+async fn test_state(
+    dir: &std::path::Path,
+    api_port: u16,
+    cron: CronConfig,
+    telegram: TelegramConfig,
+) -> (
+    Arc<AppState>,
+    Arc<RecordingDelivery>,
+    mpsc::UnboundedReceiver<CronTrigger>,
+) {
+    let paths = test_paths(dir);
+    paths.ensure().unwrap();
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config = Config {
+        api_base: format!("http://127.0.0.1:{api_port}/v1"),
+        api_key: "test".to_string(),
+        model: "m".to_string(),
+        context_window: 128_000,
+        workspace: workspace.clone(),
+        telegram,
+        cron,
+        ..Config::default()
+    };
+    let store = Store::open(&paths).await.unwrap();
+    let (notice_tx, _notice_rx) = mpsc::unbounded_channel();
+    let delivery = Arc::new(RecordingDelivery::default());
+    let (service, trigger_rx) =
+        CronService::new_with_delivery(&paths, &config, notice_tx, delivery.clone())
+            .await
+            .unwrap();
+    let state = Arc::new(AppState {
+        sessions: SessionManager::new(store, workspace, dir.join("shell"), dir.join("attachments")),
+        cron: service,
+        config,
+        paths,
+        shutdown: CancellationToken::new(),
+        processes: ProcessRegistry::default(),
+        update: Arc::new(std::sync::Mutex::new(UpdateInfo::default())),
+        instance_id: Uuid::new_v4().to_string(),
+        providers: std::sync::Mutex::new(HashMap::new()),
+        tool_payloads: std::sync::Mutex::new(HashMap::new()),
+        telegram_client: std::sync::OnceLock::new(),
+        telegram_albums: crate::telegram::album::Albums::default(),
+        telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
+        ipc_token: None,
+        handoff_requested: AtomicBool::new(false),
+    });
+    (state, delivery, trigger_rx)
+}
+
+fn temp_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pish-{label}-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// SSE server that answers every request with one fixed text reply.
+async fn fake_reply_stream(content: &'static str) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = crate::turn_loop::test_support::read_request(&mut socket).await;
+            if socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let chunk = serde_json::json!({
+                "id": "x",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "m",
+                "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]
+            });
+            let done = serde_json::json!({
+                "id": "x",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "m",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+            });
+            let _ = socket
+                .write_all(format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n").as_bytes())
+                .await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (port, requests)
+}
+
+/// SSE server that streams one chunk then stalls, keeping the run in flight.
+async fn fake_slow_reply_stream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = crate::turn_loop::test_support::read_request(&mut socket).await;
+            if socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let first = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+            let _ = socket.write_all(first.as_bytes()).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+    port
+}
+
+async fn wait_idle(state: &Arc<AppState>, job_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while state.cron.is_running(job_id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cron job {job_id} did not finish in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn force_due(state: &Arc<AppState>, job_id: &str) {
+    state
+        .cron
+        .jobs
+        .update(|all| {
+            if let Some(job) = all.iter_mut().find(|job| job.id == job_id) {
+                job.next_run_at = Some(chrono::Utc::now().to_rfc3339());
+                job.enabled = true;
+                job.state = "scheduled".to_string();
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn write_script(dir: &std::path::Path, stem: &str, unix: &str, windows: &str) -> String {
+    if cfg!(windows) {
+        let path = dir.join(format!("{stem}.ps1"));
+        std::fs::write(&path, windows).unwrap();
+        path.display().to_string()
+    } else {
+        let path = dir.join(format!("{stem}.sh"));
+        std::fs::write(&path, unix).unwrap();
+        path.display().to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_tick_runs_agent_job() {
+    let dir = temp_dir("cron-agent");
+    let (port, requests) = fake_reply_stream("cron-reply").await;
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, port, CronConfig::default(), TelegramConfig::default()).await;
+    let job = jobs::create_job(
+        &state.cron.jobs,
+        false,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("say hi".to_string()),
+            ..NewJob::default()
+        },
+    )
+    .unwrap();
+    force_due(&state, &job.id);
+
+    let dispatched = scheduler::tick(&state).await.unwrap();
+    assert_eq!(dispatched, 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, "completed", "{rows:?}");
+
+    let stored = state.cron.jobs.get(&job.id).unwrap().unwrap();
+    assert_eq!(stored.last_status.as_deref(), Some("ok"));
+    assert_eq!(stored.failure_streak, 0);
+    assert!(
+        stored.next_run_at.is_some(),
+        "recurring job stays scheduled"
+    );
+
+    let sessions = state.sessions.list(50, true).await.unwrap();
+    let session = sessions
+        .iter()
+        .find(|info| info.title == format!("cron: {}", job.name))
+        .expect("cron session exists");
+    assert!(
+        !state.sessions.is_cached(&session.id),
+        "a finished cron run must leave the in-memory cache"
+    );
+    let messages = state
+        .sessions
+        .resume(&session.id)
+        .await
+        .unwrap()
+        .messages_snapshot();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == "assistant" && message.content.contains("cron-reply")),
+        "{messages:?}"
+    );
+
+    let output = stored.last_output_path.expect("output path recorded");
+    assert!(std::path::Path::new(&output).exists(), "{output}");
+    let document = std::fs::read_to_string(&output).unwrap();
+    assert!(document.contains("## Response"), "{document}");
+    assert!(document.contains("cron-reply"), "{document}");
+    assert!(document.contains("**Mode:** agent"), "{document}");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_no_agent_script_delivers_stdout() {
+    let dir = temp_dir("cron-noagent");
+    let (port, _requests) = fake_reply_stream("unused").await;
+    let telegram = TelegramConfig {
+        bot_token: "token".to_string(),
+        allowed_user_id: Some(42),
+        ..TelegramConfig::default()
+    };
+    let (state, delivery, _trigger_rx) =
+        test_state(&dir, port, CronConfig::default(), telegram).await;
+
+    let script = write_script(
+        &dir,
+        "watchdog",
+        "#!/usr/bin/env bash\necho watchdog-ok\n",
+        "Write-Output watchdog-ok\n",
+    );
+    let job = jobs::create_job(
+        &state.cron.jobs,
+        true,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            script: Some(script),
+            no_agent: true,
+            deliver: Some("telegram".to_string()),
+            ..NewJob::default()
+        },
+    )
+    .unwrap();
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+
+    let messages = delivery.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].0, 42);
+    assert!(messages[0].1.contains("watchdog-ok"), "{}", messages[0].1);
+    assert!(
+        messages[0].1.contains("Cronjob Response"),
+        "{}",
+        messages[0].1
+    );
+    let stored = state.cron.jobs.get(&job.id).unwrap().unwrap();
+    assert_eq!(stored.last_status.as_deref(), Some("ok"));
+
+    // Empty stdout stays silent: no agent, no delivery.
+    let quiet = write_script(&dir, "quiet", "#!/usr/bin/env bash\nexit 0\n", "exit 0\n");
+    let quiet_job = jobs::create_job(
+        &state.cron.jobs,
+        true,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            script: Some(quiet),
+            no_agent: true,
+            deliver: Some("telegram".to_string()),
+            ..NewJob::default()
+        },
+    )
+    .unwrap();
+    force_due(&state, &quiet_job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &quiet_job.id).await;
+    assert_eq!(delivery.messages().len(), 1, "quiet script must not send");
+    let quiet_rows = state
+        .cron
+        .store
+        .list_executions(Some(&quiet_job.id), 5)
+        .await
+        .unwrap();
+    assert_eq!(quiet_rows[0].status, "completed");
+    assert_eq!(quiet_rows[0].delivery_outcome.as_deref(), Some("skipped"));
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn due_scan_skips_inflight_and_respects_parallel() {
+    let dir = temp_dir("cron-parallel");
+    let port = fake_slow_reply_stream().await;
+    let cron = CronConfig {
+        max_parallel_jobs: Some(1),
+        ..CronConfig::default()
+    };
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, port, cron, TelegramConfig::default()).await;
+    let first = jobs::create_job(
+        &state.cron.jobs,
+        false,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("first".to_string()),
+            ..NewJob::default()
+        },
+    )
+    .unwrap();
+    let second = jobs::create_job(
+        &state.cron.jobs,
+        false,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("second".to_string()),
+            ..NewJob::default()
+        },
+    )
+    .unwrap();
+    force_due(&state, &first.id);
+    force_due(&state, &second.id);
+
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1, "one permit only");
+    let running = state.cron.running_ids();
+    assert_eq!(running.len(), 1, "{running:?}");
+    let running_id = running[0].clone();
+
+    // A second tick must not start the in-flight job nor exceed the limit.
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 0);
+    assert_eq!(state.cron.running_ids().len(), 1);
+    let total_rows = state.cron.store.list_executions(None, 50).await.unwrap();
+    assert_eq!(
+        total_rows.len(),
+        1,
+        "only one execution was claimed: {total_rows:?}"
+    );
+
+    assert!(state.cron.cancel(&running_id), "run is cancellable");
+    wait_idle(&state, &running_id).await;
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&running_id), 5)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "cancelled", "{rows:?}");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_monitor_unchanged_suppresses_second_run() {
+    let dir = temp_dir("cron-monitor");
+    let (port, requests) = fake_reply_stream("report body").await;
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, port, CronConfig::default(), TelegramConfig::default()).await;
+    let state_file = dir.join("monitor-state.txt");
+    std::fs::write(&state_file, "a\n").unwrap();
+    let script = if cfg!(windows) {
+        write_script(
+            &dir,
+            "monitor",
+            "",
+            &format!("Get-Content -LiteralPath '{}'\n", state_file.display()),
+        )
+    } else {
+        write_script(
+            &dir,
+            "monitor",
+            &format!("#!/usr/bin/env bash\ncat '{}'\n", state_file.display()),
+            "",
+        )
+    };
+    let job = jobs::create_job(
+        &state.cron.jobs,
+        false,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("report".to_string()),
+            monitor: Some(script),
+            ..NewJob::default()
+        },
+    )
+    .unwrap();
+
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "baseline runs the agent"
+    );
+
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "unchanged monitor output must not call the model"
+    );
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 5)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "completed");
+    assert_eq!(rows[0].delivery_outcome.as_deref(), Some("skipped"));
+
+    std::fs::write(&state_file, "a\nb\n").unwrap();
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "changed output runs again"
+    );
+    let sessions = state.sessions.list(50, true).await.unwrap();
+    let session = sessions
+        .iter()
+        .find(|info| info.title == format!("cron: {}", job.name))
+        .unwrap();
+    let messages = state
+        .sessions
+        .resume(&session.id)
+        .await
+        .unwrap()
+        .messages_snapshot();
+    let prompt = messages
+        .iter()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.clone())
+        .unwrap();
+    assert!(prompt.contains("MONITOR CHANGE DETECTED"), "{prompt}");
+    assert!(prompt.contains("+b"), "{prompt}");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cronjob_tool_create_list_pause_run_cancel() {
+    let dir = temp_dir("cron-tool");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let runtime = ToolRuntime {
+        paths: state.paths.clone(),
+        workspace: state.config.workspace.clone(),
+        store: state.sessions.store().clone(),
+        session: session.clone(),
+        origin: None,
+        cancel: CancellationToken::new(),
+        processes: state.processes.clone(),
+        file_sender: None,
+        cron: state.cron.clone(),
+        vision: None,
+        pending_images: std::sync::Mutex::new(Vec::new()),
+        memory_failures: std::sync::Mutex::new(0),
+        activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+        events: crate::turn::turn_events().0,
+        clarify_timeout: std::time::Duration::from_secs(300),
+        clarify_available: true,
+    };
+
+    let created = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "create", "schedule": "every 5m", "prompt": "hello"}),
+    )
+    .await;
+    let created: Value = serde_json::from_str(&created).unwrap();
+    let job_id = created["job"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["job"]["state"], "scheduled", "{created}");
+
+    let listed = tools::execute(&runtime, "cronjob_manage", json!({"action": "list"})).await;
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert!(
+        listed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|job| job["id"] == job_id.as_str()),
+        "{listed}"
+    );
+
+    let paused = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "pause", "job_id": job_id, "reason": "test"}),
+    )
+    .await;
+    let paused: Value = serde_json::from_str(&paused).unwrap();
+    assert_eq!(paused["job"]["state"], "paused", "{paused}");
+
+    let resumed = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "resume", "job_id": job_id}),
+    )
+    .await;
+    let resumed: Value = serde_json::from_str(&resumed).unwrap();
+    assert_eq!(resumed["job"]["state"], "scheduled", "{resumed}");
+
+    let started = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "run", "job_id": job_id}),
+    )
+    .await;
+    let started: Value = serde_json::from_str(&started).unwrap();
+    assert_eq!(started["status"], "started", "{started}");
+
+    // While the job is in flight, `run` refuses and `cancel` works.
+    state.cron.begin(&job_id, "exec-test").unwrap();
+    let busy = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "run", "job_id": job_id}),
+    )
+    .await;
+    assert!(busy.contains("already running"), "{busy}");
+
+    let cancelled = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "cancel", "job_id": job_id}),
+    )
+    .await;
+    let cancelled: Value = serde_json::from_str(&cancelled).unwrap();
+    assert_eq!(cancelled["ok"], true, "{cancelled}");
+    state.cron.finish(&job_id);
+
+    let cancelled = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "cancel", "job_id": job_id}),
+    )
+    .await;
+    let cancelled: Value = serde_json::from_str(&cancelled).unwrap();
+    assert_eq!(cancelled["ok"], false, "{cancelled}");
+
+    let removed = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "remove", "job_id": job_id}),
+    )
+    .await;
+    assert!(removed.contains("removed"), "{removed}");
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// End-to-end through `tools::execute`: the dispatch name, the toolset
+/// registration and the on-disk layout all have to line up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skill_manage_tool_writes_the_library_and_reads_it_back() {
+    let dir = temp_dir("skill-tool");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let runtime = ToolRuntime {
+        paths: state.paths.clone(),
+        workspace: state.config.workspace.clone(),
+        store: state.sessions.store().clone(),
+        session: session.clone(),
+        origin: None,
+        cancel: CancellationToken::new(),
+        processes: state.processes.clone(),
+        file_sender: None,
+        cron: state.cron.clone(),
+        vision: None,
+        pending_images: std::sync::Mutex::new(Vec::new()),
+        memory_failures: std::sync::Mutex::new(0),
+        activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+        events: crate::turn::turn_events().0,
+        clarify_timeout: std::time::Duration::from_secs(300),
+        clarify_available: true,
+    };
+
+    let content = "---\nname: rust-release\ndescription: Ship a Rust release.\n---\n\n# Rust release\n\nRun cargo publish.\n";
+    let created = tools::execute(
+        &runtime,
+        "skill_manage",
+        json!({"action": "create", "name": "rust-release", "category": "devops", "content": content}),
+    )
+    .await;
+    let created: Value = serde_json::from_str(&created).unwrap();
+    assert_eq!(created["success"], true, "{created}");
+    assert_eq!(created["path"], "devops/rust-release", "{created}");
+
+    let listed = tools::execute(&runtime, "skills_list", json!({})).await;
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed["skills"][0]["name"], "rust-release", "{listed}");
+    assert_eq!(listed["skills"][0]["category"], "devops", "{listed}");
+
+    let viewed = tools::execute(&runtime, "skill_view", json!({"name": "rust-release"})).await;
+    let viewed: Value = serde_json::from_str(&viewed).unwrap();
+    assert_eq!(viewed["category"], "devops", "{viewed}");
+    assert_eq!(viewed["path"], "devops/rust-release", "{viewed}");
+    assert!(
+        viewed["content"]
+            .as_str()
+            .unwrap()
+            .contains("cargo publish"),
+        "{viewed}"
+    );
+
+    let patched = tools::execute(
+        &runtime,
+        "skill_manage",
+        json!({"action": "patch", "name": "rust-release", "old_string": "cargo publish", "new_string": "cargo publish --dry-run"}),
+    )
+    .await;
+    let patched: Value = serde_json::from_str(&patched).unwrap();
+    assert_eq!(patched["success"], true, "{patched}");
+
+    let deleted = tools::execute(
+        &runtime,
+        "skill_manage",
+        json!({"action": "delete", "name": "rust-release"}),
+    )
+    .await;
+    let deleted: Value = serde_json::from_str(&deleted).unwrap();
+    assert_eq!(deleted["success"], true, "{deleted}");
+    assert!(!state.paths.skills.join("devops/rust-release").exists());
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clarify_slot_answers_once_and_rejects_stale_ids() {
+    let dir = temp_dir("clarify-slot");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+    let pending = crate::session::PendingClarify::new(
+        "q1".to_string(),
+        "pick".to_string(),
+        Some(vec!["A".to_string(), "B".to_string()]),
+        true,
+        0,
+        1,
+        Some(42),
+        answer_tx,
+    );
+    assert!(session.begin_clarify(pending));
+    let (second_tx, _second_rx) = tokio::sync::oneshot::channel();
+    assert!(!session.begin_clarify(crate::session::PendingClarify::new(
+        "q2".to_string(),
+        "second".to_string(),
+        None,
+        false,
+        1,
+        2,
+        None,
+        second_tx,
+    )));
+    assert_eq!(session.toggle_clarify("q1", 0).unwrap(), vec![0]);
+    assert_eq!(session.toggle_clarify("q1", 1).unwrap(), vec![0, 1]);
+    assert_eq!(session.toggle_clarify("q1", 0).unwrap(), vec![1]);
+    assert!(session.toggle_clarify("stale", 0).is_err());
+    assert!(
+        session
+            .answer_clarify("stale", vec!["A".to_string()])
+            .is_err()
+    );
+    session.answer_clarify("q1", vec!["B".to_string()]).unwrap();
+    assert_eq!(answer_rx.await.unwrap(), vec!["B".to_string()]);
+    assert!(session.pending_clarify_info().is_none());
+    assert!(session.answer_clarify("q1", vec![]).is_err());
+
+    // Abandoning (the surface switched away) wakes the waiter as cancelled
+    // instead of leaving it to time out.
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    assert!(session.begin_clarify(crate::session::PendingClarify::new(
+        "q3".to_string(),
+        "third".to_string(),
+        None,
+        false,
+        0,
+        1,
+        None,
+        cancel_tx,
+    )));
+    // A stale id must not touch the live question.
+    assert!(!session.cancel_clarify("stale"));
+    assert!(session.cancel_clarify("q3"));
+    assert!(cancel_rx.await.is_err());
+    assert!(session.pending_clarify_info().is_none());
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clarify_tool_round_trips_one_answer() {
+    let dir = temp_dir("clarify-tool");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let runtime = test_runtime(&state, &session);
+    let mut events = runtime.events.subscribe();
+    let answer_session = session.clone();
+    let task = tokio::spawn(async move {
+        tools::execute(
+            &runtime,
+            "clarify",
+            json!({"questions": [{
+                "question": "部署到哪？",
+                "choices": ["测试", "生产"]
+            }]}),
+        )
+        .await
+    });
+    let TurnEvent::ClarifyRequested { clarify_id, .. } = events.recv().await.unwrap() else {
+        panic!("expected ClarifyRequested");
+    };
+    answer_session
+        .answer_clarify(&clarify_id, vec!["测试".to_string()])
+        .unwrap();
+    let result: Value = serde_json::from_str(&task.await.unwrap()).unwrap();
+    assert_eq!(result["outcome"], "submitted", "{result}");
+    assert_eq!(result["responses"][0]["status"], "answered", "{result}");
+    assert_eq!(result["responses"][0]["user_response"], "测试", "{result}");
+    let TurnEvent::ClarifySettled { reason, detail, .. } = events.recv().await.unwrap() else {
+        panic!("expected ClarifySettled");
+    };
+    assert_eq!(reason, "answered");
+    assert_eq!(detail.as_deref(), Some("测试"));
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clarify_times_out_and_reports_the_remaining_questions() {
+    let dir = temp_dir("clarify-timeout");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let mut runtime = test_runtime(&state, &session);
+    let mut events = runtime.events.subscribe();
+    runtime.clarify_timeout = Duration::from_millis(50);
+    let result = tools::execute(
+        &runtime,
+        "clarify",
+        json!({"questions": [
+            {"question": "a", "choices": ["x"]},
+            {"question": "b"}
+        ]}),
+    )
+    .await;
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["outcome"], "timed_out", "{result}");
+    assert_eq!(result["responses"][0]["status"], "unanswered", "{result}");
+    assert_eq!(result["responses"][1]["status"], "unanswered", "{result}");
+    let _ = events.try_recv();
+    let TurnEvent::ClarifySettled { reason, .. } = events.try_recv().unwrap() else {
+        panic!("expected ClarifySettled");
+    };
+    assert_eq!(reason, "timed_out");
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clarify_without_a_subscriber_is_unavailable_at_once() {
+    let dir = temp_dir("clarify-unavailable");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let runtime = test_runtime(&state, &session);
+    let started = std::time::Instant::now();
+    let result = tools::execute(
+        &runtime,
+        "clarify",
+        json!({"questions": [{"question": "a"}]}),
+    )
+    .await;
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["outcome"], "unavailable", "{result}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clarify_cancellation_settles_the_card() {
+    let dir = temp_dir("clarify-cancel");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let runtime = test_runtime(&state, &session);
+    let cancel = runtime.cancel.clone();
+    let mut events = runtime.events.subscribe();
+    let task = tokio::spawn(async move {
+        tools::execute(
+            &runtime,
+            "clarify",
+            json!({"questions": [{"question": "a", "choices": ["x"]}]}),
+        )
+        .await
+    });
+    let TurnEvent::ClarifyRequested { .. } = events.recv().await.unwrap() else {
+        panic!("expected ClarifyRequested");
+    };
+    cancel.cancel();
+    let result: Value = serde_json::from_str(&task.await.unwrap()).unwrap();
+    assert_eq!(result["outcome"], "cancelled", "{result}");
+    assert_eq!(result["responses"][0]["status"], "unanswered", "{result}");
+    let TurnEvent::ClarifySettled { reason, .. } = events.recv().await.unwrap() else {
+        panic!("expected ClarifySettled");
+    };
+    assert_eq!(reason, "cancelled");
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The surface capability is explicit: a delivery-only consumer can hold a
+/// subscriber and still must not park the turn on a question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clarify_is_unavailable_without_an_interactive_surface() {
+    let dir = temp_dir("clarify-no-surface");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let mut runtime = test_runtime(&state, &session);
+    // A receiver exists (the delivery sink subscribed), but nobody will
+    // render or answer.
+    let mut events = runtime.events.subscribe();
+    runtime.clarify_available = false;
+    let started = std::time::Instant::now();
+    let result = tools::execute(
+        &runtime,
+        "clarify",
+        json!({"questions": [{"question": "a", "choices": ["x", "y"]}]}),
+    )
+    .await;
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["outcome"], "unavailable", "{result}");
+    assert_eq!(result["responses"][0]["status"], "unanswered", "{result}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(events.try_recv().is_err(), "no card was pushed");
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A skip is a real answer with no value; the model sees `skipped`, and
+/// every question keeps its slot so the order never depends on how many
+/// were answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clarify_answers_and_skips_keep_question_order() {
+    let dir = temp_dir("clarify-mixed");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let runtime = test_runtime(&state, &session);
+    let mut events = runtime.events.subscribe();
+    let answer_session = session.clone();
+    let task = tokio::spawn(async move {
+        tools::execute(
+            &runtime,
+            "clarify",
+            json!({"questions": [
+                {"question": "first", "choices": ["a", "b"]},
+                {"question": "second", "choices": ["c", "d"]}
+            ]}),
+        )
+        .await
+    });
+    let TurnEvent::ClarifyRequested { clarify_id, .. } = events.recv().await.unwrap() else {
+        panic!("expected ClarifyRequested");
+    };
+    answer_session
+        .answer_clarify(&clarify_id, vec!["b".to_string()])
+        .unwrap();
+    // The first question settles before the next is asked.
+    let (clarify_id, index) = loop {
+        match events.recv().await.unwrap() {
+            TurnEvent::ClarifyRequested {
+                clarify_id, index, ..
+            } => break (clarify_id, index),
+            TurnEvent::ClarifySettled { .. } => continue,
+            other => panic!("unexpected event {other:?}"),
+        }
+    };
+    assert_eq!(index, 1);
+    answer_session
+        .answer_clarify(&clarify_id, Vec::new())
+        .unwrap();
+    let result: Value = serde_json::from_str(&task.await.unwrap()).unwrap();
+
+    assert_eq!(result["outcome"], "submitted", "{result}");
+    assert_eq!(result["responses"].as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(result["responses"][0]["question"], "first", "{result}");
+    assert_eq!(result["responses"][0]["status"], "answered", "{result}");
+    assert_eq!(result["responses"][0]["user_response"], "b", "{result}");
+    assert_eq!(result["responses"][1]["question"], "second", "{result}");
+    assert_eq!(result["responses"][1]["status"], "skipped", "{result}");
+    assert!(
+        result["responses"][1]["user_response"].is_null(),
+        "{result}"
+    );
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}

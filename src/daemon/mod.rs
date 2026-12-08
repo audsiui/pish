@@ -1,0 +1,554 @@
+mod dispatch;
+mod notices;
+mod queue;
+mod turn;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use dispatch::dispatch;
+pub(crate) use notices::{
+    deliver_review_summary, notice_consumer, start_notice_turn, telegram_queue_delivery_owned,
+};
+pub(crate) use queue::{
+    restore_queued_admissions, spawn_run_queue, start_next_queued, submit_turn,
+};
+pub(crate) use turn::run_turn_once;
+
+#[cfg(test)]
+pub(crate) use queue::run_queue;
+#[cfg(test)]
+pub(crate) use turn::finish_turn_panic;
+pub(crate) use wire::{WireClarify, message_payload, required_str, send_result, wire_forward};
+
+use anyhow::{Context, Result, bail};
+use futures::FutureExt;
+use interprocess::local_socket::{
+    ListenerOptions,
+    tokio::{Stream, prelude::*},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, WriteHalf};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::compression;
+use crate::config::Config;
+#[cfg(test)]
+use crate::config::TelegramConfig;
+use crate::cron::service::CronService;
+use crate::ipc::socket_name;
+use crate::memory::{self, MemoryTarget};
+use crate::paths::PishPaths;
+use crate::process::ProcessRegistry;
+use crate::prompt::build_system_prompt;
+use crate::protocol::WireMsg;
+use crate::provider::Provider;
+use crate::session::{
+    PromptKind, QueuePlacement, QueuedPrompt, Session, SessionManager, SessionNotice, StartOutcome,
+};
+use crate::store::{AdmissionRow, AdmissionStatus, MessageRow, Store, SubmitAdmission};
+use crate::telegram::outbox;
+use crate::turn::{TurnEvent, TurnEvents, TurnInput, turn_events};
+use crate::turn_loop::{self, TurnContext, TurnOptions};
+use crate::update::{self, UpdateInfo};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AdapterHealth {
+    pub state: String,
+    pub error: Option<String>,
+    pub updated_at: String,
+}
+
+impl AdapterHealth {
+    fn new(state: &str, error: Option<String>) -> Self {
+        Self {
+            state: state.to_string(),
+            error,
+            updated_at: chrono::Local::now().to_rfc3339(),
+        }
+    }
+
+    pub(crate) fn disabled() -> Self {
+        Self::new("disabled", None)
+    }
+}
+
+pub(crate) struct AppState {
+    pub(crate) config: Config,
+    pub(crate) paths: PishPaths,
+    pub(crate) sessions: SessionManager,
+    pub(crate) cron: Arc<CronService>,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) processes: ProcessRegistry,
+    pub(crate) update: Arc<std::sync::Mutex<UpdateInfo>>,
+    pub(crate) instance_id: String,
+    pub(crate) providers: std::sync::Mutex<HashMap<String, Arc<Provider>>>,
+    /// Tool definitions and their token cost, keyed by toolsets + exclusions.
+    /// Built once per distinct tool surface instead of once per round-trip.
+    pub(crate) tool_payloads: std::sync::Mutex<HashMap<String, Arc<ToolPayload>>>,
+    /// Process-wide Telegram client: one connection pool, one `Bot`.
+    pub(crate) telegram_client: std::sync::OnceLock<Arc<crate::telegram::TelegramClient>>,
+    pub(crate) telegram_health: std::sync::Mutex<AdapterHealth>,
+    /// Media groups buffered per chat while their items arrive.
+    pub(crate) telegram_albums: crate::telegram::album::Albums,
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) ipc_token: Option<String>,
+    pub(crate) handoff_requested: AtomicBool,
+}
+
+/// The request-side tool surface and its token cost.
+pub(crate) struct ToolPayload {
+    /// Shared with the request builder, which needs an owned `Vec`. The cache
+    /// hands the same `Arc` to every turn; only the per-request intake copies.
+    pub definitions: Arc<Vec<openai_dive::v1::resources::chat::ChatCompletionTool>>,
+    /// Name lookup plus parameter schemas for validation and argument coercion.
+    pub catalog: Arc<crate::tools::ToolCatalog>,
+    pub tokens: usize,
+}
+
+impl AppState {
+    /// Shared Telegram client, built once when the daemon starts.
+    pub(crate) fn telegram_client(&self) -> anyhow::Result<&Arc<crate::telegram::TelegramClient>> {
+        self.telegram_client.get().ok_or_else(|| {
+            anyhow::anyhow!("Telegram 客户端未初始化（daemon 启动时 telegram 未启用）")
+        })
+    }
+
+    pub(crate) fn begin_handoff(&self) -> bool {
+        self.handoff_requested
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn abort_handoff(&self) {
+        self.handoff_requested.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn set_telegram_health(&self, state: &str, error: Option<String>) {
+        if let Ok(mut health) = self.telegram_health.lock() {
+            *health = AdapterHealth::new(state, error);
+        }
+    }
+
+    pub(crate) fn telegram_health(&self) -> AdapterHealth {
+        self.telegram_health
+            .lock()
+            .map(|health| health.clone())
+            .unwrap_or_else(|_| AdapterHealth::new("error", Some("健康状态锁已损坏".to_string())))
+    }
+}
+
+/// Tool definitions for one tool surface, cached with their token cost.
+///
+/// The definitions are the largest constant part of every request and the token
+/// estimate is a stable function of them, so both are computed once per distinct
+/// `(toolsets, excluded)` pair instead of once per model round-trip.
+pub(crate) fn tool_payload_for(
+    state: &AppState,
+    toolsets: Option<&[String]>,
+    excluded: &[&'static str],
+) -> Arc<ToolPayload> {
+    let key = format!("{toolsets:?}|{}", excluded.join(","));
+    if let Ok(cache) = state.tool_payloads.lock()
+        && let Some(payload) = cache.get(&key)
+    {
+        return payload.clone();
+    }
+    #[cfg(test)]
+    crate::perf::bump_tool_payload_build();
+    let definitions = crate::tools::definitions_for(toolsets, excluded).unwrap_or_else(|err| {
+        log::warn!("toolset 解析失败，回退到全部工具: {err}");
+        crate::tools::definitions_for(None, excluded).unwrap_or_default()
+    });
+    let tokens = match serde_json::to_string(&definitions) {
+        Ok(json) => crate::compress::estimate_tokens_rough(&json),
+        Err(err) => {
+            log::warn!("序列化工具定义失败: {err}");
+            0
+        }
+    };
+    let catalog = Arc::new(crate::tools::ToolCatalog::from_definitions(&definitions));
+    let payload = Arc::new(ToolPayload {
+        definitions: Arc::new(definitions),
+        catalog,
+        tokens,
+    });
+    if let Ok(mut cache) = state.tool_payloads.lock() {
+        cache.insert(key, payload.clone());
+    }
+    payload
+}
+
+pub(crate) fn provider_for(state: &AppState, model: &str) -> Arc<Provider> {
+    let mut providers = state.providers.lock().expect("lock poisoned");
+    providers
+        .entry(model.to_string())
+        .or_insert_with(|| Arc::new(Provider::new(&state.config, model)))
+        .clone()
+}
+
+/// Rebuild and persist the system prompt from the current files, skills,
+/// memory and model. The next turn reads the new prompt without resetting the
+/// transcript, so the prefix cache is broken once, not every turn.
+pub(crate) async fn refresh_system_prompt(state: &AppState, session: &Arc<Session>) -> Result<()> {
+    let prompt = build_system_prompt(
+        &state.paths,
+        &state.config,
+        &session.workspace(),
+        &session.model(),
+        session.toolsets().as_deref(),
+        Some(&session.info().created_at),
+    );
+    let store = state.sessions.store();
+    session.set_system_prompt(store, &prompt).await?;
+    session.clear_usage_anchor(store).await?;
+    Ok(())
+}
+
+pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
+    let _lock = acquire_lock(&paths)?;
+    #[cfg(unix)]
+    check_private_home(&paths)?;
+    #[cfg(windows)]
+    let ipc_token = Some(write_ipc_token(&paths)?);
+    #[cfg(unix)]
+    let ipc_token: Option<String> = None;
+    let store = Store::open(&paths).await?;
+    // One daemon owns all leases; recovery already purged stale rows, but keep
+    // the explicit reset for the startup contract.
+    store.clear_all_turn_leases().await?;
+    let recovery = store.recover_turn_runtime().await?;
+    if !recovery.paused_sessions.is_empty() {
+        log::warn!(
+            "已将 {} 个会话标记为待 /discard（上一回合未完成）",
+            recovery.paused_sessions.len()
+        );
+    }
+    if !recovery.queued.is_empty() {
+        log::info!("恢复 {} 个排队的回合", recovery.queued.len());
+    }
+    let (notice_tx, notice_rx) = mpsc::unbounded_channel::<SessionNotice>();
+    crate::cron::legacy::remove_os_tick_tasks(&paths);
+    // One Telegram client for the whole process: cron delivery, the outbox
+    // worker, and the adapter all share its connection pool.
+    let telegram_client = if config.telegram.enabled() {
+        Some(crate::telegram::TelegramClient::new(&config.telegram)?)
+    } else {
+        None
+    };
+    let (cron, trigger_rx) =
+        CronService::new(&paths, &config, notice_tx.clone(), telegram_client.as_ref()).await?;
+    let telegram_health = std::sync::Mutex::new(if config.telegram.enabled() {
+        AdapterHealth::new("starting", None)
+    } else {
+        AdapterHealth::disabled()
+    });
+    let state = Arc::new(AppState {
+        sessions: SessionManager::new_with_limits(
+            store,
+            config.workspace.clone(),
+            paths.home.join("shell"),
+            paths.attachments.clone(),
+            config.max_cached_sessions,
+            config.max_cached_session_bytes,
+        ),
+        cron,
+        config,
+        paths: paths.clone(),
+        shutdown: CancellationToken::new(),
+        processes: ProcessRegistry::with_notice_sender(notice_tx),
+        update: Arc::new(std::sync::Mutex::new(update::load_info(&paths))),
+        instance_id: Uuid::new_v4().to_string(),
+        providers: std::sync::Mutex::new(HashMap::new()),
+        tool_payloads: std::sync::Mutex::new(HashMap::new()),
+        telegram_client: std::sync::OnceLock::new(),
+        telegram_albums: crate::telegram::album::Albums::default(),
+        telegram_health,
+        ipc_token,
+        handoff_requested: AtomicBool::new(false),
+    });
+    if let Some(client) = telegram_client {
+        let _ = state.telegram_client.set(client);
+    }
+    start_update_check(state.clone());
+    tokio::spawn(notice_consumer(state.clone(), notice_rx));
+    restore_queued_admissions(state.clone(), recovery.queued).await?;
+    // Trim cron sessions left behind by a previous process before the
+    // scheduler starts issuing new runs.
+    if let Err(err) = state
+        .sessions
+        .prune_cron_sessions(state.config.cron.session_retention)
+        .await
+    {
+        log::warn!("清理旧 cron 会话失败: {err:#}");
+    }
+    tokio::spawn(crate::janitor::maintenance_loop(state.clone()));
+    match state.cron.store.recover_interrupted().await {
+        Ok(recovered) if recovered > 0 => {
+            log::warn!("已将 {recovered} 个上次未完成的 cron 运行标记为 unknown");
+        }
+        Ok(_) => {}
+        Err(err) => log::warn!("恢复 cron 执行台账失败: {err:#}"),
+    }
+    tokio::spawn(crate::cron::scheduler::run_ticker(
+        state.clone(),
+        trigger_rx,
+    ));
+
+    let name = socket_name(&paths)?;
+    let listener = ListenerOptions::new()
+        .name(name)
+        .try_overwrite(true)
+        .create_tokio()
+        .context("创建本地 socket 失败（可能已有 daemon 在运行）")?;
+
+    if let Err(err) =
+        crate::paths::write_private(&paths.pid_file(), std::process::id().to_string().as_bytes())
+    {
+        log::warn!("写入 daemon.pid 失败: {err:#}");
+    }
+    println!("pish daemon listening ({})", paths.home.display());
+    log::info!("daemon listening on {}", paths.home.display());
+
+    if state.config.telegram.enabled() {
+        if let Err(err) = crate::telegram::outbox::recover_on_start(&state).await {
+            log::warn!("telegram outbox recovery failed: {err:#}");
+        }
+        tokio::spawn(crate::telegram::outbox::run_worker(state.clone()));
+    }
+
+    if state.config.telegram.enabled() {
+        let telegram_state = state.clone();
+        let telegram_config = state.config.telegram.clone();
+        tokio::spawn(async move {
+            let result = crate::telegram::run(telegram_state.clone(), telegram_config).await;
+            match result {
+                Ok(()) => {
+                    telegram_state.set_telegram_health("stopped", None);
+                }
+                Err(err) => {
+                    log::error!("telegram adapter stopped: {err:#}");
+                    telegram_state.set_telegram_health("error", Some(format!("{err:#}")));
+                }
+            }
+        });
+    }
+
+    loop {
+        tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok(connection) => {
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = handle_connection(connection, state).await {
+                                log::warn!("client connection ended: {err:#}");
+                            }
+                        });
+                    }
+                    Err(err) => log::warn!("accept failed: {err}"),
+                }
+            }
+        }
+    }
+
+    log::info!("daemon stopped");
+    let _ = std::fs::remove_file(paths.pid_file());
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(paths.ipc_token());
+    Ok(())
+}
+
+fn acquire_lock(paths: &PishPaths) -> Result<std::fs::File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&paths.lock)
+        .with_context(|| format!("打开锁文件失败: {}", paths.lock.display()))?;
+    file.try_lock().context("另一个 pish daemon 已在运行")?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn check_private_home(paths: &PishPaths) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = std::fs::metadata(&paths.home)
+        .with_context(|| format!("读取 PISH_HOME 权限失败: {}", paths.home.display()))?;
+    let uid = unsafe { libc::geteuid() };
+    if metadata.uid() != uid {
+        bail!("PISH_HOME 不属于当前用户: {}", paths.home.display());
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        bail!(
+            "PISH_HOME 权限不安全（{:o}），请 chmod 700 {}",
+            metadata.permissions().mode() & 0o777,
+            paths.home.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_peer(stream: &Stream) -> Result<()> {
+    let credentials = stream.peer_creds().context("读取 IPC peer 凭据失败")?;
+    let uid = credentials.euid().context("IPC peer 没有可用的 uid 凭据")?;
+    let current = unsafe { libc::geteuid() };
+    if uid != current {
+        bail!("拒绝非同用户 IPC 连接（peer uid={uid}, current={current}）");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_ipc_token(paths: &PishPaths) -> Result<String> {
+    let token = Uuid::new_v4().simple().to_string();
+    crate::paths::write_private(&paths.ipc_token(), token.as_bytes())
+        .with_context(|| format!("写入 IPC token 失败: {}", paths.ipc_token().display()))?;
+    Ok(token)
+}
+
+#[cfg(windows)]
+fn token_matches(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    if expected.len() != provided.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(provided)
+        .fold(0u8, |diff, (left, right)| diff | (left ^ right))
+        == 0
+}
+
+fn start_update_check(state: Arc<AppState>) {
+    let Some(repo) = state.config.update_repo.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        loop {
+            if !update::cache_fresh(&state.paths) {
+                let paths = state.paths.clone();
+                let repo = repo.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || update::check_and_cache(&paths, &repo))
+                        .await;
+                match result {
+                    Ok(Ok(info)) => {
+                        if info.available {
+                            log::info!(
+                                "发现新版本 {}（当前 {}）",
+                                info.latest_version.as_deref().unwrap_or("?"),
+                                info.current_version
+                            );
+                        }
+                        if let Ok(mut guard) = state.update.lock() {
+                            *guard = info;
+                        }
+                    }
+                    Ok(Err(err)) => log::warn!("检查更新失败: {err:#}"),
+                    Err(err) => log::warn!("检查更新任务失败: {err}"),
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
+}
+
+async fn handle_connection(stream: Stream, state: Arc<AppState>) -> Result<()> {
+    #[cfg(unix)]
+    check_peer(&stream)?;
+    #[cfg(windows)]
+    let mut authenticated = false;
+    let (read, write) = tokio::io::split(stream);
+    let (tx, rx) = mpsc::unbounded_channel::<WireMsg>();
+    let writer = tokio::spawn(writer_loop(write, rx));
+    let mut reader = BufReader::new(read);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let bytes = reader.read_line(&mut line).await?;
+        if bytes == 0 {
+            break;
+        }
+        let message: WireMsg = serde_json::from_str(line.trim_end()).context("解析请求失败")?;
+
+        match message {
+            WireMsg::Request { id, method, params } => {
+                #[cfg(windows)]
+                if !authenticated {
+                    if method != "runtime.authenticate" {
+                        let _ = tx.send(WireMsg::Error {
+                            id,
+                            code: "unauthorized".to_string(),
+                            message: "IPC 连接尚未认证".to_string(),
+                        });
+                        break;
+                    }
+                    let provided = params
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !token_matches(state.ipc_token.as_deref().unwrap_or_default(), provided) {
+                        let _ = tx.send(WireMsg::Error {
+                            id,
+                            code: "unauthorized".to_string(),
+                            message: "IPC token 无效".to_string(),
+                        });
+                        break;
+                    }
+                    authenticated = true;
+                    send_result(&tx, id, json!({"ok": true}));
+                    continue;
+                }
+                if let Err(err) = dispatch(&state, id, &method, params, tx.clone()).await {
+                    let _ = tx.send(WireMsg::Error {
+                        id,
+                        code: "error".to_string(),
+                        message: format!("{err:#}"),
+                    });
+                }
+            }
+            _ => {
+                let _ = tx.send(WireMsg::Error {
+                    id: 0,
+                    code: "protocol".to_string(),
+                    message: "期待 request".to_string(),
+                });
+            }
+        }
+    }
+
+    drop(tx);
+    let _ = writer.await;
+    Ok(())
+}
+
+async fn writer_loop(mut writer: WriteHalf<Stream>, mut rx: UnboundedReceiver<WireMsg>) {
+    while let Some(message) = rx.recv().await {
+        let Ok(mut bytes) = serde_json::to_vec(&message) else {
+            continue;
+        };
+        bytes.push(b'\n');
+        if writer.write_all(&bytes).await.is_err() {
+            break;
+        }
+        if writer.flush().await.is_err() {
+            break;
+        }
+    }
+}

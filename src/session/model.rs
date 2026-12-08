@@ -1,0 +1,366 @@
+use super::cache::ImageCache;
+use crate::shell::ShellSession;
+use crate::store::MessageRow;
+use crate::store::SessionRow;
+use crate::turn::TurnEvents;
+use crate::turn::TurnInput;
+use chrono::DateTime;
+use chrono::Utc;
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    User,
+    Notice,
+}
+
+impl PromptKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Notice => "notice",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "notice" => Self::Notice,
+            _ => Self::User,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuePlacement {
+    Back,
+    FrontNotice,
+}
+
+#[derive(Debug)]
+pub struct QueuedPrompt {
+    pub admission_id: String,
+    /// Turn generation the admission was assigned at submit time.
+    pub turn_id: String,
+    pub input: TurnInput,
+    pub kind: PromptKind,
+    pub created_at: String,
+    pub cancel: CancellationToken,
+    /// Broadcast source every subscriber (wire, Telegram, cron) attaches to.
+    pub events: TurnEvents,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub interrupted_at: Option<String>,
+    pub last_exit_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub queue_paused: bool,
+    pub compression_failures: u32,
+    pub compression_cooldown_until: Option<String>,
+    pub compression_ineffective: u32,
+    pub compression_verdict_pending: bool,
+    pub compression_last_error: Option<String>,
+    /// Turn generation currently owning the session, if any.
+    pub active_turn: Option<String>,
+    /// Session-level thinking budget override; `None` inherits the global one.
+    pub reasoning_effort: Option<String>,
+    /// `user`, `cron` or `ephemeral`.
+    pub kind: String,
+    /// Newest active message sequence at the moment this snapshot was read.
+    pub last_seq: i64,
+}
+
+impl From<&SessionRow> for SessionInfo {
+    fn from(row: &SessionRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            title: row.title.clone(),
+            model: row.model.clone(),
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+            prompt_tokens: row.prompt_tokens.max(0) as u64,
+            completion_tokens: row.completion_tokens.max(0) as u64,
+            total_tokens: row.total_tokens.max(0) as u64,
+            cached_tokens: row.cached_tokens.max(0) as u64,
+            reasoning_tokens: row.reasoning_tokens.max(0) as u64,
+            estimated_cost_usd: row.estimated_cost_usd,
+            interrupted_at: row.interrupted_at.clone(),
+            last_exit_reason: row.last_exit_reason.clone(),
+            last_error: row.last_error.clone(),
+            queue_paused: row.queue_paused != 0,
+            compression_failures: row.compression_failures.max(0) as u32,
+            compression_cooldown_until: row.compression_cooldown_until.clone(),
+            compression_ineffective: row.compression_ineffective.max(0) as u32,
+            compression_verdict_pending: row.compression_verdict_pending != 0,
+            compression_last_error: row.compression_last_error.clone(),
+            active_turn: row.active_turn.clone(),
+            reasoning_effort: row.reasoning_effort.clone(),
+            kind: row.kind.clone(),
+            last_seq: row.last_seq.max(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum InterruptOutcome {
+    Interrupted { turn_id: String },
+    Stale { current_turn_id: String },
+    ReviewCancelled { review_id: String },
+    NotRunning,
+    Starting,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QueueItem {
+    pub admission_id: String,
+    pub position: usize,
+    pub text_preview: String,
+    pub origin: Option<String>,
+    pub kind: String,
+    pub created_at: String,
+}
+
+pub enum AttachResult {
+    Attached {
+        events: TurnEvents,
+        running: bool,
+        turn_id: String,
+        admission_id: Option<String>,
+        receiver_count: usize,
+    },
+    Finished {
+        status: String,
+        turn_id: Option<String>,
+    },
+    Paused,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionVerdict {
+    Effective,
+    Ineffective { count: u32 },
+    Noop,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionNotice {
+    pub session_id: String,
+    pub origin: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionActivity {
+    Idle,
+    Running,
+    Compacting,
+    Deleted,
+}
+
+pub(super) struct SessionState {
+    pub(super) activity: SessionActivity,
+    pub(super) queue: VecDeque<QueuedPrompt>,
+    pub(super) paused: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct CurrentTurn {
+    pub(super) turn_id: String,
+    pub(super) admission_id: Option<String>,
+    pub(super) events: TurnEvents,
+    pub(super) cancel: CancellationToken,
+}
+
+impl CurrentTurn {
+    pub(super) fn from_prompt(prompt: &QueuedPrompt) -> Self {
+        Self {
+            turn_id: prompt.turn_id.clone(),
+            admission_id: Some(prompt.admission_id.clone()),
+            events: prompt.events.clone(),
+            cancel: prompt.cancel.clone(),
+        }
+    }
+}
+
+/// One question waiting for a surface answer. The session owns the slot, so a
+/// turn (which serializes tool calls) has at most one question in flight and
+/// the answer needs no global registry. Dropping the slot drops the sender,
+/// which wakes the tool as a cancellation.
+pub struct PendingClarify {
+    pub id: String,
+    pub question: String,
+    pub choices: Option<Vec<String>>,
+    pub multi_select: bool,
+    pub index: usize,
+    pub total: usize,
+    /// Chat that asked, for transports that can address more than one.
+    pub chat_id: Option<i64>,
+    /// Multi-select toggles, as option indices.
+    pub selected: std::collections::HashSet<usize>,
+    /// Set when the surface asked for free text (the "Other" row).
+    pub awaiting_text: bool,
+    /// The message that shows the question, once a surface rendered it: a reply
+    /// pointing there is an answer, not a new question.
+    pub card_message_id: Option<i32>,
+    pub(super) answer: Option<tokio::sync::oneshot::Sender<Vec<String>>>,
+}
+
+impl PendingClarify {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        question: String,
+        choices: Option<Vec<String>>,
+        multi_select: bool,
+        index: usize,
+        total: usize,
+        chat_id: Option<i64>,
+        answer: tokio::sync::oneshot::Sender<Vec<String>>,
+    ) -> Self {
+        Self {
+            id,
+            question,
+            choices,
+            multi_select,
+            index,
+            total,
+            chat_id,
+            selected: std::collections::HashSet::new(),
+            awaiting_text: false,
+            card_message_id: None,
+            answer: Some(answer),
+        }
+    }
+}
+
+/// The wire/UI view of a pending question: enough to re-render it after a CLI
+/// reconnect, without exposing the answer channel.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingClarifyInfo {
+    pub id: String,
+    pub question: String,
+    pub choices: Option<Vec<String>>,
+    pub multi_select: bool,
+    pub index: usize,
+    pub total: usize,
+    pub chat_id: Option<i64>,
+    pub selected: Vec<usize>,
+    pub awaiting_text: bool,
+    /// The message that carries the question, when a surface rendered one.
+    pub card_message_id: Option<i32>,
+}
+
+#[derive(Debug)]
+pub enum StartOutcome {
+    Started(QueuedPrompt),
+    Queued,
+}
+
+/// One detached background review. The session owns the cancel/done tokens so
+/// `/stop`, session deletion and daemon shutdown can reach the task without
+/// touching its future.
+#[derive(Clone)]
+pub struct ReviewRun {
+    pub(super) id: String,
+    pub(super) cancel: CancellationToken,
+    pub(super) done: CancellationToken,
+}
+
+impl ReviewRun {
+    pub fn new(id: String, cancel: CancellationToken) -> Self {
+        Self {
+            id,
+            cancel,
+            done: CancellationToken::new(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done.is_cancelled()
+    }
+
+    pub fn finish(&self) {
+        self.done.cancel();
+    }
+
+    pub async fn wait_done(&self) {
+        self.done.cancelled().await;
+    }
+}
+
+pub struct Session {
+    pub id: String,
+    pub(super) system_prompt: Mutex<String>,
+    pub shell: tokio::sync::Mutex<ShellSession>,
+    pub(super) info: Mutex<SessionInfo>,
+    pub(super) messages: Mutex<Vec<Arc<MessageRow>>>,
+    /// Parsed `tool_calls` per message id, populated on load and on write so a
+    /// turn never re-parses the transcript (see `transcript::ToolCallCache`).
+    pub(super) tool_calls: Mutex<crate::transcript::ToolCallCache>,
+    pub(super) state: Mutex<SessionState>,
+    pub(super) notices: Mutex<Vec<SessionNotice>>,
+    /// Corrections queued by `/steer`; appended only at round boundaries so a
+    /// user row can never split an assistant tool-call group.
+    pub(super) steering: Mutex<Vec<String>>,
+    pub(super) current_turn: Mutex<Option<CurrentTurn>>,
+    /// The one question a live turn may be blocked on (see `PendingClarify`).
+    pub(super) pending_clarify: Mutex<Option<PendingClarify>>,
+    /// True while an interactive client is attached to this session's turns.
+    /// A turn snapshots it at start: only a viewer that renders and answers
+    /// questions may leave the model waiting for one.
+    pub(super) clarify_available: std::sync::atomic::AtomicBool,
+    pub(super) review: Mutex<Option<ReviewRun>>,
+    pub(super) last_review_summary: Mutex<Option<String>>,
+    pub(super) read_files: Mutex<HashMap<PathBuf, u64>>,
+    pub(super) compression_failures: Mutex<u32>,
+    pub(super) compression_cooldown_until: Mutex<Option<DateTime<Utc>>>,
+    pub(super) compression_ineffective: Mutex<u32>,
+    pub(super) compression_verdict_pending: Mutex<bool>,
+    pub(super) compression_last_error: Mutex<Option<String>>,
+    pub(super) usage_anchor: Mutex<Option<crate::compression::UsageAnchor>>,
+    pub(super) image_cache: Mutex<ImageCache>,
+    pub(super) workspace: PathBuf,
+    pub(super) toolsets: Option<Vec<String>>,
+    /// `user`, `cron` or `ephemeral`; persisted with the row.
+    pub(super) kind: String,
+    /// Skill names the current system prompt was built from; `None` until the
+    /// first skill tool call establishes it.
+    pub(super) skills_baseline: Mutex<Option<std::collections::HashSet<String>>>,
+    pub(super) turns_since_memory_review: std::sync::atomic::AtomicU32,
+    pub(super) iters_since_skill_review: std::sync::atomic::AtomicU32,
+    pub(super) review_counters_seeded: std::sync::atomic::AtomicBool,
+}

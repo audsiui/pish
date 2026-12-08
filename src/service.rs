@@ -27,7 +27,7 @@ pub fn install(paths: &PishPaths) -> Result<()> {
     platform_install(paths)
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // unwired service-uninstall entry point
 pub fn uninstall(paths: &PishPaths) -> Result<()> {
     platform_stop(paths, None).ok();
     platform_uninstall(paths)
@@ -422,6 +422,8 @@ pub(crate) fn systemd_quote(value: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn require_root() -> Result<()> {
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and only reads
+    // the calling process's effective user id.
     if unsafe { libc::geteuid() } != 0 {
         bail!("安装系统级 pish.service 需要 root；请用 root 运行 `pish setup`");
     }

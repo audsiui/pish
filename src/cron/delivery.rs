@@ -43,14 +43,17 @@ pub struct RecordingDelivery {
 #[cfg(test)]
 impl RecordingDelivery {
     pub fn messages(&self) -> Vec<(i64, String)> {
-        self.sent.lock().unwrap().clone()
+        self.sent.lock().expect("lock poisoned").clone()
     }
 }
 
 #[cfg(test)]
 impl CronDelivery for RecordingDelivery {
     fn send<'a>(&'a self, chat_id: i64, text: &'a str) -> DeliveryFuture<'a> {
-        self.sent.lock().unwrap().push((chat_id, text.to_string()));
+        self.sent
+            .lock()
+            .expect("lock poisoned")
+            .push((chat_id, text.to_string()));
         Box::pin(async { Ok(()) })
     }
 }

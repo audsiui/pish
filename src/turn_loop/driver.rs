@@ -1,0 +1,547 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+
+use crate::compress;
+use crate::compression;
+use crate::compression::CompactionPhase;
+use crate::daemon;
+use crate::provider::ChatErrorKind;
+use crate::session::Session;
+use crate::store::MessageMeta;
+use crate::tools;
+use crate::tools::ToolRuntime;
+use crate::transcript;
+use crate::turn::TurnEvent;
+use crate::usage::TokenUsage;
+
+use super::accounting::budget_exhausted;
+use super::assistant::handle_assistant_turn;
+use super::compaction::compact_for_round;
+use super::finalize;
+use super::finalize::TurnExit;
+use super::lease::TurnLeaseGuard;
+use super::overflow::{local_overflow_message, provider_overflow_message};
+use super::retry;
+use super::{
+    TurnContext, TurnExitReason, TurnOutcome, TurnState, TurnStatus, TurnStep, WATCHDOG_INTERVAL,
+    cancellation_reason, derive_title, emit, interruption_reason,
+};
+
+/// Run one full turn: lease, prompt replay, model/tool rounds, compression,
+/// retries and terminal bookkeeping. The caller only wires panic boundaries.
+pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
+    let state_handle = ctx.state.clone();
+    let session = ctx.session.clone();
+    let store = state_handle.sessions.store().clone();
+    let config = state_handle.config.clone();
+    let turn_id = ctx.turn_id.clone();
+    let mut state = TurnState::new(
+        turn_id.clone(),
+        ctx.admission_id.clone(),
+        ctx.options.max_iterations,
+    );
+
+    let mut lease = None;
+    if ctx.admission_id.is_some() {
+        let holder = format!("{}:{}", state_handle.instance_id, turn_id);
+        match TurnLeaseGuard::acquire(
+            &store,
+            &session.id,
+            &holder,
+            ctx.cancel.clone(),
+            ctx.cancel_reason.clone(),
+        )
+        .await
+        {
+            Ok(guard) => {
+                if let Some(admission_id) = ctx.admission_id.as_deref()
+                    && let Err(err) = store.mark_admission_started(admission_id, &turn_id).await
+                {
+                    log::warn!("标记 admission started 失败: {err:#}");
+                }
+                if let Err(err) = store.set_active_turn(&session.id, Some(&turn_id)).await {
+                    log::warn!("写入 active_turn 失败: {err:#}");
+                }
+                lease = Some(guard);
+            }
+            Err(err) => {
+                let error = format!("{err:#}");
+                emit(
+                    &ctx,
+                    TurnEvent::Failed {
+                        turn_id: turn_id.clone(),
+                        error: error.clone(),
+                        exit_reason: TurnExitReason::LeaseLost.as_str().to_string(),
+                    },
+                );
+                if let Some(admission_id) = ctx.admission_id.as_deref() {
+                    let _ = store
+                        .finish_admission(
+                            admission_id,
+                            crate::store::AdmissionStatus::Failed,
+                            "lease_busy",
+                            Some(&error),
+                        )
+                        .await;
+                }
+                ctx.session.finish_turn_state(&turn_id);
+                return TurnOutcome {
+                    status: TurnStatus::Failed,
+                    exit_reason: TurnExitReason::LeaseLost,
+                    final_response: None,
+                    message_id: None,
+                    usage: TokenUsage::default(),
+                    estimated_cost_usd: 0.0,
+                };
+            }
+        }
+    }
+
+    session.register_turn(
+        &turn_id,
+        ctx.admission_id.as_deref(),
+        ctx.events.clone(),
+        ctx.cancel.clone(),
+    );
+    emit(
+        &ctx,
+        TurnEvent::Started {
+            turn_id: turn_id.clone(),
+            admission_id: ctx.admission_id.clone(),
+        },
+    );
+
+    // Persist the pixels now: a restored session must replay the same images,
+    // not a dead "[image attached]" marker.
+    let attachments_json = if ctx.input.images.is_empty() {
+        None
+    } else {
+        match crate::attachments::save_images(&ctx.state.paths, &session.id, &ctx.input.images) {
+            Ok(stored) => {
+                Some(serde_json::to_string(&stored).expect("StoredImage is always serializable"))
+            }
+            Err(err) => {
+                let error = format!("保存图片附件失败: {err:#}");
+                if let Some(mut guard) = lease.take() {
+                    guard.release().await;
+                }
+                return finalize::finish(
+                    &ctx,
+                    &mut state,
+                    TurnExit::Failed { error },
+                    TurnExitReason::Failed,
+                )
+                .await;
+            }
+        }
+    };
+    let stored_text = ctx.input.text.clone();
+    let first_user = session.messages_snapshot().is_empty();
+    if let Err(err) = session
+        .push_message_meta(
+            &store,
+            "user",
+            &stored_text,
+            None,
+            None,
+            None,
+            MessageMeta {
+                attachments_json,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        let error = format!("{err:#}");
+        if let Some(mut guard) = lease.take() {
+            guard.release().await;
+        }
+        return finalize::finish(
+            &ctx,
+            &mut state,
+            TurnExit::Failed { error },
+            TurnExitReason::Failed,
+        )
+        .await;
+    }
+    if first_user && session.info().title.trim().is_empty() {
+        let title = derive_title(&stored_text);
+        if let Err(err) = session.set_title(&store, &title).await {
+            log::warn!("设置会话标题失败: {err:#}");
+        }
+    }
+    let _ = store.touch_session(&session.id).await;
+
+    let runtime = build_runtime(&ctx, &session, state.activity.clone());
+    let payload = daemon::tool_payload_for(
+        &ctx.state,
+        session.toolsets().as_deref(),
+        &ctx.options.excluded_tools,
+    );
+    let tool_tokens = payload.tokens;
+    let tool_payload = (!payload.definitions.is_empty()).then_some(payload.clone());
+
+    let watchdog = {
+        let activity = state.activity.clone();
+        let cancel = ctx.cancel.clone();
+        let reason = ctx.cancel_reason.clone();
+        (config.turn_inactivity_timeout_seconds > 0).then(move || {
+            let timeout = Duration::from_secs(config.turn_inactivity_timeout_seconds);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(WATCHDOG_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let idle = activity
+                        .lock()
+                        .map(|activity| activity.elapsed())
+                        .unwrap_or_default();
+                    if idle >= timeout {
+                        if let Ok(mut slot) = reason.lock() {
+                            *slot = Some("inactivity_timeout".to_string());
+                        }
+                        cancel.cancel();
+                        break;
+                    }
+                }
+            })
+        })
+    };
+
+    let mut checkpoint_injected = false;
+    let (exit, exit_reason) = 'turn: loop {
+        if ctx.cancel.is_cancelled() {
+            break 'turn (
+                TurnExit::Interrupted {
+                    reason: cancellation_reason(&ctx),
+                },
+                interruption_reason(&ctx),
+            );
+        }
+        if state.iteration >= state.max_iterations {
+            break 'turn budget_exhausted(&ctx, &session, &mut state).await;
+        }
+        state.iteration += 1;
+        emit(
+            &ctx,
+            TurnEvent::Step {
+                turn_id: turn_id.clone(),
+                iteration: state.iteration,
+                max_iterations: state.max_iterations,
+            },
+        );
+
+        // Apply queued corrections only at a round boundary: the previous
+        // round's assistant/tool group is complete, so a user row cannot split
+        // an open tool-call group.
+        if let Err(err) = session.drain_steering(&store).await {
+            break 'turn (
+                TurnExit::Failed {
+                    error: format!("插入纠正失败: {err:#}"),
+                },
+                TurnExitReason::Failed,
+            );
+        }
+
+        // One snapshot per round: prune, compress, and the request itself all
+        // budget against the same view of the history.
+        let system_prompt = session.system_prompt();
+        let mut history = session.messages_snapshot();
+        let mut tokens = state.budget(&history, &system_prompt, tool_tokens);
+        compact_for_round(
+            &ctx,
+            &session,
+            &mut state,
+            CompactionPhase::PreApi,
+            &mut history,
+            &mut tokens,
+            tool_tokens,
+        )
+        .await;
+        // Compaction can run for minutes; a cancel that landed inside it must
+        // not be reported as a size failure by the checks below.
+        if ctx.cancel.is_cancelled() {
+            break 'turn (
+                TurnExit::Interrupted {
+                    reason: cancellation_reason(&ctx),
+                },
+                interruption_reason(&ctx),
+            );
+        }
+        if !checkpoint_injected
+            && state.iteration.saturating_mul(10) >= state.max_iterations.saturating_mul(9)
+            && let Some(last) = history.last_mut()
+            && last.role == "tool"
+        {
+            Arc::make_mut(last).content.push_str(&format!(
+                "\n\n[SYSTEM NOTICE — iteration budget checkpoint] You have used {} of {} iterations. Checkpoint durable progress now, then continue; do not stop solely because of this warning.",
+                state.iteration, state.max_iterations
+            ));
+            checkpoint_injected = true;
+        }
+        state.request_anchor = history.last().map(|row| compression::RequestAnchor {
+            base_len: history.len(),
+            base_last_id: row.id.clone(),
+            base_last_seq: row.seq,
+        });
+        let mut hints: Vec<String> = Vec::new();
+        let todo_visible = {
+            let calls = session.tool_call_cache();
+            transcript::answered_tool_result_visible(&history, "todo_list", &calls)
+        };
+        if !todo_visible {
+            match store.list_todos(&session.id).await {
+                Ok(rows) => {
+                    if let Some(block) = crate::tools::todo::format_for_injection(&rows) {
+                        hints.push(block);
+                    }
+                }
+                Err(err) => log::warn!("读取 todo 清单用于注入失败: {err:#}"),
+            }
+        }
+        if let Some(hint) = state.request_hint.take() {
+            hints.push(hint);
+        }
+        if let Some(note) =
+            crate::prompt::platform_note(ctx.input.origin.as_deref(), session.cron())
+        {
+            hints.push(note.to_string());
+        }
+        if let Some(note) = crate::tools::skills::index_delta_note(&session, &ctx.state.paths) {
+            hints.push(note);
+        }
+        let hint = (!hints.is_empty()).then(|| hints.join("\n\n"));
+        let replay_recent = ctx.state.config.vision.replay_recent_images;
+        let replay = crate::attachments::ImageReplayPlan::new(
+            crate::attachments::count_history_images(&history),
+            ctx.state.config.vision.replay_recent_images,
+        );
+        let images = session
+            .load_replay_images(&ctx.state.paths, &history, replay)
+            .await;
+        let messages = {
+            let calls = session.tool_call_cache();
+            match transcript::build_api_messages(
+                &system_prompt,
+                &history,
+                hint.as_deref(),
+                &images,
+                replay,
+                &calls,
+            ) {
+                Ok(messages) => messages,
+                Err(err) => {
+                    break 'turn (
+                        TurnExit::Failed {
+                            error: format!("{err:#}"),
+                        },
+                        TurnExitReason::Failed,
+                    );
+                }
+            }
+        };
+
+        // Compression had its passes; a request still over the usable window
+        // would only bounce off the provider. Stop with numbers and a way out.
+        // The round budget predates the request hint, which this adds back.
+        let max_tokens = state
+            .max_tokens_override
+            .or(ctx.state.config.max_output_tokens);
+        let hint_tokens = hint.as_deref().map_or(0, compress::estimate_tokens_rough);
+        let request_tokens = tokens.saturating_add(hint_tokens);
+        let window = compression::window_budget(&ctx.state, max_tokens);
+        if request_tokens > window {
+            break 'turn (
+                TurnExit::Failed {
+                    error: local_overflow_message(
+                        window,
+                        request_tokens,
+                        state.compression_attempts,
+                    ),
+                },
+                TurnExitReason::ContextOverflow,
+            );
+        }
+
+        let provider = daemon::provider_for(&ctx.state, &session.model());
+        state.round_text.clear();
+        state.round_reasoning.clear();
+        state.round_reasoning_carrier = None;
+        state.touch();
+        let result = retry::stream_with_retry(
+            &ctx,
+            &mut state,
+            &provider,
+            messages,
+            tool_payload.clone(),
+            max_tokens,
+            hint_tokens,
+            session
+                .reasoning_level(ctx.state.config.reasoning_effort)
+                .and_then(|level| level.to_effort()),
+            &ctx.cancel,
+            || {
+                let history = session.messages_snapshot();
+                let replay = crate::attachments::ImageReplayPlan::new(
+                    crate::attachments::count_history_images(&history),
+                    replay_recent,
+                );
+                let calls = session.tool_call_cache();
+                transcript::build_api_messages(
+                    &session.system_prompt(),
+                    &history,
+                    hint.as_deref(),
+                    &images,
+                    replay,
+                    &calls,
+                )
+            },
+            |delta| {
+                emit(
+                    &ctx,
+                    TurnEvent::Text {
+                        turn_id: turn_id.clone(),
+                        text: delta.to_string(),
+                    },
+                );
+            },
+            |delta, _| {
+                emit(
+                    &ctx,
+                    TurnEvent::Reasoning {
+                        turn_id: turn_id.clone(),
+                        text: delta.to_string(),
+                    },
+                );
+            },
+        )
+        .await;
+
+        match result {
+            Ok(turn) => match handle_assistant_turn(
+                &ctx,
+                &session,
+                &store,
+                &mut state,
+                &runtime,
+                turn,
+                payload.catalog.as_ref(),
+            )
+            .await
+            {
+                TurnStep::Continue => continue,
+                TurnStep::Finish { exit, reason } => break 'turn (exit, reason),
+            },
+            Err(err) => {
+                let interrupted = err.kind == ChatErrorKind::Interrupted;
+                let has_partial = !state.round_text.trim().is_empty();
+                if has_partial {
+                    let mark = if interrupted { "interrupted" } else { "failed" };
+                    if let Err(err) = finalize::persist_partial(&ctx, &mut state, mark).await {
+                        state.persistence_error = Some(format!("保存部分回复失败: {err:#}"));
+                    }
+                }
+                if interrupted {
+                    break 'turn (
+                        TurnExit::Interrupted {
+                            reason: cancellation_reason(&ctx),
+                        },
+                        interruption_reason(&ctx),
+                    );
+                }
+                if matches!(err.status, Some(400) | Some(413))
+                    && retry::is_context_overflow(&err.message)
+                {
+                    // The provider proved the request does not fit. Our own
+                    // estimate fit the configured window, so the model's real
+                    // window is what disagrees; keep its numbers.
+                    log::warn!("模型拒绝超窗请求: {err}");
+                    break 'turn (
+                        TurnExit::Failed {
+                            error: provider_overflow_message(
+                                window,
+                                state.compression_attempts,
+                                &err.to_string(),
+                            ),
+                        },
+                        TurnExitReason::ContextOverflow,
+                    );
+                }
+                break 'turn (
+                    TurnExit::Failed {
+                        error: format!("{err}"),
+                    },
+                    TurnExitReason::Failed,
+                );
+            }
+        }
+    };
+
+    if let Some(watchdog) = watchdog {
+        watchdog.abort();
+    }
+    if let Some(mut guard) = lease.take() {
+        guard.release().await;
+    }
+    let outcome = finalize::finish(&ctx, &mut state, exit, exit_reason).await;
+    // The review is a detached task: the user's turn is already complete, and
+    // the queue must be free to start the next prompt. It owns its own cancel
+    // token and snapshots history before this return.
+    crate::review::maybe_spawn(&ctx, &state, &outcome);
+    outcome
+}
+
+pub(crate) fn build_runtime(
+    ctx: &TurnContext,
+    session: &Arc<Session>,
+    activity: Arc<Mutex<Instant>>,
+) -> ToolRuntime {
+    let telegram_config = ctx.state.config.telegram.clone();
+    let file_client = ctx.state.telegram_client.get().cloned();
+    let file_sender: tools::FileSender = Arc::new(move |origin, path| {
+        let config = telegram_config.clone();
+        let client = file_client.clone();
+        Box::pin(async move {
+            let client = client.ok_or_else(|| {
+                anyhow::anyhow!("Telegram 客户端未初始化（daemon 启动时 telegram 未启用）")
+            })?;
+            let chat = origin
+                .strip_prefix("telegram:")
+                .ok_or_else(|| anyhow::anyhow!("只有 Telegram 入口支持发送文件"))?;
+            let chat_id = chat.parse::<i64>().context("无效的 Telegram chat id")?;
+            crate::telegram::send_file(&client, &config, chat_id, &path).await?;
+            Ok(format!("已发送文件: {}", path.display()))
+        })
+    });
+    let vision = ctx
+        .state
+        .config
+        .vision_model
+        .as_ref()
+        .map(|model| daemon::provider_for(&ctx.state, model));
+    ToolRuntime {
+        paths: ctx.state.paths.clone(),
+        workspace: session.workspace(),
+        store: ctx.state.sessions.store().clone(),
+        session: session.clone(),
+        origin: ctx.input.origin.clone(),
+        cancel: ctx.cancel.clone(),
+        processes: ctx.state.processes.clone(),
+        file_sender: Some(file_sender),
+        cron: ctx.state.cron.clone(),
+        vision,
+        pending_images: std::sync::Mutex::new(Vec::new()),
+        memory_failures: std::sync::Mutex::new(0),
+        activity,
+        events: ctx.events.clone(),
+        clarify_timeout: std::time::Duration::from_secs(
+            ctx.state.config.clarify_timeout_seconds.clamp(30, 1800),
+        ),
+        clarify_available: ctx.clarify_available,
+    }
+}

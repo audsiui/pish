@@ -16,20 +16,23 @@ const MAX_QUERY_CHARS: usize = 2_048;
 
 /// A balanced `"quoted phrase"`. An unmatched quote is left to the special-char
 /// pass, which turns it into whitespace.
-static QUOTED_PHRASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"]*""#).unwrap());
+static QUOTED_PHRASE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""[^"]*""#).expect("static regex is valid"));
 
 /// FTS5 syntax characters; an unquoted one either changes the query's meaning
 /// (`col:term`, `near()`, boolean operators) or raises a syntax error.
-static FTS_SPECIAL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"[+{}():"^@/#&|~\[\]<>,;!?$=\\']"#).unwrap());
+static FTS_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[+{}():"^@/#&|~\[\]<>,;!?$=\\']"#).expect("static regex is valid")
+});
 
 /// `chat-send`, `P2.2`, `my-app.config.ts`: unicode61 splits these, so they are
 /// quoted to match as one phrase (the same rule hermes applies).
 static DOTTED_TERM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(\w+(?:[._-]\w+)+)\b").unwrap());
+    LazyLock::new(|| Regex::new(r"\b(\w+(?:[._-]\w+)+)\b").expect("static regex is valid"));
 
 /// One search unit: a quoted phrase stays whole, everything else is a word.
-static SEARCH_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"]+"|\S+"#).unwrap());
+static SEARCH_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""[^"]+"|\S+"#).expect("static regex is valid"));
 
 /// A compiled query. Every field comes from the same sanitised text, so the
 /// exact expression, the any-term retry and the LIKE terms cannot disagree.

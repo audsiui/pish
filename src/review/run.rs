@@ -1,0 +1,310 @@
+use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::FutureExt;
+use serde_json::{Value, json};
+
+use crate::provider;
+use crate::tools::{self, ToolRuntime};
+use crate::transcript;
+use crate::usage::{self, TokenUsage};
+
+use super::prompts::{ReviewKind, prompt_for};
+use super::spawn::ReviewInput;
+use super::summary::{format_review_summary, summarize_action};
+
+/// Tool rounds one review may take before it is cut off.
+const MAX_REVIEW_ITERATIONS: usize = 8;
+/// A review tool call that hangs must not hold the session forever.
+const REVIEW_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The only tools a review may call: it can read the library and write to it,
+/// nothing else.
+const REVIEW_TOOLS: [&str; 4] = ["memory", "skill_manage", "skill_view", "skills_list"];
+
+pub(super) async fn run_review_task(input: ReviewInput) {
+    let mut actions = Vec::new();
+    let max_seconds = input.state.config.review.max_seconds;
+    let work = async {
+        if max_seconds == 0 {
+            run_review(&input, &mut actions).await
+        } else {
+            match tokio::time::timeout(
+                Duration::from_secs(max_seconds),
+                run_review(&input, &mut actions),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    log::warn!("background review exceeded {max_seconds}s; stopping");
+                    Ok(())
+                }
+            }
+        }
+    };
+    match AssertUnwindSafe(work).catch_unwind().await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) if input.cancel.is_cancelled() => {
+            log::debug!("background review cancelled: {err:#}");
+        }
+        Ok(Err(err)) => log::warn!("background review failed: {err:#}"),
+        Err(_) => log::error!("background review panicked"),
+    }
+    // A preempted/cancelled review did not get its learning pass; leave the
+    // due counter pending so the next turn retries instead of waiting another
+    // whole interval. Completed reviews (including no-op/failure/timeout)
+    // consume the interval.
+    if !input.cancel.is_cancelled() {
+        match input.kind {
+            ReviewKind::Memory => input.session.reset_memory_review(),
+            ReviewKind::Skill => input.session.reset_skill_iterations(),
+            ReviewKind::Combined => {
+                input.session.reset_memory_review();
+                input.session.reset_skill_iterations();
+            }
+        }
+    }
+    if !actions.is_empty() {
+        let summary = format_review_summary(&actions);
+        input.session.record_review_summary(summary.clone());
+        let state = input.state.clone();
+        let origin = input.origin.clone();
+        // Display-only: never hold the review slot (or `/delete`) on a network
+        // send. Telegram has an outbox; CLI has no push channel here.
+        tokio::spawn(async move {
+            crate::daemon::deliver_review_summary(&state, origin.as_deref(), &summary).await;
+        });
+    }
+}
+
+async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::Result<()> {
+    if input.cancel.is_cancelled() {
+        return Ok(());
+    }
+    let runtime = review_runtime(input);
+    let replay = crate::attachments::ImageReplayPlan::new(
+        crate::attachments::count_history_images(&input.history),
+        input.state.config.vision.replay_recent_images,
+    );
+    let images = input
+        .session
+        .load_replay_images(&input.state.paths, &input.history, replay)
+        .await;
+    let mut messages = {
+        let calls = input.session.tool_call_cache();
+        transcript::build_api_messages(
+            &input.system_prompt,
+            &input.history,
+            None,
+            &images,
+            replay,
+            &calls,
+        )?
+    };
+    messages.push(provider::user_message(prompt_for(input.kind)));
+    let toolsets = vec!["skills".to_string(), "memory".to_string()];
+    let tools = tools::definitions_for(Some(&toolsets), &[]).map_err(anyhow::Error::msg)?;
+    if tools.is_empty() {
+        return Ok(());
+    }
+    let tools = Arc::new(tools);
+    let provider = crate::daemon::provider_for(&input.state, &input.model);
+    let mut viewed: HashSet<(String, String)> = HashSet::new();
+    let mut total = TokenUsage::default();
+    let mut total_cost = 0.0;
+    for _ in 0..MAX_REVIEW_ITERATIONS {
+        if input.cancel.is_cancelled() {
+            break;
+        }
+        let turn = match provider
+            .stream_chat(
+                messages.clone(),
+                Some(Arc::clone(&tools)),
+                None,
+                input.reasoning.and_then(|level| level.to_effort()),
+                &input.cancel,
+                |_| {},
+                |_, _| {},
+            )
+            .await
+        {
+            Ok(turn) => turn,
+            Err(err) => {
+                // A cancelled/timed-out stream may have reported usage before
+                // it ended; bill what the provider actually told us about.
+                if let Some(call_usage) = err.usage {
+                    record_review_usage(input, call_usage, &mut total, &mut total_cost).await;
+                }
+                return Err(err.into());
+            }
+        };
+        if let Some(call_usage) = turn.usage {
+            record_review_usage(input, call_usage, &mut total, &mut total_cost).await;
+        }
+        if turn.tool_calls.is_empty() || !turn.tool_calls_complete {
+            break;
+        }
+        messages.push(provider::assistant_tool_calls_message(
+            &turn.text,
+            &turn.tool_calls,
+            turn.reasoning_content.as_deref(),
+            turn.reasoning_carrier,
+        ));
+        for call in &turn.tool_calls {
+            if input.cancel.is_cancelled() {
+                break;
+            }
+            let args: Value =
+                serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
+            let content = review_call(&runtime, &call.name, &args, &mut viewed).await;
+            if let Some(action) = summarize_action(&call.name, &args, &content)
+                && !actions.contains(&action)
+            {
+                actions.push(action);
+            }
+            messages.push(provider::tool_message(&call.id, &content));
+        }
+    }
+    if total.total_tokens > 0 {
+        log::info!(
+            "background review usage: prompt={} completion={} cost=${:.6}",
+            total.prompt_tokens,
+            total.completion_tokens,
+            total_cost
+        );
+    }
+    Ok(())
+}
+
+async fn record_review_usage(
+    input: &ReviewInput,
+    call_usage: TokenUsage,
+    total: &mut TokenUsage,
+    total_cost: &mut f64,
+) {
+    let price = usage::price_for(&input.state.config, &input.model);
+    let cost = call_usage.estimated_cost_usd(&price);
+    total.add(call_usage);
+    *total_cost += cost;
+    // Review calls have no admission row; the session total is the billing
+    // surface that `/usage` and the global totals read.
+    if let Err(err) = input
+        .session
+        .add_usage(input.state.sessions.store(), &call_usage, cost)
+        .await
+    {
+        log::warn!("background review usage 记账失败: {err:#}");
+    }
+}
+
+fn review_runtime(input: &ReviewInput) -> ToolRuntime {
+    ToolRuntime {
+        paths: input.state.paths.clone(),
+        workspace: input.session.workspace(),
+        store: input.state.sessions.store().clone(),
+        session: input.session.clone(),
+        origin: input.origin.clone(),
+        cancel: input.cancel.clone(),
+        processes: input.state.processes.clone(),
+        file_sender: None,
+        cron: input.state.cron.clone(),
+        vision: None,
+        pending_images: Mutex::new(Vec::new()),
+        memory_failures: Mutex::new(0),
+        activity: Arc::new(Mutex::new(Instant::now())),
+        events: crate::turn::turn_events().0,
+        clarify_timeout: std::time::Duration::from_secs(
+            input.state.config.clarify_timeout_seconds.clamp(30, 1800),
+        ),
+        clarify_available: false,
+    }
+}
+
+/// One review tool call: allow-list, read-before-write guard, timeout.
+pub(super) async fn review_call(
+    runtime: &ToolRuntime,
+    name: &str,
+    args: &Value,
+    viewed: &mut HashSet<(String, String)>,
+) -> String {
+    let name = name.trim();
+    if !REVIEW_TOOLS.contains(&name) {
+        return json!({"error": format!("tool not allowed in review: {name}")}).to_string();
+    }
+    if name == "skill_manage" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let skill = args.get("name").and_then(Value::as_str).unwrap_or("");
+        let file_path = args.get("file_path").and_then(Value::as_str);
+        if matches!(
+            action.as_str(),
+            "patch" | "edit" | "write_file" | "remove_file" | "delete"
+        ) && target_exists(runtime, skill, file_path)
+        {
+            let target = file_path
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("SKILL.md");
+            if !viewed.contains(&(skill.to_string(), target.to_string())) {
+                return json!({
+                    "error": format!(
+                        "Refusing background review {action} for skill '{skill}': the current {target} content has not been loaded in this review turn. Call skill_view(name) for SKILL.md, or skill_view(name, file_path=...) for a supporting file, then retry."
+                    )
+                })
+                .to_string();
+            }
+        }
+    }
+    let content = match tokio::time::timeout(
+        REVIEW_TOOL_TIMEOUT,
+        tools::execute(runtime, name, args.clone()),
+    )
+    .await
+    {
+        Ok(content) => content,
+        Err(_) => {
+            return json!({"error": format!("review tool call timed out after {}s", REVIEW_TOOL_TIMEOUT.as_secs())})
+                .to_string();
+        }
+    };
+    if name == "skill_view" {
+        let succeeded = serde_json::from_str::<Value>(&content)
+            .map(|value| value.get("error").is_none())
+            .unwrap_or(false);
+        if succeeded {
+            let skill = args.get("name").and_then(Value::as_str).unwrap_or("");
+            let file = args
+                .get("file_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("SKILL.md");
+            viewed.insert((skill.to_string(), file.to_string()));
+        }
+    }
+    if name == "memory" || name == "skill_manage" {
+        let failed = serde_json::from_str::<Value>(&content)
+            .map(|value| value.get("error").is_some())
+            .unwrap_or(true);
+        if !failed {
+            log::info!("background review {name} write succeeded");
+        }
+    }
+    content
+}
+
+fn target_exists(runtime: &ToolRuntime, skill: &str, file_path: Option<&str>) -> bool {
+    let Ok(meta) = tools::skills::resolve_skill(&runtime.paths, skill) else {
+        return false;
+    };
+    match file_path.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(relative) => meta.dir.join(relative).is_file(),
+        None => meta.dir.join("SKILL.md").is_file(),
+    }
+}

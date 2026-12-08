@@ -246,9 +246,9 @@ pub fn resolve_skill(paths: &PishPaths, name: &str) -> Result<SkillMeta> {
             .filter(|meta| meta.name == name || meta.dir_name == name)
             .collect::<Vec<_>>(),
     };
-    match matches.len() {
-        0 => bail!("技能不存在: {name}"),
-        1 => Ok(matches.into_iter().next().unwrap()),
+    match matches.as_slice() {
+        [] => bail!("技能不存在: {name}"),
+        [only] => Ok(only.clone()),
         _ => bail!("技能名有歧义: {name}"),
     }
 }

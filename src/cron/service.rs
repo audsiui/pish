@@ -109,7 +109,7 @@ impl CronService {
 
     /// Register a run and hand back its cancellation token.
     pub fn begin(&self, job_id: &str, execution_id: &str) -> Result<CancellationToken> {
-        let mut in_flight = self.in_flight.lock().unwrap();
+        let mut in_flight = self.in_flight.lock().expect("lock poisoned");
         if in_flight.contains_key(job_id) {
             bail!("job is already running");
         }
@@ -127,7 +127,7 @@ impl CronService {
 
     /// Mark a run finished and wake anyone waiting on it.
     pub fn finish(&self, job_id: &str) {
-        let removed = self.in_flight.lock().unwrap().remove(job_id);
+        let removed = self.in_flight.lock().expect("lock poisoned").remove(job_id);
         if let Some(in_flight) = removed {
             log::debug!(
                 "cron job {job_id} finished (execution {})",
@@ -138,17 +138,26 @@ impl CronService {
     }
 
     pub fn is_running(&self, job_id: &str) -> bool {
-        self.in_flight.lock().unwrap().contains_key(job_id)
+        self.in_flight
+            .lock()
+            .expect("lock poisoned")
+            .contains_key(job_id)
     }
 
     pub fn running_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.in_flight.lock().unwrap().keys().cloned().collect();
+        let mut ids: Vec<String> = self
+            .in_flight
+            .lock()
+            .expect("lock poisoned")
+            .keys()
+            .cloned()
+            .collect();
         ids.sort();
         ids
     }
 
     pub fn cancel(&self, job_id: &str) -> bool {
-        let in_flight = self.in_flight.lock().unwrap();
+        let in_flight = self.in_flight.lock().expect("lock poisoned");
         match in_flight.get(job_id) {
             Some(entry) => {
                 entry.cancel.cancel();
@@ -161,7 +170,7 @@ impl CronService {
     /// Cancel a run and wait up to `timeout` for it to record its outcome.
     pub async fn cancel_and_wait(&self, job_id: &str, timeout: std::time::Duration) -> bool {
         let Some(done) = ({
-            let in_flight = self.in_flight.lock().unwrap();
+            let in_flight = self.in_flight.lock().expect("lock poisoned");
             match in_flight.get(job_id) {
                 Some(entry) => {
                     entry.cancel.cancel();
@@ -179,7 +188,7 @@ impl CronService {
     pub fn cancel_all(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let in_flight = self.in_flight.lock().unwrap();
+        let in_flight = self.in_flight.lock().expect("lock poisoned");
         for entry in in_flight.values() {
             entry.cancel.cancel();
         }

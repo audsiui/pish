@@ -1,0 +1,216 @@
+use openai_dive::v1::error::APIError;
+
+use crate::usage::TokenUsage;
+
+/// Why a stream stopped. Mirrors the OpenAI wire values plus a catch-all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Other(String),
+}
+
+impl FinishReason {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::ToolCalls => "tool_calls",
+            Self::ContentFilter => "content_filter",
+            Self::Other(value) => value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatErrorKind {
+    Interrupted,
+    Timeout,
+    Transport,
+    Api,
+    Stream,
+    Unknown,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ChatError {
+    pub kind: ChatErrorKind,
+    pub message: String,
+    pub status: Option<u16>,
+    /// True once visible text or tool-call fragments reached the turn. Retrying
+    /// after that would duplicate output, so the retry policy refuses.
+    pub emitted: bool,
+    /// Usage reported before the request ended. A cancelled or timed-out stream
+    /// may have consumed tokens without producing an `AssistantTurn`.
+    pub usage: Option<TokenUsage>,
+}
+
+impl ChatError {
+    pub fn interrupted() -> Self {
+        Self {
+            kind: ChatErrorKind::Interrupted,
+            message: "对话已中断".to_string(),
+            status: None,
+            emitted: false,
+            usage: None,
+        }
+    }
+
+    #[allow(dead_code)] // Contract helper; the turn policy matches kinds explicitly.
+    pub fn is_retryable(&self) -> bool {
+        match self.kind {
+            ChatErrorKind::Interrupted => false,
+            ChatErrorKind::Timeout | ChatErrorKind::Transport | ChatErrorKind::Stream => true,
+            ChatErrorKind::Api => self.status.map(is_retryable_status).unwrap_or(false),
+            ChatErrorKind::Unknown => false,
+        }
+    }
+}
+
+/// Map openai_dive's error enum onto the transport-neutral policy the turn loop
+/// has always used. The variants carry no status code except `UnknownError`, so
+/// the status is reconstructed from the variant; `ServerError` is reserved by
+/// the crate for reqwest transport failures, not HTTP 5xx.
+pub(super) fn chat_error(err: APIError, emitted: bool) -> ChatError {
+    match err {
+        APIError::AuthenticationError(body) => api_error(401, body, emitted),
+        APIError::BadRequestError(body) => api_error(400, body, emitted),
+        APIError::PermissionError(body) => api_error(403, body, emitted),
+        APIError::NotFoundError(body) => api_error(404, body, emitted),
+        APIError::GoneError(body) => api_error(410, body, emitted),
+        APIError::RateLimitError(body) => api_error(429, body, emitted),
+        APIError::InvalidRequestError(body) => api_error(400, body, emitted),
+        APIError::UnknownError(status, body) => {
+            if status >= 100 {
+                api_error(status, body, emitted)
+            } else {
+                ChatError {
+                    kind: ChatErrorKind::Unknown,
+                    message: api_body(&body),
+                    status: None,
+                    emitted,
+                    usage: None,
+                }
+            }
+        }
+        APIError::ServerError(message) => {
+            let lower = message.to_ascii_lowercase();
+            let kind = if lower.contains("timed out") || lower.contains("timeout") {
+                ChatErrorKind::Timeout
+            } else {
+                ChatErrorKind::Transport
+            };
+            ChatError {
+                kind,
+                message,
+                status: None,
+                emitted,
+                usage: None,
+            }
+        }
+        APIError::StreamError(message) => ChatError {
+            kind: ChatErrorKind::Stream,
+            message,
+            status: None,
+            emitted,
+            usage: None,
+        },
+        APIError::ParseError(message) | APIError::FileError(message) => ChatError {
+            kind: ChatErrorKind::Unknown,
+            message,
+            status: None,
+            emitted,
+            usage: None,
+        },
+        APIError::WebSocketError(message) => ChatError {
+            kind: ChatErrorKind::Unknown,
+            message,
+            status: None,
+            emitted,
+            usage: None,
+        },
+    }
+}
+
+fn api_error(status: u16, body: String, emitted: bool) -> ChatError {
+    ChatError {
+        kind: ChatErrorKind::Api,
+        message: api_body(&body),
+        status: Some(status),
+        emitted,
+        usage: None,
+    }
+}
+
+/// Extract the human-readable provider error fields from the JSON body. Some
+/// compatible endpoints wrap the object in `error`, others send it directly;
+/// non-JSON bodies pass through unchanged.
+fn api_body(raw: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+        let error = value.get("error").unwrap_or(&value);
+        let mut parts = Vec::new();
+        for key in ["message", "type", "code", "param"] {
+            if let Some(text) = error.get(key).and_then(serde_json::Value::as_str)
+                && !text.trim().is_empty()
+            {
+                parts.push(text.to_string());
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join(" | ");
+        }
+    }
+    raw.to_string()
+}
+
+#[allow(dead_code)]
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+pub(crate) fn rejects_reasoning_effort(err: &ChatError) -> bool {
+    match err.status {
+        Some(status) => reasoning_effort_rejected(status, &err.message.to_lowercase()),
+        None => false,
+    }
+}
+
+pub(super) fn reasoning_effort_rejected(status: u16, body: &str) -> bool {
+    (status == 400 || status == 422)
+        && (body.contains("reasoning_effort") || body.contains("reasoning effort"))
+        && [
+            "extra",
+            "not supported",
+            "unsupported",
+            "unrecognized",
+            "unexpected",
+            "unknown",
+        ]
+        .iter()
+        .any(|needle| body.contains(needle))
+}
+
+pub(crate) fn rejects_stream_options(err: &ChatError) -> bool {
+    let Some(status) = err.status else {
+        return false;
+    };
+    stream_options_rejected(status, &err.message.to_lowercase())
+}
+
+pub(super) fn stream_options_rejected(status: u16, body: &str) -> bool {
+    (status == 400 || status == 422)
+        && body.contains("stream_options")
+        && [
+            "extra",
+            "not supported",
+            "unsupported",
+            "unrecognized",
+            "unexpected",
+            "unknown",
+        ]
+        .iter()
+        .any(|needle| body.contains(needle))
+}

@@ -127,7 +127,7 @@ fn perf_compression_budget_is_a_delta() {
 #[test]
 fn perf_telegram_renders_once_per_reply() {
     let _perf = crate::perf::guard();
-    use crate::telegram_markdown::to_markdown_v2;
+    use crate::telegram::markdown::to_markdown_v2;
 
     let reply = format!(
         "# 标题\n\n{}\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\n{}\n```\n\n{}",
@@ -140,7 +140,7 @@ fn perf_telegram_renders_once_per_reply() {
     // Legacy: the old path rendered every raw chunk twice (measure, then send).
     crate::perf::reset();
     let legacy_start = Instant::now();
-    let legacy_chunks = crate::telegram_chunk::split_formatted_markdown(&reply, 3_000);
+    let legacy_chunks = crate::telegram::chunk::split_formatted_markdown(&reply, 3_000);
     for chunk in &legacy_chunks {
         let _ = to_markdown_v2(chunk);
         let _ = to_markdown_v2(chunk);
@@ -152,7 +152,7 @@ fn perf_telegram_renders_once_per_reply() {
     crate::perf::reset();
     let new_start = Instant::now();
     let formatted = to_markdown_v2(&reply);
-    let chunks = crate::telegram_chunk::split_formatted_markdown(&formatted, 4_096);
+    let chunks = crate::telegram::chunk::split_formatted_markdown(&formatted, 4_096);
     let new_elapsed = new_start.elapsed();
     let after = crate::perf::snapshot();
 
@@ -178,18 +178,18 @@ fn perf_telegram_renders_once_per_reply() {
         after.markdown_renders
     );
     for chunk in &chunks {
-        assert!(crate::telegram_chunk::utf16_len(chunk) <= 4_096);
+        assert!(crate::telegram::chunk::utf16_len(chunk) <= 4_096);
     }
     // Every chunk is still valid and nothing is lost.
-    let plain = crate::telegram_markdown::plain_squash(
+    let plain = crate::telegram::markdown::plain_squash(
         &chunks
             .iter()
-            .map(|chunk| crate::telegram_markdown::plain_text(chunk))
+            .map(|chunk| crate::telegram::markdown::plain_text(chunk))
             .collect::<String>(),
     );
     assert_eq!(
         plain,
-        crate::telegram_markdown::plain_squash(&crate::telegram_markdown::plain_text(&formatted))
+        crate::telegram::markdown::plain_squash(&crate::telegram::markdown::plain_text(&formatted))
     );
 }
 

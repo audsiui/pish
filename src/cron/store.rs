@@ -547,9 +547,11 @@ pub fn db_path(paths: &PishPaths) -> std::path::PathBuf {
 /// Collapse volatile parts of an error so repeated failures share an incident.
 pub fn error_signature(error: &str) -> String {
     static DURATION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\d+(\.\d+)?\s*(ms|secs?|seconds?|s|mins?|minutes?|m|hrs?|hours?|h)\b").unwrap()
+        Regex::new(r"\d+(\.\d+)?\s*(ms|secs?|seconds?|s|mins?|minutes?|m|hrs?|hours?|h)\b")
+            .expect("static regex is valid")
     });
-    static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+    static WHITESPACE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\s+").expect("static regex is valid"));
     let collapsed = WHITESPACE.replace_all(error.trim(), " ");
     let normalized = DURATION.replace_all(&collapsed, "<duration>").to_string();
     normalized.chars().take(200).collect()

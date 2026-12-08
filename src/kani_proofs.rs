@@ -195,13 +195,13 @@ fn split_formatted_markdown_keeps_the_budget_and_the_bytes() {
     let bytes: [u8; 6] = kani::any();
     let formatted = ascii_text(&bytes);
 
-    let chunks = crate::telegram_chunk::split_formatted_markdown(&formatted, max);
+    let chunks = crate::telegram::chunk::split_formatted_markdown(&formatted, max);
     assert!(!chunks.is_empty());
     let joined = chunks.concat();
     assert!(joined.contains(formatted.as_str()) || joined.len() >= formatted.len());
     for chunk in &chunks {
-        let units = crate::telegram_chunk::utf16_len(chunk);
-        assert!(units <= max || units >= crate::telegram_chunk::utf16_len(&formatted));
+        let units = crate::telegram::chunk::utf16_len(chunk);
+        assert!(units <= max || units >= crate::telegram::chunk::utf16_len(&formatted));
     }
 }
 

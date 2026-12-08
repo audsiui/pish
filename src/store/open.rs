@@ -1,0 +1,36 @@
+use super::*;
+use crate::paths::PishPaths;
+use anyhow::{Context, Result};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use std::time::Duration;
+
+impl Store {
+    pub async fn open(paths: &PishPaths) -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(&paths.db)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5))
+            .foreign_keys(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .with_context(|| format!("打开数据库失败: {}", paths.db.display()))?;
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .context("运行数据库迁移失败")?;
+        crate::paths::restrict_path(&paths.db);
+
+        let store = Self { pool };
+        // A stale token cache only costs accuracy, never correctness: a failed
+        // backfill falls back to computing the count on demand.
+        if let Err(err) = store.backfill_message_token_metadata().await {
+            log::warn!("回填消息 token 元数据失败: {err:#}");
+        }
+        Ok(store)
+    }
+}

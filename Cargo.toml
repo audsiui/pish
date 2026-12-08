@@ -55,7 +55,15 @@ tiktoken-rs = "0.12.1"
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 
 [lints.rust]
+# `unsafe` blocks must state why their invariants hold; see the `// SAFETY:`
+# comments at each unsafe operation.
+unsafe_op_in_unsafe_fn = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+# CI enforces warnings-as-errors; the threshold lives in `all` rather than a
+# crate-level `#![deny(warnings)]`, which new toolchains would break.
+all = { level = "warn", priority = -1 }
 
 # The profile that 'dist' will build with
 [profile.dist]

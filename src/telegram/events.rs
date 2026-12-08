@@ -1,0 +1,393 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use teloxide::prelude::*;
+use teloxide::types::{ChatAction, ChatId, MessageId};
+
+use crate::daemon::AppState;
+use crate::session::{PendingClarifyInfo, Session};
+use crate::turn::TurnEvent;
+
+use super::reactions::{set_reaction, terminal_reaction};
+use super::sending::send_text_with_id;
+
+/// Buffers streamed prose and cuts it into one message per iteration, so a
+/// multi-iteration turn does not arrive as one merged blob.
+///
+/// Dedup is by normalized content, not by a position counter: an event
+/// sequence that repeats a boundary still delivers each distinct segment
+/// exactly once, and nothing assumes a `Step` arrives before the `Text` of
+/// its own iteration. Ported from the interim-message dedup in
+/// hermes-agent's `agent/stream_delivery.py`.
+#[derive(Debug, Default)]
+pub(crate) struct ReplySegments {
+    text: String,
+    sent: std::collections::HashSet<String>,
+}
+
+impl ReplySegments {
+    /// Fold one event, returning the text to deliver now, if any.
+    pub(crate) fn apply(&mut self, event: &TurnEvent) -> Option<String> {
+        match event {
+            TurnEvent::Text { text, .. } => {
+                self.text.push_str(text);
+                None
+            }
+            // A new iteration means the prose buffered so far is complete.
+            TurnEvent::Step { .. } => self.take(),
+            // A tool call follows completed prose: same boundary, same rule.
+            TurnEvent::ToolStarted { .. } => self.take(),
+            TurnEvent::Completed { .. } => self.on_completed(),
+            _ => None,
+        }
+    }
+
+    /// `None` when nothing is left and a segment already reached the chat;
+    /// `Some("")` keeps the old "完成" placeholder for a turn that never
+    /// produced prose.
+    fn on_completed(&mut self) -> Option<String> {
+        match self.take() {
+            Some(text) => Some(text),
+            None if !self.sent.is_empty() => None,
+            None => Some(String::new()),
+        }
+    }
+
+    /// Take the buffered prose as one message, unless it is blank or an
+    /// identical segment already went out.
+    fn take(&mut self) -> Option<String> {
+        let buffered = std::mem::take(&mut self.text);
+        let trimmed = buffered.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if !self.sent.insert(normalize_segment(trimmed)) {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+}
+
+/// Collapse whitespace so two deliveries of the same prose compare equal
+/// regardless of how the stream split it.
+pub(crate) fn normalize_segment(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One-line account of a context-compaction event. The boolean marks a warning
+/// (blocked, timeout, failure) that must not repeat every round.
+pub(crate) fn compaction_notice(
+    status: &str,
+    before_tokens: u64,
+    after_tokens: u64,
+    error: Option<&str>,
+) -> Option<(String, bool)> {
+    match status {
+        "completed" => Some((
+            format!(
+                "已压缩上下文 {} → {} tokens，继续处理",
+                crate::report::thousands(before_tokens),
+                crate::report::thousands(after_tokens)
+            ),
+            false,
+        )),
+        "timeout" => Some(("上下文压缩超时，继续处理".to_string(), true)),
+        "failed" => Some((
+            format!("上下文压缩失败：{}；继续处理", error.unwrap_or("未知错误")),
+            true,
+        )),
+        "floor" => Some((
+            "系统提示与工具定义本身已超过阈值，压缩无法解决".to_string(),
+            true,
+        )),
+        "blocked" | "limit" | "cooldown" | "noop" => Some((
+            "上下文接近上限，但当前无法继续压缩；可用 /new 开新会话".to_string(),
+            true,
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) async fn telegram_events(
+    state: Arc<AppState>,
+    bot: Bot,
+    chat_id: ChatId,
+    trigger: MessageId,
+    session: Arc<Session>,
+    mut rx: tokio::sync::broadcast::Receiver<TurnEvent>,
+) {
+    let mut segments = ReplySegments::default();
+    let mut started = false;
+    // Cards still on screen, keyed by question id: (message, question text).
+    let mut clarify_cards: std::collections::HashMap<String, (MessageId, String)> =
+        std::collections::HashMap::new();
+    // One warning per turn: the compression gate reports every round, the chat
+    // needs the blocked/timeout text once.
+    let mut compaction_issue_notified = false;
+    let mut typing = tokio::time::interval(Duration::from_secs(4));
+    typing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = typing.tick(), if started => {
+                if let Err(err) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
+                    log::debug!("telegram typing failed: {err}");
+                }
+            }
+            event = rx.recv() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        log::warn!("telegram 事件流落后，丢弃 {missed} 条增量");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                // The acknowledgement follows the turn's terminal state, whichever
+                // branch below does the delivering.
+                if let Some(reaction) = terminal_reaction(&event)
+                    && state.config.telegram.reactions
+                {
+                    set_reaction(&bot, chat_id, trigger, reaction).await;
+                }
+                match event {
+                    TurnEvent::Started { .. } => {
+                        started = true;
+                        if let Err(err) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
+                            log::debug!("telegram typing failed: {err}");
+                        }
+                    }
+                    TurnEvent::Interrupted { reason, .. } => {
+                        if let Some(text) = segments.take() {
+                            deliver_text(&state, chat_id, &text).await;
+                        }
+                        deliver_text(&state, chat_id, &format!("已中断（{reason}）")).await;
+                        break;
+                    }
+                    TurnEvent::Failed { error, .. } => {
+                        if let Some(text) = segments.take() {
+                            deliver_text(&state, chat_id, &text).await;
+                        }
+                        deliver_text(&state, chat_id, &format!("失败: {error}")).await;
+                        break;
+                    }
+                    TurnEvent::ClarifyRequested {
+                        session_id,
+                        clarify_id,
+                        question,
+                        choices,
+                        multi_select,
+                        index,
+                        total,
+                        ..
+                    } => {
+                        if let Some(text) = segments.take() {
+                            deliver_text(&state, chat_id, &text).await;
+                        }
+                        // The bot is waiting on a person, not generating.
+                        started = false;
+                        let pending = PendingClarifyInfo {
+                            id: clarify_id.clone(),
+                            question: question.clone(),
+                            choices,
+                            multi_select,
+                            index,
+                            total,
+                            chat_id: Some(chat_id.0),
+                            selected: Vec::new(),
+                            awaiting_text: false,
+                            card_message_id: None,
+                        };
+                        match crate::telegram::interaction::send_clarify_card(
+                            &bot,
+                            chat_id,
+                            &session_id,
+                            &pending,
+                        )
+                        .await
+                        {
+                            Ok(message_id) => {
+                                session.set_clarify_card(&clarify_id, message_id.0);
+                                clarify_cards.insert(clarify_id, (message_id, question));
+                            }
+                            Err(err) => {
+                                // No buttons is survivable; an invisible
+                                // question is not. Re-ask as plain text so the
+                                // numbered reply path still works.
+                                log::warn!("telegram clarify card failed: {err:#}");
+                                let fallback =
+                                    crate::telegram::interaction::clarify_card_text(&pending);
+                                match crate::telegram::interaction::send_plain_clarify_card(
+                                    &bot, chat_id, &fallback,
+                                )
+                                .await
+                                {
+                                    Ok(message_id) => {
+                                        session.set_clarify_card(&clarify_id, message_id.0);
+                                        clarify_cards
+                                            .insert(clarify_id, (message_id, question));
+                                    }
+                                    Err(err) => {
+                                        log::warn!("telegram clarify fallback failed: {err:#}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TurnEvent::ClarifySettled {
+                        clarify_id,
+                        reason,
+                        detail,
+                    } => {
+                        if let Some((message_id, question)) = clarify_cards.remove(&clarify_id) {
+                            crate::telegram::interaction::settle_clarify_card(
+                                &bot,
+                                chat_id,
+                                message_id,
+                                &question,
+                                &reason,
+                                detail.as_deref(),
+                            )
+                            .await;
+                        }
+                        started = true;
+                    }
+                    TurnEvent::Retrying { .. } => {
+                        let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
+                    }
+                    TurnEvent::Compaction {
+                        status,
+                        before_tokens,
+                        after_tokens,
+                        error,
+                        ..
+                    } => {
+                        let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
+                        if let Some((message, is_issue)) = compaction_notice(
+                            &status,
+                            before_tokens,
+                            after_tokens,
+                            error.as_deref(),
+                        ) && (!is_issue || !compaction_issue_notified)
+                        {
+                            // Flush the prose that preceded the notice so the
+                            // chat keeps chronological order.
+                            if let Some(text) = segments.take() {
+                                deliver_text(&state, chat_id, &text).await;
+                            }
+                            deliver_text(&state, chat_id, &message).await;
+                            if is_issue {
+                                compaction_issue_notified = true;
+                            }
+                        }
+                    }
+                    settled => {
+                        let completed = matches!(settled, TurnEvent::Completed { .. });
+                        if let Some(text) = segments.apply(&settled) {
+                            deliver_text(&state, chat_id, &text).await;
+                        }
+                        if completed {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `/compact` returns before the work finishes; report only its terminal event.
+pub(crate) async fn telegram_compaction_events(
+    state: Arc<AppState>,
+    chat_id: ChatId,
+    mut rx: tokio::sync::broadcast::Receiver<TurnEvent>,
+) {
+    loop {
+        let event = match rx.recv().await {
+            Ok(event) => event,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                log::warn!("压缩事件流落后，丢弃 {missed} 条增量");
+                continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        };
+        let TurnEvent::Compaction {
+            status,
+            before_tokens,
+            after_tokens,
+            error,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let message = match status.as_str() {
+            "completed" => format!(
+                "压缩完成：{} → {} tokens",
+                crate::report::thousands(before_tokens),
+                crate::report::thousands(after_tokens)
+            ),
+            "failed" => format!("压缩失败: {}", error.as_deref().unwrap_or("未知错误")),
+            "cancelled" => "压缩已取消".to_string(),
+            "timeout" => "压缩超时".to_string(),
+            "noop" => "没有可压缩的内容".to_string(),
+            "limit" => "已达到压缩次数上限，本次未压缩".to_string(),
+            "floor" => "系统提示与工具定义本身已超过阈值，压缩无法解决".to_string(),
+            "cooldown" => "压缩冷却中，请稍后再试".to_string(),
+            _ => continue,
+        };
+        if let Err(err) =
+            crate::telegram::outbox::enqueue_and_send(&state, chat_id.0, &message).await
+        {
+            log::warn!("发送压缩状态失败: {err:#}");
+        }
+        return;
+    }
+}
+
+pub(crate) fn interrupt_message(
+    outcome: &crate::session::InterruptOutcome,
+    killed: usize,
+) -> String {
+    let mut text = match outcome {
+        crate::session::InterruptOutcome::Interrupted { turn_id } => {
+            format!("已中断回合 {turn_id}")
+        }
+        crate::session::InterruptOutcome::Stale { current_turn_id } => {
+            format!("该回合已结束（当前是 {current_turn_id}）")
+        }
+        crate::session::InterruptOutcome::NotRunning => "没有正在运行的回合".to_string(),
+        crate::session::InterruptOutcome::ReviewCancelled { review_id } => {
+            format!("已取消后台自审 {review_id}")
+        }
+        crate::session::InterruptOutcome::Starting => "回合正在启动，请稍后再试".to_string(),
+    };
+    if killed > 0 {
+        text.push_str(&format!("\n已停止 {killed} 个后台进程"));
+    }
+    text
+}
+
+/// Deliver through the outbox so a crash between generation and send cannot
+/// lose the answer; fall back to one direct send when the ledger is unusable.
+pub(crate) async fn deliver_text(state: &AppState, chat_id: ChatId, text: &str) {
+    let final_text = if text.trim().is_empty() {
+        "完成"
+    } else {
+        text.trim()
+    };
+    if let Err(err) = crate::telegram::outbox::enqueue_and_send(state, chat_id.0, final_text).await
+    {
+        log::warn!("telegram outbox enqueue failed, direct fallback: {err:#}");
+        match state.telegram_client() {
+            Ok(client) => {
+                if let Err(err) =
+                    send_text_with_id(client, &state.config.telegram, chat_id.0, final_text).await
+                {
+                    log::warn!("telegram direct fallback failed: {err:#}");
+                }
+            }
+            Err(err) => log::warn!("telegram direct fallback unavailable: {err:#}"),
+        }
+    }
+}

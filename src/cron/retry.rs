@@ -36,8 +36,7 @@ pub fn looks_unreachable(error: &str) -> bool {
     static UNREACHABLE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?i)timeout|timed out|connect|connection|dns|network|unreachable|temporarily|sending request|client error|5\d\d|超时|连接|网络",
-        )
-        .unwrap()
+        ).expect("static regex is valid")
     });
     UNREACHABLE.is_match(error)
 }
@@ -105,8 +104,9 @@ pub fn plan_retry(
 
 /// Seconds requested by a `retry after Ns` provider error.
 pub fn quota_hold_seconds(error: &str) -> Option<u64> {
-    static RETRY_AFTER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)retry after\s+(\d+)\s*s").unwrap());
+    static RETRY_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)retry after\s+(\d+)\s*s").expect("static regex is valid")
+    });
     RETRY_AFTER
         .captures(error)
         .and_then(|captures| captures.get(1))

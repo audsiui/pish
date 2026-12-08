@@ -1,0 +1,559 @@
+use super::*;
+use std::path::Path;
+
+use teloxide::types::{ChatId, Document, FileMeta, Message, MessageId};
+
+use crate::config::TelegramConfig;
+use crate::paths::PishPaths;
+use crate::telegram::album::ReplyInput;
+use crate::telegram::chunk::utf16_len;
+use crate::turn::TurnEvent;
+
+fn step_event(iteration: u32) -> TurnEvent {
+    TurnEvent::Step {
+        turn_id: "t".into(),
+        iteration,
+        max_iterations: 8,
+    }
+}
+
+fn text_event(text: &str) -> TurnEvent {
+    TurnEvent::Text {
+        turn_id: "t".into(),
+        text: text.into(),
+    }
+}
+
+fn tool_event() -> TurnEvent {
+    TurnEvent::ToolStarted {
+        turn_id: "t".into(),
+        call_id: "c".into(),
+        name: "shell".into(),
+        index: 0,
+        total: 1,
+    }
+}
+
+fn completed_event() -> TurnEvent {
+    TurnEvent::Completed {
+        turn_id: "t".into(),
+        message_id: "m".into(),
+        exit_reason: "completed".into(),
+        usage: crate::usage::TokenUsage::default(),
+        estimated_cost_usd: 0.0,
+    }
+}
+
+fn msg(json: &str) -> Message {
+    serde_json::from_str(json).unwrap()
+}
+
+#[test]
+fn update_gate_covers_latest_busy_force_and_idle() {
+    let info = |available: bool| crate::update::UpdateInfo {
+        available,
+        current_version: "0.0.5".to_string(),
+        latest_version: Some("0.0.6".to_string()),
+        ..Default::default()
+    };
+    let busy = ["s1".to_string()];
+    assert!(matches!(
+        update_gate(&info(false), &[], false),
+        UpdateGate::Latest
+    ));
+    assert!(matches!(
+        update_gate(&info(false), &busy, false),
+        UpdateGate::Latest
+    ));
+    assert!(matches!(
+        update_gate(&info(true), &busy, false),
+        UpdateGate::Busy
+    ));
+    assert!(matches!(
+        update_gate(&info(true), &busy, true),
+        UpdateGate::Proceed
+    ));
+    assert!(matches!(
+        update_gate(&info(true), &[], false),
+        UpdateGate::Proceed
+    ));
+}
+
+#[test]
+fn reply_input_prefers_partial_quote() {
+    let quoted = msg(r#"{
+          "message_id": 10,
+          "date": 0,
+          "chat": {"id": 1, "type": "private"},
+          "text": "这个为什么失败",
+          "quote": {"text": "原始", "position": 0},
+          "reply_to_message": {
+            "message_id": 9,
+            "date": 0,
+            "chat": {"id": 1, "type": "private"},
+            "text": "原始问题"
+          }
+        }"#);
+    let reply = ReplyInput::from_message(&quoted).expect("reply");
+    assert_eq!(reply.partial.as_deref(), Some("原始"));
+    assert_eq!(reply.full.as_deref(), Some("原始问题"));
+    assert_eq!(reply.id, MessageId(9));
+}
+
+#[test]
+fn reply_input_falls_back_to_full_text() {
+    let quoted = msg(r#"{
+          "message_id": 10,
+          "date": 0,
+          "chat": {"id": 1, "type": "private"},
+          "text": "这个为什么失败",
+          "reply_to_message": {
+            "message_id": 9,
+            "date": 0,
+            "chat": {"id": 1, "type": "private"},
+            "text": "原始问题"
+          }
+        }"#);
+    let reply = ReplyInput::from_message(&quoted).expect("reply");
+    assert_eq!(reply.partial, None);
+    assert_eq!(reply.full.as_deref(), Some("原始问题"));
+}
+
+#[test]
+fn reply_input_without_reply_is_none() {
+    let plain = msg(r#"{
+          "message_id": 10,
+          "date": 0,
+          "chat": {"id": 1, "type": "private"},
+          "text": "没有引用"
+        }"#);
+    assert!(ReplyInput::from_message(&plain).is_none());
+}
+
+#[test]
+fn reply_to_media_has_no_body() {
+    let quoted = msg(r#"{
+          "message_id": 10,
+          "date": 0,
+          "chat": {"id": 1, "type": "private"},
+          "text": "这张图哪里有问题",
+          "reply_to_message": {
+            "message_id": 9,
+            "date": 0,
+            "chat": {"id": 1, "type": "private"},
+            "photo": [
+              {"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}
+            ]
+          }
+        }"#);
+    let reply = ReplyInput::from_message(&quoted).expect("reply");
+    assert_eq!(reply.full, None);
+    assert_eq!(reply.partial, None);
+}
+
+#[test]
+fn quote_prefix_labels_and_truncates() {
+    assert_eq!(
+        quote_block("  原始问题  ", false),
+        "[引用: 「原始问题」]\n\n"
+    );
+    assert_eq!(
+        quote_block("选中", true),
+        "[引用（选中片段）: 「选中」]\n\n"
+    );
+
+    let long = "字".repeat(2200);
+    let truncated = truncate_chars(&long, QUOTE_MAX_CHARS);
+    assert_eq!(truncated.chars().count(), QUOTE_MAX_CHARS + 1);
+    assert!(truncated.ends_with('…'));
+    assert_eq!(truncate_chars("短", QUOTE_MAX_CHARS), "短");
+}
+
+#[test]
+fn terminal_reaction_maps_each_terminal_event() {
+    assert_eq!(
+        terminal_reaction(&completed_event()),
+        Some(Some(REACTION_DONE))
+    );
+    assert_eq!(
+        terminal_reaction(&TurnEvent::Failed {
+            turn_id: "t".into(),
+            error: "boom".into(),
+            exit_reason: "failed".into(),
+        }),
+        Some(Some(REACTION_FAILED))
+    );
+    // A stop is the user's own decision, not a failure: clear the reaction.
+    assert_eq!(
+        terminal_reaction(&TurnEvent::Interrupted {
+            turn_id: "t".into(),
+            reason: "user".into(),
+        }),
+        Some(None)
+    );
+    // Nothing in between touches the acknowledgement.
+    assert_eq!(terminal_reaction(&step_event(1)), None);
+    assert_eq!(terminal_reaction(&text_event("继续")), None);
+    assert_eq!(
+        terminal_reaction(&TurnEvent::Started {
+            turn_id: "t".into(),
+            admission_id: None,
+        }),
+        None
+    );
+}
+
+#[test]
+fn reaction_defaults_are_on() {
+    let config = TelegramConfig::default();
+    assert!(config.reactions);
+    assert_eq!(config.album_debounce_ms, 800);
+}
+
+/// Drives the exact segmentation the event loop uses and collects the text
+/// it would hand to `deliver_text`.
+fn reply_messages(events: &[TurnEvent]) -> Vec<String> {
+    let mut segments = ReplySegments::default();
+    events
+        .iter()
+        .filter_map(|event| segments.apply(event))
+        .collect()
+}
+
+#[test]
+fn each_iteration_becomes_its_own_message() {
+    let messages = reply_messages(&[
+        step_event(1),
+        text_event("A"),
+        step_event(2),
+        text_event("B"),
+        completed_event(),
+    ]);
+    assert_eq!(messages, ["A", "B"]);
+}
+
+#[test]
+fn tool_call_flushes_pending_prose() {
+    let messages = reply_messages(&[
+        step_event(1),
+        text_event("先查一下"),
+        tool_event(),
+        text_event("结果如下"),
+        completed_event(),
+    ]);
+    assert_eq!(messages, ["先查一下", "结果如下"]);
+}
+
+#[test]
+fn completed_after_flush_sends_no_placeholder() {
+    let messages = reply_messages(&[
+        step_event(1),
+        text_event("A"),
+        tool_event(),
+        completed_event(),
+    ]);
+    assert_eq!(messages, ["A"]);
+}
+
+#[test]
+fn empty_turn_keeps_completion_placeholder() {
+    assert_eq!(reply_messages(&[step_event(1), completed_event()]), [""]);
+}
+
+#[test]
+fn every_boundary_flushes_the_prose_before_it() {
+    // Dedup is by content, not by iteration number, so any Step or
+    // ToolStarted is a boundary. A duplicate Step therefore splits: the
+    // text between the two boundaries is two distinct segments.
+    let messages = reply_messages(&[
+        step_event(1),
+        text_event("A"),
+        step_event(1),
+        text_event("B"),
+        completed_event(),
+    ]);
+    assert_eq!(messages, ["A", "B"]);
+}
+
+#[test]
+fn identical_segment_is_never_sent_twice() {
+    // Same prose before and after a boundary: the second delivery is
+    // suppressed by content dedup instead of duplicating the message.
+    let messages = reply_messages(&[
+        step_event(1),
+        text_event("same text"),
+        step_event(2),
+        text_event("same   text"),
+        completed_event(),
+    ]);
+    assert_eq!(messages, ["same text"]);
+}
+
+#[test]
+fn prose_survives_reordered_step_events() {
+    // A Step arriving before its own Text must not lose or merge it.
+    let messages = reply_messages(&[
+        step_event(2),
+        text_event("second"),
+        step_event(1),
+        text_event(" first"),
+        completed_event(),
+    ]);
+    assert_eq!(messages, ["second", "first"]);
+}
+
+#[test]
+fn file_size_limit_rejects_oversized() {
+    assert!(ensure_file_size(20, 20, "test").is_ok());
+    let err = ensure_file_size(21, 20, "test").unwrap_err();
+    assert!(err.to_string().contains("文件过大"));
+}
+
+#[test]
+fn rich_delivery_is_gated_for_cjk_and_details_math() {
+    let table = "| 名称 | 数值 |\n| --- | --- |\n| 甲 | 1 |";
+    let defaults = TelegramConfig::default();
+    assert!(rich::has_cjk(table));
+    assert!(rich_ok(
+        &TelegramConfig::default(),
+        "| a | b |\n| --- | --- |\n| 1 | 2 |"
+    ));
+    assert!(
+        !rich_ok(&defaults, table),
+        "CJK rich rendering is off by default"
+    );
+    let cjk_allowed = TelegramConfig {
+        allow_cjk_rich_messages: true,
+        ..TelegramConfig::default()
+    };
+    assert!(rich_ok(&cjk_allowed, table));
+    let disabled = TelegramConfig {
+        rich_messages: false,
+        ..TelegramConfig::default()
+    };
+    assert!(!rich_ok(&disabled, "| a | b |\n| --- | --- |\n| 1 | 2 |"));
+    assert!(!rich_ok(
+        &TelegramConfig::default(),
+        "<details><summary>s</summary>$$x$$</details>"
+    ));
+}
+
+#[test]
+fn prepare_rich_parts_keeps_normalized_parts_under_the_cap() {
+    // Each soft break gains two spaces, so a raw part at the cap grows past it.
+    let text = "abcdefghij\n".repeat(4000);
+    let parts = prepare_rich_parts(&text);
+    assert!(parts.len() > 1, "{parts:?}");
+    for part in &parts {
+        let normalized = part.normalized.chars().count();
+        assert!(
+            normalized <= rich::RICH_MAX_CHARS,
+            "normalized part over the cap: {normalized}"
+        );
+        // The raw part is what a MarkdownV2 fallback sends.
+        assert!(part.raw.contains("abcdefghij"), "{}", part.raw);
+    }
+}
+
+#[test]
+fn render_markdown_chunks_stays_under_the_ceiling_in_one_render() {
+    // The counters are process-global; hold the perf guard so a concurrent
+    // test cannot reset them mid-measurement.
+    let _perf = crate::perf::guard();
+    crate::perf::reset();
+    // Every `.` escapes to `\.`, so the rendered text is much longer than
+    // the raw markdown.
+    let text = format!("**{}**", "a. ".repeat(3000));
+    let (chunks, oversized) = render_markdown_chunks(&text);
+    assert!(
+        !oversized,
+        "a scalable reply must not need the document fallback"
+    );
+    assert!(chunks.len() > 1);
+    for chunk in &chunks {
+        assert!(
+            utf16_len(chunk) <= MAX_MESSAGE_UTF16,
+            "formatted chunk over the ceiling: {}",
+            utf16_len(chunk)
+        );
+    }
+    assert_eq!(
+        crate::perf::snapshot().markdown_renders,
+        1,
+        "the whole reply is rendered exactly once"
+    );
+}
+
+#[test]
+fn truncate_counts_utf16_units() {
+    let text = "😀".repeat(3000);
+    assert_eq!(utf16_len(&text), 6000);
+    let truncated = truncate(&text, MAX_MESSAGE_UTF16);
+    assert!(utf16_len(&truncated) <= MAX_MESSAGE_UTF16);
+    assert!(truncated.ends_with("[truncated]"));
+    assert!(truncated.starts_with('😀'));
+}
+
+#[test]
+fn stop_reports_no_running_turn() {
+    assert_eq!(
+        super::interrupt_message(&crate::session::InterruptOutcome::NotRunning, 0),
+        "没有正在运行的回合"
+    );
+    assert!(
+        super::interrupt_message(
+            &crate::session::InterruptOutcome::Interrupted {
+                turn_id: "turn-1".to_string()
+            },
+            2
+        )
+        .contains("已停止 2 个后台进程")
+    );
+    assert_eq!(
+        super::interrupt_message(
+            &crate::session::InterruptOutcome::ReviewCancelled {
+                review_id: "review-1".to_string()
+            },
+            0
+        ),
+        "已取消后台自审 review-1"
+    );
+}
+
+#[test]
+fn command_menu_is_valid() {
+    let mut seen = std::collections::HashSet::new();
+    for (name, description) in COMMANDS {
+        assert!(!name.is_empty() && name.len() <= 32, "{name}");
+        assert!(
+            name.chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'),
+            "{name}"
+        );
+        assert!(seen.insert(*name), "duplicate command: {name}");
+        assert!(
+            (3..=256).contains(&description.chars().count()),
+            "{name}: {description}"
+        );
+    }
+    assert!(COMMANDS.len() >= 10);
+}
+
+#[test]
+fn history_and_read_args_parse() {
+    assert_eq!(parse_history_args("").unwrap(), (100, None));
+    assert_eq!(parse_history_args("20 --before 7").unwrap(), (20, Some(7)));
+    assert!(parse_history_args("--before").is_err());
+    assert!(parse_history_args("--before x").is_err());
+    assert!(parse_history_args("oops").is_err());
+    assert_eq!(parse_read_args("abc").unwrap(), ("abc", 5));
+    assert_eq!(parse_read_args("abc 12").unwrap(), ("abc", 12));
+    assert!(parse_read_args("abc 21").is_err());
+    assert!(parse_read_args("").is_err());
+}
+
+#[tokio::test]
+async fn duplicate_telegram_message_creates_one_admission() {
+    let dir = std::env::temp_dir().join(format!("pish-tg-admit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = PishPaths {
+        home: dir.to_path_buf(),
+        config: dir.join("config.json"),
+        db: dir.join("state.db"),
+        lock: dir.join("pish.lock"),
+        socket: dir.join("pish.sock"),
+        logs: dir.join("logs"),
+        memories: dir.join("memories"),
+        skills: dir.join("skills"),
+        attachments: dir.join("attachments"),
+    };
+    let store = crate::store::Store::open(&paths).await.unwrap();
+    store
+        .create_session("s1", "t", "m", "system")
+        .await
+        .unwrap();
+    let submission_id = telegram_submission_id(ChatId(42), MessageId(7));
+    let mut ids = Vec::new();
+    for admission_id in ["a1", "a2"] {
+        let (row, created) = store
+            .enqueue_admission(crate::store::SubmitAdmission {
+                kind: "user",
+                id: admission_id,
+                session_id: "s1",
+                submission_id: &submission_id,
+                text: "hi",
+                origin: Some("telegram:42"),
+                images_json: "[]",
+            })
+            .await
+            .unwrap();
+        ids.push((row.id, created));
+    }
+    assert!(ids[0].1, "first delivery must enqueue");
+    assert!(!ids[1].1, "redelivery must reuse the admission");
+    assert_eq!(ids[0].0, ids[1].0);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn submission_ids_are_unique_per_message() {
+    assert_eq!(
+        telegram_submission_id(ChatId(42), MessageId(7)),
+        "telegram:42:7"
+    );
+    assert_ne!(
+        telegram_submission_id(ChatId(42), MessageId(7)),
+        telegram_submission_id(ChatId(42), MessageId(8))
+    );
+}
+
+#[test]
+fn media_kind_routes_by_extension() {
+    assert_eq!(media_kind(Path::new("a.jpg")), TelegramMediaKind::Photo);
+    assert_eq!(media_kind(Path::new("a.gif")), TelegramMediaKind::Animation);
+    assert_eq!(media_kind(Path::new("a.ogg")), TelegramMediaKind::Voice);
+    assert_eq!(media_kind(Path::new("a.mp3")), TelegramMediaKind::Audio);
+    assert_eq!(media_kind(Path::new("a.mp4")), TelegramMediaKind::Video);
+    assert_eq!(media_kind(Path::new("a.pdf")), TelegramMediaKind::Document);
+}
+
+#[test]
+fn outbound_targets_must_match_whitelist() {
+    let config = TelegramConfig {
+        bot_token: "token".to_string(),
+        allowed_user_id: Some(42),
+        ..TelegramConfig::default()
+    };
+    assert!(ensure_allowed_chat(&config, 42).is_ok());
+    assert!(ensure_allowed_chat(&config, 43).is_err());
+    assert!(ensure_allowed_chat(&config, -100).is_err());
+}
+
+#[test]
+fn image_document_detection_uses_mime_and_extension() {
+    let png = Document {
+        file: FileMeta {
+            id: "id".into(),
+            unique_id: "unique".into(),
+            size: 0,
+        },
+        thumbnail: None,
+        file_name: Some("shot.png".to_string()),
+        mime_type: None,
+    };
+    assert_eq!(image_document_mime(&png), Some("image/png"));
+
+    let text = Document {
+        file: FileMeta {
+            id: "id".into(),
+            unique_id: "unique".into(),
+            size: 0,
+        },
+        thumbnail: None,
+        file_name: Some("notes.txt".to_string()),
+        mime_type: None,
+    };
+    assert_eq!(image_document_mime(&text), None);
+}

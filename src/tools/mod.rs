@@ -65,11 +65,14 @@ pub struct ToolRuntime {
 
 impl ToolRuntime {
     pub fn queue_image(&self, image: StoredImage) {
-        self.pending_images.lock().unwrap().push(image);
+        self.pending_images
+            .lock()
+            .expect("lock poisoned")
+            .push(image);
     }
 
     pub fn take_pending_images(&self) -> Vec<StoredImage> {
-        std::mem::take(&mut *self.pending_images.lock().unwrap())
+        std::mem::take(&mut *self.pending_images.lock().expect("lock poisoned"))
     }
 }
 

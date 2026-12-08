@@ -149,7 +149,7 @@ fn list_files_blocking(
 
     let total_count = entries.len();
     if scan_all {
-        entries.sort_by(|left, right| right.0.cmp(&left.0));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     }
     let truncated = total_count > limit;
     entries.truncate(limit);
