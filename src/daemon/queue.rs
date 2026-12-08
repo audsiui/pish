@@ -278,6 +278,7 @@ pub(crate) async fn restore_queued_admissions_with(
                 text: admission.text.clone(),
                 images,
                 origin: admission.origin.clone(),
+                origin_message_id: None,
                 clarify: restored_interactive,
             },
             kind,

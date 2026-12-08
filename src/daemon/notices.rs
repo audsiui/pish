@@ -28,6 +28,7 @@ pub(crate) async fn start_notice_turn(state: Arc<AppState>, session: Arc<Session
         text: text.clone(),
         images: Vec::new(),
         origin: origin.clone(),
+        origin_message_id: None,
         // A notice turn has no viewer that could answer (see PromptKind::Notice).
         clarify: false,
     };
@@ -149,7 +150,7 @@ pub(crate) async fn telegram_queue_delivery_with(
                     text.trim().to_string()
                 };
                 if let Err(err) =
-                    outbox::enqueue_and_send_with(&state, chat_id, &answer, sender).await
+                    outbox::enqueue_and_send_with(&state, chat_id, &answer, None, sender).await
                 {
                     log::warn!("Telegram 队列最终答案投递失败: {err:#}");
                 }
@@ -162,7 +163,7 @@ pub(crate) async fn telegram_queue_delivery_with(
                     format!("{}\n\n[已中断: {reason}]", text.trim())
                 };
                 if let Err(err) =
-                    outbox::enqueue_and_send_with(&state, chat_id, &answer, sender).await
+                    outbox::enqueue_and_send_with(&state, chat_id, &answer, None, sender).await
                 {
                     log::warn!("Telegram 队列中断状态投递失败: {err:#}");
                 }
@@ -171,7 +172,7 @@ pub(crate) async fn telegram_queue_delivery_with(
             TurnEvent::Failed { error, .. } => {
                 let answer = format!("失败: {error}");
                 if let Err(err) =
-                    outbox::enqueue_and_send_with(&state, chat_id, &answer, sender).await
+                    outbox::enqueue_and_send_with(&state, chat_id, &answer, None, sender).await
                 {
                     log::warn!("Telegram 队列失败状态投递失败: {err:#}");
                 }
@@ -238,12 +239,18 @@ pub(crate) async fn deliver_notice_events(
 /// Notices use the same ledger as final replies; a DB failure still tries one
 /// direct send so a broken outbox cannot swallow the notification.
 pub(crate) async fn deliver_notice(state: &AppState, chat_id: i64, text: &str) {
-    if let Err(err) = crate::telegram::outbox::enqueue_and_send(state, chat_id, text).await {
+    if let Err(err) = crate::telegram::outbox::enqueue_and_send(state, chat_id, text, None).await {
         log::warn!("后台通知入队失败，直接发送: {err:#}");
         if let Err(err) = match state.telegram_client() {
             Ok(client) => {
-                crate::telegram::send_text_with_id(client, &state.config.telegram, chat_id, text)
-                    .await
+                crate::telegram::send_text_with_id(
+                    client,
+                    &state.config.telegram,
+                    chat_id,
+                    text,
+                    None,
+                )
+                .await
             }
             Err(err) => Err(err),
         } {

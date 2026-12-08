@@ -159,16 +159,16 @@ pub(crate) async fn telegram_events(
                     }
                     TurnEvent::Interrupted { reason, .. } => {
                         if let Some(text) = segments.take() {
-                            deliver_text(&state, chat_id, &text).await;
+                            deliver_text(&state, chat_id, &text, trigger).await;
                         }
-                        deliver_text(&state, chat_id, &format!("已中断（{reason}）")).await;
+                        deliver_text(&state, chat_id, &format!("已中断（{reason}）"), trigger).await;
                         break;
                     }
                     TurnEvent::Failed { error, .. } => {
                         if let Some(text) = segments.take() {
-                            deliver_text(&state, chat_id, &text).await;
+                            deliver_text(&state, chat_id, &text, trigger).await;
                         }
-                        deliver_text(&state, chat_id, &format!("失败: {error}")).await;
+                        deliver_text(&state, chat_id, &format!("失败: {error}"), trigger).await;
                         break;
                     }
                     TurnEvent::ClarifyRequested {
@@ -182,7 +182,7 @@ pub(crate) async fn telegram_events(
                         ..
                     } => {
                         if let Some(text) = segments.take() {
-                            deliver_text(&state, chat_id, &text).await;
+                            deliver_text(&state, chat_id, &text, trigger).await;
                         }
                         // The bot is waiting on a person, not generating.
                         started = false;
@@ -203,6 +203,7 @@ pub(crate) async fn telegram_events(
                             chat_id,
                             &session_id,
                             &pending,
+                            Some(trigger),
                         )
                         .await
                         {
@@ -218,7 +219,10 @@ pub(crate) async fn telegram_events(
                                 let fallback =
                                     crate::telegram::interaction::clarify_card_text(&pending);
                                 match crate::telegram::interaction::send_plain_clarify_card(
-                                    &bot, chat_id, &fallback,
+                                    &bot,
+                                    chat_id,
+                                    &fallback,
+                                    Some(trigger),
                                 )
                                 .await
                                 {
@@ -273,9 +277,9 @@ pub(crate) async fn telegram_events(
                             // Flush the prose that preceded the notice so the
                             // chat keeps chronological order.
                             if let Some(text) = segments.take() {
-                                deliver_text(&state, chat_id, &text).await;
+                                deliver_text(&state, chat_id, &text, trigger).await;
                             }
-                            deliver_text(&state, chat_id, &message).await;
+                            deliver_text(&state, chat_id, &message, trigger).await;
                             if is_issue {
                                 compaction_issue_notified = true;
                             }
@@ -284,7 +288,7 @@ pub(crate) async fn telegram_events(
                     settled => {
                         let completed = matches!(settled, TurnEvent::Completed { .. });
                         if let Some(text) = segments.apply(&settled) {
-                            deliver_text(&state, chat_id, &text).await;
+                            deliver_text(&state, chat_id, &text, trigger).await;
                         }
                         if completed {
                             break;
@@ -300,6 +304,7 @@ pub(crate) async fn telegram_events(
 pub(crate) async fn telegram_compaction_events(
     state: Arc<AppState>,
     chat_id: ChatId,
+    reply_to: MessageId,
     mut rx: tokio::sync::broadcast::Receiver<TurnEvent>,
 ) {
     loop {
@@ -337,7 +342,8 @@ pub(crate) async fn telegram_compaction_events(
             _ => continue,
         };
         if let Err(err) =
-            crate::telegram::outbox::enqueue_and_send(&state, chat_id.0, &message).await
+            crate::telegram::outbox::enqueue_and_send(&state, chat_id.0, &message, Some(reply_to))
+                .await
         {
             log::warn!("发送压缩状态失败: {err:#}");
         }
@@ -370,19 +376,32 @@ pub(crate) fn interrupt_message(
 
 /// Deliver through the outbox so a crash between generation and send cannot
 /// lose the answer; fall back to one direct send when the ledger is unusable.
-pub(crate) async fn deliver_text(state: &AppState, chat_id: ChatId, text: &str) {
+pub(crate) async fn deliver_text(
+    state: &AppState,
+    chat_id: ChatId,
+    text: &str,
+    reply_to: MessageId,
+) {
     let final_text = if text.trim().is_empty() {
         "完成"
     } else {
         text.trim()
     };
-    if let Err(err) = crate::telegram::outbox::enqueue_and_send(state, chat_id.0, final_text).await
+    if let Err(err) =
+        crate::telegram::outbox::enqueue_and_send(state, chat_id.0, final_text, Some(reply_to))
+            .await
     {
         log::warn!("telegram outbox enqueue failed, direct fallback: {err:#}");
         match state.telegram_client() {
             Ok(client) => {
-                if let Err(err) =
-                    send_text_with_id(client, &state.config.telegram, chat_id.0, final_text).await
+                if let Err(err) = send_text_with_id(
+                    client,
+                    &state.config.telegram,
+                    chat_id.0,
+                    final_text,
+                    Some(reply_to),
+                )
+                .await
                 {
                     log::warn!("telegram direct fallback failed: {err:#}");
                 }

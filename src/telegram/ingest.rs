@@ -103,6 +103,7 @@ pub(crate) async fn handle_message(
                     "你的 Telegram 用户 ID 是 {}。\n把它填到 ~/.pish/config.json 的 telegram.allowed_user_id，或重新运行 pish setup。",
                     user.id.0
                 ),
+                Some(msg.id),
             )
             .await?;
         }
@@ -176,6 +177,7 @@ pub(crate) async fn handle_message(
             chat_id,
             &text,
             reply.as_ref().map(|reply| reply.id.0),
+            msg.id,
         )
         .await?
     {
@@ -244,6 +246,7 @@ pub(crate) async fn handle_message(
             text: input_text,
             images,
             origin: Some(format!("telegram:{}", chat_id.0)),
+            origin_message_id: Some(msg.id.0),
             clarify: true,
         },
         telegram_submission_id(chat_id, msg.id),

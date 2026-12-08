@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use teloxide::types::MessageId;
 
 use crate::compress;
 use crate::compression;
@@ -503,6 +504,7 @@ pub(crate) fn build_runtime(
 ) -> ToolRuntime {
     let telegram_config = ctx.state.config.telegram.clone();
     let file_client = ctx.state.telegram_client.get().cloned();
+    let origin_message_id = ctx.input.origin_message_id;
     let file_sender: tools::FileSender = Arc::new(move |origin, path| {
         let config = telegram_config.clone();
         let client = file_client.clone();
@@ -514,7 +516,8 @@ pub(crate) fn build_runtime(
                 .strip_prefix("telegram:")
                 .ok_or_else(|| anyhow::anyhow!("只有 Telegram 入口支持发送文件"))?;
             let chat_id = chat.parse::<i64>().context("无效的 Telegram chat id")?;
-            crate::telegram::send_file(&client, &config, chat_id, &path).await?;
+            let reply_to = origin_message_id.map(MessageId);
+            crate::telegram::send_file(&client, &config, chat_id, &path, reply_to).await?;
             Ok(format!("已发送文件: {}", path.display()))
         })
     });

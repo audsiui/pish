@@ -3,6 +3,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use teloxide::types::MessageId;
+
 use crate::config::TelegramConfig;
 use crate::daemon::AppState;
 use crate::store::Store;
@@ -44,6 +46,7 @@ pub trait TelegramSender: Send + Sync {
         &'a self,
         chat_id: i64,
         text: &'a str,
+        reply_to: Option<MessageId>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<i32>>> + Send + 'a>>;
 }
 
@@ -57,10 +60,11 @@ impl TelegramSender for BotSender {
         &'a self,
         chat_id: i64,
         text: &'a str,
+        reply_to: Option<MessageId>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<i32>>> + Send + 'a>> {
         let (client, config) = (self.client.clone(), self.config.clone());
         Box::pin(async move {
-            crate::telegram::send_text_with_id(&client, &config, chat_id, text).await
+            crate::telegram::send_text_with_id(&client, &config, chat_id, text, reply_to).await
         })
     }
 }
@@ -75,12 +79,23 @@ fn bot_sender(state: &AppState) -> Option<BotSender> {
 
 /// Queue a final reply and try to deliver it immediately. Only a failed
 /// enqueue is an error: a failed send stays pending for the worker.
-pub async fn enqueue_and_send(state: &AppState, chat_id: i64, text: &str) -> anyhow::Result<()> {
+///
+/// The reply anchor lives only in this call: the ledger has no column for it, so
+/// a retry, a crash recovery or a restart delivers the same text unanchored
+/// rather than paying for a migration.
+pub async fn enqueue_and_send(
+    state: &AppState,
+    chat_id: i64,
+    text: &str,
+    reply_to: Option<MessageId>,
+) -> anyhow::Result<()> {
     let store = state.sessions.store();
     let row = store
         .enqueue_telegram_message(chat_id, text, "final")
         .await?;
-    flush_row(state, &row).await;
+    if let Some(sender) = bot_sender(state) {
+        flush_one_with(store, &row, &sender, reply_to).await;
+    }
     Ok(())
 }
 
@@ -90,29 +105,22 @@ pub async fn enqueue_and_send_with(
     state: &AppState,
     chat_id: i64,
     text: &str,
+    reply_to: Option<MessageId>,
     sender: &dyn TelegramSender,
 ) -> anyhow::Result<()> {
     let store = state.sessions.store();
     let row = store
         .enqueue_telegram_message(chat_id, text, "final")
         .await?;
-    flush_one_with(store, &row, sender).await;
+    flush_one_with(store, &row, sender, reply_to).await;
     Ok(())
-}
-
-/// Flush one already-loaded row; a caller that just enqueued or scanned it
-/// already has everything the send needs.
-pub async fn flush_row(state: &AppState, row: &crate::store::TelegramOutboxRow) -> bool {
-    let Some(sender) = bot_sender(state) else {
-        return false;
-    };
-    flush_one_with(state.sessions.store(), row, &sender).await
 }
 
 async fn flush_one_with(
     store: &Store,
     row: &crate::store::TelegramOutboxRow,
     sender: &dyn TelegramSender,
+    reply_to: Option<MessageId>,
 ) -> bool {
     if row.status != "pending" {
         return false;
@@ -133,7 +141,7 @@ async fn flush_one_with(
         row.text.clone()
     };
 
-    match sender.send(row.chat_id, &text).await {
+    match sender.send(row.chat_id, &text, reply_to).await {
         Ok(message_id) => {
             if let Err(err) = store
                 .mark_telegram_delivered(id, message_id.map(i64::from))
@@ -181,7 +189,8 @@ async fn flush_due_with(store: &Store, sender: &dyn TelegramSender) -> usize {
     };
     let mut delivered = 0;
     for row in due {
-        if flush_one_with(store, &row, sender).await {
+        // A retry has no trigger in hand: the ledger never stored one.
+        if flush_one_with(store, &row, sender, None).await {
             delivered += 1;
         }
     }
@@ -231,7 +240,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingSender {
-        sent: Mutex<Vec<(i64, String)>>,
+        sent: Mutex<Vec<(i64, String, Option<MessageId>)>>,
         fail_remaining: AtomicUsize,
     }
 
@@ -243,7 +252,7 @@ mod tests {
             }
         }
 
-        fn sent(&self) -> Vec<(i64, String)> {
+        fn sent(&self) -> Vec<(i64, String, Option<MessageId>)> {
             self.sent.lock().unwrap().clone()
         }
     }
@@ -253,13 +262,17 @@ mod tests {
             &'a self,
             chat_id: i64,
             text: &'a str,
+            reply_to: Option<MessageId>,
         ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<i32>>> + Send + 'a>> {
             Box::pin(async move {
                 if self.fail_remaining.load(Ordering::SeqCst) > 0 {
                     self.fail_remaining.fetch_sub(1, Ordering::SeqCst);
                     anyhow::bail!("telegram unavailable");
                 }
-                self.sent.lock().unwrap().push((chat_id, text.to_string()));
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push((chat_id, text.to_string(), reply_to));
                 Ok(Some(4242))
             })
         }
@@ -290,7 +303,7 @@ mod tests {
             .enqueue_telegram_message(42, "hello", "final")
             .await
             .unwrap();
-        assert!(!flush_one_with(&store, &row, &sender).await);
+        assert!(!flush_one_with(&store, &row, &sender, None).await);
 
         let row = store.get_telegram_message(&row.id).await.unwrap().unwrap();
         assert_eq!(row.status, "pending");
@@ -302,15 +315,44 @@ mod tests {
         );
         assert!(sender.sent().is_empty());
 
-        assert!(flush_one_with(&store, &row, &sender).await);
+        assert!(flush_one_with(&store, &row, &sender, None).await);
         let row = store.get_telegram_message(&row.id).await.unwrap().unwrap();
         assert_eq!(row.status, "delivered");
         assert_eq!(row.telegram_message_id, Some(4242));
         assert_eq!(
             sender.sent(),
-            vec![(42, "hello".to_string())],
+            vec![(42, "hello".to_string(), None)],
             "exactly one delivery"
         );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn telegram_outbox_forwards_the_reply_anchor() {
+        let (store, dir) = test_store("anchor").await;
+        let sender = RecordingSender::default();
+
+        let anchored = store
+            .enqueue_telegram_message(42, "answer", "final")
+            .await
+            .unwrap();
+        assert!(
+            flush_one_with(&store, &anchored, &sender, Some(MessageId(77))).await,
+            "the first delivery carries the anchor"
+        );
+
+        let plain = store
+            .enqueue_telegram_message(42, "push", "final")
+            .await
+            .unwrap();
+        assert!(flush_one_with(&store, &plain, &sender, None).await);
+
+        let sent = sender.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], (42, "answer".to_string(), Some(MessageId(77))));
+        assert_eq!(sent[1], (42, "push".to_string(), None));
 
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -343,10 +385,10 @@ mod tests {
             .unwrap();
         let sender = RecordingSender::default();
         let current = store.get_telegram_message(&row.id).await.unwrap().unwrap();
-        assert!(flush_one_with(&store, &current, &sender).await);
+        assert!(flush_one_with(&store, &current, &sender, None).await);
         let delivered = store.get_telegram_message(&row.id).await.unwrap().unwrap();
         assert_eq!(delivered.status, "delivered");
-        assert!(!flush_one_with(&store, &delivered, &sender).await);
+        assert!(!flush_one_with(&store, &delivered, &sender, None).await);
         assert_eq!(sender.sent().len(), 1, "delivered exactly once");
 
         drop(store);
@@ -391,7 +433,7 @@ mod tests {
             // The send path uses the row it was handed, so re-read it: a stale
             // copy would retry with the original attempt count forever.
             let current = store.get_telegram_message(&row.id).await.unwrap().unwrap();
-            assert!(!flush_one_with(&store, &current, &sender).await);
+            assert!(!flush_one_with(&store, &current, &sender, None).await);
         }
         let row = store.get_telegram_message(&row.id).await.unwrap().unwrap();
         assert_eq!(row.status, "abandoned");
@@ -421,7 +463,7 @@ mod tests {
         assert_eq!(row.recovered, 1);
 
         let sender = RecordingSender::default();
-        assert!(flush_one_with(&store, &row, &sender).await);
+        assert!(flush_one_with(&store, &row, &sender, None).await);
         let sent = sender.sent();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].1.starts_with(RECOVERED_PREFIX), "{}", sent[0].1);
@@ -451,6 +493,11 @@ mod tests {
         assert_eq!(flush_due_with(&store, &sender).await, 1);
         assert_eq!(sender.sent().len(), 1);
         assert_eq!(sender.sent()[0].1, "first");
+        assert_eq!(
+            sender.sent()[0].2,
+            None,
+            "the retry worker never has a trigger to anchor to"
+        );
         let first = store
             .get_telegram_message(&first.id)
             .await

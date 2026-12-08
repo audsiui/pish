@@ -1046,7 +1046,7 @@ async fn attach_running_turn_receives_future_text() {
 
 #[derive(Default)]
 struct RecordingSender {
-    sent: std::sync::Mutex<Vec<(i64, String)>>,
+    sent: std::sync::Mutex<Vec<(i64, String, Option<teloxide::types::MessageId>)>>,
 }
 
 impl outbox::TelegramSender for RecordingSender {
@@ -1054,13 +1054,14 @@ impl outbox::TelegramSender for RecordingSender {
         &'a self,
         chat_id: i64,
         text: &'a str,
+        reply_to: Option<teloxide::types::MessageId>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<i32>>> + Send + 'a>>
     {
         Box::pin(async move {
             self.sent
                 .lock()
                 .expect("lock poisoned")
-                .push((chat_id, text.to_string()));
+                .push((chat_id, text.to_string(), reply_to));
             Ok(Some(1))
         })
     }
@@ -1113,7 +1114,7 @@ async fn restored_queue_restore_wiring_sends_final_answer() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0], (42, "notice-reply".to_string()));
+    assert_eq!(sent[0], (42, "notice-reply".to_string(), None));
     wait_idle(&session).await;
     state.sessions.delete(&session.id).await.unwrap();
     let _ = std::fs::remove_dir_all(state.paths.home.clone());
@@ -1149,7 +1150,7 @@ async fn restored_queue_delivers_final_only_once() {
     handle.await.unwrap();
     let sent = sender.sent.lock().expect("lock poisoned").clone();
     assert_eq!(sent.len(), 1, "only the final answer is sent: {sent:?}");
-    assert_eq!(sent[0], (42, "part one part two".to_string()));
+    assert_eq!(sent[0], (42, "part one part two".to_string(), None));
     let rows = state
         .sessions
         .store()

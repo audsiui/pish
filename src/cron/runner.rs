@@ -261,6 +261,7 @@ async fn run_agent_turn(
             text: prompt.clone(),
             images: Vec::new(),
             origin,
+            origin_message_id: None,
             // Nobody reads a cron turn's stream, so it must never ask.
             clarify: false,
         },

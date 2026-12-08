@@ -20,6 +20,9 @@ pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageData>,
     pub origin: Option<String>,
+    /// The Telegram message that triggered this turn, so media the agent sends
+    /// mid-turn can answer it instead of starting its own thread.
+    pub origin_message_id: Option<i32>,
     /// The submitting surface renders `ClarifyRequested` and answers it.
     /// Delivery-only consumers (headless CLI, restarted queue delivery) leave
     /// this false so `clarify` reports unavailable at once instead of waiting
@@ -33,6 +36,7 @@ impl TurnInput {
             text: text.into(),
             images: Vec::new(),
             origin: None,
+            origin_message_id: None,
             clarify: false,
         }
     }

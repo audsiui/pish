@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use teloxide::prelude::*;
-use teloxide::types::ChatId;
+use teloxide::types::{ChatId, MessageId};
 
 use crate::daemon::AppState;
 use crate::turn::{ImageData, TurnInput};
@@ -37,6 +37,12 @@ pub(crate) fn spawn_album_timer(
     });
 }
 
+/// The message an album turn answers: its first member, matching the anchor the
+/// turn itself carries.
+fn album_anchor(batch: &AlbumBatch) -> Option<MessageId> {
+    batch.items.first().map(|item| item.message_id)
+}
+
 /// Read one downloaded album picture into the turn's images.
 pub(crate) async fn read_album_image(path: &Path, mime: &str, images: &mut Vec<ImageData>) {
     match tokio::fs::read(path).await {
@@ -59,7 +65,14 @@ pub(crate) async fn flush_album(
     let session = match ensure_route_session(state, &route).await {
         Ok(session) => session,
         Err(err) => {
-            reply(bot, chat_id, &format!("错误: {err:#}")).await.ok();
+            reply(
+                bot,
+                chat_id,
+                &format!("错误: {err:#}"),
+                album_anchor(&batch),
+            )
+            .await
+            .ok();
             return Ok(());
         }
     };
@@ -93,9 +106,14 @@ pub(crate) async fn flush_album(
         }
     }
     if images.is_empty() && notes.is_empty() {
-        reply(bot, chat_id, "相册里的内容下载失败，已跳过这一组。")
-            .await
-            .ok();
+        reply(
+            bot,
+            chat_id,
+            "相册里的内容下载失败，已跳过这一组。",
+            album_anchor(&batch),
+        )
+        .await
+        .ok();
         return Ok(());
     }
 
@@ -119,6 +137,7 @@ pub(crate) async fn flush_album(
             text,
             images,
             origin: Some(route),
+            origin_message_id: Some(first.message_id.0),
             clarify: true,
         },
         album_submission_id(chat_id, &batch.group_id, first.message_id),

@@ -16,7 +16,9 @@ use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, Messag
 use crate::config::TelegramConfig;
 use crate::daemon::AppState;
 use crate::session::{PendingClarifyInfo, Session, SessionInfo};
-use crate::telegram::{MAX_MESSAGE_UTF16, current_route_session, reply, truncate};
+use crate::telegram::{
+    MAX_MESSAGE_UTF16, current_route_session, reply, reply_parameters, truncate,
+};
 
 const RESUME: &str = "pk:rs:";
 const DELETE_YES: &str = "pk:dyes:";
@@ -380,9 +382,15 @@ fn button_label(title: &str) -> String {
 }
 
 /// `/delete` entry shared by the text command and the button flow.
-pub async fn send_delete_prompt(bot: &Bot, chat_id: ChatId, info: &SessionInfo) -> Result<()> {
+pub async fn send_delete_prompt(
+    bot: &Bot,
+    chat_id: ChatId,
+    info: &SessionInfo,
+    reply_to: MessageId,
+) -> Result<()> {
     bot.send_message(chat_id, truncate(&delete_prompt(info), MAX_MESSAGE_UTF16))
         .reply_markup(delete_confirm_keyboard(&info.id))
+        .reply_parameters(reply_parameters(reply_to))
         .await
         .context("发送删除确认失败")?;
     Ok(())
@@ -395,6 +403,7 @@ pub async fn send_clarify_card(
     chat_id: ChatId,
     session_id: &str,
     pending: &PendingClarifyInfo,
+    reply_to: Option<MessageId>,
 ) -> Result<MessageId> {
     let mut request = bot.send_message(
         chat_id,
@@ -403,6 +412,9 @@ pub async fn send_clarify_card(
     if let Some(markup) = clarify_keyboard(session_id, &pending.id, pending) {
         request = request.reply_markup(markup);
     }
+    if let Some(reply_to) = reply_to {
+        request = request.reply_parameters(reply_parameters(reply_to));
+    }
     let message = request.await.context("发送提问卡片失败")?;
     Ok(message.id)
 }
@@ -410,11 +422,17 @@ pub async fn send_clarify_card(
 /// Send the question without buttons: the numbered fallback when the
 /// keyboard card is rejected (flood control, network), so the user still sees
 /// what is being asked and the typed-reply path still answers it.
-pub async fn send_plain_clarify_card(bot: &Bot, chat_id: ChatId, text: &str) -> Result<MessageId> {
-    let message = bot
-        .send_message(chat_id, truncate(text, MAX_MESSAGE_UTF16))
-        .await
-        .context("发送纯文本提问失败")?;
+pub async fn send_plain_clarify_card(
+    bot: &Bot,
+    chat_id: ChatId,
+    text: &str,
+    reply_to: Option<MessageId>,
+) -> Result<MessageId> {
+    let mut request = bot.send_message(chat_id, truncate(text, MAX_MESSAGE_UTF16));
+    if let Some(reply_to) = reply_to {
+        request = request.reply_parameters(reply_parameters(reply_to));
+    }
+    let message = request.await.context("发送纯文本提问失败")?;
     Ok(message.id)
 }
 
@@ -616,6 +634,9 @@ pub(crate) fn answers_pending(pending: &PendingClarifyInfo, reply_to: Option<i32
 /// message was not an answer (or the question was cancelled for it), so the
 /// caller routes it as a normal message instead of dropping it. A `reply_to`
 /// that points anywhere but the question card is a new question, not an answer.
+///
+/// The three fallback replies hang under `trigger`, the message that produced
+/// them, so they read as answers to the reader instead of floating broadcasts.
 pub async fn answer_pending_clarify(
     state: &AppState,
     bot: &Bot,
@@ -623,6 +644,7 @@ pub async fn answer_pending_clarify(
     chat_id: ChatId,
     text: &str,
     reply_to: Option<i32>,
+    trigger: MessageId,
 ) -> Result<bool> {
     if text.starts_with('/') {
         return Ok(false);
@@ -660,7 +682,7 @@ pub async fn answer_pending_clarify(
         crate::clarify_text::TextAnswer::InvalidSelection => {
             // Keep the question armed; the reply looked like a pick but did
             // not resolve, so the user gets another try.
-            reply(bot, chat_id, &clarify_hint(&pending)).await?;
+            reply(bot, chat_id, &clarify_hint(&pending), Some(trigger)).await?;
             return Ok(true);
         }
         crate::clarify_text::TextAnswer::Prose => {
@@ -672,6 +694,7 @@ pub async fn answer_pending_clarify(
                 bot,
                 chat_id,
                 &format!("已取消提问「{}」；这条消息按新消息处理。", pending.question),
+                Some(trigger),
             )
             .await?;
             return Ok(false);
@@ -680,7 +703,13 @@ pub async fn answer_pending_clarify(
     if session.answer_clarify(&pending.id, values).is_ok() {
         Ok(true)
     } else {
-        reply(bot, chat_id, "这个提问已结束，这条消息按新消息处理。").await?;
+        reply(
+            bot,
+            chat_id,
+            "这个提问已结束，这条消息按新消息处理。",
+            Some(trigger),
+        )
+        .await?;
         Ok(false)
     }
 }

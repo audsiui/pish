@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::Value;
+use teloxide::types::MessageId;
 
 use crate::config::TelegramConfig;
 use crate::telegram::send_errors::{SendError, SendErrorKind};
@@ -478,12 +479,14 @@ pub(crate) async fn send_rich_message(
     config: &TelegramConfig,
     chat_id: i64,
     markdown: &str,
+    reply_to: Option<MessageId>,
 ) -> Result<Option<i32>, SendError> {
     send_rich_message_to(
         "https://api.telegram.org",
         config.bot_token.trim(),
         chat_id,
         markdown,
+        reply_to,
     )
     .await
 }
@@ -493,15 +496,21 @@ async fn send_rich_message_to(
     token: &str,
     chat_id: i64,
     markdown: &str,
+    reply_to: Option<MessageId>,
 ) -> Result<Option<i32>, SendError> {
     let url = format!(
         "{}/bot{token}/sendRichMessage",
         base_url.trim_end_matches('/')
     );
-    let body = serde_json::json!({
+    // This endpoint answers only `reply_parameters`; `reply_to_message_id` is
+    // silently ignored.
+    let mut body = serde_json::json!({
         "chat_id": chat_id,
         "rich_message": {"markdown": markdown},
     });
+    if let Some(message_id) = reply_to {
+        body["reply_parameters"] = serde_json::json!({"message_id": message_id.0});
+    }
     let payload = serde_json::to_vec(&body)
         .map_err(|err| SendError::new(SendErrorKind::Local, format!("rich message body: {err}")))?;
     let response = CLIENT
@@ -738,7 +747,7 @@ mod tests {
     #[tokio::test]
     async fn rich_send_posts_the_normalized_markdown() {
         let (base, handle) = serve("200 OK", OK_BODY).await;
-        let id = send_rich_message_to(&base, "token", 42, "| a | b |")
+        let id = send_rich_message_to(&base, "token", 42, "| a | b |", Some(MessageId(99)))
             .await
             .unwrap();
         assert_eq!(id, Some(7));
@@ -746,17 +755,23 @@ mod tests {
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["chat_id"], 42);
         assert_eq!(parsed["rich_message"]["markdown"], "| a | b |");
+        assert_eq!(parsed["reply_parameters"]["message_id"], 99);
     }
 
     #[tokio::test]
     async fn a_missing_endpoint_latches_rich_off() {
         let (base, handle) = serve("404 Not Found", MISSING_BODY).await;
-        let error = send_rich_message_to(&base, "token", 42, "x")
+        let error = send_rich_message_to(&base, "token", 42, "x", None)
             .await
             .unwrap_err();
         assert_eq!(error.kind, SendErrorKind::Unsupported);
         assert!(disabled());
-        let _ = handle.await;
+        let body = handle.await.unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            parsed.get("reply_parameters").is_none(),
+            "an unanchored send must not carry the key: {body}"
+        );
         RICH_DISABLED.store(false, Ordering::Relaxed);
     }
 }

@@ -537,6 +537,7 @@ pub(crate) async fn dispatch(
                 text,
                 images: Vec::new(),
                 origin,
+                origin_message_id: None,
                 clarify: interactive,
             };
 

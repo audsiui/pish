@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use teloxide::prelude::*;
-use teloxide::types::{ChatId, InputFile, ParseMode};
+use teloxide::types::{ChatId, InputFile, MessageId, ParseMode, ReplyParameters};
 
 use crate::config::TelegramConfig;
 
@@ -11,6 +11,13 @@ use super::client::TelegramClient;
 use super::markdown::{strip_markdown_v2, to_markdown_v2};
 use super::rich;
 use super::send_errors::{SendError, fallback_allowed};
+
+/// The reply header that hangs an answer under the message that triggered it.
+/// `allow_sending_without_reply` keeps the answer deliverable when the trigger
+/// is deleted: Telegram drops the header instead of failing the send.
+pub(crate) fn reply_parameters(message_id: MessageId) -> ReplyParameters {
+    ReplyParameters::new(message_id).allow_sending_without_reply()
+}
 
 /// Render a reply once, then split the rendered text.
 ///
@@ -33,21 +40,34 @@ pub(crate) async fn send_markdown_path(
     bot: &Bot,
     chat_id: ChatId,
     text: &str,
+    reply_to: Option<MessageId>,
 ) -> Result<Option<i32>> {
     let (chunks, oversized) = render_markdown_chunks(text);
     if oversized || chunks.len() > MAX_SPLIT_MESSAGES {
-        return send_document(bot, chat_id, text).await;
+        return send_document(bot, chat_id, text, reply_to).await;
     }
+    // Only the first part carries the header: the rest are continuations of the
+    // same answer, not separate replies.
     let mut last_id = None;
-    for chunk in &chunks {
-        last_id = send_formatted_or_plain(bot, chat_id, chunk).await?;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let anchor = if index == 0 { reply_to } else { None };
+        last_id = send_formatted_or_plain(bot, chat_id, chunk, anchor).await?;
     }
     Ok(last_id)
 }
 
-pub(crate) async fn send_document(bot: &Bot, chat_id: ChatId, text: &str) -> Result<Option<i32>> {
+pub(crate) async fn send_document(
+    bot: &Bot,
+    chat_id: ChatId,
+    text: &str,
+    reply_to: Option<MessageId>,
+) -> Result<Option<i32>> {
     let file = InputFile::memory(text.as_bytes().to_vec()).file_name("reply.md");
-    let message = bot.send_document(chat_id, file).await?;
+    let mut request = bot.send_document(chat_id, file);
+    if let Some(message_id) = reply_to {
+        request = request.reply_parameters(reply_parameters(message_id));
+    }
+    let message = request.await?;
     Ok(Some(message.id.0))
 }
 
@@ -114,9 +134,10 @@ pub(crate) async fn send_one_rich_or_fallback(
     config: &TelegramConfig,
     chat_id: ChatId,
     part: &RenderedRichPart,
+    reply_to: Option<MessageId>,
 ) -> Result<Option<i32>> {
     if part.normalized.chars().count() <= rich::RICH_MAX_CHARS {
-        match rich::send_rich_message(config, chat_id.0, &part.normalized).await {
+        match rich::send_rich_message(config, chat_id.0, &part.normalized, reply_to).await {
             Ok(id) => return Ok(id),
             Err(error) => {
                 log::warn!(
@@ -130,7 +151,7 @@ pub(crate) async fn send_one_rich_or_fallback(
             }
         }
     }
-    send_markdown_path(bot, chat_id, &part.raw).await
+    send_markdown_path(bot, chat_id, &part.raw, reply_to).await
 }
 
 /// Send one already-rendered chunk as MarkdownV2; a refusal the formatting caused
@@ -141,12 +162,15 @@ pub(crate) async fn send_formatted_or_plain(
     bot: &Bot,
     chat_id: ChatId,
     markdown: &str,
+    reply_to: Option<MessageId>,
 ) -> Result<Option<i32>> {
-    match bot
+    let mut request = bot
         .send_message(chat_id, markdown)
-        .parse_mode(ParseMode::MarkdownV2)
-        .await
-    {
+        .parse_mode(ParseMode::MarkdownV2);
+    if let Some(message_id) = reply_to {
+        request = request.reply_parameters(reply_parameters(message_id));
+    }
+    match request.await {
         Ok(message) => Ok(Some(message.id.0)),
         Err(err) => {
             let error = SendError::from_teloxide(&err);
@@ -159,7 +183,13 @@ pub(crate) async fn send_formatted_or_plain(
                 return Err(anyhow::Error::new(error));
             }
             let plain = strip_markdown_v2(markdown);
-            match bot.send_message(chat_id, &plain).await {
+            // The plain fallback keeps the anchor: a formatting refusal must
+            // not cost the reply header.
+            let mut request = bot.send_message(chat_id, &plain);
+            if let Some(message_id) = reply_to {
+                request = request.reply_parameters(reply_parameters(message_id));
+            }
+            match request.await {
                 Ok(message) => Ok(Some(message.id.0)),
                 Err(err) => Err(anyhow::Error::new(SendError::from_teloxide(&err))),
             }
@@ -167,13 +197,14 @@ pub(crate) async fn send_formatted_or_plain(
     }
 }
 
+/// Cron and other pushes with no triggering message: always a plain send.
 pub async fn send_text(
     client: &TelegramClient,
     config: &TelegramConfig,
     chat_id: i64,
     text: &str,
 ) -> Result<()> {
-    send_text_with_id(client, config, chat_id, text)
+    send_text_with_id(client, config, chat_id, text, None)
         .await
         .map(|_| ())
 }
@@ -185,6 +216,7 @@ pub async fn send_text_with_id(
     config: &TelegramConfig,
     chat_id: i64,
     text: &str,
+    reply_to: Option<MessageId>,
 ) -> Result<Option<i32>> {
     ensure_allowed_chat(config, chat_id)?;
     let bot = &client.bot;
@@ -192,15 +224,17 @@ pub async fn send_text_with_id(
     if rich_ok(config, text) {
         let parts = prepare_rich_parts(text);
         if parts.len() <= MAX_SPLIT_MESSAGES {
+            // Only the first part carries the header; the rest continue it.
             let mut last_id = None;
-            for part in &parts {
-                last_id = send_one_rich_or_fallback(bot, config, chat, part).await?;
+            for (index, part) in parts.iter().enumerate() {
+                let anchor = if index == 0 { reply_to } else { None };
+                last_id = send_one_rich_or_fallback(bot, config, chat, part, anchor).await?;
             }
             return Ok(last_id);
         }
-        return send_document(bot, chat, text).await;
+        return send_document(bot, chat, text, reply_to).await;
     }
-    send_markdown_path(bot, chat, text).await
+    send_markdown_path(bot, chat, text, reply_to).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +268,7 @@ pub async fn send_file(
     config: &TelegramConfig,
     chat_id: i64,
     path: &Path,
+    reply_to: Option<MessageId>,
 ) -> Result<()> {
     ensure_allowed_chat(config, chat_id)?;
     let metadata =
@@ -245,31 +280,51 @@ pub async fn send_file(
     let bot = &client.bot;
     let chat = ChatId(chat_id);
     let kind = media_kind(path);
+    // Every media kind answers the same trigger, so each arm carries the anchor.
+    let anchor = reply_to;
     let result = match kind {
-        TelegramMediaKind::Photo => bot
-            .send_photo(chat, InputFile::file(path))
-            .await
-            .map(|_| ()),
-        TelegramMediaKind::Animation => bot
-            .send_animation(chat, InputFile::file(path))
-            .await
-            .map(|_| ()),
-        TelegramMediaKind::Voice => bot
-            .send_voice(chat, InputFile::file(path))
-            .await
-            .map(|_| ()),
-        TelegramMediaKind::Audio => bot
-            .send_audio(chat, InputFile::file(path))
-            .await
-            .map(|_| ()),
-        TelegramMediaKind::Video => bot
-            .send_video(chat, InputFile::file(path))
-            .await
-            .map(|_| ()),
-        TelegramMediaKind::Document => bot
-            .send_document(chat, InputFile::file(path))
-            .await
-            .map(|_| ()),
+        TelegramMediaKind::Photo => {
+            let mut request = bot.send_photo(chat, InputFile::file(path));
+            if let Some(message_id) = anchor {
+                request = request.reply_parameters(reply_parameters(message_id));
+            }
+            request.await.map(|_| ())
+        }
+        TelegramMediaKind::Animation => {
+            let mut request = bot.send_animation(chat, InputFile::file(path));
+            if let Some(message_id) = anchor {
+                request = request.reply_parameters(reply_parameters(message_id));
+            }
+            request.await.map(|_| ())
+        }
+        TelegramMediaKind::Voice => {
+            let mut request = bot.send_voice(chat, InputFile::file(path));
+            if let Some(message_id) = anchor {
+                request = request.reply_parameters(reply_parameters(message_id));
+            }
+            request.await.map(|_| ())
+        }
+        TelegramMediaKind::Audio => {
+            let mut request = bot.send_audio(chat, InputFile::file(path));
+            if let Some(message_id) = anchor {
+                request = request.reply_parameters(reply_parameters(message_id));
+            }
+            request.await.map(|_| ())
+        }
+        TelegramMediaKind::Video => {
+            let mut request = bot.send_video(chat, InputFile::file(path));
+            if let Some(message_id) = anchor {
+                request = request.reply_parameters(reply_parameters(message_id));
+            }
+            request.await.map(|_| ())
+        }
+        TelegramMediaKind::Document => {
+            let mut request = bot.send_document(chat, InputFile::file(path));
+            if let Some(message_id) = anchor {
+                request = request.reply_parameters(reply_parameters(message_id));
+            }
+            request.await.map(|_| ())
+        }
     };
     if let Err(err) = result {
         if kind == TelegramMediaKind::Document {
@@ -279,7 +334,11 @@ pub async fn send_file(
             "Telegram {kind:?} 发送失败，降级为 document: {err} ({})",
             path.display()
         );
-        bot.send_document(chat, InputFile::file(path)).await?;
+        let mut request = bot.send_document(chat, InputFile::file(path));
+        if let Some(message_id) = anchor {
+            request = request.reply_parameters(reply_parameters(message_id));
+        }
+        request.await?;
     }
     Ok(())
 }
@@ -315,9 +374,17 @@ pub(crate) fn ensure_file_size(size: u64, limit: u64, operation: &str) -> Result
     Ok(())
 }
 
-pub(crate) async fn reply(bot: &Bot, chat_id: ChatId, text: &str) -> Result<()> {
-    bot.send_message(chat_id, truncate(text, MAX_MESSAGE_UTF16))
-        .await?;
+pub(crate) async fn reply(
+    bot: &Bot,
+    chat_id: ChatId,
+    text: &str,
+    reply_to: Option<MessageId>,
+) -> Result<()> {
+    let mut request = bot.send_message(chat_id, truncate(text, MAX_MESSAGE_UTF16));
+    if let Some(message_id) = reply_to {
+        request = request.reply_parameters(reply_parameters(message_id));
+    }
+    request.await?;
     Ok(())
 }
 

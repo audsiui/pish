@@ -16,7 +16,7 @@ use super::cron_commands::cron_command;
 use super::dispatch::HELP;
 use super::events::interrupt_message;
 use super::ingest::telegram_submission_id;
-use super::sending::{MAX_MESSAGE_UTF16, reply, truncate};
+use super::sending::{MAX_MESSAGE_UTF16, reply, reply_parameters, truncate};
 use super::session_route::{current_route_session, ensure_route_session};
 use super::turn_start::start_turn;
 
@@ -26,7 +26,7 @@ pub(crate) async fn handle_command(
     chat_id: ChatId,
     route: &str,
     text: &str,
-    message_id: MessageId,
+    trigger: MessageId,
 ) -> Result<()> {
     let mut parts = text.splitn(2, ' ');
     let command = parts.next().unwrap_or("");
@@ -34,17 +34,23 @@ pub(crate) async fn handle_command(
 
     match command {
         "/start" => {
-            reply(bot, chat_id, "pish 已连接。直接发消息，或 /help 查看命令。").await?;
+            reply(
+                bot,
+                chat_id,
+                "pish 已连接。直接发消息，或 /help 查看命令。",
+                Some(trigger),
+            )
+            .await?;
         }
         "/id" => {
             let text = match state.config.telegram.allowed_user_id {
                 Some(id) => format!("当前 Telegram 用户 ID: {id}"),
                 None => "尚未配置 Telegram 用户 ID。".to_string(),
             };
-            reply(bot, chat_id, &text).await?;
+            reply(bot, chat_id, &text, Some(trigger)).await?;
         }
         "/help" => {
-            reply(bot, chat_id, HELP).await?;
+            reply(bot, chat_id, HELP, Some(trigger)).await?;
         }
         "/new" => {
             let model = state.config.model.clone();
@@ -58,13 +64,19 @@ pub(crate) async fn handle_command(
             );
             let new_session = state.sessions.create(&model, prompt).await?;
             state.sessions.set_route(route, &new_session.id).await?;
-            reply(bot, chat_id, &format!("新会话: {}", new_session.id)).await?;
+            reply(
+                bot,
+                chat_id,
+                &format!("新会话: {}", new_session.id),
+                Some(trigger),
+            )
+            .await?;
         }
         "/resume" => {
             if arg.is_empty() {
                 let sessions = state.sessions.list(20, false).await?;
                 if sessions.is_empty() {
-                    reply(bot, chat_id, "没有会话。").await?;
+                    reply(bot, chat_id, "没有会话。", Some(trigger)).await?;
                 } else {
                     bot.send_message(
                         chat_id,
@@ -74,6 +86,7 @@ pub(crate) async fn handle_command(
                         ),
                     )
                     .reply_markup(crate::telegram::interaction::resume_keyboard(&sessions))
+                    .reply_parameters(reply_parameters(trigger))
                     .await?;
                 }
             } else {
@@ -89,21 +102,27 @@ pub(crate) async fn handle_command(
                 let target = state.sessions.resume(&target).await?;
                 let message =
                     crate::telegram::interaction::switch_session(&state, route, target).await?;
-                reply(bot, chat_id, &message).await?;
+                reply(bot, chat_id, &message, Some(trigger)).await?;
             }
         }
         "/delete" => {
             let Some(info) =
                 crate::telegram::interaction::delete_target(&state, route, arg).await?
             else {
-                reply(bot, chat_id, "当前没有会话，或序号超出范围。").await?;
+                reply(
+                    bot,
+                    chat_id,
+                    "当前没有会话，或序号超出范围。",
+                    Some(trigger),
+                )
+                .await?;
                 return Ok(());
             };
-            crate::telegram::interaction::send_delete_prompt(bot, chat_id, &info).await?;
+            crate::telegram::interaction::send_delete_prompt(bot, chat_id, &info, trigger).await?;
         }
         "/search" => {
             if arg.is_empty() {
-                reply(bot, chat_id, "用法: /search <query>").await?;
+                reply(bot, chat_id, "用法: /search <query>", Some(trigger)).await?;
             } else {
                 let rows = state
                     .sessions
@@ -111,7 +130,7 @@ pub(crate) async fn handle_command(
                     .search_messages(arg, 20, crate::store::SearchOptions::default())
                     .await?;
                 if rows.is_empty() {
-                    reply(bot, chat_id, "没有匹配结果。").await?;
+                    reply(bot, chat_id, "没有匹配结果。", Some(trigger)).await?;
                 } else {
                     let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
                     for row in rows {
@@ -140,19 +159,19 @@ pub(crate) async fn handle_command(
                     text.push_str(
                         "\n使用 /read <message_id> [window] 查看上下文；/resume <id> 恢复会话。",
                     );
-                    reply(bot, chat_id, &text).await?;
+                    reply(bot, chat_id, &text, Some(trigger)).await?;
                 }
             }
         }
         "/history" => {
             let Some(session) = current_route_session(&state, route).await? else {
-                reply(bot, chat_id, "当前没有会话。").await?;
+                reply(bot, chat_id, "当前没有会话。", Some(trigger)).await?;
                 return Ok(());
             };
             let (limit, before_seq) = match parse_history_args(arg) {
                 Ok(parsed) => parsed,
                 Err(message) => {
-                    reply(bot, chat_id, &message).await?;
+                    reply(bot, chat_id, &message, Some(trigger)).await?;
                     return Ok(());
                 }
             };
@@ -169,7 +188,7 @@ pub(crate) async fn handle_command(
                 (all[start..].to_vec(), start > 0, oldest)
             };
             if messages.is_empty() {
-                reply(bot, chat_id, "（没有可显示的历史）").await?;
+                reply(bot, chat_id, "（没有可显示的历史）", Some(trigger)).await?;
                 return Ok(());
             }
             let mut text = messages
@@ -185,19 +204,25 @@ pub(crate) async fn handle_command(
                     "\n\n（更早消息: /history {limit} --before {oldest_seq}）"
                 ));
             }
-            reply(bot, chat_id, &text).await?;
+            reply(bot, chat_id, &text, Some(trigger)).await?;
         }
         "/read" => {
             let (message_id, window) = match parse_read_args(arg) {
                 Ok(parsed) => parsed,
                 Err(message) => {
-                    reply(bot, chat_id, &message).await?;
+                    reply(bot, chat_id, &message, Some(trigger)).await?;
                     return Ok(());
                 }
             };
             let store = state.sessions.store();
             let Some(message) = store.load_message_by_id(message_id).await? else {
-                reply(bot, chat_id, &format!("消息不存在: {message_id}")).await?;
+                reply(
+                    bot,
+                    chat_id,
+                    &format!("消息不存在: {message_id}"),
+                    Some(trigger),
+                )
+                .await?;
                 return Ok(());
             };
             let messages = store
@@ -208,6 +233,7 @@ pub(crate) async fn handle_command(
                     bot,
                     chat_id,
                     &format!("该消息没有可读取的上下文: {message_id}"),
+                    Some(trigger),
                 )
                 .await?;
                 return Ok(());
@@ -224,23 +250,41 @@ pub(crate) async fn handle_command(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            reply(bot, chat_id, &text).await?;
+            reply(bot, chat_id, &text, Some(trigger)).await?;
         }
         "/model" => {
             if arg.is_empty() {
-                reply(bot, chat_id, "用法: /model <name>").await?;
+                reply(bot, chat_id, "用法: /model <name>", Some(trigger)).await?;
             } else if let Some(session) = current_route_session(&state, route).await? {
                 session.set_model(state.sessions.store(), arg).await?;
                 crate::daemon::refresh_system_prompt(&state, &session).await?;
-                reply(bot, chat_id, &format!("模型已切换为 {arg}（仅当前会话）")).await?;
+                reply(
+                    bot,
+                    chat_id,
+                    &format!("模型已切换为 {arg}（仅当前会话）"),
+                    Some(trigger),
+                )
+                .await?;
             } else {
-                reply(bot, chat_id, "当前没有会话；先发一条消息或 /new。").await?;
+                reply(
+                    bot,
+                    chat_id,
+                    "当前没有会话；先发一条消息或 /new。",
+                    Some(trigger),
+                )
+                .await?;
             }
         }
         "/reasoning" => {
             let session = current_route_session(&state, route).await?;
             let Some(session) = session else {
-                reply(bot, chat_id, "当前没有会话；先发一条消息或 /new。").await?;
+                reply(
+                    bot,
+                    chat_id,
+                    "当前没有会话；先发一条消息或 /new。",
+                    Some(trigger),
+                )
+                .await?;
                 return Ok(());
             };
             if arg.is_empty() {
@@ -257,6 +301,7 @@ pub(crate) async fn handle_command(
                     bot,
                     chat_id,
                     &format!("session: {session_line}\nglobal: {global}"),
+                    Some(trigger),
                 )
                 .await?;
             } else {
@@ -270,7 +315,7 @@ pub(crate) async fn handle_command(
                     match crate::reasoning::ReasoningLevel::parse(trimmed) {
                         Ok(level) => Some(level),
                         Err(err) => {
-                            reply(bot, chat_id, &format!("错误: {err}")).await?;
+                            reply(bot, chat_id, &format!("错误: {err}"), Some(trigger)).await?;
                             return Ok(());
                         }
                     }
@@ -279,12 +324,13 @@ pub(crate) async fn handle_command(
                     .set_reasoning_effort(state.sessions.store(), level)
                     .await?;
                 match level {
-                    None => reply(bot, chat_id, "思考等级已恢复为继承全局").await?,
+                    None => reply(bot, chat_id, "思考等级已恢复为继承全局", Some(trigger)).await?,
                     Some(level) => {
                         reply(
                             bot,
                             chat_id,
                             &format!("思考等级已设置为 {}（仅当前会话）", level.as_str()),
+                            Some(trigger),
                         )
                         .await?;
                     }
@@ -293,38 +339,50 @@ pub(crate) async fn handle_command(
         }
         "/title" => {
             if arg.is_empty() {
-                reply(bot, chat_id, "用法: /title <text>").await?;
+                reply(bot, chat_id, "用法: /title <text>", Some(trigger)).await?;
             } else if let Some(session) = current_route_session(&state, route).await? {
                 session.set_title(state.sessions.store(), arg).await?;
-                reply(bot, chat_id, "标题已更新").await?;
+                reply(bot, chat_id, "标题已更新", Some(trigger)).await?;
             } else {
-                reply(bot, chat_id, "当前没有会话；先发一条消息或 /new。").await?;
+                reply(
+                    bot,
+                    chat_id,
+                    "当前没有会话；先发一条消息或 /new。",
+                    Some(trigger),
+                )
+                .await?;
             }
         }
         "/stop" => {
             if let Some(session) = current_route_session(&state, route).await? {
                 let outcome = session.interrupt(None);
                 let killed = state.processes.kill_session(&session.id).await;
-                reply(bot, chat_id, &interrupt_message(&outcome, killed)).await?;
+                reply(
+                    bot,
+                    chat_id,
+                    &interrupt_message(&outcome, killed),
+                    Some(trigger),
+                )
+                .await?;
             } else {
-                reply(bot, chat_id, "当前没有会话。").await?;
+                reply(bot, chat_id, "当前没有会话。", Some(trigger)).await?;
             }
         }
-        "/restart" => cmd_restart(state.clone(), bot, chat_id, arg).await?,
-        "/update" => cmd_update(state.clone(), bot, chat_id, arg).await?,
-        "/usage" => cmd_usage(state.clone(), bot, chat_id, route).await?,
-        "/status" => cmd_status(state.clone(), bot, chat_id, route).await?,
-        "/memory" => cmd_memory(state.clone(), bot, chat_id, arg).await?,
-        "/discard" => cmd_discard(state.clone(), bot, chat_id, route).await?,
-        "/queue" => cmd_queue(state.clone(), bot, chat_id, arg, route).await?,
-        "/compact" => cmd_compact(state.clone(), bot, chat_id, route).await?,
+        "/restart" => cmd_restart(state.clone(), bot, chat_id, arg, trigger).await?,
+        "/update" => cmd_update(state.clone(), bot, chat_id, arg, trigger).await?,
+        "/usage" => cmd_usage(state.clone(), bot, chat_id, route, trigger).await?,
+        "/status" => cmd_status(state.clone(), bot, chat_id, route, trigger).await?,
+        "/memory" => cmd_memory(state.clone(), bot, chat_id, arg, trigger).await?,
+        "/discard" => cmd_discard(state.clone(), bot, chat_id, route, trigger).await?,
+        "/queue" => cmd_queue(state.clone(), bot, chat_id, arg, route, trigger).await?,
+        "/compact" => cmd_compact(state.clone(), bot, chat_id, route, trigger).await?,
         "/skill" => {
             if arg.is_empty() {
                 let names = crate::tools::skills::skill_names(&state.paths);
                 if names.is_empty() {
-                    reply(bot, chat_id, "没有技能。").await?;
+                    reply(bot, chat_id, "没有技能。", Some(trigger)).await?;
                 } else {
-                    reply(bot, chat_id, &names.join("\n")).await?;
+                    reply(bot, chat_id, &names.join("\n"), Some(trigger)).await?;
                 }
             } else {
                 let mut skill_parts = arg.splitn(2, ' ');
@@ -344,13 +402,13 @@ pub(crate) async fn handle_command(
                             chat_id,
                             session,
                             TurnInput::text(prompt),
-                            telegram_submission_id(chat_id, message_id),
-                            message_id,
+                            telegram_submission_id(chat_id, trigger),
+                            trigger,
                         )
                         .await?;
                     }
                     Err(err) => {
-                        reply(bot, chat_id, &format!("错误: {err:#}")).await?;
+                        reply(bot, chat_id, &format!("错误: {err:#}"), Some(trigger)).await?;
                     }
                 }
             }
@@ -364,17 +422,17 @@ pub(crate) async fn handle_command(
                 chat_id,
                 session,
                 TurnInput::text(prompt),
-                telegram_submission_id(chat_id, message_id),
-                message_id,
+                telegram_submission_id(chat_id, trigger),
+                trigger,
             )
             .await?;
         }
         "/cron" => {
             let message = cron_command(&state, arg).await;
-            reply(bot, chat_id, &message).await?;
+            reply(bot, chat_id, &message, Some(trigger)).await?;
         }
         _ => {
-            reply(bot, chat_id, "未知命令，/help 查看").await?;
+            reply(bot, chat_id, "未知命令，/help 查看", Some(trigger)).await?;
         }
     }
 

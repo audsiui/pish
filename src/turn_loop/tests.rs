@@ -143,6 +143,7 @@ async fn turn_images_are_persisted_and_replayed() {
             data: test_png_bytes(),
         }],
         origin: None,
+        origin_message_id: None,
         clarify: false,
     };
     let (outcome, _events) = harness.run(input, None, TurnOptions::default()).await;

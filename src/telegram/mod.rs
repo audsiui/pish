@@ -27,7 +27,7 @@ mod tests;
 
 pub use client::TelegramClient;
 pub use dispatch::run;
-pub(crate) use sending::{MAX_MESSAGE_UTF16, reply, truncate};
+pub(crate) use sending::{MAX_MESSAGE_UTF16, reply, reply_parameters, truncate};
 pub use sending::{send_file, send_text, send_text_with_id};
 pub(crate) use session_route::current_route_session;
 
