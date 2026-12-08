@@ -8,6 +8,7 @@ mod cron;
 mod daemon;
 mod defaults;
 mod doctor;
+mod handoff;
 mod ipc;
 mod janitor;
 #[cfg(kani)]
@@ -27,7 +28,6 @@ mod protocol;
 mod provider;
 mod reasoning;
 mod report;
-mod restart;
 mod review;
 mod service;
 mod session;

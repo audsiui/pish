@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
+use std::time::Duration;
 
 use self_update::backends::github::{ReleaseList, Update};
 use self_update::update::{Release, ReleaseAsset};
@@ -52,6 +53,7 @@ pub fn check(repo: &str) -> Result<(String, Option<String>)> {
     let releases = ReleaseList::configure()
         .repo_owner(owner)
         .repo_name(name)
+        .timeout(Duration::from_secs(30))
         .build()
         .context("构造 GitHub release 查询失败")?
         .fetch()
@@ -78,7 +80,7 @@ pub fn check(repo: &str) -> Result<(String, Option<String>)> {
 
 const APP: &str = "pish";
 
-fn ensure_managed_install(force: bool) -> Result<()> {
+pub(crate) fn ensure_managed_install(force: bool) -> Result<()> {
     if force {
         return Ok(());
     }
@@ -183,6 +185,8 @@ pub fn install(repo: &str, force: bool) -> Result<Option<String>> {
         .asset_matcher(move |assets| select_archive(assets, &matcher_target))
         .current_version(env!("CARGO_PKG_VERSION"))
         .unattended()
+        // 默认无超时：慢网下 daemon 退出后 helper 会一直挂着不回报。
+        .timeout(Duration::from_secs(300))
         .build()
         .context("构造更新器失败")?
         .update()

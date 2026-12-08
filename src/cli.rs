@@ -83,8 +83,8 @@ pub enum Command {
         #[command(subcommand)]
         cmd: CronCmd,
     },
-    #[command(name = "__restart-helper", hide = true)]
-    RestartHelper {
+    #[command(name = "__handoff-helper", hide = true)]
+    HandoffHelper {
         #[arg(long)]
         pid: u32,
     },
@@ -328,7 +328,7 @@ pub fn run(cli: Cli, paths: PishPaths, rt: &Runtime) -> Result<()> {
         Some(Command::Stop) => stop(&paths, rt),
         Some(Command::Restart) => restart(&paths, rt),
         Some(Command::Doctor) => crate::doctor::run(&paths, rt),
-        Some(Command::RestartHelper { pid }) => crate::restart::run_helper(&paths, rt, pid),
+        Some(Command::HandoffHelper { pid }) => crate::handoff::run_helper(&paths, rt, pid),
         Some(Command::Update { check, force }) => update(&paths, rt, check, force),
         Some(Command::Config { cmd }) => config_cmd(&paths, cmd),
         Some(Command::Sessions { cmd }) => sessions_cmd(&paths, rt, cmd),

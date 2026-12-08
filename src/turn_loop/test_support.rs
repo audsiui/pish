@@ -94,7 +94,7 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
         telegram_albums: crate::telegram_album::Albums::default(),
         telegram_health: Mutex::new(AdapterHealth::disabled()),
         ipc_token: None,
-        restart_requested: AtomicBool::new(false),
+        handoff_requested: AtomicBool::new(false),
     });
     let session = state
         .sessions

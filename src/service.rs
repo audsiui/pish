@@ -94,8 +94,30 @@ pub fn restart(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     wait_ready(paths, rt)
 }
 
-pub fn spawn_daemon(paths: &PishPaths) -> Result<()> {
+/// The binary to relaunch.
+///
+/// After the handoff helper replaces `pish` on disk, Linux keeps the running
+/// image's `/proc/self/exe` pointing at `/path/pish (deleted)`. Spawning that
+/// path fails, so strip the suffix when the real file is back.
+pub(crate) fn current_exe_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("无法定位 pish 可执行文件")?;
+    #[cfg(target_os = "linux")]
+    {
+        if !exe.exists() {
+            let text = exe.to_string_lossy();
+            if let Some(stripped) = text.strip_suffix(" (deleted)") {
+                let candidate = PathBuf::from(stripped);
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Ok(exe)
+}
+
+pub fn spawn_daemon(paths: &PishPaths) -> Result<()> {
+    let exe = current_exe_path()?;
     #[cfg(windows)]
     {
         spawn_daemon_windows(paths, &exe)

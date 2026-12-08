@@ -6,3 +6,6 @@
 
 # 形式化工具二进制（自行下载）
 /verification/tools/*.jar
+
+# 项目级 agent 配置（外部安装的 skills 等，不入库）
+/.omp/

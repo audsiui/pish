@@ -79,7 +79,7 @@ pub(crate) struct AppState {
     pub(crate) telegram_albums: crate::telegram_album::Albums,
     #[cfg_attr(unix, allow(dead_code))]
     pub(crate) ipc_token: Option<String>,
-    pub(crate) restart_requested: AtomicBool,
+    pub(crate) handoff_requested: AtomicBool,
 }
 
 /// The request-side tool surface and its token cost.
@@ -100,14 +100,14 @@ impl AppState {
         })
     }
 
-    pub(crate) fn begin_restart(&self) -> bool {
-        self.restart_requested
+    pub(crate) fn begin_handoff(&self) -> bool {
+        self.handoff_requested
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    pub(crate) fn abort_restart(&self) {
-        self.restart_requested.store(false, Ordering::Release);
+    pub(crate) fn abort_handoff(&self) {
+        self.handoff_requested.store(false, Ordering::Release);
     }
 
     pub(crate) fn set_telegram_health(&self, state: &str, error: Option<String>) {
@@ -251,7 +251,7 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         telegram_albums: crate::telegram_album::Albums::default(),
         telegram_health,
         ipc_token,
-        restart_requested: AtomicBool::new(false),
+        handoff_requested: AtomicBool::new(false),
     });
     if let Some(client) = telegram_client {
         let _ = state.telegram_client.set(client);
@@ -571,17 +571,24 @@ async fn dispatch(
                 if !busy.is_empty() {
                     bail!(
                         "{}；用 /restart force 强制重启",
-                        crate::restart::format_busy(&busy)
+                        crate::handoff::format_busy(&busy)
                     );
                 }
             }
-            if !state.begin_restart() {
-                bail!("重启已在进行中，请稍候");
+            if !state.begin_handoff() {
+                bail!("重启或更新已在进行中，请稍候");
             }
-            let launched = crate::restart::prepare(&state.paths, &state.config, None, force)
-                .and_then(|request| crate::restart::launch(&state.paths, request));
+            let launched = crate::handoff::prepare(
+                &state.paths,
+                &state.config,
+                None,
+                force,
+                crate::handoff::HandoffAction::Restart,
+                None,
+            )
+            .and_then(|request| crate::handoff::launch(&state.paths, request));
             if let Err(err) = launched {
-                state.abort_restart();
+                state.abort_handoff();
                 return Err(err);
             }
             send_result(&tx, id, json!({"ok": true, "message": "正在重启 daemon…"}));
@@ -2376,7 +2383,7 @@ mod cancel_tests {
             telegram_albums: crate::telegram_album::Albums::default(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
-            restart_requested: AtomicBool::new(false),
+            handoff_requested: AtomicBool::new(false),
         });
         let session = state
             .sessions
@@ -2425,7 +2432,7 @@ mod cancel_tests {
             telegram_albums: crate::telegram_album::Albums::default(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
-            restart_requested: AtomicBool::new(false),
+            handoff_requested: AtomicBool::new(false),
         });
         let session = state
             .sessions
@@ -2610,7 +2617,7 @@ mod cancel_tests {
             telegram_albums: crate::telegram_album::Albums::default(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
-            restart_requested: AtomicBool::new(false),
+            handoff_requested: AtomicBool::new(false),
         });
         let session = state
             .sessions
@@ -4098,7 +4105,7 @@ mod cron_tests {
             telegram_albums: crate::telegram_album::Albums::default(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
-            restart_requested: AtomicBool::new(false),
+            handoff_requested: AtomicBool::new(false),
         });
         (state, delivery, trigger_rx)
     }
