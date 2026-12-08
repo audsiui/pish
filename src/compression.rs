@@ -2221,7 +2221,7 @@ mod tests {
             .state
             .sessions
             .store()
-            .search_messages("UNIQUEPREFIX", 10)
+            .search_messages("UNIQUEPREFIX", 10, crate::store::SearchOptions::default())
             .await
             .unwrap();
         assert!(

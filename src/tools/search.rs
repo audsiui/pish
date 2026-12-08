@@ -1,7 +1,9 @@
 use anyhow::{Result, anyhow, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
+use grep_searcher::{
+    BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch,
+};
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -38,6 +40,11 @@ pub struct SearchFilesArgs {
     /// `content` (default) returns matching lines; `count` returns per-file
     /// hit counts.
     pub output_mode: Option<String>,
+    /// Content mode only: lines of context before and after each match
+    /// (default 0, max 10). Context rows use `path-line-text`.
+    pub context: Option<usize>,
+    /// Results (matches or files, per mode) to skip before applying `limit`.
+    pub offset: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,6 +187,8 @@ async fn search_files_task(runtime: &ToolRuntime, args: Value) -> Result<Value> 
         .map(|path| resolve_path(&workspace, path))
         .unwrap_or_else(|| workspace.clone());
     let limit = args.limit.unwrap_or(200).clamp(1, 1000);
+    let context = args.context.unwrap_or(0).min(10);
+    let offset = args.offset.unwrap_or(0).min(100_000);
     let output = match args.output_mode.as_deref().unwrap_or("content") {
         "content" => SearchOutput::Content,
         "count" => SearchOutput::Count,
@@ -188,12 +197,22 @@ async fn search_files_task(runtime: &ToolRuntime, args: Value) -> Result<Value> 
     let pattern = args.pattern;
     let glob = args.glob;
     tokio::task::spawn_blocking(move || {
-        search_files_blocking(&workspace, &base, &pattern, glob.as_deref(), limit, output)
+        search_files_blocking(
+            &workspace,
+            &base,
+            &pattern,
+            glob.as_deref(),
+            limit,
+            output,
+            context,
+            offset,
+        )
     })
     .await
     .map_err(|err| anyhow!("search_files 任务失败: {err}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_files_blocking(
     workspace: &Path,
     base: &Path,
@@ -201,6 +220,8 @@ fn search_files_blocking(
     glob: Option<&str>,
     limit: usize,
     output: SearchOutput,
+    context: usize,
+    offset: usize,
 ) -> Result<Value> {
     let matcher = RegexMatcherBuilder::new()
         .build(pattern)
@@ -208,11 +229,13 @@ fn search_files_blocking(
     let globset = build_glob(glob)?;
     let mut searcher = SearcherBuilder::new()
         .line_number(true)
+        .before_context(context)
+        .after_context(context)
         .binary_detection(BinaryDetection::quit(b'\0'))
         .build();
-    // One past the limit proves more results exist without over-reading.
-    let cap = limit.saturating_add(1);
-    let mut content_matches = Vec::new();
+    // One past the requested page proves more results exist without over-reading.
+    let cap = offset.saturating_add(limit).saturating_add(1);
+    let mut content_blocks: Vec<ContentBlock> = Vec::new();
     let mut file_counts: Vec<(String, usize)> = Vec::new();
     let mut failed = 0usize;
     let mut failed_paths = Vec::new();
@@ -241,10 +264,12 @@ fn search_files_blocking(
         let display = display_path(workspace, entry.path());
         match output {
             SearchOutput::Content => {
-                let mut sink = MatchSink {
+                let mut sink = ContentSink {
                     display: &display,
-                    out: &mut content_matches,
+                    blocks: &mut content_blocks,
                     cap,
+                    current: None,
+                    pending: Vec::new(),
                 };
                 if let Err(err) = searcher.search_path(&matcher, entry.path(), &mut sink) {
                     log::warn!("搜索 {} 失败: {err}", entry.path().display());
@@ -253,7 +278,7 @@ fn search_files_blocking(
                         failed_paths.push(display.clone());
                     }
                 }
-                if content_matches.len() >= cap {
+                if content_blocks.len() >= cap {
                     break;
                 }
             }
@@ -281,15 +306,35 @@ fn search_files_blocking(
     }
 
     let truncated = match output {
-        SearchOutput::Content => content_matches.len() > limit,
-        SearchOutput::Count => file_counts.len() > limit,
+        SearchOutput::Content => content_blocks.len() > offset.saturating_add(limit),
+        SearchOutput::Count => file_counts.len() > offset.saturating_add(limit),
     };
 
     let mut result = match output {
         SearchOutput::Content => {
-            let total_count = content_matches.len();
-            content_matches.truncate(limit);
-            let rows: Vec<String> = content_matches.iter().map(SearchMatch::row).collect();
+            let total_count = content_blocks.len();
+            let start = offset.min(content_blocks.len());
+            // The skipped match emitted the lines between it and this page's
+            // first match as its own after-context; copy them back so the page
+            // still starts with the context its match had.
+            if context > 0
+                && start > 0
+                && start < content_blocks.len()
+                && !content_blocks[start].has_before
+            {
+                let (before_page, page) = content_blocks.split_at_mut(start);
+                let previous = &before_page[start - 1];
+                let after = &previous.rows[previous.match_index + 1..];
+                let mut rows = after[after.len().saturating_sub(context)..].to_vec();
+                rows.append(&mut page[0].rows);
+                page[0].rows = rows;
+            }
+            content_blocks.drain(..start);
+            content_blocks.truncate(limit);
+            let rows: Vec<String> = content_blocks
+                .into_iter()
+                .flat_map(|block| block.rows)
+                .collect();
             json!({
                 "matches": rows,
                 "total_count": total_count,
@@ -297,8 +342,9 @@ fn search_files_blocking(
             })
         }
         SearchOutput::Count => {
-            file_counts.truncate(limit);
             let total_count: usize = file_counts.iter().map(|(_, count)| *count).sum();
+            file_counts.drain(..offset.min(file_counts.len()));
+            file_counts.truncate(limit);
             let counts: BTreeMap<&str, usize> = file_counts
                 .iter()
                 .map(|(path, count)| (path.as_str(), *count))
@@ -338,25 +384,28 @@ fn search_files_blocking(
     Ok(result)
 }
 
-struct SearchMatch {
-    path: String,
-    line: u64,
-    content: String,
+/// One match plus its context rows. `match_index` locates the match row so a
+/// later page can borrow before-context from the block it skipped.
+struct ContentBlock {
+    rows: Vec<String>,
+    match_index: usize,
+    has_before: bool,
 }
 
-impl SearchMatch {
-    fn row(&self) -> String {
-        format!("{}:{}:{}", self.path, self.line, self.content)
-    }
-}
-
-struct MatchSink<'a> {
+/// Content-mode output: one block per match, so a page can be cut at match
+/// boundaries and each match keeps its context after paging.
+struct ContentSink<'a> {
     display: &'a str,
-    out: &'a mut Vec<SearchMatch>,
+    blocks: &'a mut Vec<ContentBlock>,
+    /// Stop after this many matches (page end plus one to detect truncation).
     cap: usize,
+    /// Block receiving after-context lines of the current match.
+    current: Option<usize>,
+    /// Before-context lines waiting for their match.
+    pending: Vec<String>,
 }
 
-impl Sink for MatchSink<'_> {
+impl Sink for ContentSink<'_> {
     type Error = std::io::Error;
 
     fn matched(
@@ -364,13 +413,57 @@ impl Sink for MatchSink<'_> {
         _searcher: &Searcher,
         mat: &SinkMatch<'_>,
     ) -> std::result::Result<bool, Self::Error> {
+        if self.blocks.len() >= self.cap {
+            return Ok(false);
+        }
         let line = String::from_utf8_lossy(mat.bytes());
-        self.out.push(SearchMatch {
-            path: self.display.to_string(),
-            line: mat.line_number().unwrap_or(0),
-            content: line.trim_end().to_string(),
+        let mut rows = std::mem::take(&mut self.pending);
+        let match_index = rows.len();
+        let has_before = match_index > 0;
+        rows.push(format!(
+            "{}:{}:{}",
+            self.display,
+            mat.line_number().unwrap_or(0),
+            line.trim_end()
+        ));
+        self.blocks.push(ContentBlock {
+            rows,
+            match_index,
+            has_before,
         });
-        Ok(self.out.len() < self.cap)
+        self.current = Some(self.blocks.len() - 1);
+        Ok(self.blocks.len() < self.cap)
+    }
+
+    fn context(
+        &mut self,
+        _searcher: &Searcher,
+        ctx: &SinkContext<'_>,
+    ) -> std::result::Result<bool, Self::Error> {
+        if self.blocks.len() >= self.cap {
+            return Ok(false);
+        }
+        let line = String::from_utf8_lossy(ctx.bytes());
+        let row = format!(
+            "{}-{}-{}",
+            self.display,
+            ctx.line_number().unwrap_or(0),
+            line.trim_end()
+        );
+        // Before-context belongs to the match that follows it.
+        match ctx.kind() {
+            SinkContextKind::Before => self.pending.push(row),
+            _ => match self.current {
+                Some(index) => self.blocks[index].rows.push(row),
+                None => self.pending.push(row),
+            },
+        }
+        Ok(true)
+    }
+
+    fn context_break(&mut self, _searcher: &Searcher) -> std::result::Result<bool, Self::Error> {
+        self.current = None;
+        Ok(true)
     }
 }
 
@@ -459,6 +552,8 @@ mod tests {
             None,
             100,
             SearchOutput::Content,
+            0,
+            0,
         )
         .unwrap();
         let matches = found["matches"].as_array().unwrap();
@@ -501,6 +596,8 @@ mod tests {
             None,
             2,
             SearchOutput::Content,
+            0,
+            0,
         )
         .unwrap();
         assert_eq!(found["matches"].as_array().unwrap().len(), 2, "{found}");
@@ -525,6 +622,8 @@ mod tests {
             None,
             2,
             SearchOutput::Content,
+            0,
+            0,
         )
         .unwrap();
         assert_eq!(found["total_count"], 2, "{found}");
@@ -541,9 +640,17 @@ mod tests {
         fs::write(workspace.join("a.txt"), "hit\nhit\n").unwrap();
         fs::write(workspace.join("b.txt"), "hit\n").unwrap();
 
-        let found =
-            search_files_blocking(&workspace, &workspace, "hit", None, 10, SearchOutput::Count)
-                .unwrap();
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "hit",
+            None,
+            10,
+            SearchOutput::Count,
+            0,
+            0,
+        )
+        .unwrap();
         assert_eq!(found["counts"]["a.txt"], 2, "{found}");
         assert_eq!(found["counts"]["b.txt"], 1, "{found}");
         assert_eq!(found["total_count"], 3, "{found}");
@@ -558,9 +665,17 @@ mod tests {
         fs::write(workspace.join("a.txt"), "hit\nhit\nhit\n").unwrap();
 
         // limit=1 is one file in count mode, not one match.
-        let found =
-            search_files_blocking(&workspace, &workspace, "hit", None, 1, SearchOutput::Count)
-                .unwrap();
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "hit",
+            None,
+            1,
+            SearchOutput::Count,
+            0,
+            0,
+        )
+        .unwrap();
         assert_eq!(found["counts"]["a.txt"], 3, "{found}");
         assert_eq!(found["total_count"], 3, "{found}");
         assert_eq!(found["truncated"], false, "{found}");
@@ -574,9 +689,17 @@ mod tests {
         fs::write(workspace.join("a.txt"), "hit\n").unwrap();
         fs::write(workspace.join("b.txt"), "hit\n").unwrap();
 
-        let found =
-            search_files_blocking(&workspace, &workspace, "hit", None, 1, SearchOutput::Count)
-                .unwrap();
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "hit",
+            None,
+            1,
+            SearchOutput::Count,
+            0,
+            0,
+        )
+        .unwrap();
         assert_eq!(found["counts"].as_object().unwrap().len(), 1, "{found}");
         assert_eq!(found["truncated"], true, "{found}");
         assert_eq!(found["total_count_is_lower_bound"], true, "{found}");
@@ -632,6 +755,115 @@ mod tests {
         assert_eq!(listed["files"], json!(["new.txt", "old.txt"]), "{listed}");
         assert_eq!(listed["total_count"], 2, "{listed}");
         assert_eq!(listed["truncated"], false, "{listed}");
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn content_mode_includes_context_lines() {
+        let workspace = temp_workspace("search-context");
+        fs::write(workspace.join("a.txt"), "one\ntwo\nhit\nfour\nfive\n").unwrap();
+
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "hit",
+            None,
+            10,
+            SearchOutput::Content,
+            1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            found["matches"],
+            json!(["a.txt-2-two", "a.txt:3:hit", "a.txt-4-four"]),
+            "{found}"
+        );
+        assert_eq!(found["total_count"], 1, "{found}");
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn content_offset_skips_matches() {
+        let workspace = temp_workspace("search-offset");
+        fs::write(workspace.join("a.txt"), "hit one\nhit two\nhit three\n").unwrap();
+
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "hit",
+            None,
+            1,
+            SearchOutput::Content,
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(found["matches"], json!(["a.txt:2:hit two"]), "{found}");
+        assert_eq!(found["total_count"], 3, "{found}");
+        assert_eq!(found["truncated"], true, "{found}");
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn content_offset_keeps_shared_before_context() {
+        let workspace = temp_workspace("search-offset-context");
+        fs::write(workspace.join("a.txt"), "hit\nx\nhit\n").unwrap();
+
+        // `x` is emitted as the first match's after-context; the second page
+        // must still show it above its own match.
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "hit",
+            None,
+            1,
+            SearchOutput::Content,
+            1,
+            1,
+        )
+        .unwrap();
+        let matches = found["matches"].as_array().unwrap();
+        assert_eq!(
+            matches.first().and_then(Value::as_str),
+            Some("a.txt-2-x"),
+            "{found}"
+        );
+        assert_eq!(
+            matches.last().and_then(Value::as_str),
+            Some("a.txt:3:hit"),
+            "{found}"
+        );
+        assert_eq!(found["total_count"], 2, "{found}");
+        assert_eq!(found["truncated"], false, "{found}");
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn count_offset_keeps_the_total_across_skipped_files() {
+        let workspace = temp_workspace("search-count-offset");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(workspace.join(name), "hit\n").unwrap();
+        }
+
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "hit",
+            None,
+            1,
+            SearchOutput::Count,
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(found["counts"].as_object().unwrap().len(), 1, "{found}");
+        assert_eq!(found["total_count"], 3, "{found}");
+        assert_eq!(found["truncated"], true, "{found}");
 
         let _ = fs::remove_dir_all(workspace);
     }

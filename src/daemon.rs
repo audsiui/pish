@@ -657,7 +657,11 @@ async fn dispatch(
                 .and_then(Value::as_u64)
                 .unwrap_or(20)
                 .clamp(1, 50) as i64;
-            let results = state.sessions.store().search_messages(query, limit).await?;
+            let results = state
+                .sessions
+                .store()
+                .search_messages(query, limit, crate::store::SearchOptions::default())
+                .await?;
             send_result(&tx, id, json!({"results": results}));
         }
         "session.read_around" => {

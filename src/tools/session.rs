@@ -2,11 +2,12 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use super::{ToolRuntime, parse_args, result_json};
-use crate::store::Store;
+use crate::store::{SearchOptions, SearchSort, Store};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SessionSearchArgs {
-    /// Search query (FTS5). Omit to browse recent sessions or read one session.
+    /// Search query (FTS5): keywords, "quoted phrases", uppercase AND/OR/NOT,
+    /// prefix*. Omit to browse recent sessions or read one session.
     #[serde(default)]
     pub query: Option<String>,
     /// Read this session's recent messages, or restrict the query to it.
@@ -21,6 +22,14 @@ pub struct SessionSearchArgs {
     /// Messages kept on each side of `around_message_id` (default 5, max 20).
     #[serde(default)]
     pub window: Option<usize>,
+    /// Search shape only: hit order — relevance (default; FTS rank where
+    /// available, newest-first on the CJK LIKE fallback), newest or oldest
+    /// first.
+    #[serde(default)]
+    pub sort: Option<String>,
+    /// Search shape only: hits to skip before applying `limit` (default 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
     /// Max results/messages (default 20, max 100).
     #[serde(default)]
     pub limit: Option<usize>,
@@ -56,19 +65,37 @@ async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {
 
     match (args.query, args.session_id) {
         (Some(query), session_id) => {
-            let rows = store.search_messages(&query, limit as i64).await?;
-            let mut results = rows
-                .into_iter()
-                .filter(|row| match &session_id {
-                    Some(session_id) => &row.session_id == session_id,
-                    None => true,
-                })
+            let sort = parse_sort(args.sort.as_deref())?;
+            let offset = args.offset.unwrap_or(0).min(1_000) as i64;
+            let rows = store
+                .search_messages(
+                    &query,
+                    limit as i64,
+                    SearchOptions {
+                        session_id: session_id.as_deref(),
+                        sort,
+                        offset,
+                    },
+                )
+                .await?;
+            let anchors = rows
+                .iter()
+                .map(|row| row.message_id.clone())
                 .collect::<Vec<_>>();
-            results.truncate(limit);
-            let results = results
+            // Context is enrichment, not the search itself: a failure here must
+            // not throw away hits that were already fetched.
+            let neighbors = match store.load_search_neighbors(&anchors).await {
+                Ok(neighbors) => neighbors,
+                Err(err) => {
+                    log::warn!("搜索邻居加载失败，仅返回命中: {err:#}");
+                    Default::default()
+                }
+            };
+            let results = rows
                 .iter()
                 .map(|row| {
                     let (content, content_truncated) = truncate_content(&row.content, 4000);
+                    let context = neighbors.get(&row.message_id);
                     json!({
                         "session_id": row.session_id,
                         "title": row.title,
@@ -79,13 +106,20 @@ async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {
                         "snippet": row.snippet,
                         "seq": row.seq,
                         "created_at": row.created_at,
+                        "before": context.and_then(|context| context.before.as_ref()).map(preview_json),
+                        "after": context.and_then(|context| context.after.as_ref()).map(preview_json),
                     })
                 })
                 .collect::<Vec<_>>();
+            let hint = if results.is_empty() {
+                "没有命中：可用 OR、加引号的短语或前缀* 放宽查询；也可用 session_id 浏览会话"
+            } else {
+                "命中自带 before/after；要看更长窗口用 session_id + around_message_id"
+            };
             Ok(json!({
                 "mode": "search",
                 "results": results,
-                "hint": "用 session_search 传 session_id + around_message_id 读取命中消息的上下文",
+                "hint": hint,
             }))
         }
         (None, Some(session_id)) => {
@@ -134,6 +168,28 @@ async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {
             Ok(json!({"mode": "sessions", "sessions": sessions}))
         }
     }
+}
+
+fn parse_sort(value: Option<&str>) -> Result<SearchSort> {
+    let normalized = value.unwrap_or("relevance").trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "relevance" => Ok(SearchSort::Relevance),
+        "newest" => Ok(SearchSort::Newest),
+        "oldest" => Ok(SearchSort::Oldest),
+        other => bail!("sort 无效: {other}（支持 relevance/newest/oldest）"),
+    }
+}
+
+fn preview_json(preview: &crate::store::MessagePreview) -> Value {
+    json!({
+        "id": &preview.id,
+        "role": &preview.role,
+        "content": &preview.content,
+        "content_truncated": preview.content_truncated,
+        "name": &preview.name,
+        "tool_calls": &preview.tool_calls,
+        "tool_calls_truncated": preview.tool_calls_truncated,
+    })
 }
 
 fn message_json(message: &crate::store::MessageRow) -> Value {
@@ -312,6 +368,105 @@ mod tests {
             missing.to_string().contains("anchor not found"),
             "{missing}"
         );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn search_hits_carry_neighbours_and_respect_scope() {
+        let dir = std::env::temp_dir().join(format!("pish-session-ctx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&test_paths(&dir)).await.unwrap();
+        for session in ["s1", "s2"] {
+            store
+                .create_session(session, session, "mock", "system")
+                .await
+                .unwrap();
+        }
+        for (id, session, content) in [
+            ("m1", "s1", "before"),
+            ("m2", "s1", "unique-neighbour-token"),
+            ("m3", "s1", "after"),
+        ] {
+            store
+                .insert_message(
+                    id,
+                    session,
+                    NewMessage {
+                        role: "user",
+                        content,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // The noise session outranks s1's single hit, so the scope must apply
+        // before the limit rather than after it.
+        for index in 0..3 {
+            store
+                .insert_message(
+                    &format!("n{index}"),
+                    "s2",
+                    NewMessage {
+                        role: "user",
+                        content: "unique-neighbour-token unique-neighbour-token unique-neighbour-token",
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let scoped = session_search_inner(
+            &store,
+            json!({"query": "unique-neighbour-token", "session_id": "s1", "limit": 1}),
+        )
+        .await
+        .unwrap();
+        let hit = &scoped["results"][0];
+        assert_eq!(hit["message_id"], "m2", "{scoped}");
+        assert_eq!(hit["before"]["id"], "m1");
+        assert_eq!(hit["before"]["role"], "user");
+        assert_eq!(hit["before"]["content"], "before");
+        assert_eq!(hit["after"]["id"], "m3");
+        assert_eq!(hit["after"]["content"], "after");
+
+        let first = session_search_inner(
+            &store,
+            json!({"query": "unique-neighbour-token", "session_id": "s1", "sort": "oldest", "offset": 1}),
+        )
+        .await
+        .unwrap();
+        assert!(first["results"].as_array().unwrap().is_empty(), "{first}");
+
+        let uppercase = session_search_inner(
+            &store,
+            json!({"query": "unique-neighbour-token", "session_id": "s1", "sort": "NEWEST"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            uppercase["results"].as_array().unwrap().len(),
+            1,
+            "{uppercase}"
+        );
+
+        let empty = session_search_inner(&store, json!({"query": "does-not-exist-anywhere"}))
+            .await
+            .unwrap();
+        assert!(empty["results"].as_array().unwrap().is_empty(), "{empty}");
+        assert!(empty["hint"].as_str().unwrap().contains("OR"), "{empty}");
+
+        let invalid = session_search_inner(&store, json!({"query": "x", "sort": "bogus"}))
+            .await
+            .unwrap_err();
+        assert!(invalid.to_string().contains("sort"), "{invalid}");
 
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

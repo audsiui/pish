@@ -957,7 +957,11 @@ async fn handle_command(
             if arg.is_empty() {
                 reply(bot, chat_id, "用法: /search <query>").await?;
             } else {
-                let rows = state.sessions.store().search_messages(arg, 20).await?;
+                let rows = state
+                    .sessions
+                    .store()
+                    .search_messages(arg, 20, crate::store::SearchOptions::default())
+                    .await?;
                 if rows.is_empty() {
                     reply(bot, chat_id, "没有匹配结果。").await?;
                 } else {

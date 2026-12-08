@@ -185,12 +185,12 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "search_files",
-            "Search file contents with a regular expression, respecting .gitignore and hidden-file rules. output_mode=content returns path:line:match rows; output_mode=count returns per-file hit counts. Returns total_count/truncated coverage.",
+            "Search file contents with a regular expression, respecting .gitignore and hidden-file rules. output_mode=content returns path:line:match rows plus path-line-text context rows when context>0; output_mode=count returns per-file hit counts. Use list_files to find files by name. Returns total_count/truncated coverage.",
             schema::<search::SearchFilesArgs>(),
         ),
         tool(
             "session_search",
-            "Search or read past pish conversations (FTS5). Modes: query to search (returns message_id); session_id + around_message_id to read the conversation around a hit; session_id + before_seq to page further back; session_id alone for the latest messages; no arguments for recent sessions. Use for questions about past conversations; results are DB messages, no LLM.",
+            "Search or read past pish conversations (FTS5). Queries are keywords, \"quoted phrases\", uppercase AND/OR/NOT and prefix*; when two or more plain terms miss, hits widen to any term. Modes: query to search (each hit carries its before/after neighbour); session_id + around_message_id to read the conversation around a hit; session_id + before_seq to page further back; session_id alone for the latest messages; no arguments for recent sessions. Use for questions about past conversations; results are DB messages, no LLM.",
             schema::<session::SessionSearchArgs>(),
         ),
         tool(
