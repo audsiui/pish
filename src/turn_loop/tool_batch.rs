@@ -132,7 +132,7 @@ pub(crate) async fn execute(
                 });
             }
             let futures = batch.into_iter().map(|(_, name, args)| async move {
-                let budget = tools::timeout_budget(&name, &args);
+                let budget = tools::timeout_budget(&name, &args, runtime.clarify_timeout);
                 let started = Instant::now();
                 let outcome =
                     tokio::time::timeout(budget, tools::execute(runtime, &name, args)).await;
@@ -165,7 +165,7 @@ pub(crate) async fn execute(
         send_started(events, turn_id, call, index + 1, total);
         let id = call.id.clone();
         let name = call.name.clone();
-        let budget = tools::timeout_budget(&name, &call.args);
+        let budget = tools::timeout_budget(&name, &call.args, runtime.clarify_timeout);
         // Serial tools include the large `write_file` payloads: hand the parsed
         // arguments to the executor instead of deep-cloning the whole tree.
         let args = std::mem::take(&mut call.args);

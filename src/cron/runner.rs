@@ -261,6 +261,8 @@ async fn run_agent_turn(
             text: prompt.clone(),
             images: Vec::new(),
             origin,
+            // Nobody reads a cron turn's stream, so it must never ask.
+            clarify: false,
         },
         turn_cancel.clone(),
         events,
@@ -776,7 +778,7 @@ fn latest_own_output(output_root: &Path, job_id: &str) -> Option<PathBuf> {
     files.pop()
 }
 
-/// Tool subset for a cron session: job selection, minus cronjob/messaging.
+/// Tool subset for a cron session: job selection, minus cronjob/messaging/clarify.
 pub fn resolve_job_toolsets(job: &CronJob, cfg: &crate::config::CronConfig) -> Option<Vec<String>> {
     let base: Vec<String> = match job.enabled_toolsets.as_deref() {
         Some(names) => names.to_vec(),
@@ -788,7 +790,8 @@ pub fn resolve_job_toolsets(job: &CronJob, cfg: &crate::config::CronConfig) -> O
     let filtered = base
         .into_iter()
         .filter(|name| {
-            if name == "messaging" {
+            if name == "messaging" || name == "clarify" {
+                // Cron turns have no surface that can answer a question.
                 return false;
             }
             if name == "cronjob" {
@@ -998,6 +1001,7 @@ mod tests {
         let tools = resolve_job_toolsets(&job, &cfg).unwrap();
         assert!(!tools.iter().any(|name| name == "cronjob"), "{tools:?}");
         assert!(!tools.iter().any(|name| name == "messaging"), "{tools:?}");
+        assert!(!tools.iter().any(|name| name == "clarify"), "{tools:?}");
         assert!(tools.iter().any(|name| name == "file"), "{tools:?}");
 
         cfg.allow_agent_scheduling = true;

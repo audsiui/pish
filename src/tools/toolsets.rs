@@ -2,7 +2,7 @@
 
 /// Every tool belongs to exactly one toolset. `cron` jobs may select a subset;
 /// plain sessions always get all of them.
-pub const TOOLSETS: [(&str, &[&str]); 9] = [
+pub const TOOLSETS: [(&str, &[&str]); 10] = [
     ("terminal", &["terminal", "process"]),
     (
         "file",
@@ -21,6 +21,7 @@ pub const TOOLSETS: [(&str, &[&str]); 9] = [
     ("vision", &["view_image"]),
     ("messaging", &["send_file"]),
     ("cronjob", &["cronjob_manage"]),
+    ("clarify", &["clarify"]),
 ];
 
 /// Names of every known toolset, for error messages and CLI help.

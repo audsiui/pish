@@ -17,7 +17,7 @@ use crate::daemon::{self, AppState};
 use crate::memory::{self, MemoryTarget};
 use crate::paths::PishPaths;
 use crate::prompt::build_system_prompt;
-use crate::session::Session;
+use crate::session::{PendingClarifyInfo, Session};
 use crate::telegram_chunk::utf16_len;
 use crate::telegram_markdown::{strip_markdown_v2, to_markdown_v2};
 use crate::telegram_rich;
@@ -107,26 +107,53 @@ pub async fn run(state: Arc<AppState>, config: TelegramConfig) -> Result<()> {
     log::info!("telegram long-poll starting");
     register_commands(&bot, config.allowed_user_id.is_none()).await;
 
-    teloxide::repl(bot, move |bot: Bot, msg: Message| {
-        let state = state.clone();
-        let config = config.clone();
-        async move {
-            let chat_id = msg.chat.id;
-            let reply_bot = bot.clone();
-            if let Err(err) = handle_message(state, config, bot, msg).await {
-                log::warn!("telegram message failed: {err:#}");
-                let _ = reply_bot
-                    .send_message(
-                        chat_id,
-                        truncate(&format!("错误: {err:#}"), MAX_MESSAGE_UTF16),
-                    )
-                    .await;
-            }
-            Ok::<(), teloxide::RequestError>(())
-        }
-    })
-    .await;
+    let handler = teloxide::dptree::entry()
+        .branch(Update::filter_message().endpoint(on_message))
+        .branch(Update::filter_callback_query().endpoint(on_callback));
+    teloxide::dispatching::Dispatcher::builder(bot, handler)
+        .dependencies(teloxide::dptree::deps![state, config])
+        .build()
+        .dispatch()
+        .await;
 
+    Ok(())
+}
+
+async fn on_message(
+    state: Arc<AppState>,
+    config: TelegramConfig,
+    bot: Bot,
+    msg: Message,
+) -> std::result::Result<(), teloxide::RequestError> {
+    let chat_id = msg.chat.id;
+    let reply_bot = bot.clone();
+    if let Err(err) = handle_message(state, config, bot, msg).await {
+        log::warn!("telegram message failed: {err:#}");
+        let _ = reply_bot
+            .send_message(
+                chat_id,
+                truncate(&format!("错误: {err:#}"), MAX_MESSAGE_UTF16),
+            )
+            .await;
+    }
+    Ok(())
+}
+
+async fn on_callback(
+    state: Arc<AppState>,
+    config: TelegramConfig,
+    bot: Bot,
+    query: CallbackQuery,
+) -> std::result::Result<(), teloxide::RequestError> {
+    let query_id = query.id.clone();
+    if let Err(err) =
+        crate::telegram_interaction::handle_callback(state, config, bot.clone(), query).await
+    {
+        log::warn!("telegram callback failed: {err:#}");
+        // A handler that fails before answering leaves the button spinning
+        // until Telegram gives up; stop it here.
+        let _ = bot.answer_callback_query(query_id).await;
+    }
     Ok(())
 }
 
@@ -141,6 +168,16 @@ async fn register_commands(bot: &Bot, allow_id: bool) {
         Ok(_) => log::info!("telegram command menu registered ({count} commands)"),
         Err(err) => log::warn!("telegram set_my_commands failed: {err}"),
     }
+}
+
+fn message_has_media(msg: &Message) -> bool {
+    msg.photo().is_some()
+        || msg.document().is_some()
+        || msg.voice().is_some()
+        || msg.audio().is_some()
+        || msg.video().is_some()
+        || msg.video_note().is_some()
+        || msg.animation().is_some()
 }
 
 async fn handle_message(
@@ -187,6 +224,17 @@ async fn handle_message(
     // must not create an empty conversation.
     if text.starts_with('/') {
         return handle_command(state, &bot, chat_id, &route, &text, msg.id).await;
+    }
+
+    // A pending question owns the next plain message: answer it here instead of
+    // queueing a prompt the model would read as unrelated chatter. Commands and
+    // media still take their normal path.
+    if !text.is_empty()
+        && !message_has_media(&msg)
+        && crate::telegram_interaction::answer_pending_clarify(&state, &bot, &route, chat_id, &text)
+            .await?
+    {
+        return Ok(());
     }
 
     let session = ensure_route_session(&state, &route).await?;
@@ -265,6 +313,7 @@ async fn handle_message(
             text: input_text,
             images,
             origin: Some(format!("telegram:{}", chat_id.0)),
+            clarify: true,
         },
         telegram_submission_id(chat_id, msg.id),
     )
@@ -277,7 +326,10 @@ fn telegram_submission_id(chat_id: ChatId, message_id: MessageId) -> String {
     format!("telegram:{}:{}", chat_id.0, message_id.0)
 }
 
-async fn current_route_session(state: &AppState, route: &str) -> Result<Option<Arc<Session>>> {
+pub(crate) async fn current_route_session(
+    state: &AppState,
+    route: &str,
+) -> Result<Option<Arc<Session>>> {
     let Some(session_id) = state.sessions.store().get_route(route).await? else {
         return Ok(None);
     };
@@ -365,6 +417,9 @@ async fn start_turn(
     input: TurnInput,
     submission_id: String,
 ) -> Result<()> {
+    // This bot renders `clarify` cards and answers them; the session's turns
+    // snapshot that capability at start.
+    session.set_clarify_available(true);
     let (events, event_rx) = crate::turn::turn_events();
     let event_bot = bot.clone();
     tokio::spawn(telegram_events(state.clone(), event_bot, chat_id, event_rx));
@@ -503,6 +558,9 @@ async fn telegram_events(
 ) {
     let mut segments = ReplySegments::default();
     let mut started = false;
+    // Cards still on screen, keyed by question id: (message, question text).
+    let mut clarify_cards: std::collections::HashMap<String, (MessageId, String)> =
+        std::collections::HashMap::new();
     // One warning per turn: the compression gate reports every round, the chat
     // needs the blocked/timeout text once.
     let mut compaction_issue_notified = false;
@@ -545,6 +603,84 @@ async fn telegram_events(
                         }
                         deliver_text(&state, chat_id, &format!("失败: {error}")).await;
                         break;
+                    }
+                    TurnEvent::ClarifyRequested {
+                        session_id,
+                        clarify_id,
+                        question,
+                        choices,
+                        multi_select,
+                        index,
+                        total,
+                        ..
+                    } => {
+                        if let Some(text) = segments.take() {
+                            deliver_text(&state, chat_id, &text).await;
+                        }
+                        // The bot is waiting on a person, not generating.
+                        started = false;
+                        let pending = PendingClarifyInfo {
+                            id: clarify_id.clone(),
+                            question: question.clone(),
+                            choices,
+                            multi_select,
+                            index,
+                            total,
+                            chat_id: Some(chat_id.0),
+                            selected: Vec::new(),
+                            awaiting_text: false,
+                        };
+                        match crate::telegram_interaction::send_clarify_card(
+                            &bot,
+                            chat_id,
+                            &session_id,
+                            &pending,
+                        )
+                        .await
+                        {
+                            Ok(message_id) => {
+                                clarify_cards.insert(clarify_id, (message_id, question));
+                            }
+                            Err(err) => {
+                                // No buttons is survivable; an invisible
+                                // question is not. Re-ask as plain text so the
+                                // numbered reply path still works.
+                                log::warn!("telegram clarify card failed: {err:#}");
+                                let fallback =
+                                    crate::telegram_interaction::clarify_card_text(&pending);
+                                match crate::telegram_interaction::send_plain_clarify_card(
+                                    &bot, chat_id, &fallback,
+                                )
+                                .await
+                                {
+                                    Ok(message_id) => {
+                                        clarify_cards
+                                            .insert(clarify_id, (message_id, question));
+                                    }
+                                    Err(err) => {
+                                        log::warn!("telegram clarify fallback failed: {err:#}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TurnEvent::ClarifySettled {
+                        clarify_id,
+                        reason,
+                        detail,
+                    } => {
+                        if let Some((message_id, question)) = clarify_cards.remove(&clarify_id) {
+                            crate::telegram_interaction::settle_clarify_card(
+                                &bot,
+                                chat_id,
+                                message_id,
+                                &question,
+                                &reason,
+                                detail.as_deref(),
+                            )
+                            .await;
+                        }
+                        started = true;
                     }
                     TurnEvent::Retrying { .. } => {
                         let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
@@ -879,17 +1015,14 @@ async fn handle_command(
                 if sessions.is_empty() {
                     reply(bot, chat_id, "没有会话。").await?;
                 } else {
-                    let listing = sessions
-                        .iter()
-                        .enumerate()
-                        .map(|(index, item)| format!("{}. {}  {}", index + 1, item.title, item.id))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    reply(
-                        bot,
+                    bot.send_message(
                         chat_id,
-                        &format!("{listing}\n\n用 /resume <序号|id> 恢复"),
+                        truncate(
+                            &crate::telegram_interaction::resume_prompt(&sessions),
+                            MAX_MESSAGE_UTF16,
+                        ),
                     )
+                    .reply_markup(crate::telegram_interaction::resume_keyboard(&sessions))
                     .await?;
                 }
             } else {
@@ -903,55 +1036,18 @@ async fn handle_command(
                     arg.to_string()
                 };
                 let target = state.sessions.resume(&target).await?;
-                state.sessions.set_route(route, &target.id).await?;
-                let info = target.info();
-                let warning = info
-                    .interrupted_at
-                    .as_deref()
-                    .map(|when| {
-                        format!(
-                            "\n提示: 上一回合在 {when} 因 daemon 中断结束；未完成部分可能不完整，未完成的工具调用会标记为结果未知。"
-                        )
-                    })
-                    .unwrap_or_default();
-                reply(bot, chat_id, &format!("已恢复会话: {}{warning}", target.id)).await?;
-                if info.interrupted_at.is_some()
-                    && let Err(err) = target.clear_interrupted(state.sessions.store()).await
-                {
-                    log::warn!("清理 interrupted_at 失败: {err:#}");
-                }
+                let message =
+                    crate::telegram_interaction::switch_session(&state, route, target).await?;
+                reply(bot, chat_id, &message).await?;
             }
         }
         "/delete" => {
-            let current = current_route_session(&state, route).await?;
-            let target = if arg.is_empty() {
-                current.as_ref().map(|session| session.id.clone())
-            } else if let Ok(index) = arg.parse::<usize>() {
-                state
-                    .sessions
-                    .list(20, false)
-                    .await?
-                    .get(index.saturating_sub(1))
-                    .map(|item| item.id.clone())
-            } else {
-                Some(arg.to_string())
-            };
-            let Some(target) = target else {
+            let Some(info) = crate::telegram_interaction::delete_target(&state, route, arg).await?
+            else {
                 reply(bot, chat_id, "当前没有会话，或序号超出范围。").await?;
                 return Ok(());
             };
-            let was_current = current.as_ref().is_some_and(|session| session.id == target);
-            match state.sessions.delete(&target).await {
-                Ok(()) => {
-                    if was_current {
-                        let _ = state.sessions.store().delete_route(route).await;
-                    }
-                    reply(bot, chat_id, &format!("已删除会话: {target}")).await?;
-                }
-                Err(err) => {
-                    reply(bot, chat_id, &format!("删除失败: {err:#}")).await?;
-                }
-            }
+            crate::telegram_interaction::send_delete_prompt(bot, chat_id, &info).await?;
         }
         "/search" => {
             if arg.is_empty() {
@@ -1811,7 +1907,7 @@ const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 /// Past this many chunks a reply goes out as one `.md` file: hundreds of
 /// back-to-back `sendMessage` calls trip Telegram flood control.
 const MAX_SPLIT_MESSAGES: usize = 8;
-const MAX_MESSAGE_UTF16: usize = 4096;
+pub(crate) const MAX_MESSAGE_UTF16: usize = 4096;
 
 fn ensure_file_size(size: u64, limit: u64, operation: &str) -> Result<()> {
     if size > limit {
@@ -1824,7 +1920,7 @@ fn ensure_file_size(size: u64, limit: u64, operation: &str) -> Result<()> {
     Ok(())
 }
 
-async fn reply(bot: &Bot, chat_id: ChatId, text: &str) -> Result<()> {
+pub(crate) async fn reply(bot: &Bot, chat_id: ChatId, text: &str) -> Result<()> {
     bot.send_message(chat_id, truncate(text, MAX_MESSAGE_UTF16))
         .await?;
     Ok(())
@@ -1939,7 +2035,7 @@ fn parse_read_args(arg: &str) -> std::result::Result<(&str, usize), String> {
     Ok((message_id, window))
 }
 
-fn truncate(text: &str, limit: usize) -> String {
+pub(crate) fn truncate(text: &str, limit: usize) -> String {
     if utf16_len(text) <= limit {
         return text.to_string();
     }

@@ -1,4 +1,5 @@
 mod attachments;
+mod clarify_text;
 mod cli;
 mod compress;
 mod compression;
@@ -35,6 +36,7 @@ mod skill_usage;
 mod store;
 mod telegram;
 mod telegram_chunk;
+mod telegram_interaction;
 mod telegram_latex;
 mod telegram_markdown;
 mod telegram_outbox;

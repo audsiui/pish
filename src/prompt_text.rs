@@ -161,6 +161,14 @@ pub const CLI_PLATFORM_HINT: &str = "You are in a terminal-based CLI. Prefer pla
 /// Per-turn note for the Telegram surface.
 pub const TELEGRAM_PLATFORM_HINT: &str = "You are on Telegram. Prefer short messages; avoid wide tables; split long answers; Markdown is limited.";
 
+/// How to ask a person instead of writing options into prose.
+pub const CLARIFY_GUIDANCE: &str = "\
+When a decision has two to four discrete options, call the clarify tool instead of writing the options into prose: \
+put every option in `choices` (at most four), recommended first (the UI marks it '(Recommended)' and adds an 'Other' \
+free-text row), and keep the question text free of enumerated options. Use multi_select for independent picks and omit \
+choices for open-ended questions. Ask several independent questions in one call, but never put five or more options in \
+`choices`. Do not ask what a tool can find, and do not use clarify in background or cron work.";
+
 #[cfg(test)]
 mod tests {
     use super::*;

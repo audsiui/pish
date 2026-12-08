@@ -492,6 +492,11 @@ fn review_runtime(input: &ReviewInput) -> ToolRuntime {
         pending_images: Mutex::new(Vec::new()),
         memory_failures: Mutex::new(0),
         activity: Arc::new(Mutex::new(Instant::now())),
+        events: crate::turn::turn_events().0,
+        clarify_timeout: std::time::Duration::from_secs(
+            input.state.config.clarify_timeout_seconds.clamp(30, 1800),
+        ),
+        clarify_available: false,
     }
 }
 

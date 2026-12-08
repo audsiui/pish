@@ -48,6 +48,11 @@ pub(crate) struct TurnContext {
     pub cancel: CancellationToken,
     pub cancel_reason: Arc<Mutex<Option<String>>>,
     pub events: TurnEvents,
+    /// The submitting surface renders `ClarifyRequested` and answers it. Set
+    /// by the entry that owns a live viewer; a delivery-only consumer (headless
+    /// CLI, restarted queue delivery) never answers, so clarify must report
+    /// unavailable instead of blocking for the timeout.
+    pub clarify_available: bool,
     pub options: TurnOptions,
 }
 
@@ -853,6 +858,11 @@ fn build_runtime(
         pending_images: std::sync::Mutex::new(Vec::new()),
         memory_failures: std::sync::Mutex::new(0),
         activity,
+        events: ctx.events.clone(),
+        clarify_timeout: std::time::Duration::from_secs(
+            ctx.state.config.clarify_timeout_seconds.clamp(30, 1800),
+        ),
+        clarify_available: ctx.clarify_available,
     }
 }
 

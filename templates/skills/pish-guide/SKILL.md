@@ -77,6 +77,7 @@ API key 明文保存；环境变量优先于文件。
 | `compression_timeout_seconds` | 手动压缩超时秒数，0 关闭 |
 | `max_queued_prompts` | 单会话最多排队用户消息数 |
 | `turn_inactivity_timeout_seconds` | 回合无活动超时秒数，0 禁用 |
+| `clarify_timeout_seconds` | 模型等待用户回答的秒数，默认 300，范围 30–1800 |
 | `max_cached_sessions` | daemon 内存会话上限，默认 32，0 不限 |
 | `max_cached_session_bytes` | 会话缓存近似内存预算，默认 256MiB，0 不限 |
 

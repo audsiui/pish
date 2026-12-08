@@ -769,6 +769,74 @@ async fn dispatch(
             state.sessions.delete(session_id).await?;
             send_result(&tx, id, json!({"ok": true}));
         }
+        "session.clarify_respond" => {
+            let session_id = required_str(&params, "session_id")?;
+            let clarify_id = required_str(&params, "clarify_id")?;
+            let values = params
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let session = state.sessions.get(session_id).await?;
+            if params
+                .get("cancel")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                // Abandoned (session switched away): drop the sender so the
+                // tool reports `cancelled` instead of a skip it never got.
+                session.cancel_clarify(clarify_id);
+            } else {
+                session
+                    .answer_clarify(clarify_id, values)
+                    .map_err(anyhow::Error::msg)?;
+            }
+            send_result(&tx, id, json!({"ok": true}));
+        }
+        "session.attach_turn" => {
+            let session_id = required_str(&params, "session_id")?.to_string();
+            let session = state.sessions.get(&session_id).await?;
+            // An attaching viewer declares whether it answers clarify
+            // questions; only then do the questions reach its stream.
+            let interactive = params
+                .get("interactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if interactive {
+                session.set_clarify_available(true);
+            }
+            let clarify = WireClarify::for_client(interactive);
+            let current = session.current_turn_events();
+            let queued = session.queued_turn_events();
+            for (_, events) in current.iter().chain(queued.iter()) {
+                let rx = events.subscribe();
+                tokio::spawn(wire_forward(session_id.clone(), rx, tx.clone(), clarify));
+            }
+            let queued_ids = queued
+                .iter()
+                .map(|(turn_id, _)| turn_id.clone())
+                .collect::<Vec<_>>();
+            send_result(
+                &tx,
+                id,
+                json!({
+                    "attached": current.is_some() || !queued.is_empty(),
+                    "turn_id": current.as_ref().map(|(turn_id, _)| turn_id),
+                    "queued": queued_ids,
+                }),
+            );
+        }
+        "session.pending_clarify" => {
+            let session_id = required_str(&params, "session_id")?;
+            let session = state.sessions.get(session_id).await?;
+            send_result(&tx, id, json!({"pending": session.pending_clarify_info()}));
+        }
         "session.queue" => {
             let session_id = required_str(&params, "session_id")?;
             let session = state.sessions.get(session_id).await?;
@@ -861,7 +929,12 @@ async fn dispatch(
             let session_id = required_str(&params, "session_id")?.to_string();
             let session = state.sessions.get(&session_id).await?;
             let (events, rx) = turn_events();
-            tokio::spawn(wire_forward(session_id, rx, tx.clone()));
+            tokio::spawn(wire_forward(
+                session_id,
+                rx,
+                tx.clone(),
+                WireClarify::Interactive,
+            ));
             let turn_id = compression::start_compaction(state.clone(), session, events).await?;
             send_result(&tx, id, json!({"started": true, "turn_id": turn_id}));
         }
@@ -888,10 +961,19 @@ async fn dispatch(
             let session_id = required_str(&params, "session_id")?.to_string();
             let admission_id = params.get("admission_id").and_then(Value::as_str);
             let turn_id = params.get("turn_id").and_then(Value::as_str);
+            // Same contract as `prompt.submit`: the attacher says whether it
+            // renders and answers clarify questions.
+            let interactive = params
+                .get("interactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if admission_id.is_none() && turn_id.is_none() {
                 bail!("需要 admission_id 或 turn_id");
             }
             let session = state.sessions.get(&session_id).await?;
+            if interactive {
+                session.set_clarify_available(true);
+            }
             let attach = match session.attach(admission_id, turn_id) {
                 crate::session::AttachResult::NotFound => match admission_id {
                     Some(admission_id) => {
@@ -923,7 +1005,8 @@ async fn dispatch(
                     if count == 0 {
                         let rx = attach_events.subscribe();
                         count = 1;
-                        tokio::spawn(wire_forward(session_id.clone(), rx, tx.clone()));
+                        let clarify = WireClarify::for_client(interactive);
+                        tokio::spawn(wire_forward(session_id.clone(), rx, tx.clone(), clarify));
                     }
                     send_result(
                         &tx,
@@ -957,6 +1040,13 @@ async fn dispatch(
                 .get("submission_id")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
+            // The submitting client declares whether its event loop renders
+            // and answers clarify questions; a headless `pish "<prompt>"`
+            // loop does not, so its turns must not park a question.
+            let interactive = params
+                .get("interactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let session = state.sessions.get(&session_id).await?;
             let origin = params
                 .get("origin")
@@ -966,10 +1056,16 @@ async fn dispatch(
                 text,
                 images: Vec::new(),
                 origin,
+                clarify: interactive,
             };
 
             let (events, event_rx) = turn_events();
-            tokio::spawn(wire_forward(session_id.clone(), event_rx, tx.clone()));
+            tokio::spawn(wire_forward(
+                session_id.clone(),
+                event_rx,
+                tx.clone(),
+                WireClarify::for_client(interactive),
+            ));
 
             let outcome = submit_turn(
                 state.clone(),
@@ -985,6 +1081,11 @@ async fn dispatch(
             .map_err(anyhow::Error::msg)?;
             let mut attached = outcome.attached;
             let mut already_attached = outcome.already_attached;
+            // The interactive client that just attached is the live viewer; let
+            // queued turns ask questions from here on.
+            if interactive {
+                session.set_clarify_available(true);
+            }
             if !attached
                 && matches!(outcome.status.as_str(), "queued" | "started")
                 && let crate::session::AttachResult::Attached {
@@ -995,7 +1096,10 @@ async fn dispatch(
             {
                 if receiver_count == 0 {
                     let rx = attach_events.subscribe();
-                    tokio::spawn(wire_forward(session_id.clone(), rx, tx.clone()));
+                    // An interactive client needs the stream without the
+                    // delivery-only filter; anything else keeps the filter.
+                    let clarify = WireClarify::for_client(interactive);
+                    tokio::spawn(wire_forward(session_id.clone(), rx, tx.clone(), clarify));
                     attached = true;
                 } else {
                     already_attached = true;
@@ -1056,6 +1160,7 @@ async fn dispatch(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_turn_once(
     state: Arc<AppState>,
     session: Arc<Session>,
@@ -1071,6 +1176,8 @@ async fn run_turn_once(
     } else {
         vec!["cronjob_manage"]
     };
+    // Snapshot before the move: both the runtime and the input need it.
+    let clarify = input.clarify && session.clarify_available();
     let ctx = TurnContext {
         state: state.clone(),
         session: session.clone(),
@@ -1080,6 +1187,7 @@ async fn run_turn_once(
         cancel,
         cancel_reason: Arc::new(std::sync::Mutex::new(None)),
         events: events.clone(),
+        clarify_available: clarify,
         options: TurnOptions {
             max_iterations: state.config.max_turn_iterations,
             excluded_tools,
@@ -1422,6 +1530,16 @@ pub(crate) async fn restore_queued_admissions_with(
             PromptKind::Notice => QueuePlacement::FrontNotice,
             PromptKind::User => QueuePlacement::Back,
         };
+        // Restored turns come from a durable queue: only a Telegram origin has a
+        // live surface (the bot), and only while it is enabled.
+        let restored_interactive = admission
+            .origin
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("telegram:"))
+            && state.config.telegram.enabled();
+        if restored_interactive {
+            session.set_clarify_available(true);
+        }
         let prompt = QueuedPrompt {
             admission_id: admission.id.clone(),
             turn_id: Uuid::new_v4().to_string(),
@@ -1429,6 +1547,7 @@ pub(crate) async fn restore_queued_admissions_with(
                 text: admission.text.clone(),
                 images,
                 origin: admission.origin.clone(),
+                clarify: restored_interactive,
             },
             kind,
             created_at: admission.created_at.clone(),
@@ -1466,10 +1585,29 @@ pub(crate) fn start_next_queued(state: &Arc<AppState>, session: &Arc<Session>) {
     }
 }
 
+/// Which clarify events this stream carries. A delivery-only consumer keeps
+/// `Unavailable`: the question never reaches it, and the turn is told up front
+/// that nobody will answer.
+#[derive(Clone, Copy)]
+enum WireClarify {
+    Unavailable,
+    Interactive,
+}
+
+impl WireClarify {
+    fn for_client(interactive: bool) -> Self {
+        match interactive {
+            true => Self::Interactive,
+            false => Self::Unavailable,
+        }
+    }
+}
+
 async fn wire_forward(
     session_id: String,
     mut rx: tokio::sync::broadcast::Receiver<TurnEvent>,
     tx: UnboundedSender<WireMsg>,
+    clarify: WireClarify,
 ) {
     loop {
         let event = match rx.recv().await {
@@ -1552,6 +1690,44 @@ async fn wire_forward(
                     "duration_ms": duration_ms,
                     "preview": preview,
                 }),
+            ),
+            TurnEvent::ClarifyRequested { .. } if matches!(clarify, WireClarify::Unavailable) => {
+                continue;
+            }
+            TurnEvent::ClarifySettled { .. } if matches!(clarify, WireClarify::Unavailable) => {
+                continue;
+            }
+            TurnEvent::ClarifyRequested {
+                session_id: clarify_session_id,
+                clarify_id,
+                question,
+                choices,
+                multi_select,
+                index,
+                total,
+                chat_id,
+            } => wire_event_with(
+                &session_id,
+                "clarify.requested",
+                json!({
+                    "clarify_id": clarify_id,
+                    "session_id": clarify_session_id,
+                    "question": question,
+                    "choices": choices,
+                    "multi_select": multi_select,
+                    "index": index,
+                    "total": total,
+                    "chat_id": chat_id,
+                }),
+            ),
+            TurnEvent::ClarifySettled {
+                clarify_id,
+                reason,
+                detail,
+            } => wire_event_with(
+                &session_id,
+                "clarify.settled",
+                json!({"clarify_id": clarify_id, "reason": reason, "detail": detail}),
             ),
             TurnEvent::Retrying {
                 turn_id,
@@ -1687,6 +1863,8 @@ pub(crate) async fn start_notice_turn(state: Arc<AppState>, session: Arc<Session
         text: text.clone(),
         images: Vec::new(),
         origin: origin.clone(),
+        // A notice turn has no viewer that could answer (see PromptKind::Notice).
+        clarify: false,
     };
     // A paused session has an unresolved turn: queue the notice durably and
     // skip delivery, because no live frontend is waiting for it.
@@ -2129,7 +2307,7 @@ mod cancel_tests {
         }
     }
 
-    fn test_runtime(state: &Arc<AppState>, session: &Arc<Session>) -> ToolRuntime {
+    pub(crate) fn test_runtime(state: &Arc<AppState>, session: &Arc<Session>) -> ToolRuntime {
         ToolRuntime {
             paths: state.paths.clone(),
             workspace: state.config.workspace.clone(),
@@ -2144,6 +2322,9 @@ mod cancel_tests {
             pending_images: std::sync::Mutex::new(Vec::new()),
             memory_failures: std::sync::Mutex::new(0),
             activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            events: crate::turn::turn_events().0,
+            clarify_timeout: std::time::Duration::from_secs(300),
+            clarify_available: true,
         }
     }
 
@@ -2545,7 +2726,7 @@ mod cancel_tests {
     #[tokio::test]
     async fn terminal_workdir_does_not_change_session_cwd() {
         let (state, session) = test_app(0).await;
-        let runtime = test_runtime(&state, &session);
+        let runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
         let sub = state.config.workspace.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         let command = if cfg!(windows) {
@@ -2803,7 +2984,7 @@ mod cancel_tests {
     async fn process_wait_honors_cancel() {
         let (state, session) = test_app(0).await;
         let info = start_sleep_process(&state, &session).await;
-        let runtime = test_runtime(&state, &session);
+        let runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
         runtime.cancel.cancel();
         let started = std::time::Instant::now();
         let result = tools::execute(
@@ -3635,7 +3816,7 @@ mod cancel_tests {
     #[tokio::test]
     async fn write_file_requires_read() {
         let (state, session) = test_app(0).await;
-        let runtime = test_runtime(&state, &session);
+        let runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
         let path = state.config.workspace.join("guard.txt");
         let path_arg = path.display().to_string();
         let body = (1..=20)
@@ -3731,7 +3912,7 @@ mod cancel_tests {
         let (state, session) = test_app(0).await;
         let path = state.config.workspace.join("shot.png");
         write_test_png(&path);
-        let runtime = test_runtime(&state, &session);
+        let runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
         let result = tools::execute(
             &runtime,
             "view_image",
@@ -3784,7 +3965,7 @@ mod cancel_tests {
         let (state, session) = test_app(port).await;
         let path = state.config.workspace.join("shot.png");
         write_test_png(&path);
-        let mut runtime = test_runtime(&state, &session);
+        let mut runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
         runtime.vision = Some(provider_for(&state, "vision-model"));
         let result = tools::execute(
             &runtime,
@@ -3817,7 +3998,7 @@ mod cancel_tests {
         let (state, session) = test_app(0).await;
         let path = state.config.workspace.join("broken.png");
         std::fs::write(&path, b"\x89PNG\r\n\x1a\nnot really").unwrap();
-        let runtime = test_runtime(&state, &session);
+        let runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
         let result = tools::execute(
             &runtime,
             "view_image",
@@ -4365,6 +4546,9 @@ mod cron_tests {
             pending_images: std::sync::Mutex::new(Vec::new()),
             memory_failures: std::sync::Mutex::new(0),
             activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            events: crate::turn::turn_events().0,
+            clarify_timeout: std::time::Duration::from_secs(300),
+            clarify_available: true,
         };
 
         let created = tools::execute(
@@ -4483,6 +4667,9 @@ mod cron_tests {
             pending_images: std::sync::Mutex::new(Vec::new()),
             memory_failures: std::sync::Mutex::new(0),
             activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            events: crate::turn::turn_events().0,
+            clarify_timeout: std::time::Duration::from_secs(300),
+            clarify_available: true,
         };
 
         let content = "---\nname: rust-release\ndescription: Ship a Rust release.\n---\n\n# Rust release\n\nRun cargo publish.\n";
@@ -4531,6 +4718,323 @@ mod cron_tests {
         let deleted: Value = serde_json::from_str(&deleted).unwrap();
         assert_eq!(deleted["success"], true, "{deleted}");
         assert!(!state.paths.skills.join("devops/rust-release").exists());
+
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clarify_slot_answers_once_and_rejects_stale_ids() {
+        let dir = temp_dir("clarify-slot");
+        let (state, _delivery, _trigger_rx) =
+            test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+        let session = state
+            .sessions
+            .create("m", "system".to_string())
+            .await
+            .unwrap();
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+        let pending = crate::session::PendingClarify::new(
+            "q1".to_string(),
+            "pick".to_string(),
+            Some(vec!["A".to_string(), "B".to_string()]),
+            true,
+            0,
+            1,
+            Some(42),
+            answer_tx,
+        );
+        assert!(session.begin_clarify(pending));
+        let (second_tx, _second_rx) = tokio::sync::oneshot::channel();
+        assert!(!session.begin_clarify(crate::session::PendingClarify::new(
+            "q2".to_string(),
+            "second".to_string(),
+            None,
+            false,
+            1,
+            2,
+            None,
+            second_tx,
+        )));
+        assert_eq!(session.toggle_clarify("q1", 0).unwrap(), vec![0]);
+        assert_eq!(session.toggle_clarify("q1", 1).unwrap(), vec![0, 1]);
+        assert_eq!(session.toggle_clarify("q1", 0).unwrap(), vec![1]);
+        assert!(session.toggle_clarify("stale", 0).is_err());
+        assert!(
+            session
+                .answer_clarify("stale", vec!["A".to_string()])
+                .is_err()
+        );
+        session.answer_clarify("q1", vec!["B".to_string()]).unwrap();
+        assert_eq!(answer_rx.await.unwrap(), vec!["B".to_string()]);
+        assert!(session.pending_clarify_info().is_none());
+        assert!(session.answer_clarify("q1", vec![]).is_err());
+
+        // Abandoning (the surface switched away) wakes the waiter as cancelled
+        // instead of leaving it to time out.
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        assert!(session.begin_clarify(crate::session::PendingClarify::new(
+            "q3".to_string(),
+            "third".to_string(),
+            None,
+            false,
+            0,
+            1,
+            None,
+            cancel_tx,
+        )));
+        // A stale id must not touch the live question.
+        assert!(!session.cancel_clarify("stale"));
+        assert!(session.cancel_clarify("q3"));
+        assert!(cancel_rx.await.is_err());
+        assert!(session.pending_clarify_info().is_none());
+
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clarify_tool_round_trips_one_answer() {
+        let dir = temp_dir("clarify-tool");
+        let (state, _delivery, _trigger_rx) =
+            test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+        let session = state
+            .sessions
+            .create("m", "system".to_string())
+            .await
+            .unwrap();
+        let runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
+        let mut events = runtime.events.subscribe();
+        let answer_session = session.clone();
+        let task = tokio::spawn(async move {
+            tools::execute(
+                &runtime,
+                "clarify",
+                json!({"questions": [{
+                    "question": "部署到哪？",
+                    "choices": ["测试", "生产"]
+                }]}),
+            )
+            .await
+        });
+        let TurnEvent::ClarifyRequested { clarify_id, .. } = events.recv().await.unwrap() else {
+            panic!("expected ClarifyRequested");
+        };
+        answer_session
+            .answer_clarify(&clarify_id, vec!["测试".to_string()])
+            .unwrap();
+        let result: Value = serde_json::from_str(&task.await.unwrap()).unwrap();
+        assert_eq!(result["outcome"], "submitted", "{result}");
+        assert_eq!(result["responses"][0]["status"], "answered", "{result}");
+        assert_eq!(result["responses"][0]["user_response"], "测试", "{result}");
+        let TurnEvent::ClarifySettled { reason, detail, .. } = events.recv().await.unwrap() else {
+            panic!("expected ClarifySettled");
+        };
+        assert_eq!(reason, "answered");
+        assert_eq!(detail.as_deref(), Some("测试"));
+
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clarify_times_out_and_reports_the_remaining_questions() {
+        let dir = temp_dir("clarify-timeout");
+        let (state, _delivery, _trigger_rx) =
+            test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+        let session = state
+            .sessions
+            .create("m", "system".to_string())
+            .await
+            .unwrap();
+        let mut runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
+        let mut events = runtime.events.subscribe();
+        runtime.clarify_timeout = Duration::from_millis(50);
+        let result = tools::execute(
+            &runtime,
+            "clarify",
+            json!({"questions": [
+                {"question": "a", "choices": ["x"]},
+                {"question": "b"}
+            ]}),
+        )
+        .await;
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["outcome"], "timed_out", "{result}");
+        assert_eq!(result["responses"][0]["status"], "unanswered", "{result}");
+        assert_eq!(result["responses"][1]["status"], "unanswered", "{result}");
+        let _ = events.try_recv();
+        let TurnEvent::ClarifySettled { reason, .. } = events.try_recv().unwrap() else {
+            panic!("expected ClarifySettled");
+        };
+        assert_eq!(reason, "timed_out");
+
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clarify_without_a_subscriber_is_unavailable_at_once() {
+        let dir = temp_dir("clarify-unavailable");
+        let (state, _delivery, _trigger_rx) =
+            test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+        let session = state
+            .sessions
+            .create("m", "system".to_string())
+            .await
+            .unwrap();
+        let runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
+        let started = std::time::Instant::now();
+        let result = tools::execute(
+            &runtime,
+            "clarify",
+            json!({"questions": [{"question": "a"}]}),
+        )
+        .await;
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["outcome"], "unavailable", "{result}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clarify_cancellation_settles_the_card() {
+        let dir = temp_dir("clarify-cancel");
+        let (state, _delivery, _trigger_rx) =
+            test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+        let session = state
+            .sessions
+            .create("m", "system".to_string())
+            .await
+            .unwrap();
+        let runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
+        let cancel = runtime.cancel.clone();
+        let mut events = runtime.events.subscribe();
+        let task = tokio::spawn(async move {
+            tools::execute(
+                &runtime,
+                "clarify",
+                json!({"questions": [{"question": "a", "choices": ["x"]}]}),
+            )
+            .await
+        });
+        let TurnEvent::ClarifyRequested { .. } = events.recv().await.unwrap() else {
+            panic!("expected ClarifyRequested");
+        };
+        cancel.cancel();
+        let result: Value = serde_json::from_str(&task.await.unwrap()).unwrap();
+        assert_eq!(result["outcome"], "cancelled", "{result}");
+        assert_eq!(result["responses"][0]["status"], "unanswered", "{result}");
+        let TurnEvent::ClarifySettled { reason, .. } = events.recv().await.unwrap() else {
+            panic!("expected ClarifySettled");
+        };
+        assert_eq!(reason, "cancelled");
+
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The surface capability is explicit: a delivery-only consumer can hold a
+    /// subscriber and still must not park the turn on a question.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clarify_is_unavailable_without_an_interactive_surface() {
+        let dir = temp_dir("clarify-no-surface");
+        let (state, _delivery, _trigger_rx) =
+            test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+        let session = state
+            .sessions
+            .create("m", "system".to_string())
+            .await
+            .unwrap();
+        let mut runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
+        // A receiver exists (the delivery sink subscribed), but nobody will
+        // render or answer.
+        let mut events = runtime.events.subscribe();
+        runtime.clarify_available = false;
+        let started = std::time::Instant::now();
+        let result = tools::execute(
+            &runtime,
+            "clarify",
+            json!({"questions": [{"question": "a", "choices": ["x", "y"]}]}),
+        )
+        .await;
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["outcome"], "unavailable", "{result}");
+        assert_eq!(result["responses"][0]["status"], "unanswered", "{result}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(events.try_recv().is_err(), "no card was pushed");
+
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A skip is a real answer with no value; the model sees `skipped`, and
+    /// every question keeps its slot so the order never depends on how many
+    /// were answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clarify_answers_and_skips_keep_question_order() {
+        let dir = temp_dir("clarify-mixed");
+        let (state, _delivery, _trigger_rx) =
+            test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+        let session = state
+            .sessions
+            .create("m", "system".to_string())
+            .await
+            .unwrap();
+        let runtime = crate::daemon::cancel_tests::test_runtime(&state, &session);
+        let mut events = runtime.events.subscribe();
+        let answer_session = session.clone();
+        let task = tokio::spawn(async move {
+            tools::execute(
+                &runtime,
+                "clarify",
+                json!({"questions": [
+                    {"question": "first", "choices": ["a", "b"]},
+                    {"question": "second", "choices": ["c", "d"]}
+                ]}),
+            )
+            .await
+        });
+        let TurnEvent::ClarifyRequested { clarify_id, .. } = events.recv().await.unwrap() else {
+            panic!("expected ClarifyRequested");
+        };
+        answer_session
+            .answer_clarify(&clarify_id, vec!["b".to_string()])
+            .unwrap();
+        // The first question settles before the next is asked.
+        let (clarify_id, index) = loop {
+            match events.recv().await.unwrap() {
+                TurnEvent::ClarifyRequested {
+                    clarify_id, index, ..
+                } => break (clarify_id, index),
+                TurnEvent::ClarifySettled { .. } => continue,
+                other => panic!("unexpected event {other:?}"),
+            }
+        };
+        assert_eq!(index, 1);
+        answer_session
+            .answer_clarify(&clarify_id, Vec::new())
+            .unwrap();
+        let result: Value = serde_json::from_str(&task.await.unwrap()).unwrap();
+
+        assert_eq!(result["outcome"], "submitted", "{result}");
+        assert_eq!(result["responses"].as_array().unwrap().len(), 2, "{result}");
+        assert_eq!(result["responses"][0]["question"], "first", "{result}");
+        assert_eq!(result["responses"][0]["status"], "answered", "{result}");
+        assert_eq!(result["responses"][0]["user_response"], "b", "{result}");
+        assert_eq!(result["responses"][1]["question"], "second", "{result}");
+        assert_eq!(result["responses"][1]["status"], "skipped", "{result}");
+        assert!(
+            result["responses"][1]["user_response"].is_null(),
+            "{result}"
+        );
 
         drop(session);
         drop(state);

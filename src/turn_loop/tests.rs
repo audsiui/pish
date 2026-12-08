@@ -143,6 +143,7 @@ async fn turn_images_are_persisted_and_replayed() {
             data: test_png_bytes(),
         }],
         origin: None,
+        clarify: false,
     };
     let (outcome, _events) = harness.run(input, None, TurnOptions::default()).await;
     assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
@@ -482,8 +483,10 @@ async fn unusable_summary_fails_closed_without_a_summary_row() {
     ])
     .await;
     let harness = harness(server.port, |config| {
-        config.context_window = 100_000;
-        config.compression_threshold = 0.05;
+        // Keep the threshold above the floor (system prompt + tool schemas):
+        // the test is about an unusable summary, not about a fixed tool count.
+        config.context_window = 200_000;
+        config.compression_threshold = 0.04;
         config.compression_keep_last_messages = 1;
         config.max_compression_attempts = 1;
     })
@@ -496,7 +499,7 @@ async fn unusable_summary_fails_closed_without_a_summary_row() {
         .unwrap();
     harness
         .session
-        .push_message(&store, "assistant", &"x".repeat(20_000))
+        .push_message(&store, "assistant", &"x".repeat(40_000))
         .await
         .unwrap();
     let (outcome, events) = harness.run_text("hello").await;
@@ -1117,6 +1120,7 @@ async fn steering_during_the_final_answer_runs_one_more_round() {
         cancel: CancellationToken::new(),
         cancel_reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
         events,
+        clarify_available: true,
         options: TurnOptions::default(),
     };
     let runtime = harness.runtime();
@@ -1173,6 +1177,7 @@ async fn persisted_tool_calls_are_normalized_before_validation() {
         cancel: CancellationToken::new(),
         cancel_reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
         events,
+        clarify_available: true,
         options: TurnOptions::default(),
     };
     let runtime = harness.runtime();

@@ -1318,6 +1318,19 @@ fn input_thread(
     }
 }
 
+#[derive(Clone, Debug)]
+struct PendingPrompt {
+    id: String,
+    question: String,
+    choices: Vec<String>,
+    multi_select: bool,
+    index: usize,
+    total: usize,
+    /// The user picked "Other" (or the question is open-ended): the next line
+    /// is the answer verbatim.
+    awaiting_text: bool,
+}
+
 struct CliDriver {
     session_id: String,
     active_turn: Option<String>,
@@ -1326,6 +1339,7 @@ struct CliDriver {
     /// round, the user needs to read it once.
     compaction_warned: bool,
     submissions: std::collections::HashSet<String>,
+    pending_clarify: Option<PendingPrompt>,
     line: String,
     at_line_start: bool,
 }
@@ -1338,6 +1352,7 @@ impl CliDriver {
             active_compaction: None,
             compaction_warned: false,
             submissions: std::collections::HashSet::new(),
+            pending_clarify: None,
             line: String::new(),
             at_line_start: true,
         }
@@ -1484,6 +1499,9 @@ impl CliDriver {
                 if !self.line.is_empty() {
                     self.flush_line(out);
                 }
+                // A new turn cannot inherit the previous question; the settle
+                // event normally cleared it already (lagged streams can lose it).
+                self.pending_clarify = None;
                 self.compaction_warned = false;
                 let turn_id = data
                     .get("turn_id")
@@ -1509,6 +1527,80 @@ impl CliDriver {
                     if !self.line.is_empty() {
                         self.at_line_start = false;
                     }
+                }
+            }
+            "clarify.requested" => {
+                self.flush_line(out);
+                let id = data
+                    .get("clarify_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if id.is_empty() {
+                    return;
+                }
+                let question = data
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let choices = data
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let multi_select = data
+                    .get("multi_select")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let index = data.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let total = data.get("total").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let pending = PendingPrompt {
+                    id,
+                    question,
+                    choices,
+                    multi_select,
+                    index,
+                    total,
+                    awaiting_text: data
+                        .get("awaiting_text")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                render_clarify_prompt(&pending, out);
+                self.pending_clarify = Some(pending);
+            }
+            "clarify.settled" => {
+                self.flush_line(out);
+                let id = data
+                    .get("clarify_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if self
+                    .pending_clarify
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == id)
+                {
+                    self.pending_clarify = None;
+                }
+                let reason = data.get("reason").and_then(Value::as_str).unwrap_or("");
+                if let Some(detail) = data.get("detail").and_then(Value::as_str) {
+                    out.line(&format!("✅ 已回答：{detail}"));
+                } else {
+                    let status = match reason {
+                        "skipped" => "已跳过",
+                        "timed_out" => "提问已超时",
+                        "cancelled" => "提问已取消",
+                        "unavailable" => "没有人能回答这个提问",
+                        other => other,
+                    };
+                    out.line(status);
                 }
             }
             "tool.completed" => {
@@ -1627,6 +1719,7 @@ async fn submit_prompt(
                 "text": text,
                 "origin": "cli",
                 "submission_id": uuid::Uuid::new_v4().to_string(),
+                "interactive": true,
             }),
         )
         .await?;
@@ -1662,8 +1755,200 @@ async fn handle_input_line(
     if line.starts_with('/') {
         return handle_command_async(client, paths, driver, line, out).await;
     }
+    if let Some(pending) = driver.pending_clarify.clone() {
+        match crate::clarify_text::parse_text_answer(
+            &pending.choices,
+            pending.multi_select,
+            pending.awaiting_text,
+            line,
+        ) {
+            crate::clarify_text::TextAnswer::Answer(values) => {
+                if respond_clarify(client, &driver.session_id, &pending.id, values, out).await {
+                    driver.pending_clarify = None;
+                } else {
+                    // The question ended under us; the line is a new message,
+                    // never silently dropped.
+                    out.line(&format!(
+                        "提问「{}」已结束；这条消息将作为新消息排队。",
+                        pending.question
+                    ));
+                    driver.pending_clarify = None;
+                }
+                return Ok(false);
+            }
+            crate::clarify_text::TextAnswer::InvalidSelection => {
+                out.line("没有这个选项；请回复序号或选项原文，或输入 skip 跳过。");
+                render_clarify_prompt(&pending, out);
+                return Ok(false);
+            }
+            crate::clarify_text::TextAnswer::Prose => {
+                // Unrelated prose cannot answer a choice card. Cancel the
+                // question (the model sees `cancelled`) and let the line become
+                // the next prompt, so no input disappears.
+                out.line(&format!(
+                    "已取消提问「{}」；这条消息将作为新消息排队。",
+                    pending.question
+                ));
+                cancel_clarify(client, &driver.session_id, &pending.id).await;
+                driver.pending_clarify = None;
+            }
+        }
+    }
     submit_prompt(client, driver, line, out).await?;
     Ok(false)
+}
+
+fn render_clarify_prompt(pending: &PendingPrompt, out: &mut dyn LineSink) {
+    let hint = if pending.multi_select {
+        "回复序号，多个用逗号分隔（例如 1,3）；输入 skip 跳过。"
+    } else {
+        "回复序号或选项原文；输入 skip 跳过。"
+    };
+    for line in crate::clarify_text::render_question(
+        &pending.question,
+        &pending.choices,
+        pending.index,
+        pending.total,
+        hint,
+    )
+    .lines()
+    {
+        out.line(line);
+    }
+    out.line("其他内容会取消提问并按新消息排队。");
+}
+
+/// Reconnect: the question lives in the daemon session, not in the event
+/// stream, so a socket drop does not strand a blocked turn.
+async fn restore_pending_clarify(
+    client: &mut IpcClient,
+    driver: &mut CliDriver,
+    out: &mut dyn LineSink,
+) -> Result<bool> {
+    let response = client
+        .call(
+            "session.pending_clarify",
+            json!({"session_id": driver.session_id}),
+        )
+        .await?;
+    let Some(pending) = response.get("pending").filter(|value| !value.is_null()) else {
+        // The question ended while this client was away; keep no stale state.
+        driver.pending_clarify = None;
+        return Ok(false);
+    };
+    let text = |key: &str| {
+        pending
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let id = text("id");
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let prompt = PendingPrompt {
+        id,
+        question: text("question"),
+        choices: pending
+            .get("choices")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        multi_select: pending
+            .get("multi_select")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        index: pending.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+        total: pending.get("total").and_then(Value::as_u64).unwrap_or(1) as usize,
+        awaiting_text: pending
+            .get("awaiting_text")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    render_clarify_prompt(&prompt, out);
+    driver.pending_clarify = Some(prompt);
+    Ok(true)
+}
+
+/// Reconnect to a live turn's event stream. Without this the CLI shows the
+/// recap but no output from the turn it is still attached to.
+async fn attach_current_turn(
+    client: &mut IpcClient,
+    driver: &mut CliDriver,
+    _out: &mut dyn LineSink,
+) -> Result<()> {
+    let response = client
+        .call(
+            "session.attach_turn",
+            json!({"session_id": driver.session_id, "interactive": true}),
+        )
+        .await?;
+    if let Some(turn_id) = response.get("turn_id").and_then(Value::as_str) {
+        driver.active_turn = Some(turn_id.to_string());
+    }
+    Ok(())
+}
+
+/// Drop the current session's waiting question before switching away. The
+/// turn would otherwise block until its clarify timeout, holding the queue.
+async fn abandon_clarify(client: &mut IpcClient, driver: &mut CliDriver) {
+    let Some(pending) = driver.pending_clarify.take() else {
+        return;
+    };
+    cancel_clarify(client, &driver.session_id, &pending.id).await;
+}
+
+/// End the question without an answer; the waiter resumes as `cancelled`
+/// rather than reporting a skip the user never chose.
+async fn cancel_clarify(client: &mut IpcClient, session_id: &str, clarify_id: &str) {
+    if let Err(err) = client
+        .call(
+            "session.clarify_respond",
+            json!({
+                "session_id": session_id,
+                "clarify_id": clarify_id,
+                "cancel": true,
+            }),
+        )
+        .await
+    {
+        log::debug!("取消提问失败: {err:#}");
+    }
+}
+
+/// False when the question had already ended (timeout, another surface, a
+/// daemon restart); the caller then routes the line as a new message.
+async fn respond_clarify(
+    client: &mut IpcClient,
+    session_id: &str,
+    clarify_id: &str,
+    values: Vec<String>,
+    out: &mut dyn LineSink,
+) -> bool {
+    match client
+        .call(
+            "session.clarify_respond",
+            json!({
+                "session_id": session_id,
+                "clarify_id": clarify_id,
+                "values": values,
+            }),
+        )
+        .await
+    {
+        Ok(_) => true,
+        Err(err) => {
+            out.line(&format!("回答失败: {err:#}"));
+            false
+        }
+    }
 }
 
 async fn repl(
@@ -1690,6 +1975,11 @@ async fn repl(
     };
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     std::thread::spawn(move || input_thread(editor, history_path, input_tx));
+
+    // A session resumed from the daemon's own state may be blocked on a
+    // question asked before this terminal started.
+    let _ = attach_current_turn(&mut client, &mut driver, &mut printer).await;
+    let _ = restore_pending_clarify(&mut client, &mut driver, &mut printer).await;
 
     println!("pish · 输入 /help 查看命令");
     enum Wake {
@@ -1748,6 +2038,18 @@ async fn repl(
                                 }
                             }
                             Err(err) => eprintln!("读取历史失败: {err:#}"),
+                        }
+                        // Attach first: a question settling between the two
+                        // calls must still reach this client.
+                        if let Err(err) =
+                            attach_current_turn(&mut client, &mut driver, &mut printer).await
+                        {
+                            eprintln!("重挂回合事件失败: {err:#}");
+                        }
+                        if let Err(err) =
+                            restore_pending_clarify(&mut client, &mut driver, &mut printer).await
+                        {
+                            eprintln!("读取待回答问题失败: {err:#}");
                         }
                     }
                     None => {
@@ -2341,16 +2643,20 @@ async fn handle_command_async(
 /quit             退出",
             );
         }
-        "/new" => match create_session(client, "user").await {
-            Ok(init) => {
-                driver.session_id = init.id.clone();
-                driver.active_turn = None;
-                driver.active_compaction = None;
-                driver.submissions.clear();
-                say!("新会话: {}", init.id);
+        "/new" => {
+            abandon_clarify(client, driver).await;
+            match create_session(client, "user").await {
+                Ok(init) => {
+                    driver.session_id = init.id.clone();
+                    driver.active_turn = None;
+                    driver.active_compaction = None;
+                    driver.submissions.clear();
+                    driver.pending_clarify = None;
+                    say!("新会话: {}", init.id);
+                }
+                Err(err) => say!("错误: {err:#}"),
             }
-            Err(err) => say!("错误: {err:#}"),
-        },
+        }
         "/resume" => {
             if arg.is_empty() {
                 match client.call("session.list", json!({})).await {
@@ -2366,6 +2672,9 @@ async fn handle_command_async(
                     Err(err) => say!("错误: {err:#}"),
                 }
             } else {
+                // Leaving this session must not strand its blocked turn on a
+                // question the user can no longer see.
+                abandon_clarify(client, driver).await;
                 match resolve_session_arg(client, arg).await {
                     Ok(id) => match resume_session(client, &id).await {
                         Ok(init) => {
@@ -2373,6 +2682,7 @@ async fn handle_command_async(
                             driver.active_turn = None;
                             driver.active_compaction = None;
                             driver.submissions.clear();
+                            driver.pending_clarify = None;
                             say!("已恢复会话: {}", init.id);
                             for line in interrupted_notice(client, &init.id).await {
                                 out.line(&line);
@@ -2384,6 +2694,13 @@ async fn handle_command_async(
                                     }
                                 }
                                 Err(err) => say!("读取历史失败: {err:#}"),
+                            }
+                            // The resumed session may be sitting on a question.
+                            if let Err(err) = attach_current_turn(client, driver, out).await {
+                                log::debug!("重挂回合事件失败: {err:#}");
+                            }
+                            if let Err(err) = restore_pending_clarify(client, driver, out).await {
+                                log::debug!("读取待回答问题失败: {err:#}");
                             }
                         }
                         Err(err) => say!("错误: {err:#}"),
@@ -2421,6 +2738,7 @@ async fn handle_command_async(
                                 driver.active_turn = None;
                                 driver.active_compaction = None;
                                 driver.submissions.clear();
+                                driver.pending_clarify = None;
                                 say!("已新建会话: {}", init.id);
                             }
                             Err(err) => {
@@ -3516,6 +3834,51 @@ mod tests {
         assert!(parse_history_args("--before").is_err());
         assert!(parse_history_args("--before 0").is_err());
         assert!(parse_history_args("abc").is_err());
+    }
+
+    #[test]
+    fn cli_driver_renders_and_clears_a_clarify_question() {
+        let mut driver = CliDriver::new("s1".to_string());
+        let mut out: Vec<String> = Vec::new();
+        driver.on_event(
+            "clarify.requested",
+            &json!({
+                "session_id": "s1",
+                "clarify_id": "q1",
+                "question": "部署到哪？",
+                "choices": ["测试", "生产"],
+                "multi_select": false,
+                "index": 0,
+                "total": 2
+            }),
+            &mut out,
+        );
+        assert!(
+            out.iter()
+                .any(|line| line.contains("1. 测试 (Recommended)")),
+            "{out:?}"
+        );
+        assert!(
+            out.iter().any(|line| line.contains("问题 1 / 2")),
+            "{out:?}"
+        );
+        assert!(driver.pending_clarify.is_some());
+
+        driver.on_event(
+            "clarify.settled",
+            &json!({
+                "session_id": "s1",
+                "clarify_id": "q1",
+                "reason": "answered",
+                "detail": "测试"
+            }),
+            &mut out,
+        );
+        assert!(driver.pending_clarify.is_none());
+        assert!(
+            out.iter().any(|line| line.contains("已回答：测试")),
+            "{out:?}"
+        );
     }
 
     #[test]

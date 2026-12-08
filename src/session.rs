@@ -199,6 +199,68 @@ impl CurrentTurn {
     }
 }
 
+/// One question waiting for a surface answer. The session owns the slot, so a
+/// turn (which serializes tool calls) has at most one question in flight and
+/// the answer needs no global registry. Dropping the slot drops the sender,
+/// which wakes the tool as a cancellation.
+pub struct PendingClarify {
+    pub id: String,
+    pub question: String,
+    pub choices: Option<Vec<String>>,
+    pub multi_select: bool,
+    pub index: usize,
+    pub total: usize,
+    /// Chat that asked, for transports that can address more than one.
+    pub chat_id: Option<i64>,
+    /// Multi-select toggles, as option indices.
+    pub selected: std::collections::HashSet<usize>,
+    /// Set when the surface asked for free text (the "Other" row).
+    pub awaiting_text: bool,
+    answer: Option<tokio::sync::oneshot::Sender<Vec<String>>>,
+}
+
+impl PendingClarify {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        question: String,
+        choices: Option<Vec<String>>,
+        multi_select: bool,
+        index: usize,
+        total: usize,
+        chat_id: Option<i64>,
+        answer: tokio::sync::oneshot::Sender<Vec<String>>,
+    ) -> Self {
+        Self {
+            id,
+            question,
+            choices,
+            multi_select,
+            index,
+            total,
+            chat_id,
+            selected: std::collections::HashSet::new(),
+            awaiting_text: false,
+            answer: Some(answer),
+        }
+    }
+}
+
+/// The wire/UI view of a pending question: enough to re-render it after a CLI
+/// reconnect, without exposing the answer channel.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingClarifyInfo {
+    pub id: String,
+    pub question: String,
+    pub choices: Option<Vec<String>>,
+    pub multi_select: bool,
+    pub index: usize,
+    pub total: usize,
+    pub chat_id: Option<i64>,
+    pub selected: Vec<usize>,
+    pub awaiting_text: bool,
+}
+
 #[derive(Debug)]
 pub enum StartOutcome {
     Started(QueuedPrompt),
@@ -313,6 +375,12 @@ pub struct Session {
     /// user row can never split an assistant tool-call group.
     steering: Mutex<Vec<String>>,
     current_turn: Mutex<Option<CurrentTurn>>,
+    /// The one question a live turn may be blocked on (see `PendingClarify`).
+    pending_clarify: Mutex<Option<PendingClarify>>,
+    /// True while an interactive client is attached to this session's turns.
+    /// A turn snapshots it at start: only a viewer that renders and answers
+    /// questions may leave the model waiting for one.
+    clarify_available: std::sync::atomic::AtomicBool,
     review: Mutex<Option<ReviewRun>>,
     last_review_summary: Mutex<Option<String>>,
     read_files: Mutex<HashMap<PathBuf, u64>>,
@@ -393,6 +461,8 @@ impl Session {
             notices: Mutex::new(Vec::new()),
             steering: Mutex::new(Vec::new()),
             current_turn: Mutex::new(None),
+            pending_clarify: Mutex::new(None),
+            clarify_available: std::sync::atomic::AtomicBool::new(false),
             review: Mutex::new(None),
             last_review_summary: Mutex::new(None),
             read_files: Mutex::new(HashMap::new()),
@@ -964,7 +1034,32 @@ impl Session {
         let mut current = self.current_turn.lock().unwrap();
         if current.as_ref().is_some_and(|turn| turn.turn_id == turn_id) {
             *current = None;
+            // A question belongs to the turn that asked it; a late finisher
+            // must not leave a sender behind for the next turn to trip over.
+            *self.pending_clarify.lock().unwrap() = None;
         }
+    }
+
+    /// The live turn's id and event stream for a reconnecting viewer. The
+    /// receiver is a new subscriber; events sent while nobody listened are not
+    /// replayed (the session's question slot covers the one blocking state).
+    pub fn current_turn_events(&self) -> Option<(String, TurnEvents)> {
+        self.current_turn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|turn| (turn.turn_id.clone(), turn.events.clone()))
+    }
+
+    /// Queued admissions keep their event sender. A reconnecting viewer that
+    /// missed the submit response can still attach before they start.
+    pub fn queued_turn_events(&self) -> Vec<(String, TurnEvents)> {
+        let state = self.state.lock().unwrap();
+        state
+            .queue
+            .iter()
+            .map(|queued| (queued.turn_id.clone(), queued.events.clone()))
+            .collect()
     }
 
     #[allow(dead_code)] // Diagnostics/tests; interrupt(None) is the production stop path.
@@ -1012,6 +1107,130 @@ impl Session {
             }
         }
         AttachResult::NotFound
+    }
+
+    pub fn set_clarify_available(&self, available: bool) {
+        self.clarify_available
+            .store(available, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn clarify_available(&self) -> bool {
+        self.clarify_available
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Install the turn's one waiting question. False means another question
+    /// is still pending (a bug: tool calls are serial), never "replaced".
+    pub fn begin_clarify(&self, pending: PendingClarify) -> bool {
+        let mut slot = self.pending_clarify.lock().unwrap();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(pending);
+        true
+    }
+
+    /// Resolve the pending question. `values` is empty for a skip; the answer
+    /// channel decides whether the tool sees an answer or `skipped`.
+    pub fn answer_clarify(&self, id: &str, values: Vec<String>) -> std::result::Result<(), String> {
+        let mut slot = self.pending_clarify.lock().unwrap();
+        let Some(pending) = slot.as_ref() else {
+            return Err("提问已结束或已过期".to_string());
+        };
+        if pending.id != id {
+            return Err("提问已更新，请重新回答".to_string());
+        }
+        let Some(mut pending) = slot.take() else {
+            return Err("提问已结束或已过期".to_string());
+        };
+        let Some(sender) = pending.answer.take() else {
+            return Err("提问已结束或已过期".to_string());
+        };
+        sender
+            .send(values)
+            .map_err(|_| "提问已结束或已过期".to_string())
+    }
+
+    /// Flip one multi-select option and return the checked indices. Single
+    /// select surfaces never call this; the tool still accepts one value.
+    pub fn toggle_clarify(
+        &self,
+        id: &str,
+        option: usize,
+    ) -> std::result::Result<Vec<usize>, String> {
+        let mut slot = self.pending_clarify.lock().unwrap();
+        let Some(pending) = slot.as_mut() else {
+            return Err("提问已结束或已过期".to_string());
+        };
+        if pending.id != id {
+            return Err("提问已更新，请重新回答".to_string());
+        }
+        if pending
+            .choices
+            .as_ref()
+            .is_none_or(|choices| option >= choices.len())
+        {
+            return Err(format!("选项不存在: {option}"));
+        }
+        if !pending.selected.remove(&option) {
+            pending.selected.insert(option);
+        }
+        let mut selected = pending.selected.iter().copied().collect::<Vec<_>>();
+        selected.sort_unstable();
+        Ok(selected)
+    }
+
+    /// Switch the pending question into free-text capture (the "Other" row).
+    pub fn await_clarify_text(&self, id: &str) -> std::result::Result<(), String> {
+        let mut slot = self.pending_clarify.lock().unwrap();
+        let Some(pending) = slot.as_mut() else {
+            return Err("提问已结束或已过期".to_string());
+        };
+        if pending.id != id {
+            return Err("提问已更新，请重新回答".to_string());
+        }
+        pending.awaiting_text = true;
+        Ok(())
+    }
+
+    /// Abandon the question: the waiter wakes as `cancelled`, exactly as if
+    /// the turn had been interrupted. Used when the surface switches away and
+    /// no one can answer any more.
+    pub fn cancel_clarify(&self, id: &str) -> bool {
+        let mut slot = self.pending_clarify.lock().unwrap();
+        if slot.as_ref().is_some_and(|pending| pending.id == id) {
+            *slot = None;
+            return true;
+        }
+        false
+    }
+
+    /// Drop the question only when it still belongs to `id`; a stale clear
+    /// must not cancel the next question.
+    pub fn clear_clarify(&self, id: &str) {
+        let mut slot = self.pending_clarify.lock().unwrap();
+        if slot.as_ref().is_some_and(|pending| pending.id == id) {
+            *slot = None;
+        }
+    }
+
+    pub fn pending_clarify_info(&self) -> Option<PendingClarifyInfo> {
+        let slot = self.pending_clarify.lock().unwrap();
+        slot.as_ref().map(|pending| PendingClarifyInfo {
+            id: pending.id.clone(),
+            question: pending.question.clone(),
+            choices: pending.choices.clone(),
+            multi_select: pending.multi_select,
+            index: pending.index,
+            total: pending.total,
+            chat_id: pending.chat_id,
+            selected: {
+                let mut selected = pending.selected.iter().copied().collect::<Vec<_>>();
+                selected.sort_unstable();
+                selected
+            },
+            awaiting_text: pending.awaiting_text,
+        })
     }
 
     /// Stop the current generation. `expected` is the turn the caller believes

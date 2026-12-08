@@ -39,6 +39,9 @@ pub fn build_system_prompt(
     if toolsets::allows(toolsets, "skill_view") {
         stable.push(text::SKILLS_GUIDANCE.to_string());
     }
+    if toolsets::allows(toolsets, "clarify") {
+        stable.push(text::CLARIFY_GUIDANCE.to_string());
+    }
     if execution_guidance_applies(model) {
         stable.push(text::TOOL_USE_ENFORCEMENT_GUIDANCE.to_string());
         stable.push(text::OPENAI_MODEL_EXECUTION_GUIDANCE.to_string());
@@ -346,6 +349,7 @@ mod tests {
         assert!(!prompt.contains("record it with skill_manage"), "{prompt}");
         assert!(!prompt.contains("## Skills"), "{prompt}");
         assert!(!prompt.contains("## Memory"), "{prompt}");
+        assert!(!prompt.contains("call the clarify tool"), "{prompt}");
         let _ = std::fs::remove_dir_all(root);
     }
 

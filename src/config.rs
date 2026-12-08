@@ -330,6 +330,11 @@ pub struct Config {
     /// Cancel a turn that sees no provider activity for this many seconds; 0 disables.
     #[serde(default = "default_turn_inactivity_timeout_seconds")]
     pub turn_inactivity_timeout_seconds: u64,
+    /// How long the `clarify` tool waits for an answer before returning
+    /// `timed_out` (clamped to 30–1800). The turn's inactivity watchdog is
+    /// kept alive while the question is pending.
+    #[serde(default = "default_clarify_timeout_seconds")]
+    pub clarify_timeout_seconds: u64,
     #[serde(default)]
     pub memory: MemorySettings,
     #[serde(default)]
@@ -388,6 +393,10 @@ fn default_turn_inactivity_timeout_seconds() -> u64 {
     1800
 }
 
+fn default_clarify_timeout_seconds() -> u64 {
+    300
+}
+
 fn default_update_repo() -> Option<String> {
     Some("audsiui/pish".to_string())
 }
@@ -426,6 +435,7 @@ impl Default for Config {
             vision: VisionSettings::default(),
             pricing: std::collections::HashMap::new(),
             turn_inactivity_timeout_seconds: default_turn_inactivity_timeout_seconds(),
+            clarify_timeout_seconds: default_clarify_timeout_seconds(),
             memory: MemorySettings::default(),
             skills: SkillsSettings::default(),
             review: ReviewSettings::default(),
@@ -609,6 +619,11 @@ impl Config {
         {
             self.turn_inactivity_timeout_seconds = n;
         }
+        if let Ok(value) = std::env::var("PISH_CLARIFY_TIMEOUT_SECONDS")
+            && let Ok(n) = value.trim().parse::<u64>()
+        {
+            self.clarify_timeout_seconds = n;
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -659,6 +674,7 @@ impl Config {
             "turn_inactivity_timeout_seconds" => {
                 Some(self.turn_inactivity_timeout_seconds.to_string())
             }
+            "clarify_timeout_seconds" => Some(self.clarify_timeout_seconds.to_string()),
             _ => None,
         }
     }
@@ -838,8 +854,15 @@ impl Config {
                         format!("turn_inactivity_timeout_seconds 必须是整数: {value}")
                     })?;
             }
+            "clarify_timeout_seconds" => {
+                self.clarify_timeout_seconds = value
+                    .trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("clarify_timeout_seconds 必须是整数: {value}"))?
+                    .clamp(30, 1800);
+            }
             _ => bail!(
-                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, vision.replay_recent_images, turn_inactivity_timeout_seconds"
+                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, vision.replay_recent_images, turn_inactivity_timeout_seconds, clarify_timeout_seconds"
             ),
         }
         Ok(())

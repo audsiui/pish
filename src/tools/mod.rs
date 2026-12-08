@@ -19,6 +19,7 @@ use crate::provider::Provider;
 use crate::session::Session;
 use crate::store::Store;
 
+pub mod clarify;
 pub mod cron;
 pub mod fs;
 pub mod image;
@@ -53,6 +54,13 @@ pub struct ToolRuntime {
     /// Last moment the turn provably made progress; long tools keep the
     /// inactivity watchdog from cancelling a healthy turn.
     pub activity: Arc<Mutex<Instant>>,
+    /// The live turn's event stream: `clarify` pushes its question here and
+    /// checks `receiver_count()` before waiting for an answer nobody can give.
+    pub events: crate::turn::TurnEvents,
+    /// Upper bound on one `clarify` wait (the outer tool deadline adds grace).
+    pub clarify_timeout: Duration,
+    /// False for notice/cron turns, whose event receiver never answers.
+    pub clarify_available: bool,
 }
 
 impl ToolRuntime {
@@ -70,7 +78,7 @@ pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The outer deadline for one tool call. A tool with its own timeout gets a
 /// grace window so its own cancellation message wins; `send_file` gets a
 /// larger fixed budget for 50 MB Telegram uploads.
-pub fn timeout_budget(name: &str, args: &Value) -> Duration {
+pub fn timeout_budget(name: &str, args: &Value, clarify_timeout: Duration) -> Duration {
     let secs = |key: &str, default: u64| {
         args.get(key)
             .and_then(Value::as_u64)
@@ -83,6 +91,10 @@ pub fn timeout_budget(name: &str, args: &Value) -> Duration {
             Duration::from_secs(secs("timeout", 30) + 15)
         }
         "send_file" => Duration::from_secs(300),
+        // The tool waits for a person; its own deadline must be the one that
+        // fires, so the outer wrapper gets a grace window instead of clipping
+        // a card that is still on screen.
+        "clarify" => clarify_timeout + Duration::from_secs(30),
         _ => DEFAULT_TOOL_TIMEOUT,
     }
 }
@@ -209,6 +221,11 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
             schema::<SendFileArgs>(),
         ),
         tool(
+            "clarify",
+            "Ask the user 1-5 structured questions when a decision is needed and tools cannot resolve it. Per question: choices (max 4, recommended option FIRST — the UI marks it '(Recommended)' and appends an 'Other' free-text row), or omit choices for open-ended text; set multi_select for multiple picks. Put options only in choices, never enumerated in the question text. Result: {responses: [{question, choices_offered, status: answered|skipped|unanswered, user_response}], outcome: submitted|timed_out|cancelled|unavailable}. Requires a live chat/CLI; do not use it for background or cron work.",
+            schema::<clarify::ClarifyArgs>(),
+        ),
+        tool(
             "todo_list",
             "Track a task list for multi-step work (3+ steps). Use for complex tasks with 3+ steps or when the user provides multiple tasks. For 'all N items' tasks, enumerate every instance as its own checklist item. Call with no parameters to read the current list. Pass 'todos' with merge=false (default) to replace the whole list, or merge=true to change only the items you pass (by id) and append new ones; in merge mode an existing parent is kept unless you send an empty string. Missing ids in a replace become item1, item2, …; duplicate ids keep the last item; content is truncated at 4000 characters; at most 256 items; an unknown status becomes pending; a dangling parent or a parent cycle is dropped and reported in 'notice'; if several items are in_progress only one stays (the one set in this call). When the list is no longer in the conversation (for example after compaction) it is re-injected under a '[Current task list]' line, so rely on it instead of re-listing. Mark an item completed only after the work is verified done, never based on intent. If something fails, cancel it and add a revised item. Always returns the full current list with a per-status summary.",
             schema::<todo::TodoArgs>(),
@@ -312,6 +329,7 @@ pub async fn execute(runtime: &ToolRuntime, name: &str, args: Value) -> String {
         "skills_list" => skills::skills_list(runtime, args).await,
         "skill_manage" => skills_manage::skill_manage(runtime, args).await,
         "cronjob_manage" => cron::cronjob_manage(runtime, args).await,
+        "clarify" => clarify::clarify(runtime, args).await,
         _ => tool_error(format!("未知工具: {name}")),
     }
 }
@@ -653,32 +671,64 @@ mod tests {
     #[test]
     fn timeout_budget_covers_tool_owned_timeouts() {
         assert_eq!(
-            timeout_budget("terminal", &json!({"timeout": 3600})),
+            timeout_budget(
+                "terminal",
+                &json!({"timeout": 3600}),
+                Duration::from_secs(300)
+            ),
             Duration::from_secs(3630)
         );
         assert_eq!(
-            timeout_budget("terminal", &json!({"command": "ls"})),
+            timeout_budget(
+                "terminal",
+                &json!({"command": "ls"}),
+                Duration::from_secs(300)
+            ),
             Duration::from_secs(210)
         );
         assert_eq!(
-            timeout_budget("process", &json!({"action": "wait", "timeout": 300})),
+            timeout_budget(
+                "process",
+                &json!({"action": "wait", "timeout": 300}),
+                Duration::from_secs(300)
+            ),
             Duration::from_secs(315)
         );
         assert_eq!(
-            timeout_budget("process", &json!({"action": "wait"})),
+            timeout_budget(
+                "process",
+                &json!({"action": "wait"}),
+                Duration::from_secs(300)
+            ),
             Duration::from_secs(45)
         );
         assert_eq!(
-            timeout_budget("process", &json!({"action": "poll"})),
+            timeout_budget(
+                "process",
+                &json!({"action": "poll"}),
+                Duration::from_secs(300)
+            ),
             Duration::from_secs(120)
         );
         assert_eq!(
-            timeout_budget("send_file", &json!({"path": "a.bin"})),
+            timeout_budget(
+                "send_file",
+                &json!({"path": "a.bin"}),
+                Duration::from_secs(300)
+            ),
             Duration::from_secs(300)
         );
         assert_eq!(
-            timeout_budget("read_file", &json!({"path": "a.txt"})),
+            timeout_budget(
+                "read_file",
+                &json!({"path": "a.txt"}),
+                Duration::from_secs(300)
+            ),
             Duration::from_secs(120)
+        );
+        assert_eq!(
+            timeout_budget("clarify", &json!({}), Duration::from_secs(300)),
+            Duration::from_secs(330)
         );
     }
 }

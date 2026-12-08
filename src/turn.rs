@@ -20,6 +20,11 @@ pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageData>,
     pub origin: Option<String>,
+    /// The submitting surface renders `ClarifyRequested` and answers it.
+    /// Delivery-only consumers (headless CLI, restarted queue delivery) leave
+    /// this false so `clarify` reports unavailable at once instead of waiting
+    /// out its timeout for an answer nobody will give.
+    pub clarify: bool,
 }
 
 impl TurnInput {
@@ -28,6 +33,7 @@ impl TurnInput {
             text: text.into(),
             images: Vec::new(),
             origin: None,
+            clarify: false,
         }
     }
 }
@@ -65,6 +71,28 @@ pub enum TurnEvent {
         status: String,
         duration_ms: u64,
         preview: String,
+    },
+    /// The agent is blocked on a user answer. Surfaces render this as a
+    /// picker; `index`/`total` say how many questions the call has.
+    ClarifyRequested {
+        session_id: String,
+        clarify_id: String,
+        question: String,
+        choices: Option<Vec<String>>,
+        multi_select: bool,
+        index: usize,
+        total: usize,
+        chat_id: Option<i64>,
+    },
+    /// The question ended for a reason other than a surface answering it:
+    /// `timed_out`, `cancelled` or `unavailable`. `answered`/`skipped` are
+    /// sent too, so a second viewer can retire its copy.
+    ClarifySettled {
+        clarify_id: String,
+        reason: String,
+        /// Human-readable answer summary for the card ("A, B"); None for
+        /// skipped, timed out or cancelled.
+        detail: Option<String>,
     },
     Retrying {
         turn_id: String,
