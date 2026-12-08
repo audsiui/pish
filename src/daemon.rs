@@ -85,6 +85,8 @@ pub(crate) struct ToolPayload {
     /// Shared with the request builder, which needs an owned `Vec`. The cache
     /// hands the same `Arc` to every turn; only the per-request intake copies.
     pub definitions: Arc<Vec<openai_dive::v1::resources::chat::ChatCompletionTool>>,
+    /// Name lookup plus parameter schemas for validation and argument coercion.
+    pub catalog: Arc<crate::tools::ToolCatalog>,
     pub tokens: usize,
 }
 
@@ -149,8 +151,10 @@ pub(crate) fn tool_payload_for(
             0
         }
     };
+    let catalog = Arc::new(crate::tools::ToolCatalog::from_definitions(&definitions));
     let payload = Arc::new(ToolPayload {
         definitions: Arc::new(definitions),
+        catalog,
         tokens,
     });
     if let Ok(mut cache) = state.tool_payloads.lock() {

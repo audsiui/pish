@@ -39,7 +39,7 @@ pub(crate) fn parse_tool_calls(raw: Option<&str>) -> ParseCalls {
 
 /// Cache hit borrows; a miss parses for compatibility with callers that build
 /// rows by hand (tests, Kani proofs).
-fn calls_for<'a>(cache: &'a ToolCallCache, row: &'a MessageRow) -> Cow<'a, ParseCalls> {
+pub(crate) fn calls_for<'a>(cache: &'a ToolCallCache, row: &'a MessageRow) -> Cow<'a, ParseCalls> {
     match cache.get(&row.id) {
         Some(calls) => Cow::Borrowed(calls.as_ref()),
         None => Cow::Owned(parse_tool_calls(row.tool_calls.as_deref())),

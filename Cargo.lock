@@ -2450,6 +2450,7 @@ dependencies = [
  "globset",
  "grep-regex",
  "grep-searcher",
+ "heck",
  "ignore",
  "image",
  "interprocess",

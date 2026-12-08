@@ -1139,7 +1139,7 @@ async fn steering_during_the_final_answer_runs_one_more_round() {
         &mut state,
         &runtime,
         turn,
-        &std::collections::HashSet::new(),
+        &crate::tools::ToolCatalog::default(),
     )
     .await;
     assert!(
@@ -1155,6 +1155,89 @@ async fn steering_during_the_final_answer_runs_one_more_round() {
         "{}",
         last.content
     );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_tool_calls_are_normalized_before_validation() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let store = harness.state.sessions.store().clone();
+    let (events, _rx) = crate::turn::turn_events();
+    let ctx = super::TurnContext {
+        state: harness.state.clone(),
+        session: harness.session.clone(),
+        turn_id: "turn".to_string(),
+        input: crate::turn::TurnInput::text("hello"),
+        admission_id: None,
+        cancel: CancellationToken::new(),
+        cancel_reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        events,
+        options: TurnOptions::default(),
+    };
+    let runtime = harness.runtime();
+    let mut state = super::TurnState::new("turn".to_string(), None, 4);
+    let turn = crate::provider::AssistantTurn {
+        text: String::new(),
+        reasoning_content: None,
+        reasoning_carrier: None,
+        tool_calls: vec![
+            crate::provider::ToolCall {
+                id: "dup".to_string(),
+                name: "ReadFile".to_string(),
+                arguments: r#"{"path":"a"}"#.to_string(),
+            },
+            crate::provider::ToolCall {
+                id: "other".to_string(),
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"a"}"#.to_string(),
+            },
+            crate::provider::ToolCall {
+                id: "dup".to_string(),
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"b"}"#.to_string(),
+            },
+        ],
+        tool_calls_complete: true,
+        finish_reason: crate::provider::FinishReason::ToolCalls,
+        usage: None,
+    };
+    let catalog = crate::tools::ToolCatalog::test_catalog(&["read_file"]);
+    let step = super::handle_assistant_turn(
+        &ctx,
+        &harness.session,
+        &store,
+        &mut state,
+        &runtime,
+        turn,
+        &catalog,
+    )
+    .await;
+    assert!(matches!(step, super::TurnStep::Continue));
+
+    let messages = harness.session.messages_snapshot();
+    let assistant = messages
+        .iter()
+        .find(|row| row.role == "assistant" && row.tool_calls.is_some())
+        .expect("assistant tool_calls row");
+    let calls: Vec<crate::provider::ToolCall> =
+        serde_json::from_str(assistant.tool_calls.as_deref().unwrap()).unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read_file", "read_file"]
+    );
+    assert_eq!(calls[0].id, "dup");
+    assert_eq!(calls[1].id, "dup_d2");
+    let tool_ids: Vec<&str> = messages
+        .iter()
+        .filter(|row| row.role == "tool")
+        .filter_map(|row| row.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(tool_ids, vec!["dup", "dup_d2"]);
     harness.cleanup();
 }
 

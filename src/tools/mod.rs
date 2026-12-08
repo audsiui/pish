@@ -3,6 +3,7 @@ use openai_dive::v1::resources::chat::{
     ChatCompletionFunction, ChatCompletionTool, ChatCompletionToolType,
 };
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -103,6 +104,56 @@ pub fn definitions_for(
             !exclude.contains(&name) && toolsets::allows(toolsets, name)
         })
         .collect())
+}
+
+/// The tool surface for one request: names for validation plus each tool's
+/// parameter schema for argument coercion. Built once per distinct tool
+/// surface alongside its `ToolPayload`.
+#[derive(Debug, Default)]
+pub(crate) struct ToolCatalog {
+    names: HashSet<String>,
+    schemas: HashMap<String, Value>,
+}
+
+impl ToolCatalog {
+    pub(crate) fn from_definitions(definitions: &[ChatCompletionTool]) -> Self {
+        let mut names = HashSet::with_capacity(definitions.len());
+        let mut schemas = HashMap::with_capacity(definitions.len());
+        for tool in definitions {
+            let name = tool.function.name.clone();
+            names.insert(name.clone());
+            schemas.insert(name, tool.function.parameters.clone());
+        }
+        Self { names, schemas }
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    pub(crate) fn schema(&self, name: &str) -> Option<&Value> {
+        self.schemas.get(name)
+    }
+
+    pub(crate) fn names_sorted(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_catalog(names: &[&str]) -> Self {
+        Self {
+            names: names.iter().map(|name| (*name).to_string()).collect(),
+            schemas: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_schema(mut self, name: &str, schema: Value) -> Self {
+        self.schemas.insert(name.to_string(), schema);
+        self
+    }
 }
 
 fn all_definitions() -> Vec<ChatCompletionTool> {

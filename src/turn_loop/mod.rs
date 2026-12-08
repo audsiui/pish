@@ -1,7 +1,10 @@
 pub(crate) mod admission;
+mod args;
+mod coerce;
 mod empty;
 mod finalize;
 mod lease;
+mod normalize;
 mod output;
 pub(crate) mod retry;
 mod tool_batch;
@@ -14,8 +17,6 @@ pub(crate) mod test_support;
 mod tests;
 
 use anyhow::Context;
-use openai_dive::v1::resources::chat::ChatCompletionTool;
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -27,7 +28,7 @@ use crate::provider::{AssistantTurn, ChatErrorKind, FinishReason};
 use crate::reasoning::ReasoningCarrier;
 use crate::session::Session;
 use crate::store::{MessageMeta, Store};
-use crate::tools::{self, ToolRuntime};
+use crate::tools::{self, ToolCatalog, ToolRuntime};
 use crate::transcript;
 use crate::turn::{TurnEvent, TurnEvents, TurnInput};
 use crate::usage::{self, TokenUsage};
@@ -494,8 +495,6 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         session.toolsets().as_deref(),
         &ctx.options.excluded_tools,
     );
-    let allowed_tool_names: HashSet<String> =
-        payload.definitions.iter().filter_map(tool_name).collect();
     let tool_tokens = payload.tokens;
     let tool_payload = (!payload.definitions.is_empty()).then_some(payload.clone());
 
@@ -746,7 +745,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 &mut state,
                 &runtime,
                 turn,
-                &allowed_tool_names,
+                payload.catalog.as_ref(),
             )
             .await
             {
@@ -864,8 +863,8 @@ async fn handle_assistant_turn(
     store: &Store,
     state: &mut TurnState,
     runtime: &ToolRuntime,
-    turn: AssistantTurn,
-    allowed_tool_names: &HashSet<String>,
+    mut turn: AssistantTurn,
+    catalog: &ToolCatalog,
 ) -> TurnStep {
     let usage = turn.usage.unwrap_or_else(|| {
         let prompt =
@@ -935,6 +934,13 @@ async fn handle_assistant_turn(
             };
         }
 
+        let mut used = {
+            let history = session.messages_snapshot();
+            let cache = session.tool_call_cache();
+            normalize::taken_ids(&history, &cache)
+        };
+        normalize::normalize(&mut turn.tool_calls, catalog, &mut used);
+
         let content = combine_text(&mut state.truncated_text, &turn.text);
         let calls_json =
             serde_json::to_string(&turn.tool_calls).unwrap_or_else(|_| "[]".to_string());
@@ -964,9 +970,9 @@ async fn handle_assistant_turn(
         }
         state.max_tokens_override = None;
 
-        let batch = validation::validate(&turn.tool_calls, allowed_tool_names);
+        let batch = validation::validate(&turn.tool_calls, catalog);
         for invalid in &batch.invalid {
-            let content = serde_json::json!({"error": invalid.error}).to_string();
+            let content = invalid.content.to_string();
             if let Err(err) = session
                 .push_message_meta(
                     store,
@@ -1444,10 +1450,6 @@ fn cancellation_reason(ctx: &TurnContext) -> String {
         .ok()
         .and_then(|value| value.clone())
         .unwrap_or_else(|| "user_stop".to_string())
-}
-
-fn tool_name(tool: &ChatCompletionTool) -> Option<String> {
-    Some(tool.function.name.clone())
 }
 
 pub(crate) fn derive_title(text: &str) -> String {
