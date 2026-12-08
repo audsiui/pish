@@ -2,6 +2,7 @@ pub(crate) mod admission;
 mod empty;
 mod finalize;
 mod lease;
+mod output;
 pub(crate) mod retry;
 mod tool_batch;
 mod truncation;
@@ -100,6 +101,9 @@ pub(crate) struct TurnState {
     pub request_anchor: Option<compression::RequestAnchor>,
     /// Provider-reported prompt size of the last answered request.
     pub usage_anchor: Option<compression::UsageAnchor>,
+    /// A canonical write failed after the turn had already produced text.
+    /// The terminal status must reflect it instead of claiming success.
+    pub persistence_error: Option<String>,
 }
 
 impl TurnState {
@@ -131,6 +135,7 @@ impl TurnState {
             activity: Arc::new(Mutex::new(Instant::now())),
             request_anchor: None,
             usage_anchor: None,
+            persistence_error: None,
         }
     }
 
@@ -547,6 +552,18 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             },
         );
 
+        // Apply queued corrections only at a round boundary: the previous
+        // round's assistant/tool group is complete, so a user row cannot split
+        // an open tool-call group.
+        if let Err(err) = session.drain_steering(&store).await {
+            break 'turn (
+                TurnExit::Failed {
+                    error: format!("插入纠正失败: {err:#}"),
+                },
+                TurnExitReason::Failed,
+            );
+        }
+
         // One snapshot per round: prune, compress, and the request itself all
         // budget against the same view of the history.
         let system_prompt = session.system_prompt();
@@ -741,7 +758,9 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 let has_partial = !state.round_text.trim().is_empty();
                 if has_partial {
                     let mark = if interrupted { "interrupted" } else { "failed" };
-                    finalize::persist_partial(&ctx, &mut state, mark).await;
+                    if let Err(err) = finalize::persist_partial(&ctx, &mut state, mark).await {
+                        state.persistence_error = Some(format!("保存部分回复失败: {err:#}"));
+                    }
                 }
                 if interrupted {
                     break 'turn (
@@ -973,9 +992,25 @@ async fn handle_assistant_turn(
             state.invalid_tool_rounds += 1;
         } else {
             state.invalid_tool_rounds = 0;
-            let records =
-                tool_batch::execute(runtime, batch.valid, &ctx.cancel, &ctx.events, &ctx.turn_id)
-                    .await;
+            let records = match tool_batch::execute(
+                runtime,
+                batch.valid,
+                &ctx.cancel,
+                &ctx.events,
+                &ctx.turn_id,
+            )
+            .await
+            {
+                Ok(records) => records,
+                Err(err) => {
+                    return TurnStep::Finish {
+                        exit: TurnExit::Failed {
+                            error: format!("保存工具结果失败: {err:#}"),
+                        },
+                        reason: TurnExitReason::Failed,
+                    };
+                }
+            };
             for record in &records {
                 match record.name.as_str() {
                     "memory" => match record.status {
@@ -1080,6 +1115,47 @@ async fn handle_assistant_turn(
     }
 
     let content = combine_text(&mut state.truncated_text, &turn.text);
+    if content.chars().count() >= output::STOP_PATH_MIN_CHARS
+        && output::is_runaway_repetition(&content)
+    {
+        let meta = MessageMeta {
+            finish_reason: Some("repetition".to_string()),
+            reasoning_content: turn.reasoning_content.clone(),
+            reasoning_carrier: turn.reasoning_carrier,
+            ..Default::default()
+        };
+        match session
+            .push_message_meta(
+                store,
+                "assistant",
+                output::REPETITION_NOTICE,
+                None,
+                None,
+                None,
+                meta,
+            )
+            .await
+        {
+            Ok(row) => {
+                state.final_message_id = Some(row.id);
+                state.final_response = Some(output::REPETITION_NOTICE.to_string());
+            }
+            Err(err) => {
+                return TurnStep::Finish {
+                    exit: TurnExit::Failed {
+                        error: format!("保存重复回复失败: {err:#}"),
+                    },
+                    reason: TurnExitReason::Failed,
+                };
+            }
+        }
+        return TurnStep::Finish {
+            exit: TurnExit::Failed {
+                error: "response degenerated into a repetition loop".to_string(),
+            },
+            reason: TurnExitReason::Failed,
+        };
+    }
     let meta = MessageMeta {
         finish_reason: Some(turn.finish_reason.as_str().to_string()),
         reasoning_content: turn.reasoning_content.clone(),
@@ -1105,6 +1181,27 @@ async fn handle_assistant_turn(
     }
     state.max_tokens_override = None;
     let _ = store.touch_session(&session.id).await;
+    // A correction queued while this answer was streaming was not seen by the
+    // model. Insert it and run another request instead of ending the turn with
+    // the correction recorded before an answer that ignored it.
+    if state.iteration < state.max_iterations {
+        match session.drain_steering(store).await {
+            Ok(0) => {}
+            Ok(_) => {
+                state.final_message_id = None;
+                state.final_response = None;
+                return TurnStep::Continue;
+            }
+            Err(err) => {
+                return TurnStep::Finish {
+                    exit: TurnExit::Failed {
+                        error: format!("插入纠正失败: {err:#}"),
+                    },
+                    reason: TurnExitReason::Failed,
+                };
+            }
+        }
+    }
     TurnStep::Finish {
         exit: TurnExit::Completed,
         reason: TurnExitReason::Completed,
@@ -1324,12 +1421,8 @@ pub(crate) fn emit(ctx: &TurnContext, event: TurnEvent) {
 }
 
 fn combine_text(truncated: &mut String, text: &str) -> String {
-    if truncated.is_empty() {
-        return text.to_string();
-    }
-    let mut content = std::mem::take(truncated);
-    content.push_str(text);
-    content
+    let prefix = std::mem::take(truncated);
+    output::merge_continuation(&prefix, text)
 }
 
 fn interruption_reason(ctx: &TurnContext) -> TurnExitReason {

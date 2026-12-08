@@ -44,6 +44,24 @@ async fn retries_server_errors_then_completes() {
     harness.cleanup();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_turn_closes_history_with_assistant_boundary() {
+    let server = spawn(vec![unauthorized()]).await;
+    let harness = harness(server.port, |_| {}).await;
+    let (outcome, _events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Failed, "{outcome:?}");
+    let messages = harness.session.messages_snapshot();
+    let last = messages.last().expect("history is not empty");
+    assert_eq!(last.role, "assistant", "{messages:?}");
+    assert_eq!(last.finish_reason.as_deref(), Some("failed_turn"));
+    assert!(
+        last.content.contains("Previous turn ended"),
+        "{}",
+        last.content
+    );
+    harness.cleanup();
+}
+
 fn test_png_bytes() -> Vec<u8> {
     let buffer = image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]));
     let mut bytes = std::io::Cursor::new(Vec::new());
@@ -379,25 +397,25 @@ async fn compression_summarizes_before_the_api_call() {
     let mut requests = server.requests;
     let summary_request = requests.recv().await.expect("summary request");
     assert!(
-        summary_request.contains("Summarize this conversation transcript"),
+        summary_request.contains("TURNS TO SUMMARIZE:")
+            && summary_request.contains("## Completed Actions"),
         "{summary_request}"
     );
     let main_request = requests.recv().await.expect("main request");
     assert!(
-        !main_request.contains("Summarize this conversation transcript"),
+        !main_request.contains("TURNS TO SUMMARIZE:"),
         "{main_request}"
     );
     harness.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compression_repeats_until_progress_stalls() {
-    // A big protected first user turn forces the first pass to leave the budget
-    // over the trigger; the second pass reclaims almost nothing, so the loop
-    // must stop instead of summarizing forever.
+async fn compression_skips_when_only_the_previous_summary_remains() {
+    // The protected first user turn keeps the prompt over the trigger after the
+    // first pass. A later pass must not re-summarize the previous summary: that
+    // is the rolling-loss path this checkpoint model exists to avoid.
     let server = spawn(vec![
         stop_stream(&text_stream("summary-one")),
-        stop_stream(&text_stream("s")),
         stop_stream(&text_stream("done")),
     ])
     .await;
@@ -429,30 +447,74 @@ async fn compression_repeats_until_progress_stalls() {
         events.iter().any(|event| matches!(
             event,
             TurnEvent::Compaction { status, error, .. }
-                if status == "blocked"
-                    && error.as_deref() == Some("compression made insufficient progress")
+                if status == "noop"
+                    && error.as_deref() == Some("no new turns outside the existing summary")
         )),
-        "the progress gate must stop further passes: {events:?}"
+        "a lone previous summary must not be re-summarized: {events:?}"
     );
 
     let mut requests = server.requests;
-    for pass in 1..=2 {
-        let request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
-            .await
-            .unwrap_or_else(|_| panic!("summary request {pass} missing"))
-            .expect("summary request");
-        assert!(
-            request.contains("Summarize this conversation transcript"),
-            "pass {pass}: {request}"
-        );
-    }
+    let summary_request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+        .await
+        .expect("summary request missing")
+        .expect("summary request");
+    assert!(
+        summary_request.contains("TURNS TO SUMMARIZE:")
+            && summary_request.contains("## Completed Actions"),
+        "{summary_request}"
+    );
     let main_request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
         .await
         .expect("main request missing")
         .expect("main request");
     assert!(
-        !main_request.contains("Summarize this conversation transcript"),
+        !main_request.contains("TURNS TO SUMMARIZE:"),
         "{main_request}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unusable_summary_fails_closed_without_a_summary_row() {
+    let server = spawn(vec![
+        stop_stream(&empty_stream()),
+        stop_stream(&text_stream("done")),
+    ])
+    .await;
+    let harness = harness(server.port, |config| {
+        config.context_window = 100_000;
+        config.compression_threshold = 0.05;
+        config.compression_keep_last_messages = 1;
+        config.max_compression_attempts = 1;
+    })
+    .await;
+    let store = harness.state.sessions.store().clone();
+    harness
+        .session
+        .push_message(&store, "user", "first request")
+        .await
+        .unwrap();
+    harness
+        .session
+        .push_message(&store, "assistant", &"x".repeat(20_000))
+        .await
+        .unwrap();
+    let (outcome, events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::Compaction { status, .. } if status == "failed"
+        )),
+        "failed compaction event missing: {events:?}"
+    );
+    assert!(
+        harness
+            .session
+            .messages_snapshot()
+            .iter()
+            .all(|message| message.role != "summary"),
+        "an unusable summary must not be persisted"
     );
     harness.cleanup();
 }
@@ -625,8 +687,9 @@ async fn tool_batch_parallel_segment_keeps_order() {
         },
     ];
     let (events, mut rx) = crate::turn::turn_events();
-    let results =
-        tool_batch::execute(&runtime, calls, &CancellationToken::new(), &events, "t1").await;
+    let results = tool_batch::execute(&runtime, calls, &CancellationToken::new(), &events, "t1")
+        .await
+        .expect("tool batch");
     assert_eq!(
         results
             .iter()
@@ -683,7 +746,9 @@ async fn cancelled_tool_batch_persists_skipped_results() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     let (events, _events_rx) = crate::turn::turn_events();
-    let results = tool_batch::execute(&runtime, calls, &cancel, &events, "t1").await;
+    let results = tool_batch::execute(&runtime, calls, &cancel, &events, "t1")
+        .await
+        .expect("tool batch");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].status, ToolStatus::Skipped);
     let tool_rows = harness
@@ -971,5 +1036,184 @@ async fn todo_list_merge_round_trip_returns_summary() {
     let read = crate::tools::todo::todo_list(&runtime, serde_json::json!({})).await;
     let read: serde_json::Value = serde_json::from_str(&read).unwrap();
     assert_eq!(read, merged);
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_response_reuses_visible_tool_text() {
+    let delta = serde_json::json!({
+        "content": "Let me check that file.",
+        "tool_calls": [{
+            "index": 0,
+            "id": "call-1",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"x.txt\"}"}
+        }]
+    })
+    .to_string();
+    let body = sse(&[
+        &chunk(&delta, "null"),
+        &chunk("{}", "\"tool_calls\""),
+        &usage_chunk(10, 2, 0, 0),
+    ]);
+    let server = spawn(vec![stop_stream(&body), stop_stream(&empty_stream())]).await;
+    let harness = harness(server.port, |config| {
+        config.empty_response_retries = 0;
+    })
+    .await;
+    std::fs::write(harness.session.workspace().join("x.txt"), "hello").unwrap();
+    let (outcome, _events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Failed, "{outcome:?}");
+    assert_eq!(
+        outcome.final_response.as_deref(),
+        Some("Let me check that file.")
+    );
+    let messages = harness.session.messages_snapshot();
+    let last = messages.last().expect("history is not empty");
+    assert_eq!(last.role, "assistant");
+    assert_eq!(last.finish_reason.as_deref(), Some("empty_fallback"));
+    assert_eq!(last.content, "Let me check that file.");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_steering_is_applied_at_a_round_boundary() {
+    let mut server = spawn(vec![stop_stream(&text_stream("done"))]).await;
+    let harness = harness(server.port, |_| {}).await;
+    assert_eq!(harness.session.queue_steering("use the other file"), 1);
+    let (outcome, _) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    let request = server.requests.recv().await.expect("request");
+    assert!(
+        request.contains("[Steering instruction]"),
+        "steering missing from the request: {request}"
+    );
+    let messages = harness.session.messages_snapshot();
+    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert_eq!(messages[0].role, "user");
+    assert_eq!(messages[1].content, "[Steering checkpoint]");
+    assert_eq!(messages[2].role, "user");
+    assert!(messages[2].content.contains("use the other file"));
+    assert_eq!(messages[3].role, "assistant");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_during_the_final_answer_runs_one_more_round() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let store = harness.state.sessions.store().clone();
+    harness
+        .session
+        .push_message(&store, "user", "hello")
+        .await
+        .unwrap();
+    let (events, _rx) = crate::turn::turn_events();
+    let ctx = super::TurnContext {
+        state: harness.state.clone(),
+        session: harness.session.clone(),
+        turn_id: "turn".to_string(),
+        input: crate::turn::TurnInput::text("hello"),
+        admission_id: None,
+        cancel: CancellationToken::new(),
+        cancel_reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        events,
+        options: TurnOptions::default(),
+    };
+    let runtime = harness.runtime();
+    let mut state = super::TurnState::new("turn".to_string(), None, 4);
+    state.iteration = 1;
+    assert_eq!(harness.session.queue_steering("use the other file"), 1);
+    let turn = crate::provider::AssistantTurn {
+        text: "the answer".to_string(),
+        reasoning_content: None,
+        reasoning_carrier: None,
+        tool_calls: Vec::new(),
+        tool_calls_complete: true,
+        finish_reason: crate::provider::FinishReason::Stop,
+        usage: None,
+    };
+    let step = super::handle_assistant_turn(
+        &ctx,
+        &harness.session,
+        &store,
+        &mut state,
+        &runtime,
+        turn,
+        &std::collections::HashSet::new(),
+    )
+    .await;
+    assert!(
+        matches!(step, super::TurnStep::Continue),
+        "the final answer must not end the turn while a correction is queued"
+    );
+    assert!(state.final_message_id.is_none());
+    let messages = harness.session.messages_snapshot();
+    let last = messages.last().expect("history is not empty");
+    assert_eq!(last.role, "user");
+    assert!(
+        last.content.contains("use the other file"),
+        "{}",
+        last.content
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_fallback_does_not_reuse_the_previous_turn() {
+    let first_delta = serde_json::json!({
+        "content": "Let me check that file.",
+        "tool_calls": [{
+            "index": 0,
+            "id": "call-1",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"x.txt\"}"}
+        }]
+    })
+    .to_string();
+    let first_body = sse(&[
+        &chunk(&first_delta, "null"),
+        &chunk("{}", "\"tool_calls\""),
+        &usage_chunk(10, 2, 0, 0),
+    ]);
+    let second_delta = serde_json::json!({
+        "tool_calls": [{
+            "index": 0,
+            "id": "call-2",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"x.txt\"}"}
+        }]
+    })
+    .to_string();
+    let second_body = sse(&[
+        &chunk(&second_delta, "null"),
+        &chunk("{}", "\"tool_calls\""),
+        &usage_chunk(10, 2, 0, 0),
+    ]);
+    let server = spawn(vec![
+        stop_stream(&first_body),
+        stop_stream(&text_stream("done")),
+        stop_stream(&second_body),
+        stop_stream(&empty_stream()),
+    ])
+    .await;
+    let harness = harness(server.port, |config| {
+        config.empty_response_retries = 0;
+    })
+    .await;
+    std::fs::write(harness.session.workspace().join("x.txt"), "hello").unwrap();
+    let (outcome, _) = harness.run_text("first").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    let (outcome, _) = harness.run_text("second").await;
+    assert_eq!(outcome.status, TurnStatus::Failed, "{outcome:?}");
+    assert_eq!(outcome.final_response.as_deref(), Some("(empty)"));
+    let messages = harness.session.messages_snapshot();
+    let last = messages.last().expect("history is not empty");
+    assert_eq!(last.content, "(empty)", "{messages:?}");
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.content == "Let me check that file.")
+            .count(),
+        1,
+        "the previous turn's preamble must not be reused"
+    );
     harness.cleanup();
 }

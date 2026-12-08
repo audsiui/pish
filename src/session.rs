@@ -309,6 +309,9 @@ pub struct Session {
     tool_calls: Mutex<crate::transcript::ToolCallCache>,
     state: Mutex<SessionState>,
     notices: Mutex<Vec<SessionNotice>>,
+    /// Corrections queued by `/steer`; appended only at round boundaries so a
+    /// user row can never split an assistant tool-call group.
+    steering: Mutex<Vec<String>>,
     current_turn: Mutex<Option<CurrentTurn>>,
     review: Mutex<Option<ReviewRun>>,
     last_review_summary: Mutex<Option<String>>,
@@ -388,6 +391,7 @@ impl Session {
                 paused,
             }),
             notices: Mutex::new(Vec::new()),
+            steering: Mutex::new(Vec::new()),
             current_turn: Mutex::new(None),
             review: Mutex::new(None),
             last_review_summary: Mutex::new(None),
@@ -1246,6 +1250,65 @@ impl Session {
         Ok(row)
     }
 
+    /// Queue a mid-turn correction. History is mutated only by
+    /// [`Self::drain_steering`] at a round boundary, so a user row can never
+    /// split an assistant tool-call group.
+    pub fn queue_steering(&self, text: &str) -> usize {
+        let mut pending = self.steering.lock().unwrap();
+        pending.push(format!("[Steering instruction]\n{text}"));
+        pending.len()
+    }
+
+    /// Append queued corrections at a safe boundary. Returns how many were
+    /// inserted. A failed write leaves the remaining corrections queued.
+    pub async fn drain_steering(&self, store: &Store) -> Result<usize> {
+        let mut inserted = 0;
+        loop {
+            let text = self.steering.lock().unwrap().first().cloned();
+            let Some(text) = text else {
+                break;
+            };
+            let last_role = self
+                .messages
+                .lock()
+                .unwrap()
+                .last()
+                .map(|message| message.role.clone());
+            if last_role.as_deref() == Some("user") {
+                // Keep role alternation for strict ChatML endpoints: an appended
+                // user correction after the accepted user row would merge into
+                // one request. The checkpoint is model-authored, not a user
+                // message.
+                self.push_message_meta(
+                    store,
+                    "assistant",
+                    "[Steering checkpoint]",
+                    None,
+                    None,
+                    None,
+                    MessageMeta {
+                        finish_reason: Some("steering".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            }
+            self.push_message_meta(
+                store,
+                "user",
+                &text,
+                None,
+                None,
+                None,
+                MessageMeta::default(),
+            )
+            .await?;
+            self.steering.lock().unwrap().remove(0);
+            inserted += 1;
+        }
+        Ok(inserted)
+    }
+
     pub async fn set_model(&self, store: &Store, model: &str) -> Result<()> {
         store.update_model(&self.id, model).await?;
         self.info.lock().unwrap().model = model.to_string();
@@ -1823,6 +1886,65 @@ mod interrupt_tests {
             "a stale stop must not kill the newer turn"
         );
         assert_eq!(harness.session.active_turn_id().as_deref(), Some("turn-b"));
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn steering_inserts_a_user_row_after_an_assistant_row() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let store = harness.state.sessions.store().clone();
+        harness
+            .session
+            .push_message(&store, "user", "hello")
+            .await
+            .unwrap();
+        harness
+            .session
+            .push_message(&store, "assistant", "working")
+            .await
+            .unwrap();
+        assert_eq!(harness.session.queue_steering("use the other file"), 1);
+        assert_eq!(
+            harness.session.messages_snapshot().len(),
+            2,
+            "queued steering must not mutate history before a safe boundary"
+        );
+        harness.session.drain_steering(&store).await.unwrap();
+        let messages = harness.session.messages_snapshot();
+        assert_eq!(messages.last().unwrap().role, "user");
+        assert!(
+            messages
+                .last()
+                .unwrap()
+                .content
+                .contains("[Steering instruction]")
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn steering_closes_an_open_user_turn_with_a_checkpoint() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let store = harness.state.sessions.store().clone();
+        harness
+            .session
+            .push_message(&store, "user", "hello")
+            .await
+            .unwrap();
+        assert_eq!(harness.session.queue_steering("use the other file"), 1);
+        assert_eq!(harness.session.drain_steering(&store).await.unwrap(), 1);
+        let messages = harness.session.messages_snapshot();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].content, "[Steering checkpoint]");
+        assert_eq!(messages[2].role, "user");
+        assert!(
+            messages[2]
+                .content
+                .contains("[Steering instruction]\nuse the other file")
+        );
         harness.cleanup();
     }
 

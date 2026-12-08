@@ -167,6 +167,24 @@ pub(crate) fn provider_for(state: &AppState, model: &str) -> Arc<Provider> {
         .clone()
 }
 
+/// Rebuild and persist the system prompt from the current files, skills,
+/// memory and model. The next turn reads the new prompt without resetting the
+/// transcript, so the prefix cache is broken once, not every turn.
+pub(crate) async fn refresh_system_prompt(state: &AppState, session: &Arc<Session>) -> Result<()> {
+    let prompt = build_system_prompt(
+        &state.paths,
+        &state.config,
+        &session.workspace(),
+        &session.model(),
+        session.toolsets().as_deref(),
+        Some(&session.info().created_at),
+    );
+    let store = state.sessions.store();
+    session.set_system_prompt(store, &prompt).await?;
+    session.clear_usage_anchor(store).await?;
+    Ok(())
+}
+
 pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     let _lock = acquire_lock(&paths)?;
     #[cfg(unix)]
@@ -677,7 +695,26 @@ async fn dispatch(
             let model = required_str(&params, "model")?;
             let session = state.sessions.get(session_id).await?;
             session.set_model(state.sessions.store(), model).await?;
+            // The prompt names the model and carries model-specific guidance.
+            // Rebuild it now; the next turn reads the new bytes.
+            refresh_system_prompt(state, &session).await?;
             send_result(&tx, id, json!({"ok": true}));
+        }
+        "session.refresh_prompt" => {
+            let session_id = required_str(&params, "session_id")?;
+            let session = state.sessions.get(session_id).await?;
+            refresh_system_prompt(state, &session).await?;
+            send_result(&tx, id, json!({"ok": true}));
+        }
+        "session.steer" => {
+            let session_id = required_str(&params, "session_id")?;
+            let text = required_str(&params, "text")?;
+            let session = state.sessions.get(session_id).await?;
+            if session.active_turn_id().is_none() {
+                bail!("当前没有进行中的回合");
+            }
+            let queued = session.queue_steering(text);
+            send_result(&tx, id, json!({"ok": true, "queued": queued}));
         }
         "session.set_reasoning" => {
             let session_id = required_str(&params, "session_id")?;

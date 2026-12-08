@@ -1079,6 +1079,7 @@ async fn handle_command(
                 reply(bot, chat_id, "用法: /model <name>").await?;
             } else if let Some(session) = current_route_session(&state, route).await? {
                 session.set_model(state.sessions.store(), arg).await?;
+                crate::daemon::refresh_system_prompt(&state, &session).await?;
                 reply(bot, chat_id, &format!("模型已切换为 {arg}（仅当前会话）")).await?;
             } else {
                 reply(bot, chat_id, "当前没有会话；先发一条消息或 /new。").await?;

@@ -338,8 +338,10 @@ pub struct Config {
     pub review: ReviewSettings,
 }
 
+pub(crate) const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+
 fn default_context_window() -> u64 {
-    128_000
+    DEFAULT_CONTEXT_WINDOW
 }
 
 fn default_max_turn_iterations() -> u32 {

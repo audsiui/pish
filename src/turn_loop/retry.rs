@@ -352,17 +352,17 @@ where
     }
 }
 
-pub(crate) async fn complete_with_retry(
+pub(crate) async fn complete_turn_with_retry(
     provider: &Provider,
     messages: Vec<ChatMessage>,
     cancel: &CancellationToken,
-) -> Result<(String, Option<TokenUsage>), ChatError> {
+) -> Result<AssistantTurn, ChatError> {
     let mut attempt = 1;
     loop {
         if cancel.is_cancelled() {
             return Err(ChatError::interrupted());
         }
-        match provider.complete(messages.clone(), cancel).await {
+        match provider.complete_turn(messages.clone(), cancel).await {
             Ok(value) => return Ok(value),
             Err(mut err) => {
                 // Compaction and vision discard any partial completion, so
@@ -389,6 +389,15 @@ pub(crate) async fn complete_with_retry(
             }
         }
     }
+}
+
+pub(crate) async fn complete_with_retry(
+    provider: &Provider,
+    messages: Vec<ChatMessage>,
+    cancel: &CancellationToken,
+) -> Result<(String, Option<TokenUsage>), ChatError> {
+    let turn = complete_turn_with_retry(provider, messages, cancel).await?;
+    Ok((turn.text, turn.usage))
 }
 
 /// Budget summaries must never emit tool calls; `complete` already has no tools.

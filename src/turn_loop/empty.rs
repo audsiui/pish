@@ -37,27 +37,52 @@ pub(crate) async fn handle(
         return EmptyAction::Retry;
     }
 
-    let content = "(empty)";
+    // Reuse the last visible text that accompanied a tool call this turn.
+    // `(empty)` tells the user nothing even though the model already said
+    // something useful before the tool round.
+    let fallback = (state.tool_iterations > 0)
+        .then(|| {
+            let history = ctx.session.messages_snapshot();
+            // The current turn starts after its prompt. Steering rows are
+            // corrections, not turn boundaries: skip them when locating it.
+            let start = history
+                .iter()
+                .rposition(|message| {
+                    message.role == "user" && !message.content.starts_with("[Steering instruction]")
+                })
+                .map_or(0, |index| index + 1);
+            history[start..].iter().rev().find_map(|message| {
+                (message.role == "assistant"
+                    && message.tool_calls.is_some()
+                    && !message.content.trim().is_empty())
+                .then(|| message.content.trim().to_string())
+            })
+        })
+        .flatten();
+    let (content, finish_reason) = match fallback {
+        Some(text) => (text, "empty_fallback"),
+        None => ("(empty)".to_string(), "empty"),
+    };
     match ctx
         .session
         .push_message_meta(
             ctx.state.sessions.store(),
             "assistant",
-            content,
+            &content,
             None,
             None,
             None,
             MessageMeta {
-                finish_reason: Some("empty".to_string()),
+                finish_reason: Some(finish_reason.to_string()),
                 ..Default::default()
             },
         )
         .await
     {
         Ok(row) => state.final_message_id = Some(row.id),
-        Err(err) => log::warn!("保存空回复失败: {err:#}"),
+        Err(err) => state.persistence_error = Some(format!("保存空回复失败: {err:#}")),
     }
-    state.final_response = Some(content.to_string());
+    state.final_response = Some(content);
     EmptyAction::Fail {
         error: format!(
             "empty response after {} retries",

@@ -2321,9 +2321,11 @@ async fn handle_command_async(
 /read <id> [N]    读取某条消息前后的上下文（N 为前后条数，默认 5，最大 20）
 /usage            查看当前会话用量、缓存命中与上下文
 /model <name>     切换当前会话模型
+/refresh          按当前 AGENTS/SOUL/技能/记忆重建系统提示（下一次回合生效）
 /reasoning [level] 查看或设置思考等级（auto/none/minimal/low/medium/high/xhigh/max；auto = 不发送该字段，用提供商默认）
 /title <text>     设置会话标题
 /stop             中断当前回合并停止本会话后台进程
+/steer <text>     不中断当前回合，把纠正插入下一次模型请求
 /restart [force]  重启 daemon（忙时拒绝；force 强制）
 /status           显示 daemon 与会话状态
 /memory           查看记忆；/memory add <text> 或 /memory user <text> 写入
@@ -2784,6 +2786,32 @@ async fn handle_command_async(
                     }
                 }
                 _ => say!("用法: /queue [list] | /queue cancel <n> | /queue clear"),
+            }
+        }
+        "/refresh" => match client
+            .call(
+                "session.refresh_prompt",
+                json!({"session_id": driver.session_id}),
+            )
+            .await
+        {
+            Ok(_) => say!("系统提示已刷新（下一次回合生效）"),
+            Err(err) => say!("错误: {err:#}"),
+        },
+        "/steer" => {
+            if arg.is_empty() {
+                say!("用法: /steer <correction>");
+            } else {
+                match client
+                    .call(
+                        "session.steer",
+                        json!({"session_id": driver.session_id, "text": arg}),
+                    )
+                    .await
+                {
+                    Ok(_) => say!("已排队，将在下一次模型请求前生效"),
+                    Err(err) => say!("错误: {err:#}"),
+                }
             }
         }
         "/compact" => {

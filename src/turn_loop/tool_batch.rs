@@ -1,4 +1,6 @@
 use std::time::{Duration, Instant};
+
+use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use crate::store::MessageMeta;
@@ -39,21 +41,24 @@ pub(crate) struct ToolResultRecord {
     pub duration_ms: u64,
 }
 
-/// Execute one validated batch. Read-only tools in a contiguous run execute
-/// concurrently; everything else runs sequentially and persists as it finishes.
-pub(crate) async fn execute(
-    runtime: &ToolRuntime,
-    mut calls: Vec<ValidCall>,
-    cancel: &CancellationToken,
-    events: &TurnEvents,
-    turn_id: &str,
-) -> Vec<ToolResultRecord> {
-    // A tool may legitimately block for minutes (builds, downloads); keep the
-    // turn's inactivity watchdog fed for as long as the batch runs.
-    let heartbeat = {
+/// Keeps the turn's inactivity watchdog fed for as long as the batch runs.
+/// Dropping the guard cancels the heartbeat on every return path, including
+/// the early `?` returns from a failed canonical append.
+struct Heartbeat(tokio::task::JoinHandle<()>);
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Heartbeat {
+    fn spawn(runtime: &ToolRuntime, cancel: &CancellationToken) -> Self {
+        // A tool may legitimately block for minutes (builds, downloads); keep
+        // the turn's inactivity watchdog fed for as long as the batch runs.
         let activity = runtime.activity.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move {
+        Self(tokio::spawn(async move {
             let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
             loop {
                 tick.tick().await;
@@ -64,8 +69,22 @@ pub(crate) async fn execute(
                     *at = Instant::now();
                 }
             }
-        })
-    };
+        }))
+    }
+}
+
+/// Execute one validated batch. Read-only tools in a contiguous run execute
+/// concurrently; everything else runs sequentially and persists as it finishes.
+/// A failed canonical append aborts the batch: the model must never receive a
+/// result that exists only in memory.
+pub(crate) async fn execute(
+    runtime: &ToolRuntime,
+    mut calls: Vec<ValidCall>,
+    cancel: &CancellationToken,
+    events: &TurnEvents,
+    turn_id: &str,
+) -> Result<Vec<ToolResultRecord>> {
+    let _heartbeat = Heartbeat::spawn(runtime, cancel);
 
     let total = calls.len();
     let mut results: Vec<ToolResultRecord> = Vec::with_capacity(total);
@@ -80,7 +99,7 @@ pub(crate) async fn execute(
                     status: ToolStatus::Skipped,
                     duration_ms: 0,
                 };
-                persist(runtime, &record).await;
+                persist(runtime, &record).await?;
                 send_completed(events, turn_id, &record);
                 results.push(record);
             }
@@ -134,7 +153,7 @@ pub(crate) async fn execute(
                     status,
                     duration_ms,
                 };
-                persist(runtime, &record).await;
+                persist(runtime, &record).await?;
                 send_completed(events, turn_id, &record);
                 results.push(record);
             }
@@ -165,13 +184,12 @@ pub(crate) async fn execute(
             status,
             duration_ms,
         };
-        persist(runtime, &record).await;
+        persist(runtime, &record).await?;
         send_completed(events, turn_id, &record);
         results.push(record);
         index += 1;
     }
-    heartbeat.abort();
-    results
+    Ok(results)
 }
 
 fn timed_out_payload(budget: Duration) -> String {
@@ -213,7 +231,7 @@ fn parallel_safe(name: &str) -> bool {
     )
 }
 
-async fn persist(runtime: &ToolRuntime, record: &ToolResultRecord) {
+async fn persist(runtime: &ToolRuntime, record: &ToolResultRecord) -> Result<()> {
     let meta = MessageMeta {
         finish_reason: None,
         tool_status: Some(record.status.as_str().to_string()),
@@ -221,7 +239,7 @@ async fn persist(runtime: &ToolRuntime, record: &ToolResultRecord) {
         attachments_json: None,
         ..Default::default()
     };
-    if let Err(err) = runtime
+    runtime
         .session
         .push_message_meta(
             &runtime.store,
@@ -232,10 +250,8 @@ async fn persist(runtime: &ToolRuntime, record: &ToolResultRecord) {
             Some(&record.name),
             meta,
         )
-        .await
-    {
-        log::warn!("保存工具结果失败: {err:#}");
-    }
+        .await?;
+    Ok(())
 }
 
 fn send_started(events: &TurnEvents, turn_id: &str, call: &ValidCall, index: usize, total: usize) {

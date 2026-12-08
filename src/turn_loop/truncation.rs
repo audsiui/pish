@@ -2,6 +2,7 @@ use crate::provider::AssistantTurn;
 use crate::store::MessageMeta;
 use crate::turn::TurnEvent;
 
+use super::output;
 use super::{TurnContext, TurnState, emit};
 
 const TRUNCATED_HINT: &str = "[System: Your previous response was truncated. Continue exactly where you stopped; do not repeat earlier text.]";
@@ -12,12 +13,19 @@ pub(crate) enum TruncationAction {
     Fail { error: String },
 }
 
-pub(crate) fn next_max_tokens(current: Option<u32>, attempt: u32) -> u32 {
-    match (current, attempt) {
-        (None, 0) => 8_192,
-        (None, 1) => 16_384,
-        (None, _) => 32_768,
-        (Some(tokens), _) => (tokens.saturating_mul(2)).min(32_768),
+pub(crate) fn next_max_tokens(current: Option<u32>, config_cap: Option<u32>, attempt: u32) -> u32 {
+    match current.or(config_cap) {
+        Some(tokens) => match config_cap {
+            // A configured cap is both the floor and the ceiling: never
+            // downgrade below it, never exceed it.
+            Some(cap) => tokens.saturating_mul(2).min(cap).max(tokens),
+            None => tokens.saturating_mul(2).min(32_768).max(tokens),
+        },
+        None => match attempt {
+            0 => 8_192,
+            1 => 16_384,
+            _ => 32_768,
+        },
     }
 }
 
@@ -27,10 +35,31 @@ pub(crate) async fn handle_text(
     turn: &AssistantTurn,
     max_retries: u32,
 ) -> TruncationAction {
+    if output::is_repetition_dominated(&turn.text) {
+        let content = if state.truncated_text.trim().is_empty() {
+            output::REPETITION_NOTICE.to_string()
+        } else {
+            format!("{}\n\n{}", state.truncated_text, output::REPETITION_NOTICE)
+        };
+        state.truncated_text.clear();
+        persist_final(
+            ctx,
+            state,
+            &content,
+            "repetition",
+            turn.reasoning_content.as_deref(),
+            turn.reasoning_carrier,
+        )
+        .await;
+        return TruncationAction::Fail {
+            error: "response degenerated into a repetition loop".to_string(),
+        };
+    }
     if state.truncation_retries < max_retries {
-        state.truncated_text.push_str(&turn.text);
+        state.truncated_text = output::merge_continuation(&state.truncated_text, &turn.text);
         state.max_tokens_override = Some(next_max_tokens(
             state.max_tokens_override,
+            ctx.state.config.max_output_tokens,
             state.truncation_retries,
         ));
         state.truncation_retries += 1;
@@ -39,8 +68,22 @@ pub(crate) async fn handle_text(
         return TruncationAction::Retry;
     }
 
-    let content = format!("{}{}", state.truncated_text, turn.text);
+    let content = output::merge_continuation(&state.truncated_text, &turn.text);
     state.truncated_text.clear();
+    if output::is_runaway_repetition(&content) {
+        persist_final(
+            ctx,
+            state,
+            output::REPETITION_NOTICE,
+            "repetition",
+            turn.reasoning_content.as_deref(),
+            turn.reasoning_carrier,
+        )
+        .await;
+        return TruncationAction::Fail {
+            error: "response degenerated into a repetition loop".to_string(),
+        };
+    }
     if !content.trim().is_empty() {
         persist_final(
             ctx,
@@ -79,6 +122,7 @@ pub(crate) async fn handle_incomplete_tool_calls(
     if state.truncation_retries < max_retries {
         state.max_tokens_override = Some(next_max_tokens(
             state.max_tokens_override,
+            ctx.state.config.max_output_tokens,
             state.truncation_retries,
         ));
         state.truncation_retries += 1;
@@ -142,11 +186,17 @@ mod tests {
     use super::next_max_tokens;
 
     #[test]
-    fn max_tokens_grows_per_attempt() {
-        assert_eq!(next_max_tokens(None, 0), 8_192);
-        assert_eq!(next_max_tokens(None, 1), 16_384);
-        assert_eq!(next_max_tokens(None, 5), 32_768);
-        assert_eq!(next_max_tokens(Some(4_096), 0), 8_192);
-        assert_eq!(next_max_tokens(Some(30_000), 0), 32_768);
+    fn max_tokens_never_downgrades_or_exceeds_the_configured_cap() {
+        assert_eq!(next_max_tokens(None, None, 0), 8_192);
+        assert_eq!(next_max_tokens(None, None, 1), 16_384);
+        assert_eq!(next_max_tokens(None, None, 5), 32_768);
+        // A configured cap is both the starting point and the upper bound.
+        assert_eq!(next_max_tokens(None, Some(4_096), 0), 4_096);
+        assert_eq!(next_max_tokens(None, Some(32_000), 0), 32_000);
+        assert_eq!(next_max_tokens(Some(32_000), Some(32_000), 0), 32_000);
+        // Without a configured cap the ladder keeps doubling up to the ceiling.
+        assert_eq!(next_max_tokens(Some(8_192), None, 1), 16_384);
+        assert_eq!(next_max_tokens(Some(16_384), None, 2), 32_768);
+        assert_eq!(next_max_tokens(Some(32_768), None, 3), 32_768);
     }
 }

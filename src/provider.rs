@@ -521,10 +521,20 @@ impl Provider {
         messages: Vec<ChatMessage>,
         cancel: &CancellationToken,
     ) -> Result<(String, Option<TokenUsage>), ChatError> {
-        let turn = self
-            .stream_chat(messages, None, None, None, cancel, |_| {}, |_, _| {})
-            .await?;
+        let turn = self.complete_turn(messages, cancel).await?;
         Ok((turn.text, turn.usage))
+    }
+
+    /// One complete response with its finish reason intact. Compression needs
+    /// `finish_reason == length` to reject a partial summary; the text-only
+    /// convenience wrapper hides it.
+    pub async fn complete_turn(
+        &self,
+        messages: Vec<ChatMessage>,
+        cancel: &CancellationToken,
+    ) -> Result<AssistantTurn, ChatError> {
+        self.stream_chat(messages, None, None, None, cancel, |_| {}, |_, _| {})
+            .await
     }
 }
 

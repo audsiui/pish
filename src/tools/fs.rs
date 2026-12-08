@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::{ToolRuntime, parse_args, result_json};
@@ -55,6 +56,182 @@ fn content_hash(bytes: &[u8]) -> u64 {
 
 const MAX_READ_CHARS: usize = 100_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    /// A legacy 8-bit encoding (GBK/Big5/...). Read-only; writes are refused.
+    Legacy,
+}
+
+impl TextEncoding {
+    fn decode(bytes: &[u8]) -> Result<(String, Self)> {
+        if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            let text = std::str::from_utf8(rest)
+                .map_err(|_| anyhow!("文件带 UTF-8 BOM，但内容不是合法 UTF-8"))?;
+            return Ok((text.to_string(), Self::Utf8Bom));
+        }
+        if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            return Ok((decode_utf16(rest, true)?, Self::Utf16Le));
+        }
+        if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+            return Ok((decode_utf16(rest, false)?, Self::Utf16Be));
+        }
+        if let Some(little_endian) = sniff_utf16(bytes) {
+            return Ok((
+                decode_utf16(bytes, little_endian)?,
+                if little_endian {
+                    Self::Utf16Le
+                } else {
+                    Self::Utf16Be
+                },
+            ));
+        }
+        if bytes.contains(&0) {
+            bail!("文件包含二进制内容");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Ok((text.to_string(), Self::Utf8)),
+            Err(_) => bail!(
+                "文件不是 UTF-8/UTF-16 编码（可能是 GBK/Big5）。为避免写回乱码，拒绝写入；请先转成 UTF-8"
+            ),
+        }
+    }
+
+    /// Read-only decode: legacy 8-bit text is shown with replacement
+    /// characters instead of being rejected. Binary content still fails.
+    fn decode_for_read(bytes: &[u8]) -> Result<(String, Self)> {
+        match Self::decode(bytes) {
+            Ok(decoded) => Ok(decoded),
+            Err(err) => {
+                if bytes.contains(&0) {
+                    return Err(err);
+                }
+                Ok((String::from_utf8_lossy(bytes).into_owned(), Self::Legacy))
+            }
+        }
+    }
+
+    fn encode(self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf8Bom => {
+                let mut out = vec![0xEF, 0xBB, 0xBF];
+                out.extend_from_slice(text.as_bytes());
+                out
+            }
+            Self::Utf16Le => encode_utf16(text, true),
+            Self::Utf16Be => encode_utf16(text, false),
+            Self::Legacy => unreachable!("legacy encodings are read-only"),
+        }
+    }
+}
+
+/// UTF-16 without a BOM is common on Windows. ASCII text has a zero high byte
+/// on every other byte; require a clear majority before guessing.
+fn sniff_utf16(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let sample = &bytes[..bytes.len().min(4096)];
+    let pairs = sample.len() / 2;
+    if pairs == 0 {
+        return None;
+    }
+    let even_zero = sample.iter().step_by(2).filter(|byte| **byte == 0).count();
+    let odd_zero = sample
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter(|byte| **byte == 0)
+        .count();
+    if odd_zero * 10 >= pairs * 3 && even_zero * 10 < pairs {
+        return Some(true); // UTF-16LE: high bytes in odd positions
+    }
+    if even_zero * 10 >= pairs * 3 && odd_zero * 10 < pairs {
+        return Some(false); // UTF-16BE: high bytes in even positions
+    }
+    None
+}
+
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
+    if !bytes.len().is_multiple_of(2) {
+        bail!("UTF-16 内容长度为奇数，文件可能已损坏");
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).map_err(|_| anyhow!("UTF-16 内容包含非法代理对"))
+}
+
+fn encode_utf16(text: &str, little_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2 + 2);
+    let mark = if little_endian {
+        [0xFF, 0xFE]
+    } else {
+        [0xFE, 0xFF]
+    };
+    out.extend_from_slice(&mark);
+    for unit in text.encode_utf16() {
+        let bytes = if little_endian {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        };
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+/// Write a complete replacement atomically: temp file in the same directory,
+/// flush, then rename over the target. A crash leaves either the old file or
+/// the new one, never a half-written file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    // Editing through a symlink must update its target, not replace the link
+    // with a regular file. Resolve first so the temp file and rename land in
+    // the target's directory.
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(path)
+            .with_context(|| format!("解析符号链接失败: {}", path.display()))?,
+        _ => path.to_path_buf(),
+    };
+    write_atomic_direct(&target, bytes)
+}
+
+fn write_atomic_direct(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".pish-tmp-{}", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&tmp)
+            .with_context(|| format!("创建临时文件失败: {}", tmp.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("同步临时文件失败: {}", tmp.display()))?;
+        #[cfg(unix)]
+        if let Ok(metadata) = std::fs::metadata(path) {
+            std::fs::set_permissions(&tmp, metadata.permissions())
+                .with_context(|| format!("保留文件权限失败: {}", tmp.display()))?;
+        }
+        std::fs::rename(&tmp, path).with_context(|| format!("替换文件失败: {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub async fn read_file(runtime: &ToolRuntime, args: Value) -> String {
     result_json(read_file_inner(runtime, args))
 }
@@ -64,10 +241,8 @@ fn read_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     let path = resolve_path(&runtime.workspace, &args.path);
     let bytes =
         std::fs::read(&path).with_context(|| format!("读取文件失败: {}", path.display()))?;
-    if bytes.contains(&0) {
-        return Err(anyhow!("文件包含二进制内容: {}", path.display()));
-    }
-    let text = String::from_utf8_lossy(&bytes);
+    let (text, encoding) = TextEncoding::decode_for_read(&bytes)
+        .with_context(|| format!("读取文件失败: {}", path.display()))?;
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
 
@@ -88,6 +263,13 @@ fn read_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         "total_lines": total,
         "truncated": truncated,
         "full_read": full_read,
+        "encoding": match encoding {
+            TextEncoding::Utf8 => "utf-8",
+            TextEncoding::Utf8Bom => "utf-8-bom",
+            TextEncoding::Utf16Le => "utf-16le",
+            TextEncoding::Utf16Be => "utf-16be",
+            TextEncoding::Legacy => "legacy",
+        },
     }))
 }
 
@@ -124,6 +306,11 @@ fn write_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     } else {
         None
     };
+    let old_text = old_bytes
+        .as_deref()
+        .map(TextEncoding::decode)
+        .transpose()
+        .with_context(|| format!("拒绝写入：无法识别原文件编码 {}", path.display()))?;
     if let Some(bytes) = &old_bytes {
         let current = content_hash(bytes);
         match runtime.session.read_hash(&path) {
@@ -142,24 +329,29 @@ fn write_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     }
     // read_file hides CRLF (`str::lines` drops the `\r`), so a model rewriting
     // a Windows file would otherwise silently convert it to LF.
-    let eol = old_bytes.as_deref().and_then(file_line_ending);
+    let eol = old_text
+        .as_ref()
+        .and_then(|(text, _)| file_line_ending_text(text));
     let content = align_line_endings(&args.content, eol).unwrap_or(args.content);
-    std::fs::write(&path, content.as_bytes())
-        .with_context(|| format!("写入文件失败: {}", path.display()))?;
-    runtime
-        .session
-        .mark_read(&path, content_hash(content.as_bytes()), true);
-    let syntax_error = syntax_error(&path, old_bytes.as_deref(), &content);
+    let encoding = old_text
+        .as_ref()
+        .map(|(_, encoding)| *encoding)
+        .unwrap_or(TextEncoding::Utf8);
+    let bytes = encoding.encode(&content);
+    write_atomic(&path, &bytes).with_context(|| format!("写入文件失败: {}", path.display()))?;
+    runtime.session.mark_read(&path, content_hash(&bytes), true);
+    let old_text = old_text.as_ref().map(|(text, _)| text.as_str());
+    let syntax_error = syntax_error(&path, old_text, &content);
     Ok(json!({
         "path": path.display().to_string(),
-        "bytes": content.len(),
+        "bytes": bytes.len(),
         "syntax_error": syntax_error,
     }))
 }
 
 /// Only report a syntax error the write introduced: a file that was already
 /// broken (or a non-structured format) never triggers a warning.
-fn syntax_error(path: &Path, old: Option<&[u8]>, new: &str) -> Option<String> {
+fn syntax_error(path: &Path, old: Option<&str>, new: &str) -> Option<String> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     let parse: fn(&str) -> std::result::Result<(), String> = match extension.as_str() {
         "json" => |text| {
@@ -174,11 +366,10 @@ fn syntax_error(path: &Path, old: Option<&[u8]>, new: &str) -> Option<String> {
         },
         _ => return None,
     };
-    if let Some(bytes) = old {
-        let old_text = String::from_utf8_lossy(bytes);
-        if parse(old_text.as_ref()).is_err() {
-            return None;
-        }
+    if let Some(old_text) = old
+        && parse(old_text).is_err()
+    {
+        return None;
     }
     parse(new)
         .err()
@@ -195,7 +386,9 @@ fn patch_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         return Err(anyhow!("old 不能为空"));
     }
     let path = resolve_path(&runtime.workspace, &args.path);
-    let text = std::fs::read_to_string(&path)
+    let bytes =
+        std::fs::read(&path).with_context(|| format!("读取文件失败: {}", path.display()))?;
+    let (text, encoding) = TextEncoding::decode(&bytes)
         .with_context(|| format!("读取文件失败: {}", path.display()))?;
     let patch = apply_patch(
         &text,
@@ -204,8 +397,8 @@ fn patch_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         args.replace_all.unwrap_or(false),
         &path,
     )?;
-    std::fs::write(&path, patch.text.as_bytes())
-        .with_context(|| format!("写入文件失败: {}", path.display()))?;
+    let bytes = encoding.encode(&patch.text);
+    write_atomic(&path, &bytes).with_context(|| format!("写入文件失败: {}", path.display()))?;
     // The model now holds a patched view, not the full file: it must read the
     // file again before write_file may overwrite it.
     runtime.session.clear_read(&path);
@@ -292,10 +485,15 @@ fn has_lone_lf(content: &str) -> bool {
 /// empty or single-line file. Matches hermes' heuristic and keeps writes from
 /// silently converting a CRLF checkout to LF.
 fn file_line_ending(bytes: &[u8]) -> Option<&'static str> {
-    let head = &bytes[..bytes.len().min(4096)];
-    if head.windows(2).any(|pair| pair == b"\r\n") {
+    file_line_ending_text(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]))
+}
+
+/// Dominant line ending of the first 4 KiB of decoded text.
+fn file_line_ending_text(text: &str) -> Option<&'static str> {
+    let head: String = text.chars().take(4096).collect();
+    if head.contains("\r\n") {
         Some("\r\n")
-    } else if head.contains(&b'\n') {
+    } else if head.contains('\n') {
         Some("\n")
     } else {
         None
@@ -303,7 +501,7 @@ fn file_line_ending(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn not_found_message(text: &str, old: &str, path: &Path) -> String {
-    let eol = if file_line_ending(text.as_bytes()) == Some("\r\n") {
+    let eol = if file_line_ending_text(text) == Some("\r\n") {
         "CRLF"
     } else {
         "LF"
@@ -351,15 +549,15 @@ mod tests {
     fn syntax_check_reports_new_json_error() {
         let path = Path::new("x.json");
         assert!(
-            syntax_error(path, Some(&br#"{"a":1}"#[..]), r#"{"a":"#).is_some(),
+            syntax_error(path, Some(r#"{"a":1}"#), r#"{"a":"#).is_some(),
             "a new JSON error must be reported"
         );
         assert!(
-            syntax_error(path, Some(&b"{broken"[..]), r#"{"a":"#).is_none(),
+            syntax_error(path, Some("{broken"), r#"{"a":"#).is_none(),
             "a file that was already broken is not a new error"
         );
         assert!(
-            syntax_error(Path::new("x.txt"), Some(b"old"), "new").is_none(),
+            syntax_error(Path::new("x.txt"), Some("old"), "new").is_none(),
             "only JSON/YAML are checked"
         );
         assert!(syntax_error(Path::new("x.yaml"), None, "a: [1,").is_some());
@@ -448,6 +646,78 @@ mod tests {
             Some("a\nb")
         );
         assert!(align_line_endings("a\nb", None).is_none());
+    }
+
+    #[test]
+    fn utf16_round_trips_with_bom() {
+        let text = "中文\r\nline two\n";
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            let bytes = encoding.encode(text);
+            let (decoded, detected) = TextEncoding::decode(&bytes).unwrap();
+            assert_eq!(decoded, text);
+            assert_eq!(detected, encoding);
+        }
+    }
+
+    #[test]
+    fn utf16_without_bom_is_sniffed() {
+        let text = "hello world\nsecond line\n";
+        let mut bytes = Vec::new();
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let (decoded, detected) = TextEncoding::decode(&bytes).unwrap();
+        assert_eq!(decoded, text);
+        assert_eq!(detected, TextEncoding::Utf16Le);
+    }
+
+    #[test]
+    fn legacy_8bit_is_rejected_instead_of_lossy_decoded() {
+        // "中文" in GBK; not valid UTF-8 and not UTF-16.
+        let error = TextEncoding::decode(&[0xD6, 0xD0, 0xCE, 0xC4]).unwrap_err();
+        assert!(error.to_string().contains("GBK"), "{error}");
+    }
+
+    #[test]
+    fn legacy_8bit_is_read_lossily_but_never_rewritten() {
+        let bytes = [0xD6, 0xD0, 0xCE, 0xC4];
+        let (text, encoding) = TextEncoding::decode_for_read(&bytes).unwrap();
+        assert_eq!(encoding, TextEncoding::Legacy);
+        assert!(text.contains('\u{FFFD}'));
+        assert!(TextEncoding::decode(&bytes).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_follows_a_symlink_target() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("pish-symlink-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&target, "old").unwrap();
+        symlink(&target, &link).unwrap();
+        write_atomic(&link, b"new content").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new content");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself must not be replaced"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_replaces_complete_file() {
+        let dir = std::env::temp_dir().join(format!("pish-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.txt");
+        std::fs::write(&path, "old").unwrap();
+        write_atomic(&path, b"new content").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new content");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
