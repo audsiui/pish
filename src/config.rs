@@ -186,7 +186,7 @@ pub struct SkillsSettings {
     /// 技能索引描述字符上限，60..=1024。
     #[serde(default = "default_skill_desc_limit")]
     pub index_desc_limit: usize,
-    /// 每个新会话全文注入的技能名。
+    /// 启用 skills 工具集的会话全文注入的技能名。
     #[serde(default)]
     pub auto_load: Vec<String>,
     /// 每 N 次工具迭代触发一次 skill review；0 关闭。

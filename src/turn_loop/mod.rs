@@ -599,7 +599,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             && last.role == "tool"
         {
             Arc::make_mut(last).content.push_str(&format!(
-                "\n\n[SYSTEM NOTICE — iteration budget checkpoint] You have used {} of {} iterations. Checkpoint durable progress now, then continue.",
+                "\n\n[SYSTEM NOTICE — iteration budget checkpoint] You have used {} of {} iterations. Checkpoint durable progress now, then continue; do not stop solely because of this warning.",
                 state.iteration, state.max_iterations
             ));
             checkpoint_injected = true;

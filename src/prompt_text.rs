@@ -5,7 +5,14 @@
 //! bundled hermes-agent skill or docs site. Keeping the text in one module makes
 //! it diffable against the source and testable on its own.
 
-/// Universal "finish the job" guidance (all models).
+/// Universal honesty rule. Tool-independent: a run with no tools still reports.
+pub const RESULT_HONESTY_GUIDANCE: &str = "\
+# Honest results
+NEVER substitute plausible-looking fabricated output (made-up data, invented file contents, synthesised API \
+responses) for results you couldn't actually produce. Reporting a blocker honestly is always better than \
+inventing a result.";
+
+/// "Finish the job" guidance for sessions that have tools.
 pub const TASK_COMPLETION_GUIDANCE: &str = "\
 # Finishing the job
 When the user asks you to build, run, or verify something, the deliverable is a working artifact backed by real \
@@ -13,9 +20,7 @@ tool output — not a description of one. Do not stop after writing a stub, a pl
 working until you have actually exercised the code or produced the requested result, then report what real \
 execution returned.
 If a tool, install, or network call fails and blocks the real path, say so directly and try an alternative \
-(different package manager, different approach, ask the user). NEVER substitute plausible-looking fabricated \
-output (made-up data, invented file contents, synthesised API responses) for results you couldn't actually \
-produce. Reporting a blocker honestly is always better than inventing a result.";
+(different package manager, different approach).";
 
 /// Universal parallel-tool-call guidance (all models). pish batches contiguous
 /// read-only calls, so the wording says exactly that.
@@ -28,33 +33,22 @@ resending the whole conversation on every extra round-trip.
 Only serialize calls when a later call genuinely depends on an earlier call's result (e.g. you must read a file \
 before you can patch it). When in doubt and the calls are independent, batch them.";
 
-/// Models that receive the tool-use enforcement block.
-pub const TOOL_USE_ENFORCEMENT_MODELS: [&str; 9] = [
-    "gpt", "codex", "gemini", "gemma", "grok", "glm", "qwen", "deepseek", "muse",
-];
-
 pub const TOOL_USE_ENFORCEMENT_GUIDANCE: &str = "\
 # Tool-use enforcement
 You MUST use your tools to take action — do not describe what you would do or plan to do without actually doing \
 it. When you say you will perform an action (e.g. 'I will run the tests', 'Let me check the file', 'I will create \
 the project'), you MUST immediately make the corresponding tool call in the same response. Never end your turn \
 with a promise of future action — execute it now.
-Keep working until the task is actually complete. Do not stop with a summary of what you plan to do next time. If \
-you have tools available that can accomplish the task, use them instead of telling the user what you would do.
 Every response should either (a) contain tool calls that make progress, or (b) deliver a final result to the \
 user. Responses that only describe intentions without acting are not acceptable.";
 
-/// Execution discipline for the model families that abandon partial results,
-/// answer from memory, or declare "done" unverified. Tool lines name only tools
-/// pish actually ships.
-pub const OPENAI_MODEL_EXECUTION_GUIDANCE: &str = "\
-# Execution discipline
+/// Execution discipline for every tool-capable session. Tool-specific lines are
+/// rewritten or dropped at render time to match the session's toolset.
+pub const EXECUTION_GUIDANCE: &str = r#"# Execution discipline
 <tool_persistence>
 - Use tools whenever they improve correctness, completeness, or grounding.
 - Do not stop early when another tool call would materially improve the result.
-- If a tool returns empty, partial, or suspiciously narrow results, retry with a broader or different query or \
-strategy before concluding.
-- Keep calling tools until: (1) the task is complete, AND (2) you have verified the result.
+- If a tool returns empty, partial, or suspiciously narrow results, retry with a broader or different query or strategy before concluding.
 </tool_persistence>
 
 <mandatory_tool_use>
@@ -65,17 +59,15 @@ NEVER answer these from memory or mental computation — ALWAYS use a tool:
 - System state: OS, CPU, memory, disk, ports, processes → use terminal
 - File contents, sizes, line counts → use read_file, search_files, or terminal
 - Git history, branches, diffs → use terminal
-Your memory and user profile describe the USER, not the system you are running on. The execution environment may \
-differ from what the user profile says about their personal setup.
+Your memory and user profile describe the USER, not the system you are running on. The execution environment may differ from what the user profile says about their personal setup.
 </mandatory_tool_use>
 
 <act_dont_ask>
-When a question has an obvious default interpretation, act on it immediately instead of asking for clarification. \
-Examples:
+When a question has an obvious default interpretation, act on it immediately instead of asking for clarification. Examples:
 - 'Is port 443 open?' → check THIS machine (don't ask 'open where?')
 - 'What OS am I running?' → check the live system (don't use user profile)
 - 'What time is it?' → run `date` (don't guess)
-Only ask for clarification when the ambiguity genuinely changes what tool you would call.
+Only ask for clarification when the answer cannot be retrieved by tools and genuinely changes your next step.
 </act_dont_ask>
 
 <prerequisite_checks>
@@ -89,33 +81,99 @@ Before finalizing your response:
 - Correctness: does the output satisfy every stated requirement?
 - Grounding: are factual claims backed by tool outputs or provided context?
 - Formatting: does the output match the requested format or schema?
-- Safety: if the next step has side effects (file writes, commands, API calls), confirm scope before executing.
-- Completion: 'done' means every named acceptance criterion is verified — never a plausible subset. Completing \
-your plan is not itself the answer; the requested output must appear in your response.
+- Safety: before a destructive or irreversible command (deleting files, changing system state), confirm scope first.
+- Totals: total_count is authoritative only when total_count_is_lower_bound is absent; when truncated or that flag is set, re-run or narrow the query before concluding.
+- Completion: 'done' means every named acceptance criterion is verified — never a plausible subset. Completing your plan is not itself the answer; the requested output must appear in your response.
 </verification>
 
-<external_state_verification>
-- After any state-changing write to an external system (API call, message post, record update), verify the effect \
-by reading back the exact target before claiming success — a successful tool call is not a successful task. Do \
-NOT re-verify internal file edits a tool already confirmed.
-- Declared totals in responses (total, reply_count, has_more, '...N more') are hard assertions. If your \
-enumerated count disagrees, re-fetch or parse programmatically — never finalize on 'go with what I have'.
-- When building write payloads, set fields explicitly rather than relying on provider defaults that could \
-contradict intent.
-</external_state_verification>
-
 <literal_preservation>
-- Preserve identifiers, commands, and values exactly as given — never 'repair' or normalize a token that fails a \
-stated format. A successful lookup does not validate a malformed source token; validate format first, then look \
-up.
+- Preserve identifiers, commands, and values exactly as given — never 'repair' or normalize a token that fails a stated format.
 </literal_preservation>
 
 <missing_context>
 - If required context is missing, do NOT guess or hallucinate an answer.
-- Use the appropriate permitted lookup tool when missing information is retrievable (search_files, read_file).
-- Ask a clarifying question only when the information cannot be retrieved by tools.
+- Use the available lookup tools when missing information is retrievable.
 - If you must proceed with incomplete information, label assumptions explicitly.
-</missing_context>";
+</missing_context>"#;
+
+/// The execution discipline, with every line that names an absent tool removed.
+pub fn execution_guidance(terminal: bool, file_tools: bool) -> String {
+    let mut text = EXECUTION_GUIDANCE.to_string();
+    // The file bullet names only the tools this session actually has.
+    let file_bullet = match (file_tools, terminal) {
+        (true, true) => {
+            "- File contents, sizes, line counts → use read_file, search_files, or terminal\n"
+        }
+        (true, false) => "- File contents, sizes, line counts → use read_file or search_files\n",
+        (false, true) => "- File contents, sizes, line counts → use terminal\n",
+        (false, false) => "",
+    };
+    text = text.replace(
+        "- File contents, sizes, line counts → use read_file, search_files, or terminal\n",
+        file_bullet,
+    );
+    for (line, keep) in [
+        (
+            "- Arithmetic, math, calculations → use terminal\n",
+            terminal,
+        ),
+        (
+            "- Hashes, encodings, checksums → use terminal (e.g. sha256sum, base64)\n",
+            terminal,
+        ),
+        (
+            "- Current time, date, timezone → use terminal (e.g. date)\n",
+            terminal,
+        ),
+        (
+            "- System state: OS, CPU, memory, disk, ports, processes → use terminal\n",
+            terminal,
+        ),
+        ("- Git history, branches, diffs → use terminal\n", terminal),
+        (
+            "- 'Is port 443 open?' → check THIS machine (don't ask 'open where?')\n",
+            terminal,
+        ),
+        (
+            "- 'What OS am I running?' → check the live system (don't use user profile)\n",
+            terminal,
+        ),
+        (
+            "- 'What time is it?' → run `date` (don't guess)\n",
+            terminal,
+        ),
+    ] {
+        if !keep {
+            text = text.replace(line, "");
+        }
+    }
+    if !terminal {
+        // Every example above is terminal work; without it the header dangles.
+        text = text.replace(
+            "instead of asking for clarification. Examples:\n",
+            "instead of asking for clarification.\n",
+        );
+    }
+    if !terminal && !file_tools {
+        remove_tag_block(&mut text, "<mandatory_tool_use>", "</mandatory_tool_use>");
+    }
+    text
+}
+
+/// Drop a whole `<tag>…</tag>` section, including its trailing blank line.
+fn remove_tag_block(text: &mut String, open: &str, close: &str) {
+    let (Some(start), Some(end)) = (text.find(open), text.find(close)) else {
+        return;
+    };
+    let mut end = end + close.len();
+    if text[end..].starts_with("\n\n") {
+        end += 2;
+    }
+    text.replace_range(start..end, "");
+}
+
+/// Why the file tools beat their shell equivalents when both are available.
+pub const FILE_TOOL_PREFERENCE: &str = "For reading, searching and editing text files, use read_file, search_files, list_files, patch and write_file instead of cat/head/tail/grep/find/sed; the file tools preserve encoding, enforce a full read before overwrite, and read_file/search_files report exact line context.";
 
 /// Which store a fact belongs in, plus the grounding bar for saving it at all.
 pub const MEMORY_GUIDANCE: &str = "\
@@ -159,15 +217,7 @@ pub const SKILLS_INDEX_TRAILER: &str =
 pub const CLI_PLATFORM_HINT: &str = "You are in a terminal-based CLI. Prefer plain text; avoid Markdown tables and wide layouts; keep answers compact.";
 
 /// Per-turn note for the Telegram surface.
-pub const TELEGRAM_PLATFORM_HINT: &str = "You are on Telegram. Prefer short messages; avoid wide tables; split long answers; Markdown is limited.";
-
-/// How to ask a person instead of writing options into prose.
-pub const CLARIFY_GUIDANCE: &str = "\
-When a decision has two to four discrete options, call the clarify tool instead of writing the options into prose: \
-put every option in `choices` (at most four), recommended first (the UI marks it '(Recommended)' and adds an 'Other' \
-free-text row), and keep the question text free of enumerated options. Use multi_select for independent picks and omit \
-choices for open-ended questions. Ask several independent questions in one call, but never put five or more options in \
-`choices`. Do not ask what a tool can find, and do not use clarify in background or cron work.";
+pub const TELEGRAM_PLATFORM_HINT: &str = "You are on Telegram. Prefer short messages; wide tables degrade unless rich messages are enabled; long answers are split automatically — write normally.";
 
 #[cfg(test)]
 mod tests {
@@ -177,23 +227,64 @@ mod tests {
     fn execution_guidance_names_only_pish_tools() {
         for absent in ["execute_code", "web_search", "web_extract"] {
             assert!(
-                !OPENAI_MODEL_EXECUTION_GUIDANCE.contains(absent),
+                !EXECUTION_GUIDANCE.contains(absent),
                 "{absent} is not a pish tool"
             );
         }
         for present in ["terminal", "read_file", "search_files"] {
+            assert!(EXECUTION_GUIDANCE.contains(present), "{present} missing");
+        }
+        assert!(EXECUTION_GUIDANCE.contains("<verification>"));
+        assert!(EXECUTION_GUIDANCE.contains("<literal_preservation>"));
+        for absent in [
+            "external_state_verification",
+            "read back the exact target",
+            "successful lookup",
+        ] {
             assert!(
-                OPENAI_MODEL_EXECUTION_GUIDANCE.contains(present),
-                "{present} missing"
+                !EXECUTION_GUIDANCE.contains(absent),
+                "{absent} claims a mechanism pish lacks"
             );
         }
-        assert!(OPENAI_MODEL_EXECUTION_GUIDANCE.contains("<verification>"));
-        assert!(OPENAI_MODEL_EXECUTION_GUIDANCE.contains("<literal_preservation>"));
+
+        let file_only = execution_guidance(false, true);
+        assert!(file_only.contains("- File contents"), "{file_only}");
+        assert!(
+            file_only.contains("use read_file or search_files"),
+            "{file_only}"
+        );
+        assert!(!file_only.contains("terminal"), "{file_only}");
+        assert!(!file_only.contains("run `date`"), "{file_only}");
+        assert!(!file_only.contains("'Is port 443 open?'"), "{file_only}");
+        assert!(!file_only.contains("Examples:"), "{file_only}");
+        assert!(file_only.contains("<mandatory_tool_use>"), "{file_only}");
+
+        let terminal_only = execution_guidance(true, false);
+        assert!(
+            terminal_only.contains("- File contents, sizes, line counts → use terminal"),
+            "{terminal_only}"
+        );
+        assert!(!terminal_only.contains("read_file"), "{terminal_only}");
+        assert!(!terminal_only.contains("search_files"), "{terminal_only}");
+        assert!(
+            terminal_only.contains("'Is port 443 open?'"),
+            "{terminal_only}"
+        );
+        assert!(terminal_only.contains("Examples:"), "{terminal_only}");
+
+        let bare = execution_guidance(false, false);
+        assert!(!bare.contains("NEVER answer these"), "{bare}");
+        assert!(!bare.contains("<mandatory_tool_use>"), "{bare}");
+        assert!(!bare.contains("Examples:"), "{bare}");
+        assert!(bare.contains("<tool_persistence>"), "{bare}");
+        assert!(bare.contains("<verification>"), "{bare}");
+        assert!(EXECUTION_GUIDANCE.contains("total_count_is_lower_bound"));
     }
 
     #[test]
     fn identity_and_parallel_guidance_match_the_output_contract() {
         assert!(PARALLEL_TOOL_CALL_GUIDANCE.contains("contiguous read-only calls"));
-        assert!(TASK_COMPLETION_GUIDANCE.contains("fabricated"));
+        assert!(RESULT_HONESTY_GUIDANCE.contains("fabricated"));
+        assert!(!TASK_COMPLETION_GUIDANCE.contains("ask the user"));
     }
 }

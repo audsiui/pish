@@ -36,8 +36,8 @@ pub struct ClarifyQuestionArgs {
     /// The question itself. Put options in `choices`, never enumerated in this
     /// text: options written here are prose the user cannot tap.
     pub question: String,
-    /// Up to four options, best first: the UI marks the first as Recommended
-    /// and adds an "Other" free-text row. Omit for an open-ended question.
+    /// Up to four options, best first: the UI marks the first as Recommended.
+    /// Omit for an open-ended question.
     #[serde(default)]
     pub choices: Option<Vec<String>>,
     /// Allow more than one option (surfaces show toggles plus Send).

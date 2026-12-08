@@ -106,7 +106,7 @@ Signals to look for (any one of these warrants action):
   • A skill that got loaded or consulted this session turned out to be wrong, missing a step, or outdated. Patch it NOW.
 
 Preference order — prefer the earliest action that fits, but do pick one when a signal above fired:
-  1. UPDATE A CURRENTLY-LOADED SKILL. Look back through the conversation for skills the user loaded via /skill-name or you read via skill_view. If any of them covers the territory of the new learning, PATCH that one first (re-load it with skill_view during this review — see Read-before-write below). It is the skill that was in play, so it's the right one to extend — whoever wrote it: hand-written, installed, and bundled skills are all yours to improve.
+  1. UPDATE A CURRENTLY-LOADED SKILL. Look back through the conversation for skills the user loaded via /skill-name or you read via skill_view. If any of them covers the territory of the new learning, PATCH that one first (re-load it with skill_view during this review). It is the skill that was in play, so it's the right one to extend — whoever wrote it: hand-written, installed, and bundled skills are all yours to improve.
   2. UPDATE AN EXISTING UMBRELLA (via skills_list + skill_view). If no loaded skill fits but an existing class-level skill does, patch it. Add a subsection, a pitfall, or broaden a trigger.
   3. ADD A SUPPORT FILE under an existing umbrella. Skills can be packaged with three kinds of support files — use the right directory per kind:
      • `references/<topic>.md` — topical depth needed only sometimes: a decision table, a reproduction recipe, provider quirks, condensed domain notes or API excerpts. Name it by TOPIC and extend an existing file when one covers the topic; do not create a per-session or per-incident file, and do not paste error transcripts — distill them to the rule.
@@ -115,11 +115,11 @@ Preference order — prefer the earliest action that fits, but do pick one when 
      Add support files via skill_manage action=write_file with file_path starting 'references/', 'templates/', or 'scripts/'. The umbrella's SKILL.md should gain a one-line pointer to any new support file so future agents know it exists.
   4. CREATE A NEW CLASS-LEVEL UMBRELLA SKILL when no existing skill covers the class. The name MUST be at the class level. The name MUST NOT be a specific PR number, error string, feature codename, library-alone name, or 'fix-X / debug-Y / audit-Z-today' session artifact. If the proposed name only makes sense for today's task, it's wrong — fall back to (1), (2), or (3).
 
-Read-before-write (ENFORCED — skill_manage refuses otherwise): before you patch or edit an existing skill's SKILL.md, call skill_view(name) for that skill during this review. Before you overwrite or remove an EXISTING supporting file, call skill_view(name, file_path=...) for that exact file. Content quoted earlier in the conversation transcript does NOT count — the guard requires a fresh load within this review, and your write must be based on what skill_view just returned. Creating a brand-new skill or adding a NEW supporting file needs no prior read. If a write is refused with a read-before-write error, call skill_view for the named target once and retry the write once; do not loop.
+This review refuses patch, edit, write_file and remove_file on an existing skill or supporting file until you load it with skill_view(name) in this review (pass file_path for a supporting file); content quoted earlier in the transcript may be stale. New skills and new supporting files need no prior read.
 
 User-preference embedding (important): when the user expressed a style/format/workflow preference, the update belongs in the SKILL.md body, not just in memory. Memory captures 'who the user is and what the current situation and state of your operations are'; skills capture 'how to do this class of task for this user'. When they complain about how you handled a task, the skill that governs that task needs to carry the lesson.
 
-If you notice two existing skills that overlap, pish has no automatic curator; if two existing skills overlap, note it in your reply. Never delete a skill here.
+If two existing skills overlap, note it in your reply — pish has no automatic curator. Never delete a skill here.
 
 Do NOT capture{DO_NOT_CAPTURE_BLOCK}'Nothing to save.' is a real option but should NOT be the default. If the session ran smoothly with no corrections and produced no new technique, just say 'Nothing to save.' and stop. Otherwise, act."
         )
@@ -141,16 +141,16 @@ Signals that warrant a skill update (any one is enough):
   • A skill that was loaded or consulted turned out wrong, missing, or outdated — patch it now.
 
 Preference order for skills — pick the earliest that fits:
-  1. UPDATE A CURRENTLY-LOADED SKILL. Check what skills were loaded via /skill-name or skill_view in the conversation. If one of them covers the learning, PATCH it first (re-load it with skill_view during this review — see Read-before-write below). It was in play; it's the right place, whoever wrote it.
+  1. UPDATE A CURRENTLY-LOADED SKILL. Check what skills were loaded via /skill-name or skill_view in the conversation. If one of them covers the learning, PATCH it first (re-load it with skill_view during this review). It was in play; it's the right place, whoever wrote it.
   2. UPDATE AN EXISTING UMBRELLA (skills_list + skill_view to find the right one). Patch it.
   3. ADD A SUPPORT FILE under an existing umbrella via skill_manage action=write_file. Three kinds: `references/<topic>.md` for topical depth (decision tables, recipes, quirks, condensed domain notes) — extend an existing topical file before creating one, never a per-session file; `templates/<name>.<ext>` for starter files meant to be copied and modified; `scripts/<name>.<ext>` for statically re-runnable actions (verification, fixture generators, probes). Add a one-line pointer in SKILL.md so future agents find them.
   4. CREATE A NEW CLASS-LEVEL UMBRELLA when nothing exists. Name at the class level — NOT a PR number, error string, codename, library-alone name, or 'fix-X / debug-Y' session artifact. If the name only fits today's task, fall back to (1), (2), or (3).
 
-Read-before-write (ENFORCED — skill_manage refuses otherwise): before patching or editing an existing skill's SKILL.md, call skill_view(name) during this review; before overwriting or removing an EXISTING supporting file, call skill_view(name, file_path=...) for that exact file. Content quoted earlier in the transcript does NOT count — base the write on what skill_view just returned. New skills and NEW supporting files need no prior read. On a read-before-write refusal: view the named target once, retry the write once, do not loop.
+This review refuses patch, edit, write_file and remove_file on an existing skill or supporting file until you load it with skill_view(name) in this review (pass file_path for a supporting file); content quoted earlier in the transcript may be stale. New skills and new supporting files need no prior read.
 
 User-preference embedding: when the user complains about how you handled a task, update the skill that governs that task rather than memory. Memory says 'who the user is and what the current situation and state of your operations are'; skills say 'how to do this class of task for this user'. A user-preference lesson lives in exactly ONE place: the skill that governs the task when one exists, USER.md only for cross-cutting preferences no skill owns — never both. Duplicating it is how a memory file ends up restating SKILL.md until both hit their size limits.
 
-If you notice overlapping existing skills, mention it — pish has no automatic curator; if two existing skills overlap, note it in your reply. Never delete a skill here.
+If two existing skills overlap, note it in your reply — pish has no automatic curator. Never delete a skill here.
 
 Do NOT capture as skills{DO_NOT_CAPTURE_BLOCK}\
 Act on whichever of the two dimensions has real signal. If genuinely nothing stands out on either, say 'Nothing to save.' and stop — but don't reach for that conclusion as a default."
@@ -1227,8 +1227,14 @@ mod tests {
                 prompt.contains("Nothing to save"),
                 "{kind:?} must allow declining"
             );
+            for absent in ["ENFORCED", "refuses otherwise"] {
+                assert!(
+                    !prompt.contains(absent),
+                    "{kind:?} claims a guard: {absent}"
+                );
+            }
         }
-        assert!(prompt_for(ReviewKind::Skill).contains("Read-before-write"));
+        assert!(prompt_for(ReviewKind::Skill).contains("load it with skill_view"));
         assert!(prompt_for(ReviewKind::Combined).contains("Do NOT capture as skills"));
     }
 

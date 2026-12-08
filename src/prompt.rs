@@ -27,9 +27,24 @@ pub fn build_system_prompt(
     let mut context: Vec<String> = Vec::new();
     let mut volatile: Vec<String> = Vec::new();
 
+    let has_tools = toolsets.is_none_or(|list| !list.is_empty());
+    let has_terminal = toolsets::allows(toolsets, "terminal");
+    let has_file_tools = [
+        "read_file",
+        "search_files",
+        "list_files",
+        "patch",
+        "write_file",
+    ]
+    .iter()
+    .any(|tool| toolsets::allows(toolsets, tool));
+
     stable.push(read_capped(&paths.home.join("SOUL.md"), CONTEXT_CAP).unwrap_or_default());
-    stable.push(text::TASK_COMPLETION_GUIDANCE.to_string());
-    stable.push(text::PARALLEL_TOOL_CALL_GUIDANCE.to_string());
+    stable.push(text::RESULT_HONESTY_GUIDANCE.to_string());
+    if has_tools {
+        stable.push(text::TASK_COMPLETION_GUIDANCE.to_string());
+        stable.push(text::PARALLEL_TOOL_CALL_GUIDANCE.to_string());
+    }
     if toolsets::allows(toolsets, "memory") {
         stable.push(text::MEMORY_GUIDANCE.to_string());
     }
@@ -38,15 +53,15 @@ pub fn build_system_prompt(
     }
     if toolsets::allows(toolsets, "skill_view") {
         stable.push(text::SKILLS_GUIDANCE.to_string());
+        stable.extend(auto_load_blocks(paths, config));
     }
-    if toolsets::allows(toolsets, "clarify") {
-        stable.push(text::CLARIFY_GUIDANCE.to_string());
-    }
-    if execution_guidance_applies(model) {
+    if has_tools {
         stable.push(text::TOOL_USE_ENFORCEMENT_GUIDANCE.to_string());
-        stable.push(text::OPENAI_MODEL_EXECUTION_GUIDANCE.to_string());
+        stable.push(text::execution_guidance(has_terminal, has_file_tools));
     }
-    stable.extend(auto_load_blocks(paths, config));
+    if has_file_tools {
+        stable.push(text::FILE_TOOL_PREFERENCE.to_string());
+    }
 
     if let Some(block) = project_context(workspace) {
         context.push(block);
@@ -55,11 +70,13 @@ pub fn build_system_prompt(
     if let Some(block) = skills_block(paths, config, toolsets) {
         volatile.push(block);
     }
-    if let Some(block) = memory_block(paths, MemoryTarget::Memory) {
-        volatile.push(block);
-    }
-    if let Some(block) = memory_block(paths, MemoryTarget::User) {
-        volatile.push(block);
+    if toolsets::allows(toolsets, "memory") {
+        if let Some(block) = memory_block(paths, MemoryTarget::Memory) {
+            volatile.push(block);
+        }
+        if let Some(block) = memory_block(paths, MemoryTarget::User) {
+            volatile.push(block);
+        }
     }
     volatile.push(runtime_block(paths, workspace, model, started_at));
 
@@ -80,13 +97,6 @@ pub fn platform_note(origin: Option<&str>, cron: bool) -> Option<&'static str> {
         Some(origin) if origin.starts_with("telegram:") => Some(text::TELEGRAM_PLATFORM_HINT),
         _ => Some(text::CLI_PLATFORM_HINT),
     }
-}
-
-fn execution_guidance_applies(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    text::TOOL_USE_ENFORCEMENT_MODELS
-        .iter()
-        .any(|family| model.contains(family))
 }
 
 fn project_context(workspace: &Path) -> Option<String> {
@@ -158,7 +168,8 @@ fn read_capped(path: &Path, cap: usize) -> Option<String> {
     }
 }
 
-/// Skills named in `skills.auto_load`, injected whole every session.
+/// Skills named in `skills.auto_load`, injected whole into sessions with the
+/// skills toolset.
 fn auto_load_blocks(paths: &PishPaths, config: &Config) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut blocks = Vec::new();
@@ -289,6 +300,7 @@ mod tests {
 
         assert!(prompt.contains("pish, a personal AI agent"), "{prompt}");
         assert!(prompt.contains("# Finishing the job"), "{prompt}");
+        assert!(prompt.contains("# Honest results"), "{prompt}");
         assert!(prompt.contains("# Parallel tool calls"), "{prompt}");
         assert!(prompt.contains("session_search"), "{prompt}");
         assert!(prompt.contains("persistent memory"), "{prompt}");
@@ -299,24 +311,32 @@ mod tests {
     }
 
     #[test]
-    fn execution_guidance_follows_the_model_family() {
+    fn execution_guidance_follows_the_tool_surface() {
         let root = std::env::temp_dir().join(format!("pish-prompt-model-{}", Uuid::new_v4()));
         let paths = test_paths(&root);
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
 
-        let gpt = build_system_prompt(
+        let no_tools = build_system_prompt(
             &paths,
             &Config::default(),
             &workspace,
-            "gpt-5-codex",
-            None,
+            "claude-sonnet",
+            Some(&[]),
             None,
         );
-        assert!(gpt.contains("# Execution discipline"), "{gpt}");
-        assert!(gpt.contains("# Tool-use enforcement"), "{gpt}");
+        for absent in [
+            "# Finishing the job",
+            "# Tool-use enforcement",
+            "# Execution discipline",
+            "instead of cat/head/tail",
+        ] {
+            assert!(!no_tools.contains(absent), "{absent} in:\n{no_tools}");
+        }
+        assert!(no_tools.contains("# Honest results"), "{no_tools}");
+        assert!(no_tools.contains("fabricated"), "{no_tools}");
 
-        let claude = build_system_prompt(
+        let all = build_system_prompt(
             &paths,
             &Config::default(),
             &workspace,
@@ -324,8 +344,48 @@ mod tests {
             None,
             None,
         );
-        assert!(!claude.contains("# Execution discipline"), "{claude}");
-        assert!(!claude.contains("# Tool-use enforcement"), "{claude}");
+        assert!(all.contains("# Tool-use enforcement"), "{all}");
+        assert!(all.contains("# Execution discipline"), "{all}");
+
+        let file_only = vec!["file".to_string()];
+        let file = build_system_prompt(
+            &paths,
+            &Config::default(),
+            &workspace,
+            "claude-sonnet",
+            Some(&file_only),
+            None,
+        );
+        assert!(file.contains("# Execution discipline"), "{file}");
+        assert!(file.contains("- File contents"), "{file}");
+        assert!(file.contains("use read_file or search_files"), "{file}");
+        assert!(
+            !file.contains("use read_file, search_files, or terminal"),
+            "{file}"
+        );
+        for absent in [
+            "Arithmetic, math, calculations",
+            "run `date`",
+            "'Is port 443 open?'",
+        ] {
+            assert!(!file.contains(absent), "{absent} in:\n{file}");
+        }
+
+        let terminal_only = vec!["terminal".to_string()];
+        let terminal = build_system_prompt(
+            &paths,
+            &Config::default(),
+            &workspace,
+            "claude-sonnet",
+            Some(&terminal_only),
+            None,
+        );
+        assert!(
+            terminal.contains("- File contents, sizes, line counts → use terminal"),
+            "{terminal}"
+        );
+        assert!(!terminal.contains("read_file"), "{terminal}");
+        assert!(!terminal.contains("search_files"), "{terminal}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -335,21 +395,30 @@ mod tests {
         let paths = test_paths(&root);
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&paths.memories).unwrap();
+        std::fs::write(paths.memories.join("MEMORY.md"), "secret memory").unwrap();
+        std::fs::write(paths.memories.join("USER.md"), "secret user").unwrap();
+        let pinned = paths.skills.join("pinned");
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::write(
+            pinned.join("SKILL.md"),
+            "---\nname: pinned\ndescription: pinned skill\n---\n\n# Pinned body\n",
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.skills.auto_load = vec!["pinned".to_string()];
 
         let file_only = vec!["file".to_string()];
-        let prompt = build_system_prompt(
-            &paths,
-            &Config::default(),
-            &workspace,
-            "m",
-            Some(&file_only),
-            None,
-        );
+        let prompt = build_system_prompt(&paths, &config, &workspace, "m", Some(&file_only), None);
         assert!(!prompt.contains("use session_search"), "{prompt}");
         assert!(!prompt.contains("record it with skill_manage"), "{prompt}");
         assert!(!prompt.contains("## Skills"), "{prompt}");
-        assert!(!prompt.contains("## Memory"), "{prompt}");
-        assert!(!prompt.contains("call the clarify tool"), "{prompt}");
+        assert!(!prompt.contains("secret memory"), "{prompt}");
+        assert!(!prompt.contains("secret user"), "{prompt}");
+        assert!(!prompt.contains("MEMORY (your personal notes)"), "{prompt}");
+        assert!(!prompt.contains("# Pinned body"), "{prompt}");
+        assert!(prompt.contains("# Honest results"), "{prompt}");
+        assert!(prompt.contains("# Execution discipline"), "{prompt}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -521,6 +590,10 @@ mod tests {
             prompt.contains("auto-loaded via config (skills.auto_load)"),
             "{prompt}"
         );
+
+        let file_only = vec!["file".to_string()];
+        let prompt = build_system_prompt(&paths, &config, &workspace, "m", Some(&file_only), None);
+        assert!(!prompt.contains("# Pinned body"), "{prompt}");
         let _ = std::fs::remove_dir_all(root);
     }
 

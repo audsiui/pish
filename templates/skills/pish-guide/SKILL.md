@@ -87,7 +87,7 @@ API key 明文保存；环境变量优先于文件。
 |---|---|
 | `memory.nudge_interval` | 每 N 个完成回合提醒复盘记忆，0 关闭 |
 | `skills.index_desc_limit` | 技能索引描述字符上限 |
-| `skills.auto_load` | 每个新会话自动全文注入的技能名列表 |
+| `skills.auto_load` | 启用 skills 工具集的会话自动全文注入的技能名列表 |
 | `skills.creation_nudge_interval` | 每 N 次工具迭代提醒沉淀技能，0 关闭 |
 | `review.enabled` | 是否启用后台自我复盘 |
 | `review.max_seconds` | 单次后台自审总时限，0 不限制 |

@@ -177,7 +177,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "view_image",
-            "Load a local image (png/jpg/webp/gif). With vision_model configured the image is described out-of-band; otherwise it is attached to the conversation so the current model can see it. Use after taking a screenshot.",
+            "Load a local image (png/jpg/webp/gif). With vision_model configured the image is described out-of-band; otherwise it is attached to the conversation so the current model can see it. Use on a local image path, for example a screenshot you produced with terminal.",
             schema::<image::ViewImageArgs>(),
         ),
         tool(
@@ -222,17 +222,17 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "clarify",
-            "Ask the user 1-5 structured questions when a decision is needed and tools cannot resolve it. Per question: choices (max 4, recommended option FIRST — the UI marks it '(Recommended)' and appends an 'Other' free-text row), or omit choices for open-ended text; set multi_select for multiple picks. Put options only in choices, never enumerated in the question text. Result: {responses: [{question, choices_offered, status: answered|skipped|unanswered, user_response}], outcome: submitted|timed_out|cancelled|unavailable}. Requires a live chat/CLI; do not use it for background or cron work.",
+            "Ask the user 1-5 structured questions when a decision is needed and tools cannot resolve it. Per question: structured choices or open-ended text; set multi_select for multiple picks, and do not ask what a tool can find. Telegram adds an 'Other' free-text button; the CLI accepts a numbered choice, an exact option, or skip. Result: {responses: [{question, choices_offered, status: answered|skipped|unanswered, user_response}], outcome: submitted|timed_out|cancelled|unavailable}. Requires a live chat/CLI; do not use it for background or cron work.",
             schema::<clarify::ClarifyArgs>(),
         ),
         tool(
             "todo_list",
-            "Track a task list for multi-step work (3+ steps). Use for complex tasks with 3+ steps or when the user provides multiple tasks. For 'all N items' tasks, enumerate every instance as its own checklist item. Call with no parameters to read the current list. Pass 'todos' with merge=false (default) to replace the whole list, or merge=true to change only the items you pass (by id) and append new ones; in merge mode an existing parent is kept unless you send an empty string. Missing ids in a replace become item1, item2, …; duplicate ids keep the last item; content is truncated at 4000 characters; at most 256 items; an unknown status becomes pending; a dangling parent or a parent cycle is dropped and reported in 'notice'; if several items are in_progress only one stays (the one set in this call). When the list is no longer in the conversation (for example after compaction) it is re-injected under a '[Current task list]' line, so rely on it instead of re-listing. Mark an item completed only after the work is verified done, never based on intent. If something fails, cancel it and add a revised item. Always returns the full current list with a per-status summary.",
+            "Track a task list for multi-step work (3+ steps), or when the user provides multiple tasks. For 'all N items' tasks, enumerate every instance as its own item. Call with no parameters to read the current list. Pass 'todos' with merge=false (default) to replace the whole list, or merge=true to update the items you pass by id and append new ones (each appended item needs its own id). List order is priority; keep only one item in_progress. Mark an item completed only after the work is verified done, never based on intent; if something fails, cancel it and add a revised item. When the list is no longer in the conversation (for example after compaction) it is re-injected under a '[Current task list]' line. Always returns the full list with a per-status summary. Content is capped at 4000 characters and the list at 256 items.",
             schema::<todo::TodoArgs>(),
         ),
         tool(
             "memory",
-            "Save durable facts to persistent memory that survive across sessions. Make ALL changes to one target in ONE call via an 'operations' array (each item: {action, content?, old_text?}). The batch applies atomically and the char limit is checked only on the FINAL result. TARGETS: 'user' = who the user is; 'memory' = your notes. SKIP trivial/obvious info, task progress, completed-work logs, temporary TODO state. Reusable procedures belong in a skill, not memory.",
+            "Save durable facts to persistent memory that survive across sessions. Make ALL changes to one target in ONE call via an 'operations' array (each item: {action, content?, old_text?}). The batch applies atomically and the char limit is checked only on the FINAL result. TARGETS: 'user' = who the user is; 'memory' = your notes. SKIP trivial/obvious info, task progress, completed-work logs, temporary TODO state.",
             schema::<memory::MemoryArgs>(),
         ),
         tool(
@@ -247,7 +247,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "skill_manage",
-            "Create, update or delete skills: your procedural memory for recurring tasks. The operations apply atomically: any failure leaves the skill unchanged. Ops: create (must precede that skill's other ops), patch (targeted old_string/new_string fix - preferred), edit (full SKILL.md rewrite), write_file/remove_file (supporting files under references/, templates/, scripts/, assets/), delete (sole op only). Description: max 60 chars, 'Use when <trigger>. <behavior>.', never the category name (the index shows it). Write lessons, not logs: imperative rule + why, no PR numbers/dates/incident narration, one rule per lesson, references/ named by topic (extend before adding). skill_view() shows format conventions.",
+            "Create, update or delete one skill per call: your procedural memory for recurring tasks. Ops: create (full SKILL.md), patch (targeted old_string/new_string fix - preferred), edit (full SKILL.md rewrite), write_file/remove_file (supporting files under references/, templates/, scripts/, assets/), delete. Description: one sentence under 60 characters - that is what the skills index shows by default; the hard cap is 1024. Write lessons, not logs: imperative rule + why, no PR numbers/dates/incident narration, one rule per lesson, references/ named by topic (extend before adding).",
             schema::<skills_manage::SkillManageArgs>(),
         ),
         tool(
@@ -645,6 +645,39 @@ mod schema_tests {
         assert!(!names.contains(&"terminal".to_string()), "{names:?}");
         assert!(!names.contains(&"cronjob_manage".to_string()), "{names:?}");
         assert!(names.contains(&"read_file".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn tool_descriptions_match_pish_surface() {
+        let all = definitions_for(None, &[]).unwrap();
+        let description = |name: &str| {
+            all.iter()
+                .find(|tool| tool.function.name == name)
+                .and_then(|tool| tool.function.description.as_deref())
+                .unwrap_or_else(|| panic!("{name} missing"))
+        };
+
+        let skill_manage = description("skill_manage");
+        for absent in ["operations apply atomically", "format conventions"] {
+            assert!(
+                !skill_manage.contains(absent),
+                "{absent} claims a mechanism pish lacks: {skill_manage}"
+            );
+        }
+        assert!(skill_manage.contains("1024"), "{skill_manage}");
+
+        let clarify = description("clarify");
+        assert!(
+            !clarify.contains("appends an 'Other' free-text row"),
+            "{clarify}"
+        );
+        assert!(clarify.contains("Telegram"), "{clarify}");
+
+        let todo = description("todo_list");
+        for absent in ["item1", "dangling parent"] {
+            assert!(!todo.contains(absent), "{absent} in: {todo}");
+        }
+        assert!(todo.contains("needs its own id"), "{todo}");
     }
 
     #[test]
