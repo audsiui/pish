@@ -49,6 +49,9 @@ pub(crate) struct CompressionOutcome {
     pub estimated_cost_usd: f64,
     /// A cancelled summary must never count as a provider failure.
     pub cancelled: bool,
+    /// The automatic pass hit its deadline before committing anything. The turn
+    /// keeps going so the caller can decide whether the request still fits.
+    pub timed_out: bool,
     /// The current user request was summarized and re-appended verbatim.
     pub restated_user: bool,
 }
@@ -63,6 +66,7 @@ impl CompressionOutcome {
             usage: TokenUsage::default(),
             estimated_cost_usd: 0.0,
             cancelled: false,
+            timed_out: false,
             restated_user: false,
         }
     }
@@ -70,6 +74,13 @@ impl CompressionOutcome {
     fn cancelled(before_tokens: usize) -> Self {
         Self {
             cancelled: true,
+            ..Self::skipped(before_tokens)
+        }
+    }
+
+    fn timed_out(before_tokens: usize) -> Self {
+        Self {
+            timed_out: true,
             ..Self::skipped(before_tokens)
         }
     }
@@ -105,6 +116,53 @@ fn threshold_for(state: &AppState) -> usize {
         state.config.compression_threshold,
         state.config.max_output_tokens,
     )
+}
+
+/// The compaction trigger, exposed so the turn loop stops a pass loop exactly
+/// where `maybe_compress` would start skipping.
+pub(crate) fn threshold_tokens(state: &AppState) -> usize {
+    threshold_for(state)
+}
+
+/// The prompt budget that can actually be sent: the context window minus the
+/// output *this* request reserves. A request above this is rejected by the
+/// provider, so the turn loop fails closed instead of spending a doomed call.
+///
+/// The reserve is a parameter because a truncation retry raises `max_tokens`
+/// for the next round; that round reserves more output than the config names.
+pub(crate) fn window_budget(state: &AppState, max_tokens: Option<u32>) -> usize {
+    let reserved = u64::from(max_tokens.unwrap_or(0));
+    usize::try_from(state.config.context_window.saturating_sub(reserved)).unwrap_or(usize::MAX)
+}
+
+/// Another summary pass is only worth a provider call when the last one cut the
+/// prompt by more than 5% and the request is still over the trigger. Mirrors
+/// hermes' `_compression_warrants_another_preflight_pass`.
+pub(crate) fn warrants_another_pass(before: usize, after: usize, threshold: usize) -> bool {
+    after > threshold && before > 0 && (after as u128) * 100 < (before as u128) * 95
+}
+
+/// A pass ran but could not shrink the prompt meaningfully. Frontends show this
+/// once per turn instead of replaying a warning every round.
+pub(crate) fn emit_blocked(
+    events: &TurnEvents,
+    turn_id: Option<&str>,
+    phase: CompactionPhase,
+    tokens: usize,
+    reason: &str,
+) {
+    // A blocked pass changed nothing: the prompt is still `tokens` long.
+    emit_compaction(
+        events,
+        turn_id,
+        phase,
+        "blocked",
+        tokens as u64,
+        tokens as u64,
+        0,
+        0,
+        Some(reason),
+    );
 }
 
 /// The provider's reported prompt size, anchored at a known history position.
@@ -398,7 +456,65 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     );
 
     let provider = provider_for(state, &model);
-    let result = crate::turn_loop::retry::complete_with_retry(&provider, messages, cancel).await;
+    let timeout_seconds = state.config.compression_timeout_seconds;
+    let result = if phase != CompactionPhase::Manual && timeout_seconds > 0 {
+        let deadline = std::time::Duration::from_secs(timeout_seconds);
+        match tokio::time::timeout(
+            deadline,
+            crate::turn_loop::retry::complete_with_retry(&provider, messages, cancel),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // A deadline that fires after the user cancelled is an
+                // interruption, not a provider failure.
+                if cancel.is_cancelled() {
+                    emit_compaction(
+                        events,
+                        turn_id,
+                        phase,
+                        "cancelled",
+                        tokens as u64,
+                        0,
+                        attempt,
+                        max_attempts,
+                        Some("compression cancelled"),
+                    );
+                    return Ok(CompressionOutcome::cancelled(tokens));
+                }
+                // Put the slow summariser on the cooldown ladder so the next
+                // round does not wait the whole deadline again, then hand the
+                // turn back: the caller knows whether the request still fits.
+                let failures = failures.saturating_add(1);
+                session
+                    .set_compression_state(
+                        store,
+                        failures,
+                        Some(Utc::now() + cooldown_seconds(failures)),
+                    )
+                    .await?;
+                session
+                    .set_compression_quality(store, ineffective, false, Some("compression timeout"))
+                    .await?;
+                emit_compaction(
+                    events,
+                    turn_id,
+                    phase,
+                    "timeout",
+                    tokens as u64,
+                    0,
+                    attempt,
+                    max_attempts,
+                    Some(&format!("压缩超时（{timeout_seconds}s）")),
+                );
+                log::warn!("自动压缩超时（{timeout_seconds}s），本轮继续不压缩");
+                return Ok(CompressionOutcome::timed_out(tokens));
+            }
+        }
+    } else {
+        crate::turn_loop::retry::complete_with_retry(&provider, messages, cancel).await
+    };
     let (summary, summary_usage) = match result {
         Ok(value) => value,
         Err(err) => {
@@ -584,6 +700,7 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
         usage: summary_usage,
         estimated_cost_usd: cost,
         cancelled: false,
+        timed_out: false,
         restated_user: plan.restate_user.is_some(),
     })
 }
@@ -1640,6 +1757,93 @@ mod tests {
         let (failures, cooldown) = harness.session.compression_state();
         assert_eq!(failures, 0);
         assert!(cooldown.is_none(), "cancellation must not set a cooldown");
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn automatic_compaction_timeout_continues_without_compression() {
+        let port = hanging_provider().await;
+        let harness = test_harness(port, |config| {
+            config.context_window = 200_000;
+            config.compression_threshold = 0.05;
+            config.compression_keep_last_messages = 1;
+            config.compression_timeout_seconds = 1;
+        })
+        .await;
+        let store = harness.state.sessions.store().clone();
+        seed(&harness.session, &store, "user", "hello").await;
+        seed(&harness.session, &store, "assistant", &"x".repeat(100_000)).await;
+        seed(&harness.session, &store, "assistant", "tail").await;
+        let (events, mut rx) = crate::turn::turn_events();
+        let history = harness.session.messages_snapshot();
+        let tokens = budget_tokens(
+            harness.session.usage_anchor().as_ref(),
+            &history,
+            &harness.session.system_prompt(),
+            0,
+        );
+        let cancel = CancellationToken::new();
+        let outcome = maybe_compress(CompressionRequest {
+            state: &harness.state,
+            session: &harness.session,
+            cancel: &cancel,
+            phase: CompactionPhase::PreApi,
+            force: false,
+            attempt: 0,
+            max_attempts: 3,
+            tokens,
+            history: &history,
+            tool_tokens: 0,
+            events: &events,
+            turn_id: Some("turn-timeout"),
+        })
+        .await
+        .expect("a timeout must not fail the turn");
+        assert!(outcome.timed_out);
+        assert!(!outcome.compressed);
+        assert_eq!(outcome.after_tokens, tokens);
+
+        // The ladder keeps the next round from waiting the deadline again.
+        let (failures, cooldown) = harness.session.compression_state();
+        assert_eq!(failures, 1);
+        assert!(cooldown.is_some(), "timeout must arm the cooldown");
+
+        let mut saw_timeout = false;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, TurnEvent::Compaction { ref status, .. } if status == "timeout") {
+                saw_timeout = true;
+            }
+        }
+        assert!(saw_timeout, "timeout event missing");
+        harness.cleanup();
+    }
+
+    #[test]
+    fn another_pass_requires_five_percent_progress_and_over_threshold() {
+        // Over the trigger with a meaningful cut: worth another summary.
+        assert!(warrants_another_pass(100_000, 60_000, 34_000));
+        // Under the trigger: done.
+        assert!(!warrants_another_pass(100_000, 30_000, 34_000));
+        // Over the trigger but only a 1% cut: a second pass would burn tokens.
+        assert!(!warrants_another_pass(100_000, 99_000, 34_000));
+        assert!(!warrants_another_pass(0, 0, 34_000));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usable_window_tracks_the_requested_output() {
+        let server = spawn(Vec::new()).await;
+        let harness = test_harness(server.port, |config| {
+            config.context_window = 100_000;
+            config.max_output_tokens = Some(16_384);
+            config.compression_threshold = 0.5;
+        })
+        .await;
+        // A turn's own request may reserve more output than the config names
+        // (a truncation retry raises max_tokens for the next round).
+        assert_eq!(window_budget(&harness.state, None), 100_000);
+        assert_eq!(window_budget(&harness.state, Some(16_384)), 83_616);
+        assert_eq!(window_budget(&harness.state, Some(32_768)), 67_232);
+        assert!(threshold_tokens(&harness.state) < window_budget(&harness.state, Some(16_384)));
         harness.cleanup();
     }
 

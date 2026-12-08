@@ -300,7 +300,7 @@ pub struct Config {
     /// replay images; 0 disables the byte limit.
     #[serde(default = "default_max_cached_session_bytes")]
     pub max_cached_session_bytes: usize,
-    /// Abort a manual compaction after this many seconds; 0 disables the timeout.
+    /// Abort an automatic or manual compaction after this many seconds; 0 disables the timeout.
     #[serde(default = "default_compression_timeout_seconds")]
     pub compression_timeout_seconds: u64,
     /// Fraction of the context window that triggers compression.

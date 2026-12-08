@@ -461,6 +461,40 @@ fn normalize_segment(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// One-line account of a context-compaction event. The boolean marks a warning
+/// (blocked, timeout, failure) that must not repeat every round.
+fn compaction_notice(
+    status: &str,
+    before_tokens: u64,
+    after_tokens: u64,
+    error: Option<&str>,
+) -> Option<(String, bool)> {
+    match status {
+        "completed" => Some((
+            format!(
+                "已压缩上下文 {} → {} tokens，继续处理",
+                crate::report::thousands(before_tokens),
+                crate::report::thousands(after_tokens)
+            ),
+            false,
+        )),
+        "timeout" => Some(("上下文压缩超时，继续处理".to_string(), true)),
+        "failed" => Some((
+            format!("上下文压缩失败：{}；继续处理", error.unwrap_or("未知错误")),
+            true,
+        )),
+        "floor" => Some((
+            "系统提示与工具定义本身已超过阈值，压缩无法解决".to_string(),
+            true,
+        )),
+        "blocked" | "limit" | "cooldown" | "noop" => Some((
+            "上下文接近上限，但当前无法继续压缩；可用 /new 开新会话".to_string(),
+            true,
+        )),
+        _ => None,
+    }
+}
+
 async fn telegram_events(
     state: Arc<AppState>,
     bot: Bot,
@@ -469,6 +503,9 @@ async fn telegram_events(
 ) {
     let mut segments = ReplySegments::default();
     let mut started = false;
+    // One warning per turn: the compression gate reports every round, the chat
+    // needs the blocked/timeout text once.
+    let mut compaction_issue_notified = false;
     let mut typing = tokio::time::interval(Duration::from_secs(4));
     typing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -509,8 +546,34 @@ async fn telegram_events(
                         deliver_text(&state, chat_id, &format!("失败: {error}")).await;
                         break;
                     }
-                    TurnEvent::Retrying { .. } | TurnEvent::Compaction { .. } => {
+                    TurnEvent::Retrying { .. } => {
                         let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
+                    }
+                    TurnEvent::Compaction {
+                        status,
+                        before_tokens,
+                        after_tokens,
+                        error,
+                        ..
+                    } => {
+                        let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
+                        if let Some((message, is_issue)) = compaction_notice(
+                            &status,
+                            before_tokens,
+                            after_tokens,
+                            error.as_deref(),
+                        ) && (!is_issue || !compaction_issue_notified)
+                        {
+                            // Flush the prose that preceded the notice so the
+                            // chat keeps chronological order.
+                            if let Some(text) = segments.take() {
+                                deliver_text(&state, chat_id, &text).await;
+                            }
+                            deliver_text(&state, chat_id, &message).await;
+                            if is_issue {
+                                compaction_issue_notified = true;
+                            }
+                        }
                     }
                     settled => {
                         let completed = matches!(settled, TurnEvent::Completed { .. });
@@ -542,15 +605,29 @@ async fn telegram_compaction_events(
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         };
-        let TurnEvent::Compaction { status, error, .. } = event else {
+        let TurnEvent::Compaction {
+            status,
+            before_tokens,
+            after_tokens,
+            error,
+            ..
+        } = event
+        else {
             continue;
         };
         let message = match status.as_str() {
-            "completed" => "压缩完成".to_string(),
+            "completed" => format!(
+                "压缩完成：{} → {} tokens",
+                crate::report::thousands(before_tokens),
+                crate::report::thousands(after_tokens)
+            ),
             "failed" => format!("压缩失败: {}", error.as_deref().unwrap_or("未知错误")),
             "cancelled" => "压缩已取消".to_string(),
             "timeout" => "压缩超时".to_string(),
-            "noop" | "limit" | "floor" | "cooldown" => "没有可压缩的内容".to_string(),
+            "noop" => "没有可压缩的内容".to_string(),
+            "limit" => "已达到压缩次数上限，本次未压缩".to_string(),
+            "floor" => "系统提示与工具定义本身已超过阈值，压缩无法解决".to_string(),
+            "cooldown" => "压缩冷却中，请稍后再试".to_string(),
             _ => continue,
         };
         if let Err(err) =

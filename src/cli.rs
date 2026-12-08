@@ -1322,6 +1322,9 @@ struct CliDriver {
     session_id: String,
     active_turn: Option<String>,
     active_compaction: Option<String>,
+    /// One compaction warning per turn; the compression gate reports every
+    /// round, the user needs to read it once.
+    compaction_warned: bool,
     submissions: std::collections::HashSet<String>,
     line: String,
     at_line_start: bool,
@@ -1333,6 +1336,7 @@ impl CliDriver {
             session_id,
             active_turn: None,
             active_compaction: None,
+            compaction_warned: false,
             submissions: std::collections::HashSet::new(),
             line: String::new(),
             at_line_start: true,
@@ -1480,6 +1484,7 @@ impl CliDriver {
                 if !self.line.is_empty() {
                     self.flush_line(out);
                 }
+                self.compaction_warned = false;
                 let turn_id = data
                     .get("turn_id")
                     .and_then(Value::as_str)
@@ -1524,9 +1529,26 @@ impl CliDriver {
                 out.line(&format!("[retry] {reason} {attempt}/{max} +{delay}ms"));
             }
             "compaction" => {
+                self.flush_line(out);
                 let status = data.get("status").and_then(Value::as_str).unwrap_or("?");
                 let phase = data.get("phase").and_then(Value::as_str).unwrap_or("?");
-                out.line(&format!("[compact] {phase} {status}"));
+                let before = data
+                    .get("before_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let after = data
+                    .get("after_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let attempt = data.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+                let error = data.get("error").and_then(Value::as_str);
+                let (line, warn) = compaction_text(status, phase, before, after, attempt, error);
+                if !warn || !self.compaction_warned {
+                    out.line(&line);
+                    if warn {
+                        self.compaction_warned = true;
+                    }
+                }
                 let terminal = matches!(
                     status,
                     "completed"
@@ -1537,6 +1559,7 @@ impl CliDriver {
                         | "limit"
                         | "floor"
                         | "cooldown"
+                        | "blocked"
                 );
                 let turn_id = data.get("turn_id").and_then(Value::as_str).unwrap_or("");
                 if terminal
@@ -2098,6 +2121,57 @@ async fn history_lines(
     Ok(lines)
 }
 
+/// One rendered compaction line, and whether it is a warning that must appear
+/// only once per automatic turn (a manual `/compact` always reports its own
+/// outcome).
+fn compaction_text(
+    status: &str,
+    phase: &str,
+    before: u64,
+    after: u64,
+    attempt: u64,
+    error: Option<&str>,
+) -> (String, bool) {
+    let manual = phase == "manual";
+    let line = match status {
+        "started" => format!(
+            "[compact] 正在压缩上下文…（约 {} tokens）",
+            crate::report::thousands(before)
+        ),
+        "completed" => format!(
+            "[compact] 已压缩 {} → {} tokens，继续处理",
+            crate::report::thousands(before),
+            crate::report::thousands(after)
+        ),
+        "pruned" => format!(
+            "[compact] 已裁剪工具输出 {} → {} tokens",
+            crate::report::thousands(before),
+            crate::report::thousands(after)
+        ),
+        "timeout" => "[compact] 压缩超时，本轮不压缩".to_string(),
+        "cancelled" => "[compact] 压缩已取消".to_string(),
+        "failed" => format!(
+            "[compact] 压缩失败：{}；继续处理",
+            error.unwrap_or("未知错误")
+        ),
+        // The event carries the ineffective verdict count: the first one has
+        // not installed the cooldown yet.
+        "ineffective" if attempt >= 2 => "[compact] 上次压缩未减量，已进入冷却".to_string(),
+        "ineffective" => "[compact] 上次压缩未减量".to_string(),
+        "floor" => "[compact] 系统提示与工具定义本身已超过阈值，压缩无法解决".to_string(),
+        "noop" if manual => "[compact] 没有可压缩的内容".to_string(),
+        "limit" if manual => "[compact] 已达到压缩次数上限，本次未压缩".to_string(),
+        "cooldown" if manual => "[compact] 压缩冷却中，请稍后再试".to_string(),
+        "blocked" | "limit" | "cooldown" | "noop" => {
+            "[compact] 上下文超过压缩阈值但无法继续压缩；可用 /usage 查看、/new 开新会话"
+                .to_string()
+        }
+        other => format!("[compact] {phase} {other}"),
+    };
+    let warn = !manual && matches!(status, "blocked" | "limit" | "floor" | "cooldown" | "noop");
+    (line, warn)
+}
+
 async fn submit_and_stream(client: &mut IpcClient, session_id: &str, text: &str) -> Result<()> {
     let response = client
         .call(
@@ -2133,6 +2207,8 @@ async fn submit_and_stream(client: &mut IpcClient, session_id: &str, text: &str)
     }
 
     let mut stdout = io::stdout();
+    // A one-shot prompt can still compress over several rounds.
+    let mut compaction_warned = false;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -2174,7 +2250,22 @@ async fn submit_and_stream(client: &mut IpcClient, session_id: &str, text: &str)
                     "compaction" => {
                         let status = data.get("status").and_then(Value::as_str).unwrap_or("?");
                         let phase = data.get("phase").and_then(Value::as_str).unwrap_or("?");
-                        eprintln!("[compact] {phase} {status}");
+                        let before = data
+                            .get("before_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let after = data
+                            .get("after_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let attempt = data.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+                        let error = data.get("error").and_then(Value::as_str);
+                        let (line, warn) =
+                            compaction_text(status, phase, before, after, attempt, error);
+                        if !warn || !compaction_warned {
+                            eprintln!("{line}");
+                            compaction_warned |= warn;
+                        }
                     }
                     "turn.completed" => {
                         println!();
@@ -3205,22 +3296,126 @@ mod tests {
                 "session_id": "s1",
                 "turn_id": "compact-1",
                 "phase": "manual",
-                "status": "started"
+                "status": "started",
+                "before_tokens": 128000
             }),
             &mut out,
         );
         assert!(driver.active_compaction.is_some());
+        assert!(
+            out.iter()
+                .any(|line| line.contains("正在压缩上下文") && line.contains("128,000")),
+            "{out:?}"
+        );
         driver.on_event(
             "compaction",
             &json!({
                 "session_id": "s1",
                 "turn_id": "compact-1",
                 "phase": "manual",
-                "status": "completed"
+                "status": "completed",
+                "before_tokens": 128000,
+                "after_tokens": 34000
             }),
             &mut out,
         );
         assert!(driver.active_compaction.is_none());
+        assert!(
+            out.iter()
+                .any(|line| line.contains("已压缩 128,000 → 34,000 tokens")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn cli_driver_blocked_compaction_warns_once_per_turn() {
+        let mut driver = CliDriver::new("s1".to_string());
+        let mut out: Vec<String> = Vec::new();
+        driver.on_event(
+            "turn.started",
+            &json!({"session_id": "s1", "turn_id": "t1"}),
+            &mut out,
+        );
+        for status in ["cooldown", "blocked"] {
+            driver.on_event(
+                "compaction",
+                &json!({
+                    "session_id": "s1",
+                    "turn_id": "t1",
+                    "phase": "pre_api",
+                    "status": status
+                }),
+                &mut out,
+            );
+        }
+        let warnings = |out: &[String]| {
+            out.iter()
+                .filter(|line| line.contains("无法继续压缩"))
+                .count()
+        };
+        assert_eq!(warnings(&out), 1, "{out:?}");
+
+        // The suppression is per turn, not per process.
+        driver.on_event(
+            "turn.completed",
+            &json!({"session_id": "s1", "turn_id": "t1"}),
+            &mut out,
+        );
+        driver.on_event(
+            "turn.started",
+            &json!({"session_id": "s1", "turn_id": "t2"}),
+            &mut out,
+        );
+        driver.on_event(
+            "compaction",
+            &json!({
+                "session_id": "s1",
+                "turn_id": "t2",
+                "phase": "pre_api",
+                "status": "blocked"
+            }),
+            &mut out,
+        );
+        assert_eq!(warnings(&out), 2, "{out:?}");
+
+        // A manual /compact has its own event stream and no turn.started, so it
+        // must still report the real outcome after an automatic warning.
+        driver.on_event(
+            "compaction",
+            &json!({
+                "session_id": "s1",
+                "turn_id": "compact-1",
+                "phase": "manual",
+                "status": "noop"
+            }),
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|line| line.contains("没有可压缩的内容")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn cli_driver_ineffective_names_the_cooldown_only_on_the_second_verdict() {
+        let mut driver = CliDriver::new("s1".to_string());
+        let mut out: Vec<String> = Vec::new();
+        for attempt in [1, 2] {
+            driver.on_event(
+                "compaction",
+                &json!({
+                    "session_id": "s1",
+                    "turn_id": "t1",
+                    "phase": "verdict",
+                    "status": "ineffective",
+                    "attempt": attempt
+                }),
+                &mut out,
+            );
+        }
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(!out[0].contains("冷却"), "{out:?}");
+        assert!(out[1].contains("已进入冷却"), "{out:?}");
     }
 
     #[test]

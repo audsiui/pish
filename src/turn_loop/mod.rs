@@ -219,6 +219,125 @@ enum TurnStep {
     },
 }
 
+/// Terminal copy for a request this process already knows is too large: the
+/// numbers are our own estimate, so they explain the failure.
+fn local_overflow_message(window: usize, request: usize, attempts: u32) -> String {
+    let compressed = if attempts == 0 {
+        String::new()
+    } else {
+        format!("本轮已压缩 {attempts} 次仍未放下；")
+    };
+    format!(
+        "上下文超出模型窗口（估算 {request} / 可用 {window} tokens）。{compressed}\
+         请拆小本轮输入、换更大窗口的模型，或 /new 开新会话。"
+    )
+}
+
+/// Terminal copy for a request the provider rejected. The pre-send estimate fit
+/// the configured window, so the model's real window (or its tokeniser) is the
+/// thing that disagrees; the provider's own words are the only real numbers.
+fn provider_overflow_message(window: usize, attempts: u32, detail: &str) -> String {
+    let compressed = if attempts == 0 {
+        String::new()
+    } else {
+        format!("本轮已压缩 {attempts} 次仍未放下；")
+    };
+    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let detail: String = detail.chars().take(400).collect();
+    format!(
+        "上下文超出模型窗口（模型拒绝，配置可用 {window} tokens）。{compressed}\
+         请确认 context_window/max_output_tokens 与模型实际窗口一致，或拆小本轮输入、/new 开新会话。\n模型返回：{detail}"
+    )
+}
+
+/// Prune, then summarize until the round's budget fits the trigger, the attempt
+/// budget runs out, or a pass stops cutting the prompt by more than 5%.
+///
+/// `history` and `tokens` are the round's single snapshot; both are refreshed
+/// after every mutation so the request is never built from a stale view.
+async fn compact_for_round(
+    ctx: &TurnContext,
+    session: &Arc<Session>,
+    state: &mut TurnState,
+    phase: CompactionPhase,
+    history: &mut Vec<Arc<crate::store::MessageRow>>,
+    tokens: &mut usize,
+    tool_tokens: usize,
+) {
+    let threshold = compression::threshold_tokens(&ctx.state);
+    match compression::maybe_prune(
+        &ctx.state,
+        session,
+        &ctx.cancel,
+        phase,
+        *tokens,
+        history.as_slice(),
+        &ctx.events,
+        Some(&ctx.turn_id),
+    )
+    .await
+    {
+        Ok(outcome) if outcome.pruned > 0 => {
+            *history = session.messages_snapshot();
+            *tokens = (*tokens).saturating_sub(outcome.reclaimed_tokens);
+        }
+        Ok(_) => {}
+        Err(err) => log::warn!("裁剪工具结果失败，继续本轮: {err:#}"),
+    }
+    while *tokens > threshold {
+        // The progress gate compares two sizes, so both must come from one
+        // estimator: `tokens` may be the provider's anchored count, while a
+        // pass reports its result as a rough estimate.
+        let before = compress::estimate_request_tokens(
+            &session.system_prompt(),
+            history.as_slice(),
+            tool_tokens,
+        );
+        let outcome = compression::maybe_compress(compression::CompressionRequest {
+            state: &ctx.state,
+            session,
+            cancel: &ctx.cancel,
+            phase,
+            force: false,
+            attempt: state.compression_attempts,
+            max_attempts: ctx.state.config.max_compression_attempts,
+            tokens: before,
+            history: history.as_slice(),
+            tool_tokens,
+            events: &ctx.events,
+            turn_id: Some(&ctx.turn_id),
+        })
+        .await;
+        match outcome {
+            Ok(outcome) if outcome.compressed => {
+                record_compaction_usage(ctx, state, &outcome).await;
+                state.compression_attempts += 1;
+                *history = session.messages_snapshot();
+                *tokens = outcome.after_tokens;
+                if !compression::warrants_another_pass(before, *tokens, threshold) {
+                    if *tokens > threshold {
+                        compression::emit_blocked(
+                            &ctx.events,
+                            Some(&ctx.turn_id),
+                            phase,
+                            *tokens,
+                            "compression made insufficient progress",
+                        );
+                    }
+                    break;
+                }
+            }
+            // A timeout or a failed/skipped pass leaves the budget where it
+            // was; the pre-send fit check decides whether the turn can continue.
+            Ok(_) => break,
+            Err(err) => {
+                log::warn!("压缩失败，继续本轮: {err:#}");
+                break;
+            }
+        }
+    }
+}
+
 /// Run one full turn: lease, prompt replay, model/tool rounds, compression,
 /// retries and terminal bookkeeping. The caller only wires panic boundaries.
 pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
@@ -433,48 +552,25 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         let system_prompt = session.system_prompt();
         let mut history = session.messages_snapshot();
         let mut tokens = state.budget(&history, &system_prompt, tool_tokens);
-        match compression::maybe_prune(
-            &ctx.state,
+        compact_for_round(
+            &ctx,
             &session,
-            &ctx.cancel,
+            &mut state,
             CompactionPhase::PreApi,
-            tokens,
-            &history,
-            &ctx.events,
-            Some(&turn_id),
-        )
-        .await
-        {
-            Ok(outcome) if outcome.pruned > 0 => {
-                history = session.messages_snapshot();
-                tokens = tokens.saturating_sub(outcome.reclaimed_tokens);
-            }
-            Ok(_) => {}
-            Err(err) => log::warn!("裁剪工具结果失败，继续本轮: {err:#}"),
-        }
-        match compression::maybe_compress(compression::CompressionRequest {
-            state: &ctx.state,
-            session: &session,
-            cancel: &ctx.cancel,
-            phase: CompactionPhase::PreApi,
-            force: false,
-            attempt: state.compression_attempts,
-            max_attempts: config.max_compression_attempts,
-            tokens,
-            history: &history,
+            &mut history,
+            &mut tokens,
             tool_tokens,
-            events: &ctx.events,
-            turn_id: Some(&turn_id),
-        })
-        .await
-        {
-            Ok(outcome) if outcome.compressed => {
-                record_compaction_usage(&ctx, &mut state, &outcome).await;
-                state.compression_attempts += 1;
-                history = session.messages_snapshot();
-            }
-            Ok(_) => {}
-            Err(err) => log::warn!("压缩失败，继续本轮: {err:#}"),
+        )
+        .await;
+        // Compaction can run for minutes; a cancel that landed inside it must
+        // not be reported as a size failure by the checks below.
+        if ctx.cancel.is_cancelled() {
+            break 'turn (
+                TurnExit::Interrupted {
+                    reason: cancellation_reason(&ctx),
+                },
+                interruption_reason(&ctx),
+            );
         }
         if !checkpoint_injected
             && state.iteration.saturating_mul(10) >= state.max_iterations.saturating_mul(9)
@@ -549,14 +645,33 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             }
         };
 
+        // Compression had its passes; a request still over the usable window
+        // would only bounce off the provider. Stop with numbers and a way out.
+        // The round budget predates the request hint, which this adds back.
+        let max_tokens = state
+            .max_tokens_override
+            .or(ctx.state.config.max_output_tokens);
+        let hint_tokens = hint.as_deref().map_or(0, compress::estimate_tokens_rough);
+        let request_tokens = tokens.saturating_add(hint_tokens);
+        let window = compression::window_budget(&ctx.state, max_tokens);
+        if request_tokens > window {
+            break 'turn (
+                TurnExit::Failed {
+                    error: local_overflow_message(
+                        window,
+                        request_tokens,
+                        state.compression_attempts,
+                    ),
+                },
+                TurnExitReason::ContextOverflow,
+            );
+        }
+
         let provider = daemon::provider_for(&ctx.state, &session.model());
         state.round_text.clear();
         state.round_reasoning.clear();
         state.round_reasoning_carrier = None;
         state.touch();
-        let max_tokens = state
-            .max_tokens_override
-            .or(ctx.state.config.max_output_tokens);
         let result = retry::stream_with_retry(
             &ctx,
             &mut state,
@@ -564,6 +679,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             messages,
             tool_payload.clone(),
             max_tokens,
+            hint_tokens,
             session
                 .reasoning_level(ctx.state.config.reasoning_effort)
                 .and_then(|level| level.to_effort()),
@@ -635,17 +751,29 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                         interruption_reason(&ctx),
                     );
                 }
-                let reason = if err.status == Some(400) && retry::is_context_overflow(&err.message)
+                if matches!(err.status, Some(400) | Some(413))
+                    && retry::is_context_overflow(&err.message)
                 {
-                    TurnExitReason::ContextOverflow
-                } else {
-                    TurnExitReason::Failed
-                };
+                    // The provider proved the request does not fit. Our own
+                    // estimate fit the configured window, so the model's real
+                    // window is what disagrees; keep its numbers.
+                    log::warn!("模型拒绝超窗请求: {err}");
+                    break 'turn (
+                        TurnExit::Failed {
+                            error: provider_overflow_message(
+                                window,
+                                state.compression_attempts,
+                                &err.to_string(),
+                            ),
+                        },
+                        TurnExitReason::ContextOverflow,
+                    );
+                }
                 break 'turn (
                     TurnExit::Failed {
                         error: format!("{err}"),
                     },
-                    reason,
+                    TurnExitReason::Failed,
                 );
             }
         }
@@ -907,48 +1035,16 @@ async fn handle_assistant_turn(
         let system_prompt = session.system_prompt();
         let mut history = session.messages_snapshot();
         let mut tokens = state.budget(&history, &system_prompt, tool_tokens);
-        match compression::maybe_prune(
-            &ctx.state,
+        compact_for_round(
+            ctx,
             session,
-            &ctx.cancel,
+            state,
             CompactionPhase::PostTool,
-            tokens,
-            &history,
-            &ctx.events,
-            Some(&ctx.turn_id),
-        )
-        .await
-        {
-            Ok(outcome) if outcome.pruned > 0 => {
-                history = session.messages_snapshot();
-                tokens = tokens.saturating_sub(outcome.reclaimed_tokens);
-            }
-            Ok(_) => {}
-            Err(err) => log::warn!("裁剪工具结果失败，继续本轮: {err:#}"),
-        }
-        match compression::maybe_compress(compression::CompressionRequest {
-            state: &ctx.state,
-            session,
-            cancel: &ctx.cancel,
-            phase: CompactionPhase::PostTool,
-            force: false,
-            attempt: state.compression_attempts,
-            max_attempts: ctx.state.config.max_compression_attempts,
-            tokens,
-            history: &history,
+            &mut history,
+            &mut tokens,
             tool_tokens,
-            events: &ctx.events,
-            turn_id: Some(&ctx.turn_id),
-        })
-        .await
-        {
-            Ok(outcome) if outcome.compressed => {
-                record_compaction_usage(ctx, state, &outcome).await;
-                state.compression_attempts += 1;
-            }
-            Ok(_) => {}
-            Err(err) => log::warn!("工具后压缩失败，继续本轮: {err:#}"),
-        }
+        )
+        .await;
 
         if state.invalid_tool_rounds >= MAX_INVALID_TOOL_ROUNDS {
             return TurnStep::Finish {

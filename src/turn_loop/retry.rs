@@ -75,7 +75,9 @@ pub(crate) fn decide(err: &ChatError, attempt: u32) -> Decision {
                 delay_ms: backoff_ms(attempt),
                 reason: "server_error".to_string(),
             },
-            Some(400) if is_context_overflow(&err.message) => Decision::CompactThenRetry,
+            Some(400) | Some(413) if is_context_overflow(&err.message) => {
+                Decision::CompactThenRetry
+            }
             Some(401) | Some(403) => Decision::Fail {
                 reason: "auth_error".to_string(),
             },
@@ -145,6 +147,16 @@ pub(crate) fn is_context_overflow(message: &str) -> bool {
         "maximum context",
         "too many tokens",
         "context_length_exceeded",
+        // Anthropic: "prompt is too long: 213765 tokens > 200000 maximum"
+        "prompt is too long",
+        // Google: "The input token count (300000) exceeds the maximum number of tokens allowed"
+        "exceed the maximum number of tokens",
+        "exceeds the maximum number of tokens",
+        "input is too long",
+        "exceeds the context window",
+        "context window exceeded",
+        // OpenAI's assistant hint on an over-long request.
+        "reduce the length of the messages",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -160,6 +172,8 @@ pub(crate) async fn stream_with_retry<F, G, R>(
     messages: Vec<ChatMessage>,
     tools: Option<Arc<crate::daemon::ToolPayload>>,
     max_tokens: Option<u32>,
+    // Rough size of the per-round hint appended to the rebuilt messages.
+    hint_tokens: usize,
     reasoning: Option<ReasoningEffort>,
     cancel: &CancellationToken,
     rebuild: R,
@@ -278,6 +292,9 @@ where
                 attempt += 1;
             }
             Decision::CompactThenRetry => {
+                let history = ctx.session.messages_snapshot();
+                let tokens = state.budget(&history, &ctx.session.system_prompt(), tool_tokens);
+                let window = compression::window_budget(&ctx.state, max_tokens);
                 let outcome = compression::maybe_compress(compression::CompressionRequest {
                     state: &ctx.state,
                     session: &ctx.session,
@@ -286,12 +303,8 @@ where
                     force: true,
                     attempt,
                     max_attempts: MAX_API_ATTEMPTS,
-                    tokens: state.budget(
-                        &ctx.session.messages_snapshot(),
-                        &ctx.session.system_prompt(),
-                        tool_tokens,
-                    ),
-                    history: &ctx.session.messages_snapshot(),
+                    tokens,
+                    history: &history,
                     tool_tokens,
                     events: &ctx.events,
                     turn_id: Some(&ctx.turn_id),
@@ -308,6 +321,16 @@ where
                             .await
                         {
                             log::warn!("清除 usage anchor 失败: {clear_err:#}");
+                        }
+                        if outcome.after_tokens.saturating_add(hint_tokens) > window {
+                            // The provider already rejected this request and the
+                            // summary did not get it under the window: resending
+                            // would spend one more doomed round trip.
+                            log::warn!(
+                                "压缩后仍超窗口，停止重试: {tokens} -> {} + hint {hint_tokens} (可用 {window})",
+                                outcome.after_tokens
+                            );
+                            return Err(err);
                         }
                         match rebuild() {
                             Ok(fresh) => messages = fresh,
@@ -447,6 +470,25 @@ mod tests {
             ),
             Decision::CompactThenRetry
         );
+    }
+
+    #[test]
+    fn provider_context_shapes_are_recognized() {
+        for message in [
+            "prompt is too long: 213765 tokens > 200000 maximum",
+            "The input token count (300000) exceeds the maximum number of tokens allowed (128000).",
+            "Input is too long for requested model.",
+            "This model's maximum context length is 8192 tokens. However, your messages resulted in 9000 tokens.",
+            "Please reduce the length of the messages.",
+            "request exceeds the context window",
+        ] {
+            assert!(is_context_overflow(message), "{message}");
+        }
+        // Output-cap rejections need a smaller max_tokens, not compaction.
+        assert!(!is_context_overflow(
+            "max_tokens is too large: 65536. This model supports at most 32768 completion tokens."
+        ));
+        assert!(!is_context_overflow("invalid_request_error: unknown field"));
     }
 
     #[test]

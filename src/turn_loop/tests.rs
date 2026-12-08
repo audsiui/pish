@@ -341,26 +341,21 @@ async fn compression_summarizes_before_the_api_call() {
     .await;
     let harness = harness(server.port, |config| {
         config.context_window = 200_000;
-        config.compression_threshold = 0.05;
+        config.compression_threshold = 0.08;
         config.compression_keep_last_messages = 1;
     })
     .await;
-    for (index, role) in [
-        "user",
-        "assistant",
-        "user",
-        "assistant",
-        "user",
-        "assistant",
-    ]
-    .iter()
-    .enumerate()
-    {
+    harness
+        .session
+        .push_message(harness.state.sessions.store(), "user", "hello")
+        .await
+        .unwrap();
+    for index in 0..4 {
         harness
             .session
             .push_message(
                 harness.state.sessions.store(),
-                role,
+                "assistant",
                 &format!("message-{index}-{}", "x".repeat(20_000)),
             )
             .await
@@ -386,6 +381,109 @@ async fn compression_summarizes_before_the_api_call() {
     assert!(
         summary_request.contains("Summarize this conversation transcript"),
         "{summary_request}"
+    );
+    let main_request = requests.recv().await.expect("main request");
+    assert!(
+        !main_request.contains("Summarize this conversation transcript"),
+        "{main_request}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compression_repeats_until_progress_stalls() {
+    // A big protected first user turn forces the first pass to leave the budget
+    // over the trigger; the second pass reclaims almost nothing, so the loop
+    // must stop instead of summarizing forever.
+    let server = spawn(vec![
+        stop_stream(&text_stream("summary-one")),
+        stop_stream(&text_stream("s")),
+        stop_stream(&text_stream("done")),
+    ])
+    .await;
+    let harness = harness(server.port, |config| {
+        config.context_window = 200_000;
+        config.compression_threshold = 0.05;
+        config.compression_keep_last_messages = 1;
+    })
+    .await;
+    harness
+        .session
+        .push_message(harness.state.sessions.store(), "user", &"x".repeat(20_000))
+        .await
+        .unwrap();
+    for index in 0..4 {
+        harness
+            .session
+            .push_message(
+                harness.state.sessions.store(),
+                "assistant",
+                &format!("message-{index}-{}", "x".repeat(20_000)),
+            )
+            .await
+            .unwrap();
+    }
+    let (outcome, events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::Compaction { status, error, .. }
+                if status == "blocked"
+                    && error.as_deref() == Some("compression made insufficient progress")
+        )),
+        "the progress gate must stop further passes: {events:?}"
+    );
+
+    let mut requests = server.requests;
+    for pass in 1..=2 {
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap_or_else(|_| panic!("summary request {pass} missing"))
+            .expect("summary request");
+        assert!(
+            request.contains("Summarize this conversation transcript"),
+            "pass {pass}: {request}"
+        );
+    }
+    let main_request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+        .await
+        .expect("main request missing")
+        .expect("main request");
+    assert!(
+        !main_request.contains("Summarize this conversation transcript"),
+        "{main_request}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_window_request_fails_closed_with_actionable_copy() {
+    // One scripted response so a leaked request would be visible instead of
+    // just failing to connect.
+    let server = spawn(vec![stop_stream(&text_stream("unreachable"))]).await;
+    let harness = harness(server.port, |config| {
+        config.context_window = 1_000;
+        config.compression_threshold = 0.5;
+        config.compression_keep_last_messages = 1;
+    })
+    .await;
+    let (outcome, events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Failed, "{outcome:?}");
+    assert_eq!(outcome.exit_reason, TurnExitReason::ContextOverflow);
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            TurnEvent::Failed { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .expect("failed event");
+    assert!(error.contains("模型窗口"), "{error}");
+    assert!(error.contains("/new"), "{error}");
+    let mut requests = server.requests;
+    assert!(
+        requests.try_recv().is_err(),
+        "an over-window request must not reach the provider"
     );
     harness.cleanup();
 }
