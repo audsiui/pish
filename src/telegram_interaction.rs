@@ -604,16 +604,25 @@ async fn handle_clarify_callback(
     }
 }
 
+/// Whether this message answers the pending question. An ordinary message does;
+/// so does a reply to the card that carries the question. A reply to any other
+/// message is a new question and must not be swallowed as an answer.
+pub(crate) fn answers_pending(pending: &PendingClarifyInfo, reply_to: Option<i32>) -> bool {
+    reply_to.is_none_or(|reply_to| pending.card_message_id == Some(reply_to))
+}
+
 /// Text fallback: the next plain message answers the pending question when it
 /// is open-ended, after "Other", or resolves an option. `false` means the
 /// message was not an answer (or the question was cancelled for it), so the
-/// caller routes it as a normal message instead of dropping it.
+/// caller routes it as a normal message instead of dropping it. A `reply_to`
+/// that points anywhere but the question card is a new question, not an answer.
 pub async fn answer_pending_clarify(
     state: &AppState,
     bot: &Bot,
     route: &str,
     chat_id: ChatId,
     text: &str,
+    reply_to: Option<i32>,
 ) -> Result<bool> {
     if text.starts_with('/') {
         return Ok(false);
@@ -625,6 +634,9 @@ pub async fn answer_pending_clarify(
         return Ok(false);
     };
     if pending.chat_id.is_some_and(|owner| owner != chat_id.0) {
+        return Ok(false);
+    }
+    if !answers_pending(&pending, reply_to) {
         return Ok(false);
     }
     let choices = pending.choices.clone().unwrap_or_default();
@@ -760,7 +772,23 @@ mod tests {
             chat_id: Some(42),
             selected: Vec::new(),
             awaiting_text: false,
+            card_message_id: None,
         }
+    }
+
+    #[test]
+    fn only_the_question_card_turns_a_reply_into_an_answer() {
+        let mut card = pending(None, false);
+        card.card_message_id = Some(900);
+        assert!(answers_pending(&card, None));
+        assert!(answers_pending(&card, Some(900)));
+        assert!(!answers_pending(&card, Some(901)));
+
+        // No rendered card means no id to point at: the reply is a new question.
+        let mut unknown = card.clone();
+        unknown.card_message_id = None;
+        assert!(answers_pending(&unknown, None));
+        assert!(!answers_pending(&unknown, Some(900)));
     }
 
     #[test]

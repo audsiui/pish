@@ -35,6 +35,7 @@ mod shell;
 mod skill_usage;
 mod store;
 mod telegram;
+mod telegram_album;
 mod telegram_chunk;
 mod telegram_interaction;
 mod telegram_latex;

@@ -59,6 +59,8 @@ API key 明文保存；环境变量优先于文件。
 | `telegram.allowed_user_id` | 白名单用户 ID；可留空 |
 | `telegram.rich_messages` | 是否使用 Bot API rich 消息，默认 true |
 | `telegram.allow_cjk_rich_messages` | 是否允许中文等 CJK 内容使用 rich 消息，默认 false |
+| `telegram.reactions` | 用 reaction 做轻确认：收到 👀、完成 👍、失败 👎、中断清空，默认 true |
+| `telegram.album_debounce_ms` | 相册去抖毫秒数，整组相册（照片、视频等）合成一轮，默认 800，上限 10000；0 = 逐张成轮 |
 
 `allowed_user_id` 留空时，私聊 bot 发送 `/id` 获取自己的 ID，再填入配置或重新运行 `pish setup`。
 

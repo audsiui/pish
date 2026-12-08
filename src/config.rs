@@ -18,6 +18,14 @@ pub struct TelegramConfig {
     /// messages with overlapping glyphs, so Chinese content stays on MarkdownV2.
     #[serde(default)]
     pub allow_cjk_rich_messages: bool,
+    /// Use Telegram reactions as an acknowledgement: 👀 on receipt, 👍 when the
+    /// turn completes, 👎 when it fails, cleared on interrupt.
+    #[serde(default = "default_true")]
+    pub reactions: bool,
+    /// Album debounce in milliseconds; 0 disables aggregation and makes every
+    /// picture its own turn.
+    #[serde(default = "default_album_debounce_ms")]
+    pub album_debounce_ms: u64,
 }
 
 impl Default for TelegramConfig {
@@ -27,6 +35,8 @@ impl Default for TelegramConfig {
             allowed_user_id: None,
             rich_messages: true,
             allow_cjk_rich_messages: false,
+            reactions: true,
+            album_debounce_ms: default_album_debounce_ms(),
         }
     }
 }
@@ -84,6 +94,17 @@ pub struct CronConfig {
 fn default_true() -> bool {
     true
 }
+
+/// Telegram delivers a media group's items within a few hundred milliseconds;
+/// 800ms collects the group without making a single picture feel slow.
+fn default_album_debounce_ms() -> u64 {
+    800
+}
+
+/// Upper bound on the album debounce, applied by the loader, `config set` and
+/// the intake alike. A longer wait only delays a picture that was never part of
+/// an album, and `config get` must agree with what the intake will do.
+pub(crate) const ALBUM_DEBOUNCE_MAX_MS: u64 = 10_000;
 
 fn parse_bool_value(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -488,6 +509,8 @@ impl Config {
             bail!("config.max_queued_prompts 必须大于 0");
         }
         config.skills.index_desc_limit = config.skills.index_desc_limit.clamp(60, 1024);
+        config.telegram.album_debounce_ms =
+            config.telegram.album_debounce_ms.min(ALBUM_DEBOUNCE_MAX_MS);
         if let Some(repo) = config.update_repo.as_deref() {
             validate_repo(repo)?;
         }
@@ -644,6 +667,8 @@ impl Config {
             "telegram.allow_cjk_rich_messages" => {
                 Some(self.telegram.allow_cjk_rich_messages.to_string())
             }
+            "telegram.reactions" => Some(self.telegram.reactions.to_string()),
+            "telegram.album_debounce_ms" => Some(self.telegram.album_debounce_ms.to_string()),
             "update_repo" => Some(self.update_repo.clone().unwrap_or_default()),
             "max_turn_iterations" => Some(self.max_turn_iterations.to_string()),
             "empty_response_retries" => Some(self.empty_response_retries.to_string()),
@@ -716,6 +741,17 @@ impl Config {
                     parse_bool_value(value).with_context(|| {
                         format!("telegram.allow_cjk_rich_messages 必须是布尔值: {value}")
                     })?;
+            }
+            "telegram.reactions" => {
+                self.telegram.reactions = parse_bool_value(value)
+                    .with_context(|| format!("telegram.reactions 必须是布尔值: {value}"))?;
+            }
+            "telegram.album_debounce_ms" => {
+                self.telegram.album_debounce_ms = value
+                    .trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("telegram.album_debounce_ms 必须是整数: {value}"))?
+                    .min(ALBUM_DEBOUNCE_MAX_MS);
             }
             "update_repo" => {
                 if value.trim().is_empty() {
@@ -862,7 +898,7 @@ impl Config {
                     .clamp(30, 1800);
             }
             _ => bail!(
-                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, vision.replay_recent_images, turn_inactivity_timeout_seconds, clarify_timeout_seconds"
+                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, telegram.reactions, telegram.album_debounce_ms, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, vision.replay_recent_images, turn_inactivity_timeout_seconds, clarify_timeout_seconds"
             ),
         }
         Ok(())
@@ -895,6 +931,23 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_intake_keys_set_and_get() {
+        let mut config = Config::default();
+        assert_eq!(config.get("telegram.reactions").unwrap(), "true");
+        config.set("telegram.reactions", "off").unwrap();
+        assert_eq!(config.get("telegram.reactions").unwrap(), "false");
+
+        assert_eq!(config.get("telegram.album_debounce_ms").unwrap(), "800");
+        config.set("telegram.album_debounce_ms", "0").unwrap();
+        assert_eq!(config.get("telegram.album_debounce_ms").unwrap(), "0");
+        // The cap the intake actually honours, so `config get` cannot promise
+        // a debounce that never takes effect.
+        config.set("telegram.album_debounce_ms", "60000").unwrap();
+        assert_eq!(config.get("telegram.album_debounce_ms").unwrap(), "10000");
+        assert!(config.set("telegram.album_debounce_ms", "soon").is_err());
+    }
 
     #[test]
     fn telegram_starts_with_token_only() {

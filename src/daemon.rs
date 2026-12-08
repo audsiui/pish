@@ -75,6 +75,8 @@ pub(crate) struct AppState {
     /// Process-wide Telegram client: one connection pool, one `Bot`.
     pub(crate) telegram_client: std::sync::OnceLock<Arc<crate::telegram::TelegramClient>>,
     pub(crate) telegram_health: std::sync::Mutex<AdapterHealth>,
+    /// Media groups buffered per chat while their items arrive.
+    pub(crate) telegram_albums: crate::telegram_album::Albums,
     #[cfg_attr(unix, allow(dead_code))]
     pub(crate) ipc_token: Option<String>,
     pub(crate) restart_requested: AtomicBool,
@@ -246,6 +248,7 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         providers: std::sync::Mutex::new(HashMap::new()),
         tool_payloads: std::sync::Mutex::new(HashMap::new()),
         telegram_client: std::sync::OnceLock::new(),
+        telegram_albums: crate::telegram_album::Albums::default(),
         telegram_health,
         ipc_token,
         restart_requested: AtomicBool::new(false),
@@ -2370,6 +2373,7 @@ mod cancel_tests {
             providers: std::sync::Mutex::new(HashMap::new()),
             tool_payloads: std::sync::Mutex::new(HashMap::new()),
             telegram_client: std::sync::OnceLock::new(),
+            telegram_albums: crate::telegram_album::Albums::default(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
             restart_requested: AtomicBool::new(false),
@@ -2418,6 +2422,7 @@ mod cancel_tests {
             providers: std::sync::Mutex::new(HashMap::new()),
             tool_payloads: std::sync::Mutex::new(HashMap::new()),
             telegram_client: std::sync::OnceLock::new(),
+            telegram_albums: crate::telegram_album::Albums::default(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
             restart_requested: AtomicBool::new(false),
@@ -2602,6 +2607,7 @@ mod cancel_tests {
             providers: std::sync::Mutex::new(HashMap::new()),
             tool_payloads: std::sync::Mutex::new(HashMap::new()),
             telegram_client: std::sync::OnceLock::new(),
+            telegram_albums: crate::telegram_album::Albums::default(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
             restart_requested: AtomicBool::new(false),
@@ -4089,6 +4095,7 @@ mod cron_tests {
             providers: std::sync::Mutex::new(HashMap::new()),
             tool_payloads: std::sync::Mutex::new(HashMap::new()),
             telegram_client: std::sync::OnceLock::new(),
+            telegram_albums: crate::telegram_album::Albums::default(),
             telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
             ipc_token: None,
             restart_requested: AtomicBool::new(false),

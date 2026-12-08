@@ -354,6 +354,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_outbox_text_returns_delivered_body() {
+        let (store, dir) = test_store("body").await;
+        let row = store
+            .enqueue_telegram_message(42, "表格原文", "final")
+            .await
+            .unwrap();
+        // A pending row has no Telegram message id yet, so nothing resolves.
+        assert_eq!(store.telegram_outbox_text(42, 777).await.unwrap(), None);
+
+        store
+            .mark_telegram_delivered(&row.id, Some(777))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.telegram_outbox_text(42, 777).await.unwrap(),
+            Some("表格原文".to_string())
+        );
+        assert_eq!(store.telegram_outbox_text(42, 778).await.unwrap(), None);
+        // The id is only meaningful inside its chat.
+        assert_eq!(store.telegram_outbox_text(43, 777).await.unwrap(), None);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn telegram_outbox_abandons_after_three_failures() {
         let (store, dir) = test_store("abandon").await;
         let sender = RecordingSender::failing(3);

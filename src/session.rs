@@ -216,6 +216,9 @@ pub struct PendingClarify {
     pub selected: std::collections::HashSet<usize>,
     /// Set when the surface asked for free text (the "Other" row).
     pub awaiting_text: bool,
+    /// The message that shows the question, once a surface rendered it: a reply
+    /// pointing there is an answer, not a new question.
+    pub card_message_id: Option<i32>,
     answer: Option<tokio::sync::oneshot::Sender<Vec<String>>>,
 }
 
@@ -241,6 +244,7 @@ impl PendingClarify {
             chat_id,
             selected: std::collections::HashSet::new(),
             awaiting_text: false,
+            card_message_id: None,
             answer: Some(answer),
         }
     }
@@ -259,6 +263,8 @@ pub struct PendingClarifyInfo {
     pub chat_id: Option<i64>,
     pub selected: Vec<usize>,
     pub awaiting_text: bool,
+    /// The message that carries the question, when a surface rendered one.
+    pub card_message_id: Option<i32>,
 }
 
 #[derive(Debug)]
@@ -1214,6 +1220,17 @@ impl Session {
         }
     }
 
+    /// Record the message that shows the question, so a reply to it can be read
+    /// as an answer instead of a new turn.
+    pub fn set_clarify_card(&self, id: &str, message_id: i32) {
+        let mut slot = self.pending_clarify.lock().unwrap();
+        if let Some(pending) = slot.as_mut()
+            && pending.id == id
+        {
+            pending.card_message_id = Some(message_id);
+        }
+    }
+
     pub fn pending_clarify_info(&self) -> Option<PendingClarifyInfo> {
         let slot = self.pending_clarify.lock().unwrap();
         slot.as_ref().map(|pending| PendingClarifyInfo {
@@ -1230,6 +1247,7 @@ impl Session {
                 selected
             },
             awaiting_text: pending.awaiting_text,
+            card_message_id: pending.card_message_id,
         })
     }
 

@@ -2,6 +2,7 @@
 
 # 参考源码，仅用于对照重写
 /hermes-agent/
+/openclaw/
 
 # 形式化工具二进制（自行下载）
 /verification/tools/*.jar

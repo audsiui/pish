@@ -7,7 +7,7 @@ use teloxide::{
     prelude::*,
     types::{
         BotCommand, ChatAction, ChatId, Document, FileMeta, InputFile, MessageId, ParseMode,
-        PhotoSize,
+        PhotoSize, ReactionType,
     },
 };
 use tokio_util::sync::CancellationToken;
@@ -18,6 +18,10 @@ use crate::memory::{self, MemoryTarget};
 use crate::paths::PishPaths;
 use crate::prompt::build_system_prompt;
 use crate::session::{PendingClarifyInfo, Session};
+use crate::telegram_album::{
+    AlbumBatch, AlbumItem, AlbumMedia, ReplyInput, album_submission_id, album_text,
+    media_attachment,
+};
 use crate::telegram_chunk::utf16_len;
 use crate::telegram_markdown::{strip_markdown_v2, to_markdown_v2};
 use crate::telegram_rich;
@@ -180,6 +184,203 @@ fn message_has_media(msg: &Message) -> bool {
         || msg.animation().is_some()
 }
 
+/// Longest quoted body injected into a turn: a wall of quoted text would crowd
+/// out the actual question.
+const QUOTE_MAX_CHARS: usize = 2000;
+
+/// Used when the replied message's body cannot be recovered at all. A reply is
+/// a fact about the conversation, so the prefix stays even without the text.
+const QUOTE_UNAVAILABLE: &str =
+    "[引用: 引用消息的正文不可用：可能是图片/文件，或超过 7 天的旧消息]\n\n";
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        None => text.to_string(),
+        Some((index, _)) => format!("{}…", &text[..index]),
+    }
+}
+
+/// The injection prefix for a quoted body.
+fn quote_block(text: &str, selected: bool) -> String {
+    let text = truncate_chars(text.trim(), QUOTE_MAX_CHARS);
+    if selected {
+        format!("[引用（选中片段）: 「{text}」]\n\n")
+    } else {
+        format!("[引用: 「{text}」]\n\n")
+    }
+}
+
+/// Resolve the replied message's body, falling back to the delivery record for
+/// messages the bot sent itself (a rich message does not echo its text back).
+async fn quote_prefix(state: &AppState, chat_id: ChatId, reply: &ReplyInput) -> String {
+    let selected = reply.partial.is_some();
+    let text = match (&reply.partial, &reply.full) {
+        (Some(partial), _) => Some(partial.clone()),
+        (None, Some(full)) => Some(full.clone()),
+        (None, None) => state
+            .sessions
+            .store()
+            .telegram_outbox_text(chat_id.0, i64::from(reply.id.0))
+            .await
+            .ok()
+            .flatten()
+            .filter(|text| !text.trim().is_empty()),
+    };
+    match text {
+        Some(text) => quote_block(&text, selected),
+        None => QUOTE_UNAVAILABLE.to_string(),
+    }
+}
+
+/// The trigger message carries the acknowledgement: seen, done, failed.
+const REACTION_SEEN: &str = "👀";
+const REACTION_DONE: &str = "👍";
+const REACTION_FAILED: &str = "👎";
+
+/// Set (or with `None` clear) the bot's reaction on a message.
+///
+/// Every failure is a debug line: a deleted message or a missing permission
+/// must never turn into a failed turn.
+async fn set_reaction(bot: &Bot, chat_id: ChatId, message_id: MessageId, emoji: Option<&str>) {
+    let reaction: Vec<ReactionType> = emoji
+        .map(|emoji| ReactionType::Emoji {
+            emoji: emoji.to_string(),
+        })
+        .into_iter()
+        .collect();
+    if let Err(err) = bot
+        .set_message_reaction(chat_id, message_id)
+        .reaction(reaction)
+        .await
+    {
+        log::debug!("telegram set_message_reaction failed ({emoji:?}): {err}");
+    }
+}
+
+/// The reaction a terminal event leaves behind.
+///
+/// `Interrupted` means the user stopped the turn (`/stop` or a cancel), which
+/// is not a failure: the reaction is cleared instead of turned into 👎.
+fn terminal_reaction(event: &TurnEvent) -> Option<Option<&'static str>> {
+    match event {
+        TurnEvent::Completed { .. } => Some(Some(REACTION_DONE)),
+        TurnEvent::Failed { .. } => Some(Some(REACTION_FAILED)),
+        TurnEvent::Interrupted { .. } => Some(None),
+        _ => None,
+    }
+}
+
+/// Flush the buffered album once the debounce expires.
+///
+/// A later item of the same group bumps the generation, so a superseded timer
+/// takes nothing and simply returns.
+fn spawn_album_timer(
+    state: Arc<AppState>,
+    bot: Bot,
+    chat_id: ChatId,
+    generation: u64,
+    delay_ms: u64,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        let album = state.telegram_albums.chat(chat_id);
+        let _gate = album.gate.lock().await;
+        if let Some(batch) = album.take(Some(generation)) {
+            let _ = flush_album(&state, &bot, chat_id, batch).await;
+        }
+    });
+}
+
+/// Read one downloaded album picture into the turn's images.
+async fn read_album_image(path: &Path, mime: &str, images: &mut Vec<ImageData>) {
+    match tokio::fs::read(path).await {
+        Ok(data) => images.push(ImageData {
+            mime: mime.to_string(),
+            data,
+        }),
+        Err(err) => log::warn!("telegram album read failed ({}): {err}", path.display()),
+    }
+}
+
+/// Submit one buffered album as a single turn.
+async fn flush_album(
+    state: &Arc<AppState>,
+    bot: &Bot,
+    chat_id: ChatId,
+    batch: AlbumBatch,
+) -> Result<()> {
+    let route = format!("telegram:{}", chat_id.0);
+    let session = match ensure_route_session(state, &route).await {
+        Ok(session) => session,
+        Err(err) => {
+            reply(bot, chat_id, &format!("错误: {err:#}")).await.ok();
+            return Ok(());
+        }
+    };
+
+    let mut images = Vec::new();
+    let mut notes = String::new();
+    for item in &batch.items {
+        // One unreachable member must not lose the rest of the album.
+        match &item.media {
+            AlbumMedia::Photo(photo) => {
+                match download_photo(bot, &state.paths, &session, photo).await {
+                    Ok(path) => read_album_image(&path, "image/jpeg", &mut images).await,
+                    Err(err) => log::warn!("telegram album download failed: {err:#}"),
+                }
+            }
+            AlbumMedia::Document(document) => {
+                match download_document(bot, &state.paths, &session, document).await {
+                    Ok(path) => match image_document_mime(document) {
+                        Some(mime) => read_album_image(&path, mime, &mut images).await,
+                        None => notes.push_str(&format!("\n[file: {}]", path.display())),
+                    },
+                    Err(err) => log::warn!("telegram album download failed: {err:#}"),
+                }
+            }
+            AlbumMedia::File { file, name, label } => {
+                match download_media_file(bot, &state.paths, &session, file, name).await {
+                    Ok(path) => notes.push_str(&format!("\n[{label}: {}]", path.display())),
+                    Err(err) => log::warn!("telegram album download failed: {err:#}"),
+                }
+            }
+        }
+    }
+    if images.is_empty() && notes.is_empty() {
+        reply(bot, chat_id, "相册里的内容下载失败，已跳过这一组。")
+            .await
+            .ok();
+        return Ok(());
+    }
+
+    let first = &batch.items[0];
+    let mut text = album_text(&batch.items, images.len());
+    text.push_str(&notes);
+    if let Some(reply_input) = &first.reply {
+        text = format!(
+            "{}{}",
+            quote_prefix(state, chat_id, reply_input).await,
+            text
+        );
+    }
+
+    start_turn(
+        Arc::clone(state),
+        bot,
+        chat_id,
+        session,
+        TurnInput {
+            text,
+            images,
+            origin: Some(route),
+            clarify: true,
+        },
+        album_submission_id(chat_id, &batch.group_id, first.message_id),
+        first.message_id,
+    )
+    .await
+}
+
 async fn handle_message(
     state: Arc<AppState>,
     config: TelegramConfig,
@@ -220,19 +421,66 @@ async fn handle_message(
     let chat_id = msg.chat.id;
     let route = format!("telegram:{}", chat_id.0);
 
+    // An album arrives as one update per item; buffering them turns the group
+    // into a single turn. The gate serializes buffering against flushing, so a
+    // timer can never submit an album a newer message is still extending.
+    let album = state.telegram_albums.chat(chat_id);
+    let _intake_guard = album.gate.lock().await;
+
+    let group = msg.media_group_id().map(|group| group.0.clone());
+    let debounce = state.config.telegram.album_debounce_ms;
+
+    // Every member is buffered, videos and documents included: an album that
+    // mixes them still has to become one turn, and a member left to the
+    // single-message path would flush the group instead.
+    if let Some(group) = group.filter(|_| debounce > 0)
+        && let Some(item) = AlbumItem::from_message(&msg)
+    {
+        // A different group means the previous album is complete: submit it
+        // before starting to buffer this one.
+        if album.pending_group().as_deref() != Some(group.as_str())
+            && let Some(batch) = album.take(None)
+        {
+            flush_album(&state, &bot, chat_id, batch).await?;
+        }
+        let generation = album.push(&group, item);
+        // The 👀 goes on the album's first message, once per group.
+        if generation == 1 && state.config.telegram.reactions {
+            set_reaction(&bot, chat_id, msg.id, Some(REACTION_SEEN)).await;
+        }
+        spawn_album_timer(state.clone(), bot.clone(), chat_id, generation, debounce);
+        return Ok(());
+    }
+
+    // Not an album item: close the pending album first so the chat keeps the
+    // order in which its messages were sent.
+    if let Some(batch) = album.take(None) {
+        flush_album(&state, &bot, chat_id, batch).await?;
+    }
+
     // Commands are dispatched before session creation, matching Hermes: /help and friends
     // must not create an empty conversation.
     if text.starts_with('/') {
         return handle_command(state, &bot, chat_id, &route, &text, msg.id).await;
     }
 
+    let reply = ReplyInput::from_message(&msg);
+
     // A pending question owns the next plain message: answer it here instead of
-    // queueing a prompt the model would read as unrelated chatter. Commands and
-    // media still take their normal path.
+    // queueing a prompt the model would read as unrelated chatter. A reply that
+    // points at the question card is still an answer; only a reply to some other
+    // message starts a new turn. Commands and media take their normal path.
     if !text.is_empty()
         && !message_has_media(&msg)
-        && crate::telegram_interaction::answer_pending_clarify(&state, &bot, &route, chat_id, &text)
-            .await?
+        && crate::telegram_interaction::answer_pending_clarify(
+            &state,
+            &bot,
+            &route,
+            chat_id,
+            &text,
+            reply.as_ref().map(|reply| reply.id.0),
+        )
+        .await?
     {
         return Ok(());
     }
@@ -268,40 +516,26 @@ async fn handle_message(
             }
             input_text.push_str(&format!("\n[file: {}]", path.display()));
         }
-    } else if let Some(voice) = msg.voice() {
-        let name = format!("voice-{}.ogg", voice.file.unique_id);
-        let path = download_media_file(&bot, &state.paths, &session, &voice.file, &name).await?;
-        append_media_note(&mut input_text, "voice message", &path);
-    } else if let Some(audio) = msg.audio() {
-        let name = audio
-            .file_name
-            .clone()
-            .unwrap_or_else(|| format!("audio-{}.mp3", audio.file.unique_id));
-        let path = download_media_file(&bot, &state.paths, &session, &audio.file, &name).await?;
-        append_media_note(&mut input_text, "audio", &path);
-    } else if let Some(video) = msg.video() {
-        let name = video
-            .file_name
-            .clone()
-            .unwrap_or_else(|| format!("video-{}.mp4", video.file.unique_id));
-        let path = download_media_file(&bot, &state.paths, &session, &video.file, &name).await?;
-        append_media_note(&mut input_text, "video", &path);
-    } else if let Some(note) = msg.video_note() {
-        let name = format!("video-note-{}.mp4", note.file.unique_id);
-        let path = download_media_file(&bot, &state.paths, &session, &note.file, &name).await?;
-        append_media_note(&mut input_text, "video note", &path);
-    } else if let Some(animation) = msg.animation() {
-        let name = animation
-            .file_name
-            .clone()
-            .unwrap_or_else(|| format!("animation-{}.gif", animation.file.unique_id));
-        let path =
-            download_media_file(&bot, &state.paths, &session, &animation.file, &name).await?;
-        append_media_note(&mut input_text, "animation", &path);
+    } else if let Some((file, name, label)) = media_attachment(&msg) {
+        let path = download_media_file(&bot, &state.paths, &session, &file, &name).await?;
+        append_media_note(&mut input_text, label, &path);
+    }
+
+    // After the media branch on purpose: a picture without a caption already
+    // fell back to its default text, and the prefix must not replace it.
+    if let Some(reply) = &reply {
+        let prefix = quote_prefix(&state, chat_id, reply).await;
+        input_text = format!("{prefix}{input_text}");
     }
 
     if input_text.trim().is_empty() {
         return Ok(());
+    }
+
+    // Seen, not done: the reaction only turns into 👍/👎 once the turn reports
+    // a terminal state, which a rejected or ignored message never does.
+    if state.config.telegram.reactions {
+        set_reaction(&bot, chat_id, msg.id, Some(REACTION_SEEN)).await;
     }
 
     start_turn(
@@ -316,6 +550,7 @@ async fn handle_message(
             clarify: true,
         },
         telegram_submission_id(chat_id, msg.id),
+        msg.id,
     )
     .await
 }
@@ -416,15 +651,28 @@ async fn start_turn(
     session: Arc<Session>,
     input: TurnInput,
     submission_id: String,
+    trigger: MessageId,
 ) -> Result<()> {
     // This bot renders `clarify` cards and answers them; the session's turns
     // snapshot that capability at start.
     session.set_clarify_available(true);
     let (events, event_rx) = crate::turn::turn_events();
     let event_bot = bot.clone();
-    tokio::spawn(telegram_events(state.clone(), event_bot, chat_id, event_rx));
+    // The event task renders the clarify card and records its message id, so the
+    // intake can tell an answer to that card from a new question.
+    let event_session = Arc::clone(&session);
+    tokio::spawn(telegram_events(
+        state.clone(),
+        event_bot,
+        chat_id,
+        trigger,
+        event_session,
+        event_rx,
+    ));
 
     let cancel = CancellationToken::new();
+    // `state` moves into the submit below; the reaction flag is needed after it.
+    let reactions = state.config.telegram.reactions;
     match daemon::submit_turn(
         state,
         session,
@@ -447,6 +695,11 @@ async fn start_turn(
             }
         }
         Err(err) => {
+            // No event stream will ever deliver a terminal state here, so the
+            // 👍/👎 has to be set on this path too.
+            if reactions {
+                set_reaction(bot, chat_id, trigger, Some(REACTION_FAILED)).await;
+            }
             bot.send_message(chat_id, err).await?;
         }
     }
@@ -554,6 +807,8 @@ async fn telegram_events(
     state: Arc<AppState>,
     bot: Bot,
     chat_id: ChatId,
+    trigger: MessageId,
+    session: Arc<Session>,
     mut rx: tokio::sync::broadcast::Receiver<TurnEvent>,
 ) {
     let mut segments = ReplySegments::default();
@@ -583,6 +838,13 @@ async fn telegram_events(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                // The acknowledgement follows the turn's terminal state, whichever
+                // branch below does the delivering.
+                if let Some(reaction) = terminal_reaction(&event)
+                    && state.config.telegram.reactions
+                {
+                    set_reaction(&bot, chat_id, trigger, reaction).await;
+                }
                 match event {
                     TurnEvent::Started { .. } => {
                         started = true;
@@ -629,6 +891,7 @@ async fn telegram_events(
                             chat_id: Some(chat_id.0),
                             selected: Vec::new(),
                             awaiting_text: false,
+                            card_message_id: None,
                         };
                         match crate::telegram_interaction::send_clarify_card(
                             &bot,
@@ -639,6 +902,7 @@ async fn telegram_events(
                         .await
                         {
                             Ok(message_id) => {
+                                session.set_clarify_card(&clarify_id, message_id.0);
                                 clarify_cards.insert(clarify_id, (message_id, question));
                             }
                             Err(err) => {
@@ -654,6 +918,7 @@ async fn telegram_events(
                                 .await
                                 {
                                     Ok(message_id) => {
+                                        session.set_clarify_card(&clarify_id, message_id.0);
                                         clarify_cards
                                             .insert(clarify_id, (message_id, question));
                                     }
@@ -1518,6 +1783,7 @@ async fn handle_command(
                             session,
                             TurnInput::text(prompt),
                             telegram_submission_id(chat_id, message_id),
+                            message_id,
                         )
                         .await?;
                     }
@@ -1537,6 +1803,7 @@ async fn handle_command(
                 session,
                 TurnInput::text(prompt),
                 telegram_submission_id(chat_id, message_id),
+                message_id,
             )
             .await?;
         }
@@ -2092,6 +2359,141 @@ mod tests {
             usage: crate::usage::TokenUsage::default(),
             estimated_cost_usd: 0.0,
         }
+    }
+
+    fn msg(json: &str) -> Message {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn reply_input_prefers_partial_quote() {
+        let quoted = msg(r#"{
+              "message_id": 10,
+              "date": 0,
+              "chat": {"id": 1, "type": "private"},
+              "text": "这个为什么失败",
+              "quote": {"text": "原始", "position": 0},
+              "reply_to_message": {
+                "message_id": 9,
+                "date": 0,
+                "chat": {"id": 1, "type": "private"},
+                "text": "原始问题"
+              }
+            }"#);
+        let reply = ReplyInput::from_message(&quoted).expect("reply");
+        assert_eq!(reply.partial.as_deref(), Some("原始"));
+        assert_eq!(reply.full.as_deref(), Some("原始问题"));
+        assert_eq!(reply.id, MessageId(9));
+    }
+
+    #[test]
+    fn reply_input_falls_back_to_full_text() {
+        let quoted = msg(r#"{
+              "message_id": 10,
+              "date": 0,
+              "chat": {"id": 1, "type": "private"},
+              "text": "这个为什么失败",
+              "reply_to_message": {
+                "message_id": 9,
+                "date": 0,
+                "chat": {"id": 1, "type": "private"},
+                "text": "原始问题"
+              }
+            }"#);
+        let reply = ReplyInput::from_message(&quoted).expect("reply");
+        assert_eq!(reply.partial, None);
+        assert_eq!(reply.full.as_deref(), Some("原始问题"));
+    }
+
+    #[test]
+    fn reply_input_without_reply_is_none() {
+        let plain = msg(r#"{
+              "message_id": 10,
+              "date": 0,
+              "chat": {"id": 1, "type": "private"},
+              "text": "没有引用"
+            }"#);
+        assert!(ReplyInput::from_message(&plain).is_none());
+    }
+
+    #[test]
+    fn reply_to_media_has_no_body() {
+        let quoted = msg(r#"{
+              "message_id": 10,
+              "date": 0,
+              "chat": {"id": 1, "type": "private"},
+              "text": "这张图哪里有问题",
+              "reply_to_message": {
+                "message_id": 9,
+                "date": 0,
+                "chat": {"id": 1, "type": "private"},
+                "photo": [
+                  {"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}
+                ]
+              }
+            }"#);
+        let reply = ReplyInput::from_message(&quoted).expect("reply");
+        assert_eq!(reply.full, None);
+        assert_eq!(reply.partial, None);
+    }
+
+    #[test]
+    fn quote_prefix_labels_and_truncates() {
+        assert_eq!(
+            quote_block("  原始问题  ", false),
+            "[引用: 「原始问题」]\n\n"
+        );
+        assert_eq!(
+            quote_block("选中", true),
+            "[引用（选中片段）: 「选中」]\n\n"
+        );
+
+        let long = "字".repeat(2200);
+        let truncated = truncate_chars(&long, QUOTE_MAX_CHARS);
+        assert_eq!(truncated.chars().count(), QUOTE_MAX_CHARS + 1);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncate_chars("短", QUOTE_MAX_CHARS), "短");
+    }
+
+    #[test]
+    fn terminal_reaction_maps_each_terminal_event() {
+        assert_eq!(
+            terminal_reaction(&completed_event()),
+            Some(Some(REACTION_DONE))
+        );
+        assert_eq!(
+            terminal_reaction(&TurnEvent::Failed {
+                turn_id: "t".into(),
+                error: "boom".into(),
+                exit_reason: "failed".into(),
+            }),
+            Some(Some(REACTION_FAILED))
+        );
+        // A stop is the user's own decision, not a failure: clear the reaction.
+        assert_eq!(
+            terminal_reaction(&TurnEvent::Interrupted {
+                turn_id: "t".into(),
+                reason: "user".into(),
+            }),
+            Some(None)
+        );
+        // Nothing in between touches the acknowledgement.
+        assert_eq!(terminal_reaction(&step_event(1)), None);
+        assert_eq!(terminal_reaction(&text_event("继续")), None);
+        assert_eq!(
+            terminal_reaction(&TurnEvent::Started {
+                turn_id: "t".into(),
+                admission_id: None,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn reaction_defaults_are_on() {
+        let config = TelegramConfig::default();
+        assert!(config.reactions);
+        assert_eq!(config.album_debounce_ms, 800);
     }
 
     /// Drives the exact segmentation the event loop uses and collects the text

@@ -1604,6 +1604,27 @@ impl Store {
         Ok(row)
     }
 
+    /// The body the bot itself delivered as this Telegram message.
+    ///
+    /// `sendRichMessage` does not echo the text back, so quoting such a message
+    /// can only be resolved from the delivery record.
+    pub async fn telegram_outbox_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<Option<String>> {
+        let text = sqlx::query_scalar(
+            "SELECT text FROM telegram_outbox
+             WHERE chat_id = ? AND telegram_message_id = ?
+             ORDER BY delivered_at DESC LIMIT 1",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(text)
+    }
+
     /// Take ownership of a pending row. False means another worker already did.
     pub async fn claim_telegram_message(&self, id: &str) -> Result<bool> {
         let result = sqlx::query(
