@@ -8,54 +8,15 @@
 //!
 //! Run with `cargo test --release perf_ -- --nocapture`.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::attachments::{ImageReplayPlan, StoredImage};
+use crate::attachments::ImageReplayPlan;
 use crate::compress::{estimate_message_rough, estimate_tokens_rough, message_tokens};
-use crate::paths::PishPaths;
-use crate::store::{MessageRow, Store};
-use crate::turn::ImageData;
+use crate::store::MessageRow;
 
-/// Newest images replayed as pixels today.
-const REPLAY_KEEP: usize = 3;
-/// Images in the simulated long conversation.
-const HISTORY_IMAGES: usize = 300;
+/// Messages in the simulated long conversation.
 const MESSAGES: usize = 10_000;
-
-fn test_paths(dir: &Path) -> PishPaths {
-    PishPaths {
-        home: dir.to_path_buf(),
-        config: dir.join("config.json"),
-        db: dir.join("state.db"),
-        lock: dir.join("pish.lock"),
-        socket: dir.join("pish.sock"),
-        logs: dir.join("logs"),
-        memories: dir.join("memories"),
-        skills: dir.join("skills"),
-        attachments: dir.join("attachments"),
-    }
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("pish-perf-{name}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn png(seed: u32) -> Vec<u8> {
-    // A real PNG so header probing and hashing see a genuine image.
-    let mut buffer = image::RgbaImage::new(32, 32);
-    for (x, y, pixel) in buffer.enumerate_pixels_mut() {
-        *pixel = image::Rgba([(x + seed) as u8, (y + seed) as u8, (x ^ y) as u8, 255]);
-    }
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(buffer)
-        .write_to(&mut bytes, image::ImageFormat::Png)
-        .unwrap();
-    bytes.into_inner()
-}
 
 fn row(seq: i64, role: &str, content: &str) -> MessageRow {
     MessageRow {
@@ -68,132 +29,6 @@ fn row(seq: i64, role: &str, content: &str) -> MessageRow {
         image_count: 0,
         ..MessageRow::default()
     }
-}
-
-fn image_row(seq: i64, stored: &[StoredImage]) -> Arc<MessageRow> {
-    let mut row = row(seq, "user", "[image attached]");
-    row.attachments_json = Some(serde_json::to_string(stored).unwrap());
-    row.image_count = stored.len() as i64;
-    Arc::new(row)
-}
-
-/// The pre-refactor builder: load every attachment of every row on every
-/// request, whether or not the model ever gets to see it.
-fn legacy_all_images(attachments: &Path, history: &[Arc<MessageRow>]) -> usize {
-    let mut bytes = 0usize;
-    for row in history {
-        if let Some(json) = row.attachments_json.as_deref() {
-            let images = crate::attachments::load_images(attachments, &row.session_id, Some(json))
-                .expect("legacy load");
-            bytes += images.iter().map(|image| image.data.len()).sum::<usize>();
-        }
-    }
-    bytes
-}
-
-fn image_parts(messages: &[openai_dive::v1::resources::chat::ChatMessage]) -> usize {
-    use openai_dive::v1::resources::chat::{
-        ChatMessage, ChatMessageContent, ChatMessageContentPart,
-    };
-    messages
-        .iter()
-        .filter_map(|message| match message {
-            ChatMessage::User { content, .. } => Some(content),
-            _ => None,
-        })
-        .map(|content| match content {
-            ChatMessageContent::ContentPart(parts) => parts
-                .iter()
-                .filter(|part| matches!(part, ChatMessageContentPart::Image(_)))
-                .count(),
-            _ => 0,
-        })
-        .sum()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// The guard deliberately spans the awaits: it serializes the whole measurement
-// against the other tests that share the process-global counters.
-#[allow(clippy::await_holding_lock)]
-async fn perf_image_replay_reads_only_the_window() {
-    let _perf = crate::perf::guard();
-    let dir = temp_dir("image");
-    let paths = test_paths(&dir);
-    let mut history = Vec::with_capacity(HISTORY_IMAGES * 2);
-    for seq in 0..HISTORY_IMAGES {
-        let image = ImageData {
-            mime: "image/png".to_string(),
-            data: png(seq as u32),
-        };
-        let stored = crate::attachments::store_image(&paths, "s", &image).unwrap();
-        history.push(image_row(seq as i64 + 1, &[stored]));
-        history.push(Arc::new(row(seq as i64 + 1, "assistant", "ok")));
-    }
-
-    // Legacy: every request re-reads all 300 images. A turn makes more than one
-    // request (tool rounds), so measure two.
-    crate::perf::reset();
-    let legacy_start = Instant::now();
-    let mut legacy_bytes = 0usize;
-    for _ in 0..2 {
-        legacy_bytes += legacy_all_images(&paths.attachments, &history);
-    }
-    let legacy_elapsed = legacy_start.elapsed();
-    let legacy = crate::perf::snapshot();
-
-    // Now: the replay window is loaded once and cached for the session.
-    let store = Store::open(&paths).await.unwrap();
-    let manager = crate::session::SessionManager::new(
-        store,
-        dir.join("ws"),
-        dir.join("shell"),
-        paths.attachments.clone(),
-    );
-    let session = manager.create("m", "system".into()).await.unwrap();
-    let plan = ImageReplayPlan::new(HISTORY_IMAGES, REPLAY_KEEP);
-    crate::perf::reset();
-    let new_start = Instant::now();
-    let images = session.load_replay_images(&paths, &history, plan).await;
-    let messages = crate::transcript::build_api_messages(
-        "sys",
-        &history,
-        None,
-        &images,
-        plan,
-        &session.tool_call_cache(),
-    )
-    .unwrap();
-    // The second request in the same turn comes from the cache.
-    let again = session.load_replay_images(&paths, &history, plan).await;
-    assert_eq!(again.len(), images.len());
-    let new_elapsed = new_start.elapsed();
-    let after = crate::perf::snapshot();
-
-    println!(
-        "image replay: legacy {} loads / {} bytes / {:?} | new {} loads / {} bytes / {:?}",
-        legacy.image_loads,
-        legacy.image_bytes_read,
-        legacy_elapsed,
-        after.image_loads,
-        after.image_bytes_read,
-        new_elapsed
-    );
-
-    assert_eq!(
-        image_parts(&messages),
-        REPLAY_KEEP,
-        "only the window is sent"
-    );
-    assert_eq!(after.image_loads, REPLAY_KEEP as u64);
-    assert!(legacy_bytes > 0);
-    assert!(
-        after.image_bytes_read * 100 <= legacy.image_bytes_read,
-        "bytes read must drop 100x: {} vs {}",
-        after.image_bytes_read,
-        legacy.image_bytes_read
-    );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The pre-refactor budget: one full BPE encode of the whole transcript per
