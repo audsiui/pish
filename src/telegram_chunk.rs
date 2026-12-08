@@ -232,6 +232,15 @@ struct Piece {
     prefix: String,
     body: String,
     suffix: String,
+    /// One atomic unit (an inline code span, an escape pair, a fence) that no
+    /// split can shrink, together with the markers it needs. The piece may
+    /// exceed the ceiling because dropping the markers would make it invalid
+    /// MarkdownV2 instead; the sender falls back to a document for it.
+    ///
+    /// The sender derives this from the rendered length; the field exists so
+    /// the splitter states the case and INV-TG-1 can assert on it.
+    #[allow(dead_code)]
+    unsplittable: bool,
 }
 
 impl Piece {
@@ -251,6 +260,7 @@ fn split_pieces(formatted: &str, max_utf16: usize) -> Vec<Piece> {
             prefix: String::new(),
             body: formatted.to_string(),
             suffix: String::new(),
+            unsplittable: utf16_len(formatted) > max_utf16,
         }]
     };
     if formatted.is_empty() || max_utf16 < MIN_SPLIT_BUDGET {
@@ -269,6 +279,7 @@ fn split_pieces(formatted: &str, max_utf16: usize) -> Vec<Piece> {
         let mut scanned = state.clone();
         let mut accepted = state.clone();
         let mut j = pos;
+        let mut unsplittable = false;
         while j < units.len() {
             scanned.apply(units[j].sig);
             let unit_len = utf16_len(&formatted[units[j].start..units[j].end]);
@@ -280,25 +291,33 @@ fn split_pieces(formatted: &str, max_utf16: usize) -> Vec<Piece> {
             accepted = scanned.clone();
             j += 1;
             if projected > max_utf16 {
-                // One unit is bigger than the whole budget: give it its own piece.
+                // One unit is bigger than the whole budget: give it its own
+                // piece and tell the caller it cannot be sent as a message.
+                unsplittable = true;
                 break;
             }
         }
-        let cut = if j < units.len() {
-            prefer_boundary(formatted, &units, pos, j)
-        } else {
-            j
-        };
-        if cut != j {
-            accepted = state.clone();
-            for unit in &units[pos..cut] {
-                accepted.apply(unit.sig);
+        let mut cut = j;
+        if j < units.len() {
+            let preferred = prefer_boundary(formatted, &units, pos, j);
+            if preferred != j {
+                let preferred_state = state_after(&state, &units[pos..preferred]);
+                if utf16_len(&prefix)
+                    + utf16_len(&formatted[units[pos].start..units[preferred - 1].end])
+                    + preferred_state.close_len()
+                    <= max_utf16
+                {
+                    cut = preferred;
+                    accepted = preferred_state;
+                    unsplittable = false;
+                }
             }
         }
         out.push(Piece {
             prefix,
             body: formatted[units[pos].start..units[cut - 1].end].to_string(),
             suffix: accepted.close(),
+            unsplittable,
         });
         state = accepted;
         pos = cut;
@@ -306,11 +325,21 @@ fn split_pieces(formatted: &str, max_utf16: usize) -> Vec<Piece> {
     out
 }
 
+/// The entity state after taking `units` on from `state`.
+fn state_after(state: &State, units: &[Unit<'_>]) -> State {
+    let mut next = state.clone();
+    for unit in units {
+        next.apply(unit.sig);
+    }
+    next
+}
+
 /// Split rendered MarkdownV2 into pieces of at most `max_utf16` UTF-16 units.
 ///
-/// A piece that still exceeds the limit (one atomic unit bigger than the budget,
-/// e.g. a 10 KB inline code span) moves to a piece of its own; the caller treats
-/// an oversized piece as "send this as a document instead".
+/// One case cannot be split at all: a single atomic unit (an inline code span, an
+/// escape pair, a fence) whose own text plus the markers it needs is over the
+/// budget. It keeps a piece of its own and the rendered chunk stays over the
+/// limit, so the caller measures the chunks and sends a document instead.
 pub(crate) fn split_formatted_markdown(formatted: &str, max_utf16: usize) -> Vec<String> {
     split_pieces(formatted, max_utf16)
         .into_iter()
@@ -451,6 +480,44 @@ mod tests {
         assert_eq!(utf16_len("😀"), 2);
     }
 
+    /// Regression: an inline code span sitting just under the ceiling still
+    /// needs its surrounding `_`, so the chunk cannot fit. It must be flagged
+    /// rather than silently sent as an over-limit message.
+    #[test]
+    fn markers_that_do_not_fit_are_flagged() {
+        let reply = " *`𐀀 0  𐀀AA\\aA𐀀Aa\u{12d60}\u{ce123}5\u{c8fbc}\u{41d8c}🕴\u{a64d4}i9E*$VF/\u{feff}\u{4d507}¥9XrnT\r=V*\"|該*..Ⱥ®\u{f2301}\"\"\u{ac478}𧨫Ⱥ\u{1b}\u{b531c}`𗺉* ||secret||  ~~gone~~  `code`  ~~gone~~ \n\n**bold** \n```rust\nlet x = 1;\n```\n";
+        let formatted = to_markdown_v2(reply);
+        for max in 64..512 {
+            for piece in split_pieces(&formatted, max) {
+                let rendered = piece.render();
+                assert!(
+                    utf16_len(&rendered) <= max || piece.unsplittable,
+                    "piece of {} units over the {max} ceiling: {:?}",
+                    utf16_len(&rendered),
+                    rendered
+                );
+            }
+        }
+    }
+
+    /// The flag is not a licence to overflow: a piece that could have been
+    /// split smaller must never carry it.
+    #[test]
+    fn splittable_pieces_always_fit() {
+        let formatted =
+            to_markdown_v2(&"long prose that has plenty of spaces to cut at ".repeat(40));
+        for max in 64..512 {
+            for piece in split_pieces(&formatted, max) {
+                assert!(
+                    !piece.unsplittable,
+                    "flagged a piece that fits: {max} {:?}",
+                    piece.body
+                );
+                assert!(utf16_len(&piece.render()) <= max, "over at {max}");
+            }
+        }
+    }
+
     #[test]
     fn chunk_that_fits_is_returned_unchanged() {
         let formatted = to_markdown_v2("*bold* and `code` and 中文");
@@ -511,8 +578,8 @@ mod properties {
             for piece in &pieces {
                 let rendered = piece.render();
                 prop_assert!(
-                    utf16_len(&rendered) <= max || utf16_len(&piece.body) > max,
-                    "piece of {} units over the {max} ceiling",
+                    utf16_len(&rendered) <= max || piece.unsplittable,
+                    "piece of {} units over the {max} ceiling without being flagged",
                     utf16_len(&rendered)
                 );
             }
