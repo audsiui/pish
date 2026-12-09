@@ -8,8 +8,23 @@ use crate::daemon::AppState;
 use crate::session::{PendingClarifyInfo, Session};
 use crate::turn::TurnEvent;
 
+use super::progress::{EDIT_INTERVAL, Finish, ProgressBubble};
 use super::reactions::{set_reaction, terminal_reaction};
 use super::sending::send_text_with_id;
+
+/// How far one final-reply segment got in this call.
+///
+/// Ordered from best (`Sent`) to worst (`Lost`); callers use `max` to keep the
+/// worst outcome across a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DeliveryOutcome {
+    /// The text reached the chat now.
+    Sent,
+    /// The text is in the outbox; the worker may still deliver it.
+    Queued,
+    /// Neither the ledger nor a direct send accepted the text.
+    Lost,
+}
 
 /// Buffers streamed prose and cuts it into one message per iteration, so a
 /// multi-iteration turn does not arrive as one merged blob.
@@ -126,9 +141,22 @@ pub(crate) async fn telegram_events(
     let mut compaction_issue_notified = false;
     let mut typing = tokio::time::interval(Duration::from_secs(4));
     typing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // One temporary status message per turn, edited on its own slower clock.
+    let mut progress: Option<ProgressBubble> = None;
+    // The worst outcome of any prose segment delivered this turn. It survives
+    // the segments themselves so a later empty completion cannot hide an
+    // earlier queued or lost part.
+    let mut delivery = DeliveryOutcome::Sent;
+    let mut progress_tick = tokio::time::interval(EDIT_INTERVAL);
+    progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
+            _ = progress_tick.tick(), if progress.is_some() => {
+                if let Some(p) = progress.as_mut() {
+                    p.tick(&bot).await;
+                }
+            }
             _ = typing.tick(), if started => {
                 if let Err(err) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
                     log::debug!("telegram typing failed: {err}");
@@ -141,7 +169,14 @@ pub(crate) async fn telegram_events(
                         log::warn!("telegram 事件流落后，丢弃 {missed} 条增量");
                         continue;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        // No terminal event arrived: remove the transient status
+                        // rather than leave it claiming work that has stopped.
+                        if let Some(p) = progress.take() {
+                            p.suspend(&bot).await;
+                        }
+                        break;
+                    }
                 };
                 // The acknowledgement follows the turn's terminal state, whichever
                 // branch below does the delivering.
@@ -150,18 +185,31 @@ pub(crate) async fn telegram_events(
                 {
                     set_reaction(&bot, chat_id, trigger, reaction).await;
                 }
+                // The status line follows every event, including the ones the
+                // match below only forwards to the prose buffer.
+                if let Some(p) = progress.as_mut() {
+                    p.observe(&event);
+                }
                 match event {
                     TurnEvent::Started { .. } => {
                         started = true;
                         if let Err(err) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
                             log::debug!("telegram typing failed: {err}");
                         }
+                        let mut bubble = ProgressBubble::new(chat_id, trigger);
+                        bubble.start(&bot).await;
+                        progress = Some(bubble);
                     }
                     TurnEvent::Interrupted { reason, .. } => {
                         if let Some(text) = segments.take() {
                             deliver_text(&state, chat_id, &text, trigger).await;
                         }
                         deliver_text(&state, chat_id, &format!("已中断（{reason}）"), trigger).await;
+                        // The reason reaches the user first; the bubble then
+                        // settles on why the turn stopped.
+                        if let Some(p) = progress.take() {
+                            p.finish(&bot, Finish::Interrupted).await;
+                        }
                         break;
                     }
                     TurnEvent::Failed { error, .. } => {
@@ -169,6 +217,9 @@ pub(crate) async fn telegram_events(
                             deliver_text(&state, chat_id, &text, trigger).await;
                         }
                         deliver_text(&state, chat_id, &format!("失败: {error}"), trigger).await;
+                        if let Some(p) = progress.take() {
+                            p.finish(&bot, Finish::Failed).await;
+                        }
                         break;
                     }
                     TurnEvent::ClarifyRequested {
@@ -181,8 +232,14 @@ pub(crate) async fn telegram_events(
                         total,
                         ..
                     } => {
+                        // A question replaces the status: the bubble goes away
+                        // so nothing claims the turn is still working.
+                        if let Some(p) = progress.take() {
+                            p.suspend(&bot).await;
+                        }
                         if let Some(text) = segments.take() {
-                            deliver_text(&state, chat_id, &text, trigger).await;
+                            delivery =
+                                delivery.max(deliver_text(&state, chat_id, &text, trigger).await);
                         }
                         // The bot is waiting on a person, not generating.
                         started = false;
@@ -255,6 +312,14 @@ pub(crate) async fn telegram_events(
                             .await;
                         }
                         started = true;
+                        // The turn resumes after an answer, skip or timeout.
+                        // A cancellation is followed by an interruption, so it
+                        // must not leave a fresh "thinking" message behind.
+                        if progress.is_none() && reason != "cancelled" {
+                            let mut bubble = ProgressBubble::new(chat_id, trigger);
+                            bubble.start(&bot).await;
+                            progress = Some(bubble);
+                        }
                     }
                     TurnEvent::Retrying { .. } => {
                         let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
@@ -277,7 +342,8 @@ pub(crate) async fn telegram_events(
                             // Flush the prose that preceded the notice so the
                             // chat keeps chronological order.
                             if let Some(text) = segments.take() {
-                                deliver_text(&state, chat_id, &text, trigger).await;
+                                delivery = delivery
+                                    .max(deliver_text(&state, chat_id, &text, trigger).await);
                             }
                             deliver_text(&state, chat_id, &message, trigger).await;
                             if is_issue {
@@ -287,10 +353,22 @@ pub(crate) async fn telegram_events(
                     }
                     settled => {
                         let completed = matches!(settled, TurnEvent::Completed { .. });
-                        if let Some(text) = segments.apply(&settled) {
-                            deliver_text(&state, chat_id, &text, trigger).await;
-                        }
+                        let outcome = match segments.apply(&settled) {
+                            Some(text) => deliver_text(&state, chat_id, &text, trigger).await,
+                            None => DeliveryOutcome::Sent,
+                        };
+                        delivery = delivery.max(outcome);
                         if completed {
+                            // The bubble retires only after the whole turn's
+                            // prose is confirmed, queued, or lost.
+                            if let Some(p) = progress.take() {
+                                let finish = match delivery {
+                                    DeliveryOutcome::Sent => Finish::Delivered,
+                                    DeliveryOutcome::Queued => Finish::Queued,
+                                    DeliveryOutcome::Lost => Finish::DeliveryLost,
+                                };
+                                p.finish(&bot, finish).await;
+                            }
                             break;
                         }
                     }
@@ -380,37 +458,52 @@ pub(crate) fn interrupt_message(
 
 /// Deliver through the outbox so a crash between generation and send cannot
 /// lose the answer; fall back to one direct send when the ledger is unusable.
+///
+/// Returns how far the text got. `Queued` is in the outbox for the worker;
+/// `Lost` means neither the ledger nor the direct fallback accepted it and
+/// there is no retry to wait for.
 pub(crate) async fn deliver_text(
     state: &AppState,
     chat_id: ChatId,
     text: &str,
     reply_to: MessageId,
-) {
+) -> DeliveryOutcome {
     let final_text = if text.trim().is_empty() {
         "完成"
     } else {
         text.trim()
     };
-    if let Err(err) =
-        crate::telegram::outbox::enqueue_and_send(state, chat_id.0, final_text, Some(reply_to))
-            .await
+    match crate::telegram::outbox::enqueue_and_send(state, chat_id.0, final_text, Some(reply_to))
+        .await
     {
-        log::warn!("telegram outbox enqueue failed, direct fallback: {err:#}");
-        match state.telegram_client() {
-            Ok(client) => {
-                if let Err(err) = send_text_with_id(
-                    client,
-                    &state.config.telegram,
-                    chat_id.0,
-                    final_text,
-                    Some(reply_to),
-                )
-                .await
-                {
-                    log::warn!("telegram direct fallback failed: {err:#}");
+        Ok(true) => DeliveryOutcome::Sent,
+        Ok(false) => DeliveryOutcome::Queued,
+        Err(err) => {
+            log::warn!("telegram outbox enqueue failed, direct fallback: {err:#}");
+            match state.telegram_client() {
+                Ok(client) => {
+                    match send_text_with_id(
+                        client,
+                        &state.config.telegram,
+                        chat_id.0,
+                        final_text,
+                        Some(reply_to),
+                    )
+                    .await
+                    {
+                        Ok(Some(_)) => DeliveryOutcome::Sent,
+                        Ok(None) => DeliveryOutcome::Lost,
+                        Err(err) => {
+                            log::warn!("telegram direct fallback failed: {err:#}");
+                            DeliveryOutcome::Lost
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!("telegram direct fallback unavailable: {err:#}");
+                    DeliveryOutcome::Lost
                 }
             }
-            Err(err) => log::warn!("telegram direct fallback unavailable: {err:#}"),
         }
     }
 }

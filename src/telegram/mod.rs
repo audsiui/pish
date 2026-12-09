@@ -6,6 +6,7 @@ mod dispatch;
 mod events;
 mod ingest;
 mod media;
+mod progress;
 mod reactions;
 mod sending;
 mod session_route;

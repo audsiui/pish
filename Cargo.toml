@@ -1,6 +1,6 @@
 [package]
 name = "pish"
-version = "0.0.9"
+version = "0.1.0"
 edition = "2024"
 description = "Personal AI agent CLI and daemon"
 repository = "https://github.com/audsiui/pish"

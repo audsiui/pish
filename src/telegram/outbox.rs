@@ -80,6 +80,10 @@ fn bot_sender(state: &AppState) -> Option<BotSender> {
 /// Queue a final reply and try to deliver it immediately. Only a failed
 /// enqueue is an error: a failed send stays pending for the worker.
 ///
+/// The `bool` is whether this call delivered the text now. `false` means it
+/// did not: the row is normally pending for the worker, but a claim or retry
+/// bookkeeping failure can also leave it held until recovery.
+///
 /// The reply anchor lives only in this call: the ledger has no column for it, so
 /// a retry, a crash recovery or a restart delivers the same text unanchored
 /// rather than paying for a migration.
@@ -88,15 +92,15 @@ pub async fn enqueue_and_send(
     chat_id: i64,
     text: &str,
     reply_to: Option<MessageId>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let store = state.sessions.store();
     let row = store
         .enqueue_telegram_message(chat_id, text, "final")
         .await?;
-    if let Some(sender) = bot_sender(state) {
-        flush_one_with(store, &row, &sender, reply_to).await;
+    match bot_sender(state) {
+        Some(sender) => Ok(flush_one_with(store, &row, &sender, reply_to).await),
+        None => Ok(false),
     }
-    Ok(())
 }
 
 /// Same ledger semantics as `enqueue_and_send`, with an injectable sender so a
@@ -107,13 +111,12 @@ pub async fn enqueue_and_send_with(
     text: &str,
     reply_to: Option<MessageId>,
     sender: &dyn TelegramSender,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let store = state.sessions.store();
     let row = store
         .enqueue_telegram_message(chat_id, text, "final")
         .await?;
-    flush_one_with(store, &row, sender, reply_to).await;
-    Ok(())
+    Ok(flush_one_with(store, &row, sender, reply_to).await)
 }
 
 async fn flush_one_with(
