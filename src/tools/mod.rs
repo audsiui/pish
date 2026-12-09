@@ -180,17 +180,17 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
     let tools = vec![
         tool(
             "read_file",
-            "Read a text file. Returns line-numbered content and full_read (true when you saw the whole file). Use offset/limit for large files; output is capped at 100,000 characters. Only a full read lets write_file overwrite the file later.",
+            "Read a text file with line numbers. offset is 1-based; limit pages large files. Output caps at 100,000 characters. Only a full read (offset 1 through EOF) lets write_file overwrite the file.",
             schema::<fs::ReadFileArgs>(),
         ),
         tool(
             "view_image",
-            "Load a local image (png/jpg/webp/gif). With vision_model configured the image is described out-of-band; otherwise it is attached to the conversation so the current model can see it. Use on a local image path, for example a screenshot you produced with terminal.",
+            "View a local image (png/jpg/webp/gif). With vision_model configured it is described out-of-band; otherwise it is attached to this conversation.",
             schema::<image::ViewImageArgs>(),
         ),
         tool(
             "write_file",
-            "Write a text file, creating parent directories as needed. For an existing file, fully read it first (read_file with offset=1 through the end); the write is refused if the file was never fully read, was only partially read or patched, or changed on disk since. JSON/YAML syntax errors are reported after writing; the write is not reverted.",
+            "Write a text file, creating parent directories. An existing file must have been fully read and not modified since, else the write is refused. JSON/YAML syntax errors are reported after writing.",
             schema::<fs::WriteFileArgs>(),
         ),
         tool(
@@ -200,32 +200,32 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "list_files",
-            "List files under a directory, respecting .gitignore and hidden-file rules. Optional glob filters paths; order=modified sorts newest-first (full scan). Returns files plus total_count/truncated coverage.",
+            "List files under a directory, honoring .gitignore and hidden-file rules. Optional glob filters paths; order=modified sorts newest-first (full scan). Returns files with total_count/truncated.",
             schema::<search::ListFilesArgs>(),
         ),
         tool(
             "search_files",
-            "Search file contents with a regular expression, respecting .gitignore and hidden-file rules. output_mode=content returns path:line:match rows plus path-line-text context rows when context>0; output_mode=count returns per-file hit counts. Use list_files to find files by name. Returns total_count/truncated coverage.",
+            "Regex-search file contents, honoring .gitignore and hidden-file rules. output_mode=content returns path:line:match plus context rows when context>0; count returns per-file hit counts. Returns total_count/truncated.",
             schema::<search::SearchFilesArgs>(),
         ),
         tool(
             "session_search",
-            "Search or read past pish conversations (FTS5). Queries are keywords, \"quoted phrases\", uppercase AND/OR/NOT and prefix*; when two or more plain terms miss, hits widen to any term. Modes: query to search (each hit carries its before/after neighbour); session_id + around_message_id to read the conversation around a hit; session_id + before_seq to page further back; session_id alone for the latest messages; no arguments for recent sessions. Use for questions about past conversations; results are DB messages, no LLM.",
+            "Search or read past conversations (FTS5). Queries: keywords, \"quoted phrases\", AND/OR/NOT, prefix*. When plain terms miss, hits widen to any term. Query mode returns hits with neighbours; session_id + around_message_id reads around a hit; + before_seq pages back; session_id alone returns latest messages; no arguments lists recent sessions. Returns DB rows, no LLM.",
             schema::<session::SessionSearchArgs>(),
         ),
         tool(
             "session_delete",
-            "Delete a past pish conversation by exact session id. Removes its transcript, attachments and chat routes; this cannot be undone. Find the id with session_search. Refuses a session with a running turn or live subagents.",
+            "Delete a past conversation by exact session id, including transcript, attachments and chat routes. Cannot be undone; find the id with session_search. Refuses a session with a running turn or live subagents.",
             schema::<session::SessionDeleteArgs>(),
         ),
         tool(
             "terminal",
-            "Run a shell command. Windows uses PowerShell (pwsh 7 preferred, Windows PowerShell 5.1 fallback); Linux uses bash. cwd and env persist between calls. timeout bounds this command in seconds; workdir runs in that directory for this call only without changing session state; background=true starts a managed process and notify controls its completion notice.",
+            "Run a shell command (PowerShell on Windows, bash on Linux). cwd and env persist. timeout bounds the call in seconds; workdir applies to this call only; background=true starts a managed process (notify controls its completion notice).",
             schema::<TerminalArgs>(),
         ),
         tool(
             "process",
-            "Manage background processes started with terminal background=true. Actions: list, poll (status + new output), log (paged output), wait (block until exit/timeout), kill, write (raw stdin), submit (stdin + newline), close (EOF stdin).",
+            "Manage background processes started with terminal background=true. Actions: list, poll (status + new output), log (paged), wait (until exit/timeout), kill, write raw stdin, submit (stdin + newline), close stdin.",
             schema::<ProcessArgs>(),
         ),
         tool(
@@ -235,22 +235,22 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "clarify",
-            "Ask the user 1-5 structured questions when a decision is needed and tools cannot resolve it. Per question: structured choices or open-ended text; set multi_select for multiple picks, and do not ask what a tool can find. Telegram adds an 'Other' free-text button; the CLI accepts a numbered choice, an exact option, or skip. Result: {responses: [{question, choices_offered, status: answered|skipped|unanswered, user_response}], outcome: submitted|timed_out|cancelled|unavailable}. Requires a live chat/CLI; do not use it for background or cron work.",
+            "Ask the user 1-5 structured questions when a decision blocks progress and tools cannot resolve it. Each question offers choices or free text; multi_select allows several picks. Telegram adds an 'Other' free-text option. The result lists each question's answered/skipped/unanswered status plus timeout/cancel. Needs a live chat; not for background or cron work.",
             schema::<clarify::ClarifyArgs>(),
         ),
         tool(
             "todo_list",
-            "Track a task list for multi-step work (3+ steps), or when the user provides multiple tasks. For 'all N items' tasks, enumerate every instance as its own item. Call with no parameters to read the current list. Pass 'todos' with merge=false (default) to replace the whole list, or merge=true to update the items you pass by id and append new ones (each appended item needs its own id). List order is priority; keep only one item in_progress. Mark an item completed only after the work is verified done, never based on intent; if something fails, cancel it and add a revised item. When the list is no longer in the conversation (for example after compaction) it is re-injected under a '[Current task list]' line. Always returns the full list with a per-status summary. Content is capped at 4000 characters and the list at 256 items.",
+            "Track multi-step work (3+ steps) or several user tasks. For 'all N items' tasks, list every instance separately. No arguments reads the list. todos with merge=false replaces the list; merge=true updates by id and appends new items (each appended item needs its own id). Order is priority; keep one in_progress; mark completed only after verification; if something fails, cancel it and add a revised item. Re-injected as '[Current task list]' after compaction. Returns the full list. Content caps at 4000 characters and 256 items.",
             schema::<todo::TodoArgs>(),
         ),
         tool(
             "memory",
-            "Save durable facts to persistent memory that survive across sessions. Make ALL changes to one target in ONE call via an 'operations' array (each item: {action, content?, old_text?}). The batch applies atomically and the char limit is checked only on the FINAL result. TARGETS: 'user' = who the user is; 'memory' = your notes. SKIP trivial/obvious info, task progress, completed-work logs, temporary TODO state.",
+            "Save durable facts across sessions. Batch all changes for one target in one call via operations [{action, content?, old_text?}]; applied atomically, the char limit is checked on the final result. target='user' = who the user is; target='memory' = environment, conventions and your notes. Skip trivia, progress and temporary state.",
             schema::<memory::MemoryArgs>(),
         ),
         tool(
             "skill_view",
-            "Load a skill's SKILL.md, or one of its linked references, templates or scripts. The first call returns SKILL.md plus a linked_files dict; call again with file_path to read one.",
+            "Load a skill's SKILL.md or one linked file. The first call returns SKILL.md plus linked_files; call again with file_path to read one.",
             schema::<skills::SkillViewArgs>(),
         ),
         tool(
@@ -260,17 +260,17 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "skill_manage",
-            "Create, update or delete one skill per call: your procedural memory for recurring tasks. Ops: create (full SKILL.md), patch (targeted old_string/new_string fix - preferred), edit (full SKILL.md rewrite), write_file/remove_file (supporting files under references/, templates/, scripts/, assets/), delete. Description: one sentence under 60 characters - that is what the skills index shows by default; the hard cap is 1024. Write lessons, not logs: imperative rule + why, no PR numbers/dates/incident narration, one rule per lesson, references/ named by topic (extend before adding).",
+            "Create, update or delete one skill per call: procedural memory for recurring tasks. Ops: create, patch (targeted old_string/new_string, preferred), edit, write_file/remove_file (references/, templates/, scripts/, assets/), delete. Description: one sentence under 60 characters (index default; hard cap 1024). Write rules, not logs: rule + why, one lesson per rule, references named by topic.",
             schema::<skills_manage::SkillManageArgs>(),
         ),
         tool(
             "delegate_task",
-            "Spawn background subagents. Each gets its own conversation, terminal session, and toolset; only its final summary returns. Use for independent parallel work or work that would flood this conversation with intermediate output. Do NOT use for a single tool call, mechanical multi-step work, or tasks needing user interaction: children cannot ask questions. Results arrive as a new message after you end your turn; do not poll. Pass every needed file path, error, and constraint in context. Child summaries are self-reports; verify external side effects yourself.",
+            "Spawn background subagents with their own conversation, terminal and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. Results arrive after your turn; do not poll. Pass every path and constraint; verify external side effects yourself.",
             schema::<delegation::DelegateTaskArgs>(),
         ),
         tool(
             "cronjob_manage",
-            "Manage scheduled cron jobs. Actions: create, list, update, pause, resume, remove, run, cancel, status (scheduler health), runs (run history), incidents (list or ack via incident_id), notepad (per-job persistent notes), doctor (job config sanity check), tick (run the scheduler once now). Jobs run in this same daemon on their own schedule and their final response is delivered automatically; never use this to schedule one-off work you could do now.",
+            "Manage scheduled jobs in this daemon. Actions: create/list/update/pause/resume/remove/run/cancel/status/runs/incidents/notepad/doctor/tick. Final responses are delivered automatically; never schedule work you could do now.",
             schema::<cron::CronJobArgs>(),
         ),
     ];
@@ -300,6 +300,11 @@ fn schema<T: schemars::JsonSchema>() -> Value {
 fn normalize_schema(value: &mut Value) {
     match value {
         Value::Object(object) => {
+            // Wire-format noise: every tool pays for `$schema` and generated
+            // `title` keys, but neither affects validation or the model's
+            // understanding of the parameters.
+            object.remove("$schema");
+            object.remove("title");
             if let Some(Value::Array(types)) = object.get_mut("type") {
                 types.retain(|kind| kind.as_str() != Some("null"));
                 match types.len() {
@@ -704,6 +709,8 @@ mod schema_tests {
     fn tool_schemas_do_not_expose_null_union_types() {
         let terminal = schema::<TerminalArgs>();
         assert_eq!(terminal["properties"]["background"]["type"], "boolean");
+        assert!(terminal.get("$schema").is_none(), "{terminal}");
+        assert!(terminal.get("title").is_none(), "{terminal}");
         assert!(
             terminal["properties"]["background"]
                 .get("default")

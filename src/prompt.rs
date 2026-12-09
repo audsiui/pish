@@ -254,10 +254,9 @@ fn skills_block(paths: &PishPaths, config: &Config, toolsets: Option<&[String]>)
         }
     }
     Some(format!(
-        "## Skills\n\n{}\n\n<available_skills>\n{}\n</available_skills>\n\n{}",
+        "## Skills\n\n{}\n\n<available_skills>\n{}\n</available_skills>",
         text::SKILLS_INDEX_GUIDANCE,
-        lines.join("\n"),
-        text::SKILLS_INDEX_TRAILER
+        lines.join("\n")
     ))
 }
 

@@ -15,32 +15,24 @@ inventing a result.";
 /// "Finish the job" guidance for sessions that have tools.
 pub const TASK_COMPLETION_GUIDANCE: &str = "\
 # Finishing the job
-When the user asks you to build, run, or verify something, the deliverable is a working artifact backed by real \
-tool output — not a description of one. Do not stop after writing a stub, a plan, or a single command. Keep \
-working until you have actually exercised the code or produced the requested result, then report what real \
-execution returned.
-If a tool, install, or network call fails and blocks the real path, say so directly and try an alternative \
-(different package manager, different approach).";
+When the user asks you to build, run, or verify something, the deliverable is real tool output, not a description \
+of one. Don't stop at a stub, a plan, or a single command; keep working until the code or result is actually \
+exercised, then report what execution returned. If a tool, install, or network call blocks the real path, say so \
+directly and try an alternative approach.";
 
 /// Universal parallel-tool-call guidance (all models). pish batches contiguous
 /// read-only calls, so the wording says exactly that.
 pub const PARALLEL_TOOL_CALL_GUIDANCE: &str = "\
 # Parallel tool calls
-When you need several pieces of information that don't depend on each other, request them together in a single \
-response instead of one tool call per turn. Independent reads, searches, and read-only commands should be batched \
-into the same assistant turn — the runtime executes contiguous read-only calls concurrently, and batching avoids \
-resending the whole conversation on every extra round-trip.
-Only serialize calls when a later call genuinely depends on an earlier call's result (e.g. you must read a file \
-before you can patch it). When in doubt and the calls are independent, batch them.";
+Batch independent reads, searches and read-only commands into one assistant turn: the runtime runs contiguous \
+read-only calls concurrently, and each extra round-trip resends the whole conversation. Serialize only when a \
+later call genuinely depends on an earlier result.";
 
 pub const TOOL_USE_ENFORCEMENT_GUIDANCE: &str = "\
 # Tool-use enforcement
-You MUST use your tools to take action — do not describe what you would do or plan to do without actually doing \
-it. When you say you will perform an action (e.g. 'I will run the tests', 'Let me check the file', 'I will create \
-the project'), you MUST immediately make the corresponding tool call in the same response. Never end your turn \
-with a promise of future action — execute it now.
-Every response should either (a) contain tool calls that make progress, or (b) deliver a final result to the \
-user. Responses that only describe intentions without acting are not acceptable.";
+Use tools to take action, not to describe intentions. When you say you will run the tests, check a file, or create \
+something, make the corresponding tool call in the same response. End every turn with either progress from tool \
+calls or the final result — never a promise of future action.";
 
 /// Execution discipline for every tool-capable session. Tool-specific lines are
 /// rewritten or dropped at render time to match the session's toolset.
@@ -54,8 +46,8 @@ pub const EXECUTION_GUIDANCE: &str = r#"# Execution discipline
 <mandatory_tool_use>
 NEVER answer these from memory or mental computation — ALWAYS use a tool:
 - Arithmetic, math, calculations → use terminal
-- Hashes, encodings, checksums → use terminal (e.g. sha256sum, base64)
-- Current time, date, timezone → use terminal (e.g. date)
+- Hashes, encodings, checksums → use terminal (the platform's hash/encoding utility)
+- Current time, date, timezone → use terminal (the platform's clock/date utility)
 - System state: OS, CPU, memory, disk, ports, processes → use terminal
 - File contents, sizes, line counts → use read_file, search_files, or terminal
 - Git history, branches, diffs → use terminal
@@ -66,7 +58,7 @@ Your memory and user profile describe the USER, not the system you are running o
 When a question has an obvious default interpretation, act on it immediately instead of asking for clarification. Examples:
 - 'Is port 443 open?' → check THIS machine (don't ask 'open where?')
 - 'What OS am I running?' → check the live system (don't use user profile)
-- 'What time is it?' → run `date` (don't guess)
+- 'What time is it?' → ask the system clock (don't guess)
 Only ask for clarification when the answer cannot be retrieved by tools and genuinely changes your next step.
 </act_dont_ask>
 
@@ -118,11 +110,11 @@ pub fn execution_guidance(terminal: bool, file_tools: bool) -> String {
             terminal,
         ),
         (
-            "- Hashes, encodings, checksums → use terminal (e.g. sha256sum, base64)\n",
+            "- Hashes, encodings, checksums → use terminal (the platform's hash/encoding utility)\n",
             terminal,
         ),
         (
-            "- Current time, date, timezone → use terminal (e.g. date)\n",
+            "- Current time, date, timezone → use terminal (the platform's clock/date utility)\n",
             terminal,
         ),
         (
@@ -139,7 +131,7 @@ pub fn execution_guidance(terminal: bool, file_tools: bool) -> String {
             terminal,
         ),
         (
-            "- 'What time is it?' → run `date` (don't guess)\n",
+            "- 'What time is it?' → ask the system clock (don't guess)\n",
             terminal,
         ),
     ] {
@@ -173,20 +165,17 @@ fn remove_tag_block(text: &mut String, open: &str, close: &str) {
 }
 
 /// Why the file tools beat their shell equivalents when both are available.
-pub const FILE_TOOL_PREFERENCE: &str = "For reading, searching and editing text files, use read_file, search_files, list_files, patch and write_file instead of cat/head/tail/grep/find/sed; the file tools preserve encoding, enforce a full read before overwrite, and read_file/search_files report exact line context.";
+pub const FILE_TOOL_PREFERENCE: &str = "For text files, prefer read_file, search_files, list_files, patch and write_file over shell equivalents (cat/Get-Content, grep/Select-String, sed): they preserve encoding, require a full read before overwrite, and report exact line context.";
 
 /// Which store a fact belongs in, plus the grounding bar for saving it at all.
 pub const MEMORY_GUIDANCE: &str = "\
-You have persistent memory, carried across sessions and loaded into each new session's context; the memory \
-tool's schema defines what belongs there. Skills come first: when you learn something while doing a task — a \
-procedure, a pitfall, and the user's preferences and corrections for that kind of work — record it in the skill \
-you used or built for the task (skill_manage), where it loads only when relevant. Memory is the narrow exception \
-for facts that apply to EVERY session regardless of task (who the user is, environment facts, standing \
-conventions with no task home); it has a hard character budget, so when it fills, replace or consolidate stale \
-entries rather than skipping the save. Write entries as declarative facts, not instructions to yourself: 'User \
-prefers concise responses' ✓ — 'Always respond concisely' ✗ (imperative phrasing gets re-read as a directive in \
-later sessions and can override the user's current request). A fact stale within a week belongs in session \
-history; procedures and workflows belong in skills.";
+You have persistent memory, loaded into every new session; the memory tool schema defines what belongs there. \
+Skills come first: when you learn a procedure, a pitfall, or task-specific user preferences, record it in the \
+skill you used or built (skill_manage), where it loads only when relevant. Memory is the narrow exception for \
+facts that apply to EVERY session (who the user is, environment facts, standing conventions); it has a hard \
+character budget, so consolidate stale entries when it fills. Write declarative facts, not instructions: 'User \
+prefers concise responses' ✓ — 'Always respond concisely' ✗. A fact stale within a week belongs in session \
+history, not memory.";
 
 pub const SESSION_SEARCH_GUIDANCE: &str = "\
 When the user references something from a past conversation or you suspect relevant cross-session context exists, \
@@ -197,21 +186,10 @@ pub const SKILLS_GUIDANCE: &str =
 
 /// The `## Skills` index preamble: why to load a skill and when to fix one.
 pub const SKILLS_INDEX_GUIDANCE: &str = "\
-Before replying, scan the skills below. If a skill matches or is even partially relevant to your task, you MUST \
-load it with skill_view(name) and follow its instructions. Err on the side of loading — it is always better to \
-have context you don't need than to miss critical steps, pitfalls, or established workflows. Skills contain \
-specialized knowledge — API endpoints, tool-specific commands, and proven workflows that outperform \
-general-purpose approaches. Load the skill even if you think you could handle the task with basic tools like \
-terminal. Skills also encode the user's preferred approach, conventions, and quality standards for tasks like \
-code review, planning, and testing — load them even for tasks you already know how to do, because the skill \
-defines how it should be done here.
-If a skill has issues, fix it with skill_manage(action='patch').
-After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, had wrong \
-commands, or needed pitfalls you discovered, update it before finishing.";
-
-/// Closing line after the index block.
-pub const SKILLS_INDEX_TRAILER: &str =
-    "Only proceed without loading a skill if genuinely none are relevant to the task.";
+Before replying, scan the skills below. Load any skill that matches or is even partially relevant with \
+skill_view(name) and follow it: skills carry the user's preferred approach, commands, conventions and pitfalls \
+that general-purpose approaches miss. If a skill is wrong or incomplete, fix it with \
+skill_manage(action='patch'). After a difficult or iterative task, offer to save the workflow as a skill.";
 
 /// How a subagent closes its task: a tight summary for the parent, not a replay
 /// of the process.
