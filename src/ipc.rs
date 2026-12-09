@@ -4,7 +4,6 @@ use interprocess::local_socket::{
     tokio::{Stream, prelude::*},
 };
 use serde_json::Value;
-use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf};
 
@@ -32,7 +31,6 @@ pub struct IpcClient {
     reader: Lines<BufReader<ReadHalf<Stream>>>,
     writer: WriteHalf<Stream>,
     next_id: u64,
-    pending_events: VecDeque<WireMsg>,
 }
 
 impl IpcClient {
@@ -47,7 +45,6 @@ impl IpcClient {
             reader: BufReader::new(read).lines(),
             writer: write,
             next_id: 1,
-            pending_events: VecDeque::new(),
         };
         #[cfg(windows)]
         {
@@ -78,27 +75,14 @@ impl IpcClient {
         })
         .await?;
 
-        loop {
-            match self.recv().await? {
-                WireMsg::Response { id: rid, result } if rid == id => return Ok(result),
-                WireMsg::Error {
-                    id: rid,
-                    code,
-                    message,
-                } if rid == id => bail!("daemon 返回错误 [{code}]: {message}"),
-                msg @ WireMsg::Event { .. } => self.pending_events.push_back(msg),
-                other => bail!("意外的 daemon 消息: {other:?}"),
-            }
-        }
-    }
-
-    pub async fn next_event(&mut self) -> Result<WireMsg> {
-        if let Some(msg) = self.pending_events.pop_front() {
-            return Ok(msg);
-        }
         match self.recv().await? {
-            msg @ WireMsg::Event { .. } => Ok(msg),
-            other => bail!("期待事件，收到: {other:?}"),
+            WireMsg::Response { id: rid, result } if rid == id => Ok(result),
+            WireMsg::Error {
+                id: rid,
+                code,
+                message,
+            } if rid == id => bail!("daemon 返回错误 [{code}]: {message}"),
+            other => bail!("意外的 daemon 消息: {other:?}"),
         }
     }
 
@@ -143,8 +127,8 @@ mod tests {
     }
 
     /// A read cancelled mid-line must resume where it left off. `Lines` keeps
-    /// the partial buffer, so cancelling `next_event()` (as the REPL's
-    /// `select!` does) must not lose bytes or desync the stream.
+    /// the partial buffer, so cancelling `recv()` (as a `select!` arm does)
+    /// must not lose bytes or desync the stream.
     #[tokio::test]
     async fn cancelled_read_keeps_partial_line() {
         let home = std::env::temp_dir().join(format!("pish-ipc-test-{}", uuid::Uuid::new_v4()));
@@ -183,15 +167,27 @@ mod tests {
                 write.flush().await.unwrap();
             }
 
-            // One event split across two writes. The gap is long enough for
+            let mut line = String::new();
+            read.read_line(&mut line).await.unwrap();
+            let (id, method) = match serde_json::from_str::<WireMsg>(&line).unwrap() {
+                WireMsg::Request { id, method, .. } => (id, method),
+                other => panic!("expected request, got {other:?}"),
+            };
+            assert_eq!(method, "ping");
+
+            // One response split across two writes. The gap is long enough for
             // the client to be cancelled after consuming the first half.
-            write
-                .write_all(b"{\"type\":\"event\",\"event\":\"text.delta\",\"data\":{\"text\":\"he")
-                .await
-                .unwrap();
+            let response = serde_json::to_string(&WireMsg::Response {
+                id,
+                result: json!({"pong": "hello"}),
+            })
+            .unwrap();
+            let (head, tail) = response.split_at(response.len() / 2);
+            write.write_all(head.as_bytes()).await.unwrap();
             write.flush().await.unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
-            write.write_all(b"llo\"}}\n").await.unwrap();
+            write.write_all(tail.as_bytes()).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
             write.flush().await.unwrap();
 
             let mut line = String::new();
@@ -212,24 +208,31 @@ mod tests {
         });
 
         let mut client = IpcClient::connect(&paths).await.unwrap();
+        client
+            .send(&WireMsg::Request {
+                id: 1,
+                method: "ping".to_string(),
+                params: json!({}),
+            })
+            .await
+            .unwrap();
 
-        let event = tokio::time::timeout(Duration::from_secs(5), async {
+        let response = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 tokio::select! {
-                    event = client.next_event() => break event.unwrap(),
+                    response = client.recv() => break response.unwrap(),
                     _ = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
             }
         })
         .await
-        .expect("event should survive repeated cancellation");
+        .expect("response should survive repeated cancellation");
 
-        let (name, data) = match event {
-            WireMsg::Event { event, data } => (event, data),
-            other => panic!("expected event, got {other:?}"),
+        let WireMsg::Response { id, result } = response else {
+            panic!("expected response, got {response:?}");
         };
-        assert_eq!(name, "text.delta");
-        assert_eq!(data["text"].as_str(), Some("hello"));
+        assert_eq!(id, 1);
+        assert_eq!(result["pong"], "hello");
 
         let result = client.call("ping", json!({})).await.unwrap();
         assert_eq!(result, json!({"pong": true}));

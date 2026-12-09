@@ -2,12 +2,11 @@ mod dispatch;
 mod notices;
 mod queue;
 mod turn;
-mod wire;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use dispatch::dispatch;
+pub(crate) use dispatch::{dispatch, send_result};
 #[cfg(test)]
 pub(crate) use notices::start_notice_turn;
 pub(crate) use notices::{
@@ -22,9 +21,6 @@ pub(crate) use turn::run_turn_once;
 pub(crate) use queue::run_queue;
 #[cfg(test)]
 pub(crate) use turn::finish_turn_panic;
-pub(crate) use wire::{
-    WireClarify, message_payload, required_str, send_result, wire_forward, wire_forward_notice,
-};
 
 use anyhow::{Context, Result, bail};
 use futures::FutureExt;
@@ -45,13 +41,11 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::compression;
 use crate::config::Config;
 #[cfg(test)]
 use crate::config::TelegramConfig;
 use crate::cron::service::CronService;
 use crate::ipc::socket_name;
-use crate::memory::{self, MemoryTarget};
 use crate::paths::PishPaths;
 use crate::process::ProcessRegistry;
 use crate::prompt::build_system_prompt;
@@ -60,7 +54,7 @@ use crate::provider::Provider;
 use crate::session::{
     PromptKind, QueuePlacement, QueuedPrompt, Session, SessionManager, SessionNotice, StartOutcome,
 };
-use crate::store::{AdmissionRow, AdmissionStatus, MessageRow, Store, SubmitAdmission};
+use crate::store::{AdmissionRow, AdmissionStatus, Store, SubmitAdmission};
 use crate::telegram::outbox;
 use crate::turn::{TurnEvent, TurnEvents, TurnInput, turn_events};
 use crate::turn_loop::{self, TurnContext, TurnOptions};

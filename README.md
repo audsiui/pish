@@ -1,6 +1,6 @@
 # pish
 
-个人 AI agent：CLI / REPL / headless + 后台 daemon，支持 Telegram、cron、会话、技能、记忆和工具调用。
+个人 AI agent：Telegram 聊天入口 + 后台 daemon + 运维 CLI，支持 cron、会话、技能、记忆和工具调用。
 
 ## 安装
 
@@ -47,14 +47,15 @@ Linux 的自动启动服务是系统级 `/etc/systemd/system/pish.service`，需
 
 ```bash
 pish setup                 # 写配置并安装/启动服务
-pish                       # 进入 REPL
-pish -p "你好"             # 单次执行
+pish                       # 打印命令帮助
 pish status                # 查看 daemon / 服务 / 更新
 pish doctor                # 检查配置、自动启动和 daemon
 pish start / stop          # 后台启动 / 停止
 pish logs -f               # 跟随日志
 pish update                # 更新 pish（aic 用 aic update）
 ```
+
+日常对话、会话管理和定时任务都在 Telegram 里完成；CLI 只做安装、服务、排障和升级。
 
 ## 配置
 

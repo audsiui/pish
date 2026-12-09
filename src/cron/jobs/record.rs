@@ -23,13 +23,6 @@ impl Repeat {
     pub fn exhausted(&self) -> bool {
         self.times.is_some_and(|times| self.completed >= times)
     }
-
-    pub fn label(&self) -> String {
-        match self.times {
-            Some(times) => format!("{}/{times}", self.completed.min(times)),
-            None => "forever".to_string(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

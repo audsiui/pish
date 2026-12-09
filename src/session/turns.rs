@@ -58,28 +58,6 @@ impl Session {
         }
     }
 
-    /// The live turn's id and event stream for a reconnecting viewer. The
-    /// receiver is a new subscriber; events sent while nobody listened are not
-    /// replayed (the session's question slot covers the one blocking state).
-    pub fn current_turn_events(&self) -> Option<(String, TurnEvents)> {
-        self.current_turn
-            .lock()
-            .expect("lock poisoned")
-            .as_ref()
-            .map(|turn| (turn.turn_id.clone(), turn.events.clone()))
-    }
-
-    /// Queued admissions keep their event sender. A reconnecting viewer that
-    /// missed the submit response can still attach before they start.
-    pub fn queued_turn_events(&self) -> Vec<(String, TurnEvents)> {
-        let state = self.state.lock().expect("lock poisoned");
-        state
-            .queue
-            .iter()
-            .map(|queued| (queued.turn_id.clone(), queued.events.clone()))
-            .collect()
-    }
-
     #[allow(dead_code)] // diagnostics/tests; interrupt(None) is the production stop path
     pub fn active_turn_id(&self) -> Option<String> {
         self.current_turn

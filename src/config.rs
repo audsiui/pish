@@ -55,9 +55,6 @@ pub struct CronConfig {
     /// Run a period job once after downtime instead of only booking it as missed.
     #[serde(default = "default_true")]
     pub catch_up_missed: bool,
-    /// Allow agent-created jobs (exposes the `cronjob_manage` toolset to agents).
-    #[serde(default)]
-    pub allow_agent_scheduling: bool,
     /// Retry a run that never reached the model (unreachable provider / busy DB).
     #[serde(default = "default_true")]
     pub retry_unreachable: bool,
@@ -138,7 +135,6 @@ impl Default for CronConfig {
     fn default() -> Self {
         Self {
             catch_up_missed: true,
-            allow_agent_scheduling: false,
             retry_unreachable: true,
             preflight: true,
             wrap_response: true,
@@ -1082,6 +1078,16 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_agent_scheduling_key_is_ignored() {
+        // Old configs still carry the removed key; serde must ignore it and a
+        // save must drop it.
+        let cron: CronConfig =
+            serde_json::from_str(r#"{"allow_agent_scheduling": false}"#).unwrap();
+        let saved = serde_json::to_string(&cron).unwrap();
+        assert!(!saved.contains("allow_agent_scheduling"), "{saved}");
+    }
 
     #[test]
     fn telegram_intake_keys_set_and_get() {

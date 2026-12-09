@@ -50,8 +50,7 @@ pub(super) const SUMMARY_RATIO_PERCENT: usize = 20;
 pub(super) const COOLDOWN_SECONDS: [i64; 3] = [60, 300, 900];
 pub(super) const REFUSED_COOLDOWN_SECONDS: i64 = 600;
 pub(super) const PRUNED_MARKER: &str = "[pish pruned output";
-pub(super) const ARCHIVE_NOTE: &str =
-    "[Earlier messages were archived and remain available to the user via /search.]";
+pub(super) const ARCHIVE_NOTE: &str = "[Earlier messages were archived and remain available to the assistant via the session_search tool.]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionPhase {

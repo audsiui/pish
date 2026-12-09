@@ -22,6 +22,6 @@ pub use run_state::{
 pub use store::Jobs;
 pub use validate::resolve_script_path;
 pub(crate) use validate::validate_job;
-pub use view::{parse_slash_add, public_job, summary};
+pub use view::public_job;
 
 pub(crate) use store::try_lock_file;

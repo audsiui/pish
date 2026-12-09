@@ -305,29 +305,6 @@ fn advance_skips_jobs_edited_after_scan() {
 }
 
 #[test]
-fn summary_lists_active_jobs_and_output_path() {
-    let root = temp_root("summary-cron");
-    let paths = test_paths(&root);
-    let jobs = Jobs::new(&paths, zone());
-    let job = create_job(&jobs, false, new_prompt_job("every 5m", "check")).unwrap();
-    jobs.update(|all| {
-        let record = all.iter_mut().find(|item| item.id == job.id).unwrap();
-        record.last_status = Some("ok".to_string());
-        record.last_output_path = Some("/tmp/out.md".to_string());
-        Ok(())
-    })
-    .unwrap();
-    let text = summary(&jobs, false).unwrap();
-    assert!(text.contains(&job.id), "{text}");
-    assert!(text.contains("next="), "{text}");
-    assert!(text.contains("output=/tmp/out.md"), "{text}");
-
-    pause_job(&jobs, &job.id, None).unwrap();
-    assert!(summary(&jobs, false).unwrap().contains("paused"));
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
 fn legacy_schedule_parse_is_kept_for_doctor() {
     let mut job = CronJob {
         id: "abc".to_string(),

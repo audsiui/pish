@@ -214,6 +214,11 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
             schema::<session::SessionSearchArgs>(),
         ),
         tool(
+            "session_delete",
+            "Delete a past pish conversation by exact session id. Removes its transcript, attachments and chat routes; this cannot be undone. Find the id with session_search. Refuses a session with a running turn or live subagents.",
+            schema::<session::SessionDeleteArgs>(),
+        ),
+        tool(
             "terminal",
             "Run a shell command. Windows uses PowerShell (pwsh 7 preferred, Windows PowerShell 5.1 fallback); Linux uses bash. cwd and env persist between calls. timeout bounds this command in seconds; workdir runs in that directory for this call only without changing session state; background=true starts a managed process and notify controls its completion notice.",
             schema::<TerminalArgs>(),
@@ -265,7 +270,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "cronjob_manage",
-            "Manage scheduled cron jobs. Actions: create, list, update, pause, resume, remove, run, cancel. Jobs run in this same daemon on their own schedule and their final response is delivered automatically; never use this to schedule one-off work you could do now.",
+            "Manage scheduled cron jobs. Actions: create, list, update, pause, resume, remove, run, cancel, status (scheduler health), runs (run history), incidents (list or ack via incident_id), notepad (per-job persistent notes), doctor (job config sanity check), tick (run the scheduler once now). Jobs run in this same daemon on their own schedule and their final response is delivered automatically; never use this to schedule one-off work you could do now.",
             schema::<cron::CronJobArgs>(),
         ),
     ];
@@ -333,6 +338,7 @@ pub async fn execute(runtime: &ToolRuntime, name: &str, args: Value) -> String {
         "list_files" => search::list_files(runtime, args).await,
         "search_files" => search::search_files(runtime, args).await,
         "session_search" => session::session_search(runtime, args).await,
+        "session_delete" => session::session_delete(runtime, args).await,
         "terminal" => terminal(runtime, args).await,
         "process" => process_tool(runtime, args).await,
         "send_file" => send_file(runtime, args).await,

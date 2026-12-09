@@ -163,7 +163,7 @@ impl SubagentRegistry {
     }
 
     /// Queue a correction into a running child. The child applies it at its
-    /// next round boundary, exactly like `/steer` on a foreground session.
+    /// next round boundary, exactly like a foreground mid-turn correction.
     pub(crate) async fn steer(
         &self,
         parent_session_id: &str,

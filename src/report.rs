@@ -112,17 +112,6 @@ struct Rows {
 }
 
 impl Rows {
-    fn plain(&self) -> String {
-        let mut out = format!("{}\n{}", self.title, "─".repeat(34));
-        for (label, value) in &self.rows {
-            out.push('\n');
-            out.push_str(label);
-            out.push(' ');
-            out.push_str(value);
-        }
-        out
-    }
-
     fn markdown(&self) -> String {
         let mut out = format!("**{}**\n\n", self.title);
         let body = self
@@ -442,16 +431,8 @@ fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows
     Rows { title, rows }
 }
 
-pub(crate) fn usage_text(report: &SessionReport) -> String {
-    usage_rows(report).plain()
-}
-
 pub(crate) fn usage_markdown(report: &SessionReport) -> String {
     usage_rows(report).markdown()
-}
-
-pub(crate) fn status_text(runtime: &RuntimeReport, session: Option<&SessionReport>) -> String {
-    status_rows(runtime, session).plain()
 }
 
 pub(crate) fn status_markdown(runtime: &RuntimeReport, session: Option<&SessionReport>) -> String {
@@ -538,18 +519,21 @@ mod tests {
     }
 
     #[test]
-    fn usage_text_reports_tokens_and_context() {
+    fn usage_markdown_reports_tokens_and_context() {
         let report = sample_session_report();
-        let text = usage_text(&report);
+        let text = usage_markdown(&report);
         assert!(
-            text.contains("输入 15,801 · 缓存命中 3,456（21.9%）· 未命中计费 12,345"),
+            text.contains("- **输入**：15,801 · 缓存命中 3,456（21.9%）· 未命中计费 12,345"),
             "{text}"
         );
-        assert!(text.contains("输出 1,234 · 其中思考 345"), "{text}");
-        assert!(text.contains("合计 17,035"), "{text}");
-        assert!(text.contains("估算费用 $0.012345"), "{text}");
-        assert!(text.contains("上下文 ~45,678 / 128,000（35.7%）"), "{text}");
-        assert!(text.contains("消息 42 · 压缩 3 次"), "{text}");
+        assert!(text.contains("- **输出**：1,234 · 其中思考 345"), "{text}");
+        assert!(text.contains("- **合计**：17,035"), "{text}");
+        assert!(text.contains("- **估算费用**：$0.012345"), "{text}");
+        assert!(
+            text.contains("- **上下文**：~45,678 / 128,000（35.7%）"),
+            "{text}"
+        );
+        assert!(text.contains("- **消息**：42 · 压缩 3 次"), "{text}");
         assert!(!text.contains("prompt:"), "{text}");
     }
 
@@ -571,79 +555,91 @@ mod tests {
     }
 
     #[test]
-    fn usage_text_warns_when_model_is_unpriced() {
+    fn usage_markdown_warns_when_model_is_unpriced() {
         let mut report = sample_session_report();
         report.model_priced = false;
-        let text = usage_text(&report);
+        let text = usage_markdown(&report);
         assert!(
-            text.contains("注意 当前模型未配置价格，新增费用按 0 计"),
+            text.contains("- **注意**：当前模型未配置价格，新增费用按 0 计"),
             "{text}"
         );
     }
 
     #[test]
-    fn status_text_reports_session_and_runtime() {
+    fn status_markdown_reports_session_and_runtime() {
         let report = sample_session_report();
         let runtime = sample_runtime_report();
-        let text = status_text(&runtime, Some(&report));
-        assert!(text.contains("会话 ab12cd34 · 我的会话"), "{text}");
+        let text = status_markdown(&runtime, Some(&report));
+        assert!(text.contains("- **会话**：ab12cd34 · 我的会话"), "{text}");
         assert!(
-            text.contains("模型 deepseek-v4.1-flash · 推理 high（会话）"),
+            text.contains("- **模型**：deepseek-v4.1-flash · 推理 high（会话）"),
             "{text}"
         );
         assert!(
-            text.contains("上下文 128,000 · 压缩阈值 50% · 保留最近 20 条"),
+            text.contains("- **上下文**：128,000 · 压缩阈值 50% · 保留最近 20 条"),
             "{text}"
         );
         assert!(
-            text.contains("当前占用 ~45,678 / 128,000（35.7%）"),
+            text.contains("- **当前占用**：~45,678 / 128,000（35.7%）"),
             "{text}"
         );
         assert!(
-            text.contains("用量 输入 15,801 · 输出 1,234 · 合计 17,035"),
+            text.contains("- **用量**：输入 15,801 · 输出 1,234 · 合计 17,035"),
             "{text}"
         );
-        assert!(text.contains("状态 空闲 · 队列 0"), "{text}");
-        assert!(text.contains("费用 $0.012345（全局 $1.234567）"), "{text}");
-        assert!(text.contains("工作区 /ws"), "{text}");
-        assert!(text.contains("创建 "), "{text}");
+        assert!(text.contains("- **状态**：空闲 · 队列 0"), "{text}");
         assert!(
-            text.contains("Telegram 已启用 · 正常 · 白名单 12345"),
+            text.contains("- **费用**：$0.012345（全局 $1.234567）"),
             "{text}"
         );
-        assert!(text.contains("更新 未检查"), "{text}");
+        assert!(text.contains("- **工作区**：/ws"), "{text}");
+        assert!(text.contains("- **创建**："), "{text}");
+        assert!(
+            text.contains("- **Telegram**：已启用 · 正常 · 白名单 12345"),
+            "{text}"
+        );
+        assert!(text.contains("- **更新**：未检查"), "{text}");
     }
 
     #[test]
-    fn status_text_without_session_shows_runtime_only() {
+    fn status_markdown_without_session_shows_runtime_only() {
         let runtime = sample_runtime_report();
-        let text = status_text(&runtime, None);
-        assert!(text.contains("会话 无"), "{text}");
+        let text = status_markdown(&runtime, None);
+        assert!(text.contains("- **会话**：无"), "{text}");
         assert!(
-            text.contains("模型 deepseek-v4.1-flash · 推理 medium（全局）"),
+            text.contains("- **模型**：deepseek-v4.1-flash · 推理 medium（全局）"),
             "{text}"
         );
         assert!(!text.contains("当前占用"), "{text}");
     }
 
     #[test]
-    fn status_and_usage_show_review_state() {
+    fn status_and_usage_markdown_show_review_state() {
         let mut report = sample_session_report();
         report.review_running = true;
         report.review_last_summary = Some("[自审] 记忆 +1 条".to_string());
         let runtime = sample_runtime_report();
 
-        let status = status_text(&runtime, Some(&report));
+        let status = status_markdown(&runtime, Some(&report));
         assert!(status.contains("空闲 · 队列 0 · 自审中"), "{status}");
-        assert!(status.contains("最近自审 [自审] 记忆 +1 条"), "{status}");
+        assert!(
+            status.contains("- **最近自审**：[自审] 记忆 +1 条"),
+            "{status}"
+        );
 
-        let usage = usage_text(&report);
-        assert!(usage.contains("自审 运行中（token 已计入合计）"), "{usage}");
-        assert!(usage.contains("最近自审 [自审] 记忆 +1 条"), "{usage}");
+        let usage = usage_markdown(&report);
+        assert!(
+            usage.contains("- **自审**：运行中（token 已计入合计）"),
+            "{usage}"
+        );
+        assert!(
+            usage.contains("- **最近自审**：[自审] 记忆 +1 条"),
+            "{usage}"
+        );
     }
 
     #[test]
-    fn usage_and_status_include_subagent_spend() {
+    fn usage_and_status_markdown_include_subagent_spend() {
         let mut report = sample_session_report();
         report.subagent_usage = UsageTotals {
             prompt_tokens: 2_000,
@@ -654,22 +650,22 @@ mod tests {
             estimated_cost_usd: 0.5,
         };
 
-        let usage = usage_text(&report);
-        assert!(usage.contains("合计 19,535"), "{usage}");
-        assert!(usage.contains("估算费用 $0.512345"), "{usage}");
+        let usage = usage_markdown(&report);
+        assert!(usage.contains("- **合计**：19,535"), "{usage}");
+        assert!(usage.contains("- **估算费用**：$0.512345"), "{usage}");
         assert!(
-            usage.contains("子代理 2,500 tokens · $0.500000（已计入合计）"),
+            usage.contains("- **子代理**：2,500 tokens · $0.500000（已计入合计）"),
             "{usage}"
         );
 
         let runtime = sample_runtime_report();
-        let status = status_text(&runtime, Some(&report));
+        let status = status_markdown(&runtime, Some(&report));
         assert!(
-            status.contains("用量 输入 17,801 · 输出 1,734 · 合计 19,535"),
+            status.contains("- **用量**：输入 17,801 · 输出 1,734 · 合计 19,535"),
             "{status}"
         );
         assert!(
-            status.contains("费用 $0.512345（全局 $1.234567）"),
+            status.contains("- **费用**：$0.512345（全局 $1.234567）"),
             "{status}"
         );
     }

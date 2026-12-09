@@ -17,14 +17,9 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
         if kind == PromptKind::User {
             session.preempt_review(crate::review::CANCEL_TIMEOUT).await;
         }
-        let excluded_tools: Vec<&'static str> = if state.config.cron.allow_agent_scheduling {
-            Vec::new()
-        } else {
-            vec!["cronjob_manage"]
-        };
         let options = TurnOptions {
             max_iterations: state.config.max_turn_iterations,
-            excluded_tools,
+            excluded_tools: Vec::new(),
             inactivity_timeout_seconds: None,
         };
         let notice = kind == PromptKind::SubagentNotice;
@@ -65,6 +60,7 @@ pub(crate) fn spawn_run_queue(state: Arc<AppState>, session: Arc<Session>, promp
     tokio::spawn(future);
 }
 
+#[allow(dead_code)] // Queue/turn bookkeeping read by callers and tests.
 #[derive(Debug, Clone)]
 pub(crate) struct SubmitOutcome {
     pub admission_id: String,

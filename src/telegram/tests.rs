@@ -442,16 +442,25 @@ fn command_menu_is_valid() {
 }
 
 #[test]
-fn history_and_read_args_parse() {
-    assert_eq!(parse_history_args("").unwrap(), (100, None));
-    assert_eq!(parse_history_args("20 --before 7").unwrap(), (20, Some(7)));
-    assert!(parse_history_args("--before").is_err());
-    assert!(parse_history_args("--before x").is_err());
-    assert!(parse_history_args("oops").is_err());
-    assert_eq!(parse_read_args("abc").unwrap(), ("abc", 5));
-    assert_eq!(parse_read_args("abc 12").unwrap(), ("abc", 12));
-    assert!(parse_read_args("abc 21").is_err());
-    assert!(parse_read_args("").is_err());
+fn help_lists_refresh_only() {
+    assert!(HELP.contains("/refresh"));
+    assert!(COMMANDS.iter().any(|(n, _)| *n == "refresh"));
+    assert!(!HELP.contains("/steer"));
+    assert!(!COMMANDS.iter().any(|(n, _)| *n == "steer"));
+}
+
+#[test]
+fn cron_slash_command_is_gone() {
+    assert!(!HELP.contains("/cron"));
+    assert!(!COMMANDS.iter().any(|(n, _)| *n == "cron"));
+}
+
+#[test]
+fn removed_session_query_commands_are_gone() {
+    for name in ["delete", "history", "search", "read"] {
+        assert!(!HELP.contains(&format!("/{name}")), "{name}");
+        assert!(!COMMANDS.iter().any(|(n, _)| *n == name), "{name}");
+    }
 }
 
 #[tokio::test]

@@ -24,7 +24,7 @@ pub struct TurnInput {
     /// mid-turn can answer it instead of starting its own thread.
     pub origin_message_id: Option<i32>,
     /// The submitting surface renders `ClarifyRequested` and answers it.
-    /// Delivery-only consumers (headless CLI, restarted queue delivery) leave
+    /// Delivery-only consumers (e.g. restarted queue delivery) leave
     /// this false so `clarify` reports unavailable at once instead of waiting
     /// out its timeout for an answer nobody will give.
     pub clarify: bool,
@@ -42,6 +42,7 @@ impl TurnInput {
     }
 }
 
+#[allow(dead_code)] // Shared vocabulary: Telegram, subagents and tests each read a subset.
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
     Started {

@@ -177,7 +177,7 @@ pub async fn execute(
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| state.config.workspace.clone());
-    let job_toolsets = resolve_job_toolsets(job, &cron.cfg);
+    let job_toolsets = resolve_job_toolsets(job);
     let system_prompt = build_system_prompt(
         &state.paths,
         &state.config,
@@ -779,8 +779,8 @@ fn latest_own_output(output_root: &Path, job_id: &str) -> Option<PathBuf> {
     files.pop()
 }
 
-/// Tool subset for a cron session: job selection, minus cronjob/messaging/clarify.
-pub fn resolve_job_toolsets(job: &CronJob, cfg: &crate::config::CronConfig) -> Option<Vec<String>> {
+/// Tool subset for a cron session: job selection, minus messaging/clarify.
+pub fn resolve_job_toolsets(job: &CronJob) -> Option<Vec<String>> {
     let base: Vec<String> = match job.enabled_toolsets.as_deref() {
         Some(names) => names.to_vec(),
         None => toolsets::names()
@@ -794,9 +794,6 @@ pub fn resolve_job_toolsets(job: &CronJob, cfg: &crate::config::CronConfig) -> O
             if name == "messaging" || name == "clarify" {
                 // Cron turns have no surface that can answer a question.
                 return false;
-            }
-            if name == "cronjob" {
-                return cfg.allow_agent_scheduling;
             }
             true
         })
@@ -995,26 +992,21 @@ mod tests {
     }
 
     #[test]
-    fn default_cron_toolsets_drop_cronjob_and_messaging() {
-        let mut cfg = crate::config::CronConfig::default();
+    fn cron_toolsets_drop_chat_surfaces_and_keep_agent_cron() {
         let mut job = test_job();
 
-        let tools = resolve_job_toolsets(&job, &cfg).unwrap();
-        assert!(!tools.iter().any(|name| name == "cronjob"), "{tools:?}");
+        let tools = resolve_job_toolsets(&job).unwrap();
+        assert!(tools.iter().any(|name| name == "cronjob"), "{tools:?}");
         assert!(!tools.iter().any(|name| name == "messaging"), "{tools:?}");
         assert!(!tools.iter().any(|name| name == "clarify"), "{tools:?}");
         assert!(tools.iter().any(|name| name == "file"), "{tools:?}");
 
-        cfg.allow_agent_scheduling = true;
-        let tools = resolve_job_toolsets(&job, &cfg).unwrap();
-        assert!(tools.iter().any(|name| name == "cronjob"), "{tools:?}");
-
         job.enabled_toolsets = Some(vec!["file".to_string()]);
-        let tools = resolve_job_toolsets(&job, &cfg).unwrap();
+        let tools = resolve_job_toolsets(&job).unwrap();
         assert_eq!(tools, vec!["file".to_string()]);
 
         job.enabled_toolsets = Some(Vec::new());
-        let tools = resolve_job_toolsets(&job, &cfg).unwrap();
+        let tools = resolve_job_toolsets(&job).unwrap();
         assert!(tools.is_empty(), "explicit empty stays empty");
     }
 

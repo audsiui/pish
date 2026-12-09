@@ -622,6 +622,156 @@ async fn cronjob_tool_create_list_pause_run_cancel() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// End-to-end through `tools::execute` for the read/diagnostic cron actions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cronjob_tool_status_runs_incidents_notepad_doctor() {
+    let dir = temp_dir("cron-tool-ops");
+    let (state, _delivery, _trigger_rx) =
+        test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let runtime = ToolRuntime {
+        paths: state.paths.clone(),
+        workspace: state.config.workspace.clone(),
+        store: state.sessions.store().clone(),
+        session: session.clone(),
+        state: state.clone(),
+        excluded_tools: Vec::new(),
+        origin: None,
+        cancel: CancellationToken::new(),
+        processes: state.processes.clone(),
+        file_sender: None,
+        cron: state.cron.clone(),
+        vision: None,
+        pending_images: std::sync::Mutex::new(Vec::new()),
+        memory_failures: std::sync::Mutex::new(0),
+        activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+        events: crate::turn::turn_events().0,
+        clarify_timeout: std::time::Duration::from_secs(300),
+        clarify_available: true,
+    };
+
+    let created = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "create", "schedule": "every 5m", "prompt": "hello", "grace_minutes": 5}),
+    )
+    .await;
+    let created: Value = serde_json::from_str(&created).unwrap();
+    let job_id = created["job"]["id"].as_str().unwrap().to_string();
+    let job = state.cron.jobs.resolve(&job_id).unwrap();
+    assert_eq!(job.grace_minutes, Some(5));
+
+    let bad_grace = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "create", "schedule": "every 5m", "prompt": "hello", "grace_minutes": 1500}),
+    )
+    .await;
+    assert!(
+        bad_grace.contains("grace_minutes 不能超过 1440"),
+        "{bad_grace}"
+    );
+
+    let tick = tools::execute(&runtime, "cronjob_manage", json!({"action": "tick"})).await;
+    let tick: Value = serde_json::from_str(&tick).unwrap();
+    assert_eq!(tick["executed"], 0, "{tick}");
+
+    let status = tools::execute(&runtime, "cronjob_manage", json!({"action": "status"})).await;
+    let status: Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["jobs"], 1, "{status}");
+    assert!(status.get("running").is_some(), "{status}");
+
+    let runs = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "runs", "job_id": job_id}),
+    )
+    .await;
+    let runs: Value = serde_json::from_str(&runs).unwrap();
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 0, "{runs}");
+
+    let incidents =
+        tools::execute(&runtime, "cronjob_manage", json!({"action": "incidents"})).await;
+    let incidents: Value = serde_json::from_str(&incidents).unwrap();
+    assert_eq!(
+        incidents["incidents"].as_array().unwrap().len(),
+        0,
+        "{incidents}"
+    );
+    let bad_state = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "incidents", "state": "bogus"}),
+    )
+    .await;
+    assert!(bad_state.contains("未知 incident 状态"), "{bad_state}");
+
+    let set = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "notepad", "notepad_action": "set", "job_id": job_id, "key": "last_seen", "value": "v1.2"}),
+    )
+    .await;
+    assert!(set.contains("\"ok\":true"), "{set}");
+
+    let listed_notepad = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "notepad", "notepad_action": "list", "job_id": job_id}),
+    )
+    .await;
+    let listed_notepad: Value = serde_json::from_str(&listed_notepad).unwrap();
+    assert_eq!(
+        listed_notepad["notepad"][0][0], "last_seen",
+        "{listed_notepad}"
+    );
+    assert_eq!(listed_notepad["notepad"][0][1], "v1.2", "{listed_notepad}");
+
+    let deleted = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "notepad", "notepad_action": "delete", "job_id": job_id, "key": "last_seen"}),
+    )
+    .await;
+    let deleted: Value = serde_json::from_str(&deleted).unwrap();
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+
+    let doctor = tools::execute(&runtime, "cronjob_manage", json!({"action": "doctor"})).await;
+    let doctor: Value = serde_json::from_str(&doctor).unwrap();
+    assert_eq!(doctor["jobs"], 1, "{doctor}");
+    assert!(doctor["issues"].as_array().unwrap().is_empty(), "{doctor}");
+
+    let paused = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "pause", "job_id": job_id}),
+    )
+    .await;
+    let paused: Value = serde_json::from_str(&paused).unwrap();
+    assert_eq!(paused["job"]["state"], "paused", "{paused}");
+
+    let resumed = tools::execute(
+        &runtime,
+        "cronjob_manage",
+        json!({"action": "resume", "job_id": job_id, "run_at": "now"}),
+    )
+    .await;
+    let resumed: Value = serde_json::from_str(&resumed).unwrap();
+    assert_eq!(resumed["job"]["state"], "scheduled", "{resumed}");
+    assert!(
+        resumed["job"]["next_run_at"].as_str().is_some(),
+        "{resumed}"
+    );
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// End-to-end through `tools::execute`: the dispatch name, the toolset
 /// registration and the on-disk layout all have to line up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

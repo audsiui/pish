@@ -1,7 +1,6 @@
 use super::*;
 use crate::daemon::notices::telegram_queue_delivery_with;
 use crate::daemon::queue::restore_queued_admissions_with;
-use crate::daemon::wire::MAX_MESSAGE_CHARS;
 use crate::provider::user_message;
 use crate::tools::{self, ToolRuntime};
 use std::time::Duration;
@@ -793,27 +792,14 @@ async fn start_sleep_process(
 async fn stop_kills_session_background_processes() {
     let (state, session) = test_app(0).await;
     let info = start_sleep_process(&state, &session).await;
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(
-        &state,
-        1,
-        "session.interrupt",
-        json!({"session_id": session.id}),
-        tx,
-    )
-    .await
-    .unwrap();
-    let WireMsg::Response { result, .. } = rx.recv().await.unwrap() else {
-        panic!("expected response");
-    };
-    assert_eq!(result["interrupt"]["status"], "not_running", "{result}");
-    assert_eq!(result["background_killed"], 1, "{result}");
+    assert!(matches!(
+        session.interrupt(None),
+        crate::session::InterruptOutcome::NotRunning
+    ));
+    let killed = state.processes.kill_session(&session.id).await;
+    assert_eq!(killed, 1);
     let polled = state.processes.poll(&info.id).await.unwrap();
     assert_eq!(polled.info.status, crate::process::ProcessStatus::Killed);
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
-        while rx.recv().await.is_some() {}
-    })
-    .await;
     state.sessions.delete(&session.id).await.unwrap();
     let _ = std::fs::remove_dir_all(state.paths.home.clone());
 }
@@ -1200,16 +1186,6 @@ async fn restored_queue_interrupted_delivers_status() {
     let _ = std::fs::remove_dir_all(state.paths.home.clone());
 }
 
-async fn next_response(rx: &mut UnboundedReceiver<WireMsg>) -> Value {
-    loop {
-        match rx.recv().await.expect("daemon message") {
-            WireMsg::Response { result, .. } => return result,
-            WireMsg::Event { .. } => continue,
-            other => panic!("unexpected message: {other:?}"),
-        }
-    }
-}
-
 async fn drain_to_idle(session: &Arc<Session>) {
     session.clear_queue();
     while session.finish_turn().is_some() {}
@@ -1248,46 +1224,39 @@ async fn queue_list_cancel_clear() {
         assert!(outcome.queued);
         admissions.push(outcome.admission_id);
     }
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(
-        &state,
-        1,
-        "session.queue",
-        json!({"session_id": session.id}),
-        tx,
-    )
-    .await
-    .unwrap();
-    let listed = next_response(&mut rx).await;
-    assert_eq!(listed["queued"], 2, "{listed}");
-    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+    let items = session.queue_snapshot();
+    assert_eq!(items.len(), 2);
+    assert_eq!(session.queued_len(), 2);
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(
-        &state,
-        2,
-        "session.queue_cancel",
-        json!({"session_id": session.id, "admission_id": admissions[0]}),
-        tx,
-    )
-    .await
-    .unwrap();
-    let cancelled = next_response(&mut rx).await;
-    assert_eq!(cancelled["cancelled"], true, "{cancelled}");
+    let Some((_, prompt)) = session.remove_queued(&admissions[0]) else {
+        panic!("first admission must still be queued");
+    };
+    let cancelled = state
+        .sessions
+        .store()
+        .cancel_admission(&prompt.admission_id, "user cancelled")
+        .await
+        .unwrap();
+    assert!(cancelled);
+    turn_loop::admission::delete_queue_images(&state.paths, &session.id, &prompt.admission_id);
     assert_eq!(session.queued_len(), 1);
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(
-        &state,
-        3,
-        "session.queue_clear",
-        json!({"session_id": session.id}),
-        tx,
-    )
-    .await
-    .unwrap();
-    let cleared = next_response(&mut rx).await;
-    assert_eq!(cleared["cancelled"], 1, "{cleared}");
+    let prompts = session.clear_queue();
+    let mut cleared = 0usize;
+    for (position, prompt) in prompts.into_iter().enumerate() {
+        if state
+            .sessions
+            .store()
+            .cancel_admission(&prompt.admission_id, "queue cleared")
+            .await
+            .unwrap()
+        {
+            cleared += 1;
+        } else {
+            session.restore_queued_at(position, prompt);
+        }
+    }
+    assert_eq!(cleared, 1);
     assert_eq!(session.queued_len(), 0);
     for admission in &admissions {
         let row = state
@@ -1337,19 +1306,17 @@ async fn queue_cancel_restores_on_db_race() {
         .mark_admission_started(&outcome.admission_id, "turn-race")
         .await
         .unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(
-        &state,
-        1,
-        "session.queue_cancel",
-        json!({"session_id": session.id, "admission_id": outcome.admission_id}),
-        tx,
-    )
-    .await
-    .unwrap();
-    let result = next_response(&mut rx).await;
-    assert_eq!(result["cancelled"], false, "{result}");
-    assert_eq!(result["reason"], "already_started", "{result}");
+    let Some((index, prompt)) = session.remove_queued(&outcome.admission_id) else {
+        panic!("admission must be queued");
+    };
+    let cancelled = state
+        .sessions
+        .store()
+        .cancel_admission(&prompt.admission_id, "user cancelled")
+        .await
+        .unwrap();
+    assert!(!cancelled);
+    session.restore_queued_at(index, prompt);
     assert_eq!(session.queued_len(), 1, "the prompt must be restored");
     drain_to_idle(&session).await;
     state.sessions.delete(&session.id).await.unwrap();
@@ -1403,30 +1370,13 @@ async fn notice_preempts_user_queue() {
 async fn compact_does_not_block_other_requests() {
     let (state, session) = test_app(0).await;
     let started = std::time::Instant::now();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(
-        &state,
-        1,
-        "session.compact",
-        json!({"session_id": session.id}),
-        tx,
-    )
-    .await
-    .unwrap();
-    let compact = next_response(&mut rx).await;
-    assert_eq!(compact["started"], true, "{compact}");
-    assert!(
-        compact["turn_id"]
-            .as_str()
-            .is_some_and(|turn_id| turn_id.starts_with("compact-")),
-        "{compact}"
-    );
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(&state, 2, "runtime.describe", json!({}), tx)
+    let (events, _rx) = turn_events();
+    let turn_id = crate::compression::start_compaction(state.clone(), session.clone(), events)
         .await
         .unwrap();
-    let describe = next_response(&mut rx).await;
-    assert!(describe.get("telegram_health").is_some(), "{describe}");
+    assert!(turn_id.starts_with("compact-"), "{turn_id}");
+    let describe = crate::report::RuntimeReport::collect(&state).await.unwrap();
+    assert_eq!(describe.telegram_health.state, "disabled");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
         "compaction must not block the dispatch loop"
@@ -1454,25 +1404,11 @@ async fn session_messages_returns_recent_with_limit() {
             .await
             .unwrap();
     }
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(
-        &state,
-        7,
-        "session.messages",
-        json!({"session_id": session.id, "limit": 2}),
-        tx,
-    )
-    .await
-    .unwrap();
-    let WireMsg::Response { id, result } = rx.recv().await.unwrap() else {
-        panic!("expected response");
-    };
-    assert_eq!(id, 7);
-    let messages = result["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2, "{result}");
-    assert_eq!(messages[0]["content"], "message-3");
-    assert_eq!(messages[1]["content"], "message-4");
-    assert_eq!(result["total"], 5);
+    let (messages, total, _filtered) = session.page_messages(2, None);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].content, "message-3");
+    assert_eq!(messages[1].content, "message-4");
+    assert_eq!(total, 5);
 }
 
 fn queued_prompt(text: &str, events: &TurnEvents) -> crate::session::QueuedPrompt {
@@ -1548,6 +1484,43 @@ async fn delete_removes_attachments_and_route() {
 }
 
 #[tokio::test]
+async fn session_delete_tool_removes_idle_sessions_and_refuses_busy() {
+    let (state, current) = test_app(0).await;
+    let victim = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let runtime = test_runtime(&state, &current);
+
+    let deleted =
+        tools::execute(&runtime, "session_delete", json!({"session_id": victim.id})).await;
+    let deleted: Value = serde_json::from_str(&deleted).unwrap();
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    assert!(state.sessions.get(&victim.id).await.is_err());
+
+    let (events, _rx) = turn_events();
+    assert!(matches!(
+        current
+            .begin_or_enqueue(queued_prompt("blocker", &events), QueuePlacement::Back, 32)
+            .unwrap(),
+        StartOutcome::Started(_)
+    ));
+    let busy = tools::execute(
+        &runtime,
+        "session_delete",
+        json!({"session_id": current.id}),
+    )
+    .await;
+    assert!(busy.contains("会话正忙"), "{busy}");
+    assert!(state.sessions.get(&current.id).await.is_ok());
+
+    let _ = current.finish_turn();
+    state.sessions.delete(&current.id).await.unwrap();
+    let _ = std::fs::remove_dir_all(state.paths.home.clone());
+}
+
+#[tokio::test]
 async fn compaction_hands_queued_prompt_to_running_state() {
     let (state, session) = test_app(0).await;
     assert!(session.begin_compaction());
@@ -1591,68 +1564,21 @@ async fn session_usage_reports_context_and_counts() {
         .push_message(state.sessions.store(), "user", "hi")
         .await
         .unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(
-        &state,
-        12,
-        "session.usage",
-        json!({"session_id": session.id}),
-        tx,
-    )
-    .await
-    .unwrap();
-    let result = next_response(&mut rx).await;
-    assert_eq!(result["session"]["model"], "m");
-    assert_eq!(result["messages"], 1);
-    assert_eq!(result["compressions"], 0);
-    assert_eq!(result["context"]["window"], 128_000);
-    assert!(
-        result["context"]["used"]
-            .as_u64()
-            .is_some_and(|used| used > 0),
-        "{result}"
-    );
-    assert_eq!(result["context"]["threshold"], 0.5);
-    assert_eq!(result["context"]["keep_last"], 20);
-    assert_eq!(result["model_priced"], false);
-    assert_eq!(result["busy"], false);
-    assert_eq!(result["queued"], 0);
-    state.sessions.delete(&session.id).await.unwrap();
-    let _ = std::fs::remove_dir_all(state.paths.home.clone());
-}
-
-#[tokio::test]
-async fn session_messages_truncates_large_content() {
-    let (state, session) = test_app(0).await;
-    session
-        .push_message(
-            state.sessions.store(),
-            "user",
-            &"x".repeat(MAX_MESSAGE_CHARS + 10),
-        )
+    let report = crate::report::session_report(&state, &session)
         .await
         .unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch(
-        &state,
-        8,
-        "session.messages",
-        json!({"session_id": session.id, "limit": 1}),
-        tx,
-    )
-    .await
-    .unwrap();
-    let WireMsg::Response { result, .. } = rx.recv().await.unwrap() else {
-        panic!("expected response");
-    };
-    let message = &result["messages"][0];
-    assert_eq!(message["truncated"], true);
-    assert!(
-        message["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("[truncated]")
-    );
+    assert_eq!(report.session.model, "m");
+    assert_eq!(report.messages, 1);
+    assert_eq!(report.compressions, 0);
+    assert_eq!(report.context.window, 128_000);
+    assert!(report.context.used > 0);
+    assert_eq!(report.context.threshold, 0.5);
+    assert_eq!(report.context.keep_last, 20);
+    assert!(!report.model_priced);
+    assert!(!report.busy);
+    assert_eq!(report.queued, 0);
+    state.sessions.delete(&session.id).await.unwrap();
+    let _ = std::fs::remove_dir_all(state.paths.home.clone());
 }
 
 #[tokio::test]

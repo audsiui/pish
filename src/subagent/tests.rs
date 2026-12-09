@@ -517,13 +517,7 @@ fn result(subagent_id: &str, summary: Option<&str>) -> SubagentResult {
 async fn notice_watch_tags_only_notice_turns() {
     let server = spawn(Vec::new()).await;
     let harness = harness(server.port, |_| {}).await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let notice_events = harness.session.notice_events().subscribe();
-    tokio::spawn(crate::daemon::wire_forward_notice(
-        harness.session.id.clone(),
-        notice_events,
-        tx,
-    ));
+    let mut notice_rx = harness.session.notice_events().subscribe();
     let (events, _stream) = crate::turn::turn_events();
     let context = |notice: bool| crate::turn_loop::TurnContext {
         state: harness.state.clone(),
@@ -545,18 +539,16 @@ async fn notice_watch_tags_only_notice_turns() {
             text: "subagent says hi".to_string(),
         },
     );
-    let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let message = tokio::time::timeout(Duration::from_secs(5), notice_rx.recv())
         .await
-        .expect("notice event reaches the wire")
-        .expect("wire channel open");
+        .expect("notice event reaches the hub")
+        .expect("notice channel open");
     match message {
-        crate::protocol::WireMsg::Event { event, data } => {
-            assert_eq!(event, "text.delta");
-            assert_eq!(data["notice"], true, "{data}");
-            assert_eq!(data["session_id"], harness.session.id.as_str());
-            assert_eq!(data["text"], "subagent says hi");
+        crate::turn::TurnEvent::Text { turn_id, text } => {
+            assert_eq!(turn_id, "turn-notice");
+            assert_eq!(text, "subagent says hi");
         }
-        other => panic!("unexpected wire message: {other:?}"),
+        other => panic!("unexpected notice event: {other:?}"),
     }
     // A normal turn's events must not leak into the notice hub.
     crate::turn_loop::emit(
@@ -567,7 +559,7 @@ async fn notice_watch_tags_only_notice_turns() {
         },
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(150), rx.recv())
+        tokio::time::timeout(Duration::from_millis(150), notice_rx.recv())
             .await
             .is_err(),
         "a foreground turn must not appear as a background result"

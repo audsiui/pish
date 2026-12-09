@@ -149,6 +149,7 @@ pub struct QueueItem {
     pub created_at: String,
 }
 
+#[allow(dead_code)] // Attach bookkeeping read by restored-queue recovery and tests.
 pub enum AttachResult {
     Attached {
         events: TurnEvents,
@@ -349,12 +350,12 @@ pub struct Session {
     pub(super) tool_calls: Mutex<crate::transcript::ToolCallCache>,
     pub(super) state: Mutex<SessionState>,
     pub(super) notices: Mutex<Vec<SessionNotice>>,
-    /// Corrections queued by `/steer`; appended only at round boundaries so a
-    /// user row can never split an assistant tool-call group.
+    /// Corrections queued for a running turn; appended only at round
+    /// boundaries so a user row can never split an assistant tool-call group.
     pub(super) steering: Mutex<Vec<String>>,
     pub(super) current_turn: Mutex<Option<CurrentTurn>>,
-    /// Mirrors the notice-turn event stream so a late-joining CLI can render
-    /// subagent result turns that started before it connected.
+    /// Mirrors the notice-turn event stream so a late-joining consumer can
+    /// render subagent result turns that started before it connected.
     pub(super) notice_events: TurnEvents,
     /// The one question a live turn may be blocked on (see `PendingClarify`).
     pub(super) pending_clarify: Mutex<Option<PendingClarify>>,

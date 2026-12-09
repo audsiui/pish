@@ -12,7 +12,6 @@ use crate::turn::TurnInput;
 use super::commands_ops::{
     cmd_compact, cmd_discard, cmd_memory, cmd_queue, cmd_restart, cmd_status, cmd_update, cmd_usage,
 };
-use super::cron_commands::cron_command;
 use super::dispatch::HELP;
 use super::events::interrupt_message;
 use super::ingest::telegram_submission_id;
@@ -105,153 +104,6 @@ pub(crate) async fn handle_command(
                 reply(bot, chat_id, &message, Some(trigger)).await?;
             }
         }
-        "/delete" => {
-            let Some(info) =
-                crate::telegram::interaction::delete_target(&state, route, arg).await?
-            else {
-                reply(
-                    bot,
-                    chat_id,
-                    "当前没有会话，或序号超出范围。",
-                    Some(trigger),
-                )
-                .await?;
-                return Ok(());
-            };
-            crate::telegram::interaction::send_delete_prompt(bot, chat_id, &info, trigger).await?;
-        }
-        "/search" => {
-            if arg.is_empty() {
-                reply(bot, chat_id, "用法: /search <query>", Some(trigger)).await?;
-            } else {
-                let rows = state
-                    .sessions
-                    .store()
-                    .search_messages(arg, 20, crate::store::SearchOptions::default())
-                    .await?;
-                if rows.is_empty() {
-                    reply(bot, chat_id, "没有匹配结果。", Some(trigger)).await?;
-                } else {
-                    let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
-                    for row in rows {
-                        let line = format!(
-                            "  #{seq} {id} [{role}] {snippet}",
-                            seq = row.seq,
-                            id = row.message_id,
-                            role = row.role,
-                            snippet = row.snippet
-                        );
-                        match groups.iter_mut().find(|group| group.0 == row.session_id) {
-                            Some(group) => group.2.push(line),
-                            None => {
-                                groups.push((row.session_id.clone(), row.title.clone(), vec![line]))
-                            }
-                        }
-                    }
-                    let mut text = String::new();
-                    for (session_id, title, lines) in groups {
-                        text.push_str(&format!("\n{title}  {session_id}\n"));
-                        for line in lines.iter().take(3) {
-                            text.push_str(line);
-                            text.push('\n');
-                        }
-                    }
-                    text.push_str(
-                        "\n使用 /read <message_id> [window] 查看上下文；/resume <id> 恢复会话。",
-                    );
-                    reply(bot, chat_id, &text, Some(trigger)).await?;
-                }
-            }
-        }
-        "/history" => {
-            let Some(session) = current_route_session(&state, route).await? else {
-                reply(bot, chat_id, "当前没有会话。", Some(trigger)).await?;
-                return Ok(());
-            };
-            let (limit, before_seq) = match parse_history_args(arg) {
-                Ok(parsed) => parsed,
-                Err(message) => {
-                    reply(bot, chat_id, &message, Some(trigger)).await?;
-                    return Ok(());
-                }
-            };
-            let store = state.sessions.store();
-            let (messages, has_more, oldest_seq) = if let Some(before_seq) = before_seq {
-                let messages = store
-                    .load_messages_before(&session.id, before_seq, limit)
-                    .await?;
-                (messages, false, None)
-            } else {
-                let all = store.load_messages(&session.id).await?;
-                let start = all.len().saturating_sub(limit);
-                let oldest = all.get(start).map(|message| message.seq);
-                (all[start..].to_vec(), start > 0, oldest)
-            };
-            if messages.is_empty() {
-                reply(bot, chat_id, "（没有可显示的历史）", Some(trigger)).await?;
-                return Ok(());
-            }
-            let mut text = messages
-                .iter()
-                .map(|message| {
-                    let content = truncate(&clean_message_text(&message.content), 400);
-                    format!("[{role}] {content}", role = message.role)
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if has_more && let Some(oldest_seq) = oldest_seq {
-                text.push_str(&format!(
-                    "\n\n（更早消息: /history {limit} --before {oldest_seq}）"
-                ));
-            }
-            reply(bot, chat_id, &text, Some(trigger)).await?;
-        }
-        "/read" => {
-            let (message_id, window) = match parse_read_args(arg) {
-                Ok(parsed) => parsed,
-                Err(message) => {
-                    reply(bot, chat_id, &message, Some(trigger)).await?;
-                    return Ok(());
-                }
-            };
-            let store = state.sessions.store();
-            let Some(message) = store.load_message_by_id(message_id).await? else {
-                reply(
-                    bot,
-                    chat_id,
-                    &format!("消息不存在: {message_id}"),
-                    Some(trigger),
-                )
-                .await?;
-                return Ok(());
-            };
-            let messages = store
-                .load_messages_around(&message.session_id, message_id, window)
-                .await?;
-            if messages.is_empty() {
-                reply(
-                    bot,
-                    chat_id,
-                    &format!("该消息没有可读取的上下文: {message_id}"),
-                    Some(trigger),
-                )
-                .await?;
-                return Ok(());
-            }
-            let text = messages
-                .iter()
-                .map(|row| {
-                    let marker = if row.id == message_id { " ←" } else { "" };
-                    format!(
-                        "[{}] {}{marker}",
-                        row.role,
-                        truncate(&clean_message_text(&row.content), 2000)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            reply(bot, chat_id, &text, Some(trigger)).await?;
-        }
         "/model" => {
             if arg.is_empty() {
                 reply(bot, chat_id, "用法: /model <name>", Some(trigger)).await?;
@@ -337,6 +189,26 @@ pub(crate) async fn handle_command(
                 }
             }
         }
+        "/refresh" => {
+            if let Some(session) = current_route_session(&state, route).await? {
+                crate::daemon::refresh_system_prompt(&state, &session).await?;
+                reply(
+                    bot,
+                    chat_id,
+                    "系统提示已刷新（下一次模型请求时生效）",
+                    Some(trigger),
+                )
+                .await?;
+            } else {
+                reply(
+                    bot,
+                    chat_id,
+                    "当前没有会话；先发一条消息或 /new。",
+                    Some(trigger),
+                )
+                .await?;
+            }
+        }
         "/title" => {
             if arg.is_empty() {
                 reply(bot, chat_id, "用法: /title <text>", Some(trigger)).await?;
@@ -402,7 +274,10 @@ pub(crate) async fn handle_command(
                             bot,
                             chat_id,
                             session,
-                            TurnInput::text(prompt),
+                            TurnInput {
+                                origin: Some(format!("telegram:{}", chat_id.0)),
+                                ..TurnInput::text(prompt)
+                            },
                             telegram_submission_id(chat_id, trigger),
                             trigger,
                         )
@@ -422,15 +297,14 @@ pub(crate) async fn handle_command(
                 bot,
                 chat_id,
                 session,
-                TurnInput::text(prompt),
+                TurnInput {
+                    origin: Some(format!("telegram:{}", chat_id.0)),
+                    ..TurnInput::text(prompt)
+                },
                 telegram_submission_id(chat_id, trigger),
                 trigger,
             )
             .await?;
-        }
-        "/cron" => {
-            let message = cron_command(&state, arg).await;
-            reply(bot, chat_id, &message, Some(trigger)).await?;
         }
         _ => {
             reply(bot, chat_id, "未知命令，/help 查看", Some(trigger)).await?;
@@ -438,50 +312,4 @@ pub(crate) async fn handle_command(
     }
 
     Ok(())
-}
-
-pub(crate) fn clean_message_text(text: &str) -> String {
-    text.chars()
-        .filter(|ch| *ch == '\n' || *ch == '\t' || !ch.is_control())
-        .collect()
-}
-
-pub(crate) fn parse_history_args(arg: &str) -> std::result::Result<(usize, Option<i64>), String> {
-    let usage = "用法: /history [N] [--before <seq>]（N 为 1–100）";
-    let mut limit = 100usize;
-    let mut before_seq = None;
-    let mut tokens = arg.split_whitespace();
-    while let Some(token) = tokens.next() {
-        if token == "--before" {
-            let Some(value) = tokens.next() else {
-                return Err(usage.to_string());
-            };
-            match value.parse::<i64>() {
-                Ok(seq) if seq > 0 => before_seq = Some(seq),
-                _ => return Err(usage.to_string()),
-            }
-            continue;
-        }
-        match token.parse::<usize>() {
-            Ok(value) => limit = value.clamp(1, 100),
-            Err(_) => return Err(usage.to_string()),
-        }
-    }
-    Ok((limit, before_seq))
-}
-
-pub(crate) fn parse_read_args(arg: &str) -> std::result::Result<(&str, usize), String> {
-    let usage = "用法: /read <message_id> [window]（window 为 1–20）";
-    let mut tokens = arg.split_whitespace();
-    let Some(message_id) = tokens.next() else {
-        return Err(usage.to_string());
-    };
-    let window = match tokens.next() {
-        None => 5,
-        Some(value) => match value.parse::<usize>() {
-            Ok(value) if (1..=20).contains(&value) => value,
-            _ => return Err(usage.to_string()),
-        },
-    };
-    Ok((message_id, window))
 }

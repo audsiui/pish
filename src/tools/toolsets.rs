@@ -14,7 +14,7 @@ pub const TOOLSETS: [(&str, &[&str]); 11] = [
             "search_files",
         ],
     ),
-    ("session", &["session_search"]),
+    ("session", &["session_search", "session_delete"]),
     ("skills", &["skill_view", "skills_list", "skill_manage"]),
     ("memory", &["memory"]),
     ("todo", &["todo_list"]),

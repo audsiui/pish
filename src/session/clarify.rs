@@ -88,6 +88,7 @@ impl Session {
     /// Abandon the question: the waiter wakes as `cancelled`, exactly as if
     /// the turn had been interrupted. Used when the surface switches away and
     /// no one can answer any more.
+    #[cfg(test)] // IPC surface removed; tests exercise abandoned questions.
     pub fn cancel_clarify(&self, id: &str) -> bool {
         let mut slot = self.pending_clarify.lock().expect("lock poisoned");
         if slot.as_ref().is_some_and(|pending| pending.id == id) {

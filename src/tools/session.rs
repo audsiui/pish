@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use super::{ToolRuntime, parse_args, result_json};
+use super::{ToolRuntime, parse_args, result_json, tool_error, tool_ok};
 use crate::store::{SearchOptions, SearchSort, Store};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -37,6 +37,27 @@ pub struct SessionSearchArgs {
 
 pub async fn session_search(runtime: &ToolRuntime, args: Value) -> String {
     result_json(session_search_inner(&runtime.store, args).await)
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SessionDeleteArgs {
+    /// Exact session id to delete; find it with session_search.
+    pub session_id: String,
+}
+
+pub async fn session_delete(runtime: &ToolRuntime, args: Value) -> String {
+    let args: SessionDeleteArgs = match parse_args(args) {
+        Ok(args) => args,
+        Err(err) => return tool_error(err),
+    };
+    let session_id = args.session_id.trim();
+    if session_id.is_empty() {
+        return tool_error("session_id 不能为空");
+    }
+    match runtime.state.delete_session(session_id).await {
+        Ok(()) => tool_ok(json!({"deleted": true, "session_id": session_id})),
+        Err(err) => tool_error(format!("删除失败: {err:#}")),
+    }
 }
 
 async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {

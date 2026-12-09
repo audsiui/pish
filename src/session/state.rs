@@ -169,6 +169,7 @@ impl Session {
 
     /// One page of the in-memory history for the wire/UI, without copying the
     /// whole transcript. Returns `(rows, total, filtered_total)`.
+    #[cfg(test)] // CLI history paging removed; tests pin the store contract.
     pub fn page_messages(
         &self,
         limit: usize,

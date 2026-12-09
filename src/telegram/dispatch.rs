@@ -16,13 +16,10 @@ pub(crate) const HELP: &str = "\
 /help             命令列表
 /new              新建会话
 /resume [id|序号] 列出或恢复会话
-/delete [id|序号] 删除当前或指定会话
-/history [N] [--before <seq>] 查看当前会话历史（可向前翻页）
-/search <query>   搜索历史消息
-/read <id> [N]    读取某条消息前后的上下文（N 默认 5，最大 20）
 /usage            查看当前会话用量、缓存命中与上下文
 /model <name>     切换当前会话模型
 /reasoning [level] 查看或设置思考等级（auto/none/minimal/low/medium/high/xhigh/max；auto = 不发送该字段，用提供商默认）
+/refresh          重建系统提示（下一次模型请求时生效）
 /title <text>     设置会话标题
 /stop             中断当前回合
 /restart [force]  重启 daemon；忙时默认拒绝
@@ -35,8 +32,7 @@ pub(crate) const HELP: &str = "\
 /queue            查看/取消排队消息
 /discard          丢弃未知回合并恢复队列
 /skill [name]     列出或加载技能
-/learn [request]  从代码/文档/对话中提炼技能
-/cron list|show|add|create|pause|resume|remove|run|cancel|status|runs|incidents";
+/learn [request]  从代码/文档/对话中提炼技能";
 
 pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("start", "欢迎使用"),
@@ -44,13 +40,10 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("help", "命令列表"),
     ("new", "新建会话"),
     ("resume", "列出或恢复会话"),
-    ("delete", "删除会话"),
-    ("history", "查看当前会话历史"),
-    ("search", "搜索历史消息"),
-    ("read", "读取消息上下文"),
     ("usage", "查看 token 用量"),
     ("model", "切换当前会话模型"),
     ("reasoning", "查看或设置思考等级"),
+    ("refresh", "重建系统提示"),
     ("title", "设置会话标题"),
     ("stop", "中断当前回合并停止后台子代理"),
     ("restart", "重启 daemon"),
@@ -62,7 +55,6 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("discard", "丢弃未知回合并恢复队列"),
     ("skill", "列出或加载技能"),
     ("learn", "从代码/文档/对话中提炼技能"),
-    ("cron", "管理定时任务"),
 ];
 
 pub async fn run(state: Arc<AppState>, config: TelegramConfig) -> Result<()> {

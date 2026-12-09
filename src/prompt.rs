@@ -121,7 +121,7 @@ pub fn platform_note(origin: Option<&str>, cron: bool) -> Option<&'static str> {
     }
     match origin {
         Some(origin) if origin.starts_with("telegram:") => Some(text::TELEGRAM_PLATFORM_HINT),
-        _ => Some(text::CLI_PLATFORM_HINT),
+        _ => None,
     }
 }
 
@@ -624,18 +624,15 @@ mod tests {
     }
 
     #[test]
-    fn platform_note_selects_cli_telegram_cron() {
-        assert_eq!(platform_note(None, false), Some(text::CLI_PLATFORM_HINT));
+    fn platform_note_selects_telegram_and_cron() {
+        assert_eq!(platform_note(None, false), None);
         assert_eq!(
             platform_note(Some("telegram:42"), false),
             Some(text::TELEGRAM_PLATFORM_HINT)
         );
         assert_eq!(platform_note(Some("telegram:42"), true), None);
         assert_eq!(platform_note(None, true), None);
-        assert_eq!(
-            platform_note(Some("cron"), false),
-            Some(text::CLI_PLATFORM_HINT)
-        );
+        assert_eq!(platform_note(Some("cron"), false), None);
     }
 
     #[test]

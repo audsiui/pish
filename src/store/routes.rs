@@ -11,14 +11,6 @@ impl Store {
         Ok(session_id)
     }
 
-    pub async fn delete_route(&self, route: &str) -> Result<()> {
-        sqlx::query("DELETE FROM routes WHERE route = ?")
-            .bind(route)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     pub async fn set_route(&self, route: &str, session_id: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO routes (route, session_id, updated_at)

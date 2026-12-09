@@ -95,11 +95,10 @@ impl DeliveryOutcome {
 /// Wrap a delivered body with the cron header/footer.
 pub fn wrap_response(job: &CronJob, content: &str) -> String {
     format!(
-        "Cronjob Response: {}\nJob ID: {}\n----------------\n{}\n----------------\nTo stop or manage this job: pish cron pause {id} | pish cron resume {id} | pish cron remove {id}",
+        "Cronjob Response: {}\nJob ID: {}\n----------------\n{}\n----------------\nTo pause, resume, or remove this job, ask the assistant in chat.",
         job.name,
         job.id,
-        content.trim(),
-        id = job.id
+        content.trim()
     )
 }
 
@@ -112,13 +111,11 @@ pub fn failure_text(
     extra: Option<&str>,
 ) -> String {
     let mut text = format!(
-        "⚠ Cron job '{}' failed\n\n{}\n\nJob: {}\nTime: {}\nRun again: pish cron run {}\nPause: pish cron pause {}",
+        "⚠ Cron job '{}' failed\n\n{}\n\nJob: {}\nTime: {}\nAsk the assistant to run this job again, or to pause it.",
         job.name,
         error.trim(),
         job.id,
-        chrono::Utc::now().to_rfc3339(),
-        job.id,
-        job.id
+        chrono::Utc::now().to_rfc3339()
     );
     if let Some(extra) = extra.filter(|value| !value.trim().is_empty()) {
         text.push_str("\n\n");
@@ -126,8 +123,7 @@ pub fn failure_text(
     }
     if nudge_threshold > 0 && streak >= nudge_threshold {
         text.push_str(&format!(
-            "\nThis job has failed {streak} runs in a row — worth a review. Fix its prompt/config, or pause it with pish cron pause {id} (resume/remove also available) to stop the noise.",
-            id = job.id
+            "\nThis job has failed {streak} runs in a row — worth a review. Fix its prompt/config, or ask the assistant to pause it (resume/remove also available) to stop the noise."
         ));
     }
     text
@@ -213,11 +209,8 @@ mod tests {
         assert!(text.starts_with("Cronjob Response: daily"), "{text}");
         assert!(text.contains("Job ID: abc123"), "{text}");
         assert!(text.contains("\nhello\n"), "{text}");
-        assert!(text.contains("pish cron pause abc123"), "{text}");
-        assert!(
-            text.trim_end().ends_with("pish cron remove abc123"),
-            "{text}"
-        );
+        assert!(text.contains("ask the assistant in chat"), "{text}");
+        assert!(!text.contains("pish cron"), "{text}");
     }
 
     #[test]

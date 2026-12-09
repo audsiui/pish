@@ -51,14 +51,14 @@ pub(crate) struct TurnContext {
     pub cancel_reason: Arc<Mutex<Option<String>>>,
     pub events: TurnEvents,
     /// The submitting surface renders `ClarifyRequested` and answers it. Set
-    /// by the entry that owns a live viewer; a delivery-only consumer (headless
-    /// CLI, restarted queue delivery) never answers, so clarify must report
-    /// unavailable instead of blocking for the timeout.
+    /// by the entry that owns a live viewer; a delivery-only consumer (restored
+    /// queue delivery) never answers, so clarify must report unavailable
+    /// instead of blocking for the timeout.
     pub clarify_available: bool,
     pub options: TurnOptions,
     /// Set for a notice turn that delivers background subagent results: its
-    /// events are also mirrored to the session's notice stream, which a CLI
-    /// renders as a subagent result rather than the user's own turn.
+    /// events are also mirrored to the session's notice stream, which the chat
+    /// surface renders as a subagent result rather than the user's own turn.
     pub notice: bool,
 }
 

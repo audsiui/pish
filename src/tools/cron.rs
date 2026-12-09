@@ -9,9 +9,11 @@ use crate::tools::{ToolRuntime, parse_args, tool_error, tool_ok};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CronJobArgs {
-    /// One of: create, list, update, pause, resume, remove, run, cancel.
+    /// One of: create, list, update, pause, resume, remove, run, cancel, status, runs, incidents,
+    /// notepad, doctor, tick.
     pub action: String,
-    /// Job id (or a unique job name) for update/pause/resume/remove/run/cancel.
+    /// Job id (or a unique job name) for update/pause/resume/remove/run/cancel, and for
+    /// runs/notepad.
     #[serde(default)]
     pub job_id: Option<String>,
     /// Schedule: 5-field cron, `30m`, `every 2h`, `in 30m`, ISO time, or `every monday 9am`.
@@ -80,6 +82,30 @@ pub struct CronJobArgs {
     /// Include completed/disabled jobs in `list` (default true).
     #[serde(default)]
     pub include_disabled: Option<bool>,
+    /// `create`/`update`: per-run grace window in minutes (max 1440).
+    #[serde(default)]
+    pub grace_minutes: Option<u32>,
+    /// `update`/`resume`: set the next run time (`now` or an ISO timestamp).
+    #[serde(default)]
+    pub run_at: Option<String>,
+    /// `runs`: how many records to return (1-500, default 20).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// `incidents`: filter by state (detected/alerted/resolved/closed).
+    #[serde(default)]
+    pub state: Option<String>,
+    /// `incidents`: close this incident id instead of listing.
+    #[serde(default)]
+    pub incident_id: Option<String>,
+    /// `notepad`: list | get | set | delete (default list).
+    #[serde(default)]
+    pub notepad_action: Option<String>,
+    /// `notepad` key for get/set/delete.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// `notepad` value for set.
+    #[serde(default)]
+    pub value: Option<String>,
 }
 
 pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
@@ -119,7 +145,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 enabled_toolsets: args.enabled_toolsets.clone(),
                 workdir: args.workdir.clone(),
                 timezone: args.timezone.clone(),
-                grace_minutes: None,
+                grace_minutes: args.grace_minutes,
                 paused: args.paused.unwrap_or(false),
                 paused_reason: args.paused_reason.clone().or_else(|| args.reason.clone()),
                 interpreter: None,
@@ -174,10 +200,10 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 clear_enabled_toolsets: args.clear_enabled_toolsets.unwrap_or(false),
                 workdir: args.workdir.clone(),
                 timezone: args.timezone.clone(),
-                grace_minutes: None,
+                grace_minutes: args.grace_minutes,
                 paused: args.paused,
                 paused_reason: args.paused_reason.clone().or_else(|| args.reason.clone()),
-                run_at: None,
+                run_at: args.run_at.clone(),
             };
             match jobs::update_job(&cron.jobs, telegram_enabled, &target, patch) {
                 Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
@@ -198,7 +224,20 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let Some(target) = args.job_id.clone() else {
                 return tool_error("resume 需要 job_id");
             };
-            match jobs::resume_job(&cron.jobs, &target) {
+            let resumed = if let Some(run_at) = args.run_at.clone() {
+                jobs::update_job(
+                    &cron.jobs,
+                    telegram_enabled,
+                    &target,
+                    JobPatch {
+                        run_at: Some(run_at),
+                        ..JobPatch::default()
+                    },
+                )
+            } else {
+                jobs::resume_job(&cron.jobs, &target)
+            };
+            match resumed {
                 Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
                 Err(err) => tool_error(format!("{err:#}")),
             }
@@ -259,8 +298,107 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let cancelled = cron.cancel(&job.id);
             tool_ok(json!({"ok": cancelled, "job_id": job.id}))
         }
+        "status" => match crate::cron::scheduler::status(&runtime.state).await {
+            Ok(status) => tool_ok(status),
+            Err(err) => tool_error(format!("{err:#}")),
+        },
+        "runs" => {
+            let job_id = match args.job_id.clone() {
+                Some(target) => match cron.jobs.resolve(&target) {
+                    Ok(job) => Some(job.id),
+                    Err(err) => return tool_error(format!("{err:#}")),
+                },
+                None => None,
+            };
+            let limit = args.limit.unwrap_or(20).clamp(1, 500);
+            match cron.store.list_executions(job_id.as_deref(), limit).await {
+                Ok(rows) => tool_ok(json!({"runs": rows})),
+                Err(err) => tool_error(format!("{err:#}")),
+            }
+        }
+        "incidents" => {
+            if let Some(id) = args.incident_id.clone() {
+                return match cron.store.ack_incident(&id).await {
+                    Ok(acked) => tool_ok(json!({"acked": acked, "incident_id": id})),
+                    Err(err) => tool_error(format!("{err:#}")),
+                };
+            }
+            if let Some(state) = args.state.as_deref()
+                && !crate::cron::store::INCIDENT_STATES.contains(&state)
+            {
+                return tool_error(format!(
+                    "未知 incident 状态 {state}（可用: {}）",
+                    crate::cron::store::INCIDENT_STATES.join(", ")
+                ));
+            }
+            match cron.store.list_incidents(args.state.as_deref()).await {
+                Ok(rows) => tool_ok(json!({"incidents": rows})),
+                Err(err) => tool_error(format!("{err:#}")),
+            }
+        }
+        "notepad" => {
+            let Some(target) = args.job_id.clone() else {
+                return tool_error("notepad 需要 job_id");
+            };
+            let job = match cron.jobs.resolve(&target) {
+                Ok(job) => job,
+                Err(err) => return tool_error(format!("{err:#}")),
+            };
+            match args.notepad_action.as_deref().unwrap_or("list") {
+                "list" => match cron.store.notepad_list(&job.id).await {
+                    Ok(rows) => tool_ok(json!({"notepad": rows})),
+                    Err(err) => tool_error(format!("{err:#}")),
+                },
+                "get" => {
+                    let Some(key) = args.key.clone() else {
+                        return tool_error("notepad get 需要 key");
+                    };
+                    match cron.store.notepad_get(&job.id, &key).await {
+                        Ok(value) => tool_ok(json!({"key": key, "value": value})),
+                        Err(err) => tool_error(format!("{err:#}")),
+                    }
+                }
+                "set" => {
+                    let (Some(key), Some(value)) = (args.key.clone(), args.value.clone()) else {
+                        return tool_error("notepad set 需要 key 与 value");
+                    };
+                    match cron.store.notepad_set(&job.id, &key, &value).await {
+                        Ok(()) => tool_ok(json!({"ok": true, "key": key})),
+                        Err(err) => tool_error(format!("{err:#}")),
+                    }
+                }
+                "delete" => {
+                    let Some(key) = args.key.clone() else {
+                        return tool_error("notepad delete 需要 key");
+                    };
+                    match cron.store.notepad_delete(&job.id, &key).await {
+                        Ok(deleted) => tool_ok(json!({"deleted": deleted, "key": key})),
+                        Err(err) => tool_error(format!("{err:#}")),
+                    }
+                }
+                other => tool_error(format!(
+                    "未知 notepad action: {other}（可用: list, get, set, delete）"
+                )),
+            }
+        }
+        "doctor" => match cron.jobs.all() {
+            Ok(all) => {
+                let issues = crate::cron::scheduler::doctor_report(
+                    &all,
+                    &cron.cfg,
+                    cron.telegram.enabled(),
+                    cron.jobs.scripts_dir(),
+                );
+                tool_ok(json!({"issues": issues, "jobs": all.len()}))
+            }
+            Err(err) => tool_error(format!("{err:#}")),
+        },
+        "tick" => match crate::cron::scheduler::tick(&runtime.state).await {
+            Ok(executed) => tool_ok(json!({"executed": executed})),
+            Err(err) => tool_error(format!("{err:#}")),
+        },
         other => tool_error(format!(
-            "未知 cronjob action: {other}（可用: create, list, update, pause, resume, remove, run, cancel）"
+            "未知 cronjob action: {other}（可用: create, list, update, pause, resume, remove, run, cancel, status, runs, incidents, notepad, doctor, tick）"
         )),
     }
 }

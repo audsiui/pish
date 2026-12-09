@@ -5,14 +5,13 @@ description: pish 的 CLI 用法、服务与更新方式，以及 config.json �
 
 # pish 使用指南
 
-pish 是单 daemon + CLI/REPL/headless + Telegram 的个人 AI agent。日常操作通过 `pish` 命令和 `~/.pish/config.json` 完成。
+pish 是单 daemon + 运维 CLI + Telegram 的个人 AI agent。日常对话在 Telegram 里进行；`pish` 只负责安装、服务、排障和升级，配置保存在 `~/.pish/config.json`。
 
 ## 常用命令
 
 | 命令 | 作用 |
 |---|---|
-| `pish` | 进入交互式 REPL |
-| `pish -p "..."` | 非交互执行一条提示词 |
+| `pish` | 打印命令帮助 |
 | `pish setup` | 交互式写配置，安装并启动系统服务 |
 | `pish start` | 后台启动 daemon |
 | `pish daemon` | 前台运行 daemon（调试用） |
@@ -23,8 +22,8 @@ pish 是单 daemon + CLI/REPL/headless + Telegram 的个人 AI agent。日常操
 | `pish logs [-f]` | 查看日志；`-f` 跟随 |
 | `pish update [--check] [--force]` | 检查/安装更新；`--force` 忽略忙碌和开发构建检查 |
 | `pish config get/set` | 读写配置 |
-| `pish sessions list/show/rm` | 会话管理 |
-| `pish cron ...` | 定时任务管理 |
+
+会话管理：`/new`、`/resume` 在 Telegram 里完成；历史检索与会话删除交给 AI（`session_search` / `session_delete` 工具）。定时任务由 AI 用 `cronjob_manage` 创建、暂停、查询或删除；CLI 和 Telegram 都没有 `/cron`、`/history`、`/search`、`/read`、`/delete` 命令。
 
 安装和更新位置：
 
@@ -94,7 +93,6 @@ API key 明文保存；环境变量优先于文件。
 | `review.enabled` | 是否启用后台自我复盘 |
 | `review.max_seconds` | 单次后台自审总时限，0 不限制 |
 | `cron.catch_up_missed` | 停机后是否补跑错过的一次性任务 |
-| `cron.allow_agent_scheduling` | 是否允许 agent 创建 cron |
 | `cron.retry_unreachable` | 目标不可达时是否重试投递 |
 | `cron.preflight` | 创建任务时是否预检脚本/配置 |
 | `cron.wrap_response` | 是否用统一包装发送 cron 结果 |

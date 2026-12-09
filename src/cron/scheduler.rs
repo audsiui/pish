@@ -619,7 +619,7 @@ fn read_heartbeat(path: &Path) -> Option<(i64, Option<u32>)> {
     Some((stamp, pid))
 }
 
-/// Scheduler health for `cron.status`.
+/// Scheduler health for the `cronjob_manage` status action.
 pub async fn status(state: &Arc<AppState>) -> Result<Value> {
     let cron = state.cron.clone();
     let file = cron.jobs.load()?;
@@ -669,7 +669,7 @@ pub async fn status(state: &Arc<AppState>) -> Result<Value> {
     }))
 }
 
-/// Best-effort `doctor` report shared by CLI.
+/// Best-effort `doctor` report for the `cronjob_manage` doctor action.
 pub fn doctor_report(
     state_jobs: &[CronJob],
     cfg: &CronConfig,

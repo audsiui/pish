@@ -2,7 +2,6 @@ mod album_flow;
 mod client;
 mod commands;
 mod commands_ops;
-mod cron_commands;
 mod dispatch;
 mod events;
 mod ingest;
@@ -32,11 +31,11 @@ pub use sending::{send_file, send_text, send_text_with_id};
 pub(crate) use session_route::current_route_session;
 
 #[cfg(test)]
-pub(crate) use commands::{parse_history_args, parse_read_args};
-#[cfg(test)]
 pub(crate) use commands_ops::{UpdateGate, update_gate};
 #[cfg(test)]
 pub(crate) use dispatch::COMMANDS;
+#[cfg(test)]
+pub(crate) use dispatch::HELP;
 #[cfg(test)]
 pub(crate) use events::{ReplySegments, interrupt_message};
 #[cfg(test)]

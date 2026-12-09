@@ -68,9 +68,7 @@ async fn reasoning_carrier_round_trips_and_legacy_rows_stay_null() {
         "a pre-migration row keeps the legacy default"
     );
 
-    // The other single-row read paths must carry the column too.
-    let by_id = store.load_message_by_id("m1").await.unwrap().unwrap();
-    assert_eq!(by_id.reasoning_carrier.as_deref(), Some("reasoning"));
+    // The window read must carry the column too.
     let around = store.load_messages_around("s1", "m2", 1).await.unwrap();
     assert!(
         around

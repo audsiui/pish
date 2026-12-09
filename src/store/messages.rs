@@ -115,19 +115,6 @@ impl Store {
         Ok(())
     }
 
-    pub async fn load_message_by_id(&self, id: &str) -> Result<Option<MessageRow>> {
-        let row = sqlx::query_as::<_, MessageRow>(
-            "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
-                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
-                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count
-             FROM messages WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
-    }
-
     /// Read the window of stored rows around one search hit so the model can
     /// see what the match was part of. Archived (compressed-away) rows are
     /// included: the hit may itself be archived.

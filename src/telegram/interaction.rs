@@ -1,7 +1,7 @@
-//! Telegram inline pickers: the button surface for `/resume`, `/delete` and
-//! (later) agent questions. Text commands stay in `telegram.rs`; this module
-//! owns callback data, keyboards and the callback handler so the two surfaces
-//! do not grow into each other.
+//! Telegram inline pickers: the button surface for `/resume` and agent
+//! questions. Text commands stay in `telegram.rs`; this module owns callback
+//! data, keyboards and the callback handler so the two surfaces do not grow
+//! into each other.
 //!
 //! Callback data is the only state these pickers need: every action carries
 //! the id it acts on, so a stale button fails visibly ("已过期") instead of
@@ -21,15 +21,11 @@ use crate::telegram::{
 };
 
 const RESUME: &str = "pk:rs:";
-const DELETE_YES: &str = "pk:dyes:";
-const DELETE_NO: &str = "pk:dno:";
 const CLARIFY: &str = "cl:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerAction {
     Resume(String),
-    DeleteYes(String),
-    DeleteNo(String),
     Clarify {
         session_id: String,
         clarify_id: String,
@@ -51,12 +47,6 @@ pub enum ClarifyAction {
 pub fn parse(data: &str) -> Option<PickerAction> {
     if let Some(id) = data.strip_prefix(RESUME) {
         return Some(PickerAction::Resume(id.to_string()));
-    }
-    if let Some(id) = data.strip_prefix(DELETE_YES) {
-        return Some(PickerAction::DeleteYes(id.to_string()));
-    }
-    if let Some(id) = data.strip_prefix(DELETE_NO) {
-        return Some(PickerAction::DeleteNo(id.to_string()));
     }
     parse_clarify(data)
 }
@@ -106,27 +96,11 @@ pub fn resume_keyboard(sessions: &[SessionInfo]) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(rows)
 }
 
-pub fn delete_confirm_keyboard(session_id: &str) -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![vec![
-        InlineKeyboardButton::callback("确认删除", format!("{DELETE_YES}{session_id}")),
-        InlineKeyboardButton::callback("取消", format!("{DELETE_NO}{session_id}")),
-    ]])
-}
-
 /// The listing text that sits above `resume_keyboard`.
 pub fn resume_prompt(sessions: &[SessionInfo]) -> String {
     format!(
         "选择要恢复的会话（共 {} 个）：\n点按钮即可；也可以继续用 /resume <序号|id>。",
         sessions.len()
-    )
-}
-
-/// The confirmation text for `/delete` and the button path.
-pub fn delete_prompt(info: &SessionInfo) -> String {
-    format!(
-        "删除会话《{}》？\n{}\n\n此操作不可撤销；会话中的附件也会一起删除。",
-        title_or_id(info),
-        info.id
     )
 }
 
@@ -146,38 +120,6 @@ pub async fn switch_session(state: &AppState, route: &str, target: Arc<Session>)
         }
     }
     Ok(message)
-}
-
-/// Resolve a `/delete` argument (sequence number or id) without deleting.
-pub async fn delete_target(
-    state: &AppState,
-    route: &str,
-    arg: &str,
-) -> Result<Option<SessionInfo>> {
-    let target = if arg.trim().is_empty() {
-        state
-            .sessions
-            .store()
-            .get_route(route)
-            .await?
-            .map(|id| id.to_string())
-    } else if let Ok(index) = arg.trim().parse::<usize>() {
-        state
-            .sessions
-            .list(20, false)
-            .await?
-            .get(index.saturating_sub(1))
-            .map(|item| item.id.clone())
-    } else {
-        Some(arg.trim().to_string())
-    };
-    let Some(target) = target else {
-        return Ok(None);
-    };
-    match state.sessions.get(&target).await {
-        Ok(session) => Ok(Some(session.info())),
-        Err(_) => Ok(None),
-    }
 }
 
 /// The callback_query endpoint. Every branch answers the query (a button with
@@ -241,42 +183,6 @@ pub async fn handle_callback(
                 .await;
             }
         },
-        PickerAction::DeleteYes(session_id) => {
-            let was_current = state
-                .sessions
-                .store()
-                .get_route(&route)
-                .await?
-                .is_some_and(|current| current == session_id);
-            match state.delete_session(&session_id).await {
-                Ok(()) => {
-                    if was_current {
-                        let _ = state.sessions.store().delete_route(&route).await;
-                    }
-                    edit_card(
-                        &bot,
-                        chat_id,
-                        message_id,
-                        &format!("已删除会话: {session_id}"),
-                        None,
-                    )
-                    .await;
-                    let _ = bot.answer_callback_query(query.id).text("已删除").await;
-                }
-                Err(err) => {
-                    // Not an expiry: say what actually went wrong.
-                    edit_card(
-                        &bot,
-                        chat_id,
-                        message_id,
-                        &format!("删除失败: {err:#}"),
-                        None,
-                    )
-                    .await;
-                    let _ = bot.answer_callback_query(query.id).text("删除失败").await;
-                }
-            }
-        }
         PickerAction::Clarify {
             session_id,
             clarify_id,
@@ -293,17 +199,6 @@ pub async fn handle_callback(
                 action,
             )
             .await;
-        }
-        PickerAction::DeleteNo(session_id) => {
-            edit_card(
-                &bot,
-                chat_id,
-                message_id,
-                &format!("已取消删除。\n{session_id}"),
-                None,
-            )
-            .await;
-            let _ = bot.answer_callback_query(query.id).text("已取消").await;
         }
     }
     Ok(())
@@ -357,14 +252,6 @@ async fn edit_card(
     }
 }
 
-fn title_or_id(info: &SessionInfo) -> &str {
-    if info.title.trim().is_empty() {
-        &info.id
-    } else {
-        info.title.trim()
-    }
-}
-
 /// Button labels are capped by Telegram (64 bytes); keep the title readable
 /// and let the id live in the callback payload instead.
 fn button_label(title: &str) -> String {
@@ -379,21 +266,6 @@ fn button_label(title: &str) -> String {
         out.push('…');
     }
     out
-}
-
-/// `/delete` entry shared by the text command and the button flow.
-pub async fn send_delete_prompt(
-    bot: &Bot,
-    chat_id: ChatId,
-    info: &SessionInfo,
-    reply_to: MessageId,
-) -> Result<()> {
-    bot.send_message(chat_id, truncate(&delete_prompt(info), MAX_MESSAGE_UTF16))
-        .reply_markup(delete_confirm_keyboard(&info.id))
-        .reply_parameters(reply_parameters(reply_to))
-        .await
-        .context("发送删除确认失败")?;
-    Ok(())
 }
 
 /// Send the card for one pending question. The message id is returned so the
@@ -775,18 +647,9 @@ mod tests {
     #[test]
     fn callback_data_round_trips_under_telegram_limit() {
         let id = "12345678-1234-1234-1234-123456789012";
-        for payload in [
-            format!("{RESUME}{id}"),
-            format!("{DELETE_YES}{id}"),
-            format!("{DELETE_NO}{id}"),
-        ] {
-            assert!(payload.len() <= 64, "{payload} is {} bytes", payload.len());
-            assert!(parse(&payload).is_some(), "{payload}");
-        }
-        assert_eq!(
-            parse(&format!("{RESUME}{id}")),
-            Some(PickerAction::Resume(id.to_string()))
-        );
+        let payload = format!("{RESUME}{id}");
+        assert!(payload.len() <= 64, "{payload} is {} bytes", payload.len());
+        assert_eq!(parse(&payload), Some(PickerAction::Resume(id.to_string())));
         assert!(parse("pk:unknown").is_none());
     }
 

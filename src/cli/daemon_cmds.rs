@@ -1,8 +1,5 @@
 use super::*;
 
-use super::session_view::fetch_messages;
-use super::session_view::init_session;
-use super::stream::submit_and_stream;
 pub(crate) fn status(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     let service = crate::service::status(paths);
     match rt.block_on(IpcClient::connect(paths)) {
@@ -120,65 +117,4 @@ pub(crate) fn busy_sessions(paths: &PishPaths, rt: &Runtime) -> Vec<String> {
             })
             .unwrap_or_default()
     })
-}
-
-pub(crate) fn daemon_call(
-    paths: &PishPaths,
-    rt: &Runtime,
-    method: &str,
-    params: Value,
-) -> Result<Value> {
-    let mut client = rt
-        .block_on(IpcClient::connect(paths))
-        .context("daemon 未运行，无法执行该操作")?;
-    rt.block_on(client.call(method, params))
-}
-
-pub(crate) async fn headless(
-    paths: &PishPaths,
-    prompt: &str,
-    continue_session: bool,
-    session: Option<&str>,
-    model: Option<&str>,
-) -> Result<()> {
-    let mut client = IpcClient::connect(paths)
-        .await
-        .context("pish daemon 未运行，请先运行 `pish daemon`")?;
-    let init = init_session(&mut client, continue_session, session, model, "ephemeral").await?;
-    let session_id = init.id;
-    let baseline_seq = init.last_seq;
-    match submit_and_stream(&mut client, &session_id, prompt).await {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            eprintln!("错误: {err:#}");
-            match IpcClient::connect(paths).await {
-                Ok(mut fresh) => {
-                    let mut recovered = false;
-                    if let Ok(page) = fetch_messages(&mut fresh, &session_id, 100, None).await {
-                        for message in &page.messages {
-                            let seq = message.get("seq").and_then(Value::as_i64).unwrap_or(0);
-                            if seq <= baseline_seq
-                                || message.get("role").and_then(Value::as_str) != Some("assistant")
-                            {
-                                continue;
-                            }
-                            if let Some(content) = message.get("content").and_then(Value::as_str)
-                                && !content.trim().is_empty()
-                            {
-                                println!("{content}");
-                                recovered = true;
-                            }
-                        }
-                    }
-                    if !recovered {
-                        eprintln!(
-                            "已重连，但还没有看到新的助手消息；可运行 `pish sessions show {session_id}` 查看。"
-                        );
-                    }
-                }
-                Err(reconnect) => eprintln!("重连失败: {reconnect:#}"),
-            }
-            Err(err)
-        }
-    }
 }

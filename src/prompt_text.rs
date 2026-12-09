@@ -224,9 +224,6 @@ Complete this task using the tools available to you. When finished, provide a cl
 
 Keep your final summary tight: lead with outcomes, prefer bullet points over paragraphs, and do not replay your whole process. Your response is returned to the parent agent as a summary; overlong summaries crowd out the parent's context window.";
 
-/// Per-turn note for the terminal CLI surface (pish prints raw text).
-pub const CLI_PLATFORM_HINT: &str = "You are in a terminal-based CLI. Prefer plain text; avoid Markdown tables and wide layouts; keep answers compact.";
-
 /// Per-turn note for the Telegram surface.
 pub const TELEGRAM_PLATFORM_HINT: &str = "You are on Telegram. Prefer short messages; wide tables degrade unless rich messages are enabled; long answers are split automatically — write normally.";
 

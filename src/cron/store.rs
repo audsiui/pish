@@ -577,20 +577,6 @@ fn now() -> String {
     Utc::now().to_rfc3339()
 }
 
-pub fn describe_execution(row: &ExecutionRow) -> String {
-    let mut line = format!(
-        "{} {} job={} source={} {}",
-        row.id, row.status, row.job_id, row.source, row.claimed_at
-    );
-    if let Some(error) = row.error.as_deref().filter(|value| !value.is_empty()) {
-        line.push_str(&format!("\n  error: {error}"));
-    }
-    if let Some(detail) = row.detail.as_deref().filter(|value| !value.is_empty()) {
-        line.push_str(&format!("\n  {detail}"));
-    }
-    line
-}
-
 /// Remove cron output files beyond the retention limit (0 keeps everything).
 pub fn prune_output_dir(dir: &Path, retention: usize) -> Result<usize> {
     if retention == 0 {
