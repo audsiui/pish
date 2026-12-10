@@ -4,7 +4,8 @@ use crate::session::Session;
 use super::SubagentResult;
 
 /// Cap each child summary by both the configured static limit and the parent
-/// conversation's remaining headroom.
+/// conversation's remaining headroom, and cap the auxiliary detail fields
+/// (`error` and `missed_steer`) by a fixed limit.
 ///
 /// A cap that would drop text spills the full summary to disk first: the parent
 /// can read the omitted middle with one `read_file`, so truncation costs a tool
@@ -23,8 +24,25 @@ pub(crate) fn apply_summary_budget(
     let headroom = context_window.saturating_sub(used).saturating_sub(reserve);
     // Four characters per token, half the headroom, split across the results.
     let per_result = (headroom as usize * 4 / 2 / results.len().max(1)).max(2_000);
-    let cap = static_cap.min(per_result);
+    apply_result_cap(results, paths, static_cap.min(per_result));
+}
+
+/// Apply the configured static summary cap when the parent session cannot
+/// provide a headroom budget (startup-recovery fallback).
+pub(crate) fn apply_static_summary_budget(
+    results: &mut [SubagentResult],
+    paths: &PishPaths,
+    static_cap: usize,
+) {
+    apply_result_cap(results, paths, static_cap);
+}
+
+const MAX_DETAIL_CHARS: usize = 4_000;
+
+fn apply_result_cap(results: &mut [SubagentResult], paths: &PishPaths, cap: usize) {
     for result in results.iter_mut() {
+        apply_detail_cap(&mut result.error);
+        apply_detail_cap(&mut result.missed_steer);
         let Some(summary) = result.summary.clone() else {
             continue;
         };
@@ -34,6 +52,26 @@ pub(crate) fn apply_summary_budget(
         result.summary = Some(truncate_summary(&summary, result, paths, cap));
         result.summary_truncated = true;
     }
+}
+
+fn apply_detail_cap(field: &mut Option<String>) {
+    let Some(text) = field.as_deref() else {
+        return;
+    };
+    if text.chars().count() <= MAX_DETAIL_CHARS {
+        return;
+    }
+    *field = Some(cap_text(text, MAX_DETAIL_CHARS));
+}
+
+/// Truncate to `max_chars`, appending a marker with the omitted character count.
+pub(crate) fn cap_text(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let head = text.chars().take(max_chars).collect::<String>();
+    format!("{head}... [truncated {} chars]", total - max_chars)
 }
 
 /// Head+tail truncation with the full text stored under `cache/delegation/`.
@@ -175,6 +213,29 @@ mod tests {
         apply_summary_budget_to_one(&mut results[0], &paths, cap);
         assert_eq!(results[0].summary.as_deref(), Some("short"));
         assert!(!results[0].summary_truncated);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn static_budget_caps_summary_and_detail_fields() {
+        let (paths, root) = test_paths();
+        let mut results = [result(&"line\n".repeat(10_000))];
+        results[0].error = Some("error line\n".repeat(10_000));
+        results[0].missed_steer = Some("steer line\n".repeat(10_000));
+        apply_static_summary_budget(&mut results, &paths, 2_000);
+        assert!(results[0].summary_truncated);
+        assert!(
+            results[0]
+                .summary
+                .as_deref()
+                .unwrap()
+                .contains("[... middle omitted ...]")
+        );
+        let error = results[0].error.as_deref().unwrap();
+        assert!(error.contains("[truncated"));
+        assert!(error.chars().count() < 20_000);
+        let steer = results[0].missed_steer.as_deref().unwrap();
+        assert!(steer.contains("[truncated"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

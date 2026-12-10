@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::daemon::AppState;
 use crate::session::SessionNotice;
 
-use super::result::apply_summary_budget;
+use super::result::{apply_static_summary_budget, apply_summary_budget};
 use super::{SubagentResult, SubagentTokens, delivery};
 
 /// Startup recovery: nothing from the previous process can still be running, so
@@ -55,19 +55,37 @@ pub(crate) async fn recover(state: Arc<AppState>) {
         results.sort_by_key(|result| result.task_index);
         // `result_json` keeps the full child output, so a restart must apply
         // the same budget the live path applied before formatting the notice.
-        match state.sessions.resume(&delegation.parent_session_id).await {
-            Ok(parent) => apply_summary_budget(
+        // Only load the parent when a summary actually needs the headroom;
+        // unknown/unfinished runs have no summary to budget.
+        let budget_summary = results.iter().any(|result| result.summary.is_some());
+        if budget_summary {
+            match state.sessions.resume(&delegation.parent_session_id).await {
+                Ok(parent) => apply_summary_budget(
+                    &mut results,
+                    &parent,
+                    &state.paths,
+                    state.config.context_window,
+                    state.config.max_output_tokens,
+                    state.config.delegation.max_summary_chars,
+                ),
+                Err(err) => {
+                    log::warn!(
+                        "恢复子代理结果时无法读取父会话 {}: {err:#}",
+                        delegation.parent_session_id
+                    );
+                    apply_static_summary_budget(
+                        &mut results,
+                        &state.paths,
+                        state.config.delegation.max_summary_chars,
+                    );
+                }
+            }
+        } else {
+            apply_static_summary_budget(
                 &mut results,
-                &parent,
                 &state.paths,
-                state.config.context_window,
-                state.config.max_output_tokens,
                 state.config.delegation.max_summary_chars,
-            ),
-            Err(err) => log::warn!(
-                "恢复子代理结果时无法读取父会话 {}: {err:#}",
-                delegation.parent_session_id
-            ),
+            );
         }
         let text = delivery::format_result_notice(&delegation.delegation_id, &results);
         if !state.subagents.send_notice(SessionNotice {

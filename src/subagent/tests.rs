@@ -693,6 +693,100 @@ async fn result_action_budgets_a_long_summary() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn result_action_caps_goals_and_detail_fields() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let runtime = harness.runtime();
+    let store = harness.state.sessions.store().clone();
+    store
+        .create_subagent_delegation("deleg_caps", &harness.session.id, None)
+        .await
+        .unwrap();
+    let goal = "goal line\n".repeat(1_600);
+    let finished_child = harness
+        .state
+        .sessions
+        .create_kind("m", "system".to_string(), "subagent")
+        .await
+        .unwrap();
+    store
+        .create_subagent_run("sa-0-caps", "deleg_caps", &finished_child.id, 0, &goal)
+        .await
+        .unwrap();
+    let mut payload = result("sa-0-caps", Some("ok"));
+    payload.error = Some("error line\n".repeat(1_000));
+    payload.missed_steer = Some("steer line\n".repeat(1_000));
+    let payload = serde_json::to_string(&payload).unwrap();
+    store
+        .finish_subagent_run("sa-0-caps", "completed", Some(&payload))
+        .await
+        .unwrap();
+
+    let live_child = harness
+        .state
+        .sessions
+        .create_kind("m", "system".to_string(), "subagent")
+        .await
+        .unwrap();
+    store
+        .create_subagent_run("sa-1-caps", "deleg_caps", &live_child.id, 1, &goal)
+        .await
+        .unwrap();
+    harness.state.subagents.register(RunningSubagent {
+        subagent_id: "sa-1-caps".to_string(),
+        delegation_id: "deleg_caps".to_string(),
+        parent_session_id: harness.session.id.clone(),
+        child_session_id: live_child.id.clone(),
+        goal: goal.clone(),
+        started_at: std::time::Instant::now(),
+        status: "running".to_string(),
+        session: live_child,
+        cancel: tokio_util::sync::CancellationToken::new(),
+        tool_count: std::sync::atomic::AtomicU32::new(0),
+        last_tool: std::sync::Mutex::new(String::new()),
+        requests: std::sync::atomic::AtomicU32::new(0),
+        iteration: std::sync::atomic::AtomicU32::new(0),
+        max_iterations: std::sync::atomic::AtomicU32::new(0),
+        last_text: std::sync::Mutex::new(String::new()),
+        last_tool_preview: std::sync::Mutex::new(String::new()),
+        retry: std::sync::Mutex::new(None),
+    });
+
+    let response = super::dispatch::delegate(
+        &runtime,
+        json!({"action": "result", "delegation_id": "deleg_caps"}),
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+    let runs = value["runs"].as_array().unwrap();
+    let finished = runs
+        .iter()
+        .find(|row| row["subagent_id"] == "sa-0-caps")
+        .unwrap();
+    let goal_out = finished["goal"].as_str().unwrap();
+    assert!(
+        goal_out.chars().count() < goal.chars().count(),
+        "goal not capped: {goal_out}"
+    );
+    assert!(goal_out.contains("[truncated"), "{goal_out}");
+    let error = finished["result"]["error"].as_str().unwrap();
+    assert!(error.contains("[truncated"), "{error}");
+    assert!(error.chars().count() < 6_000, "{error}");
+    let steer = finished["result"]["missed_steer"].as_str().unwrap();
+    assert!(steer.contains("[truncated"), "{steer}");
+
+    let running = runs
+        .iter()
+        .find(|row| row["subagent_id"] == "sa-1-caps")
+        .unwrap();
+    let live_goal = running["live"]["goal"].as_str().unwrap();
+    assert!(running["goal"].as_str().unwrap().contains("[truncated"));
+    assert!(live_goal.contains("[truncated"), "{live_goal}");
+    assert_eq!(running["goal"].as_str().unwrap(), live_goal);
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn children_are_hidden_from_list_and_search() {
     let server = spawn(Vec::new()).await;
     let harness = harness(server.port, |_| {}).await;
@@ -1004,11 +1098,8 @@ async fn child_background_processes_are_killed_when_the_child_finishes() {
             .all(|process| process.status != ProcessStatus::Running),
         "nothing the child started may survive: {processes:?}"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), harness.notice_rx.recv())
-            .await
-            .is_err(),
-        "a child-owned process must not start a child notice turn"
-    );
+    // 通知抑制由 `tools::schema_tests::subagents_never_request_background_notices`
+    // 与 daemon 的 `background_process_notify_false_is_silent` 覆盖；这里的 harness
+    // 没有把 ProcessRegistry 接到 notice_tx，进程又被 kill，watcher 本就不会通知。
     harness.cleanup();
 }

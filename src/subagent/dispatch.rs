@@ -10,12 +10,13 @@ use crate::tools::{ToolRuntime, tool_error};
 use crate::turn_loop::TurnOptions;
 
 use super::registry::RunningSubagent;
-use super::result::apply_summary_budget;
+use super::result::{apply_summary_budget, cap_text};
 use super::run::{RunSeed, supervise};
 use super::{BLOCKED_TOOLS, DelegationArgs, DelegationTask, SubagentResult};
 
 const MAX_GOAL_CHARS: usize = 16_000;
 const MAX_CONTEXT_CHARS: usize = 32_000;
+const MAX_RESULT_GOAL_CHARS: usize = 512;
 
 /// The `delegate_task` handler: dispatch, list, steer and stop.
 pub(crate) async fn delegate(runtime: &ToolRuntime, args: Value) -> String {
@@ -177,17 +178,24 @@ async fn read_result(runtime: &ToolRuntime, args: DelegationArgs) -> String {
         .zip(slots)
         .zip(parse_errors)
         .map(|((run, result), parse_error)| {
-            let snapshot = if result.is_none() {
+            // The parent already knows the briefs it sent; repeating a 16k-char
+            // goal (and again inside `live`) would crowd out the results the
+            // caller actually asked for.
+            let goal = cap_text(&run.goal, MAX_RESULT_GOAL_CHARS);
+            let mut snapshot = if result.is_none() {
                 live.iter()
                     .find(|snapshot| snapshot.subagent_id == run.subagent_id)
                     .cloned()
             } else {
                 None
             };
+            if let Some(live) = snapshot.as_mut() {
+                live.goal.clone_from(&goal);
+            }
             json!({
                 "subagent_id": run.subagent_id,
                 "task_index": run.task_index,
-                "goal": run.goal,
+                "goal": goal,
                 "status": run.status,
                 "live": snapshot,
                 "result": result,

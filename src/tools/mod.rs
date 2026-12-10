@@ -465,7 +465,7 @@ async fn terminal(runtime: &ToolRuntime, args: Value) -> String {
         let mut value = json!({"process": info});
         if runtime.session.is_subagent() && requested_notify {
             value["note"] = json!(
-                "子代理的后台进程不会发送完成通知；请在结束前用 process wait 收结果，或用 process kill 停掉。"
+                "子代理的后台进程不会发送完成通知；请在结束前用 process 的 action=\"wait\" 收结果，或用 action=\"kill\" 停掉。只有 terminal background=true 启动的进程会被 daemon 在回合结束时清理。"
             );
         }
         return value.to_string();
@@ -813,5 +813,31 @@ mod tests {
             timeout_budget("clarify", &json!({}), Duration::from_secs(300)),
             Duration::from_secs(330)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn subagent_background_terminal_returns_the_suppression_note() {
+        let server = crate::turn_loop::test_support::spawn(Vec::new()).await;
+        let harness = crate::turn_loop::test_support::harness(server.port, |_| {}).await;
+        let child = harness
+            .state
+            .sessions
+            .create_kind("m", "system".to_string(), "subagent")
+            .await
+            .unwrap();
+        let mut runtime = harness.runtime();
+        runtime.session = child;
+        let cmd = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let response = terminal(&runtime, json!({"command": cmd, "background": true})).await;
+        let value: Value = serde_json::from_str(&response).unwrap();
+        let note = value["note"].as_str().unwrap();
+        assert!(note.contains("action=\"wait\""), "{note}");
+        let id = value["process"]["id"].as_str().unwrap();
+        runtime.processes.kill(id).await.unwrap();
+        harness.cleanup();
     }
 }
