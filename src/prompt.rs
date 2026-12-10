@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::config::Config;
 use crate::memory::{self, MemoryTarget};
@@ -122,6 +123,13 @@ pub fn platform_note(origin: Option<&str>, cron: bool) -> Option<&'static str> {
     match origin {
         Some(origin) if origin.starts_with("telegram:") => Some(text::TELEGRAM_PLATFORM_HINT),
         _ => None,
+    }
+}
+
+pub(crate) fn request_system_prompt(base: Arc<str>, origin: Option<&str>, cron: bool) -> Arc<str> {
+    match platform_note(origin, cron) {
+        Some(note) => Arc::from(format!("{base}\n\n{note}")),
+        None => base,
     }
 }
 
@@ -632,6 +640,26 @@ mod tests {
         assert_eq!(platform_note(Some("telegram:42"), true), None);
         assert_eq!(platform_note(None, true), None);
         assert_eq!(platform_note(Some("cron"), false), None);
+    }
+
+    #[test]
+    fn request_system_prompt_appends_the_telegram_note_only() {
+        let base: Arc<str> = Arc::from("sys");
+        assert!(Arc::ptr_eq(
+            &request_system_prompt(Arc::clone(&base), None, false),
+            &base
+        ));
+        assert!(Arc::ptr_eq(
+            &request_system_prompt(Arc::clone(&base), Some("cli"), false),
+            &base
+        ));
+        let noted = request_system_prompt(Arc::clone(&base), Some("telegram:42"), false);
+        assert!(noted.starts_with("sys\n\n"), "{noted}");
+        assert!(noted.contains(text::TELEGRAM_PLATFORM_HINT), "{noted}");
+        assert!(Arc::ptr_eq(
+            &request_system_prompt(Arc::clone(&base), Some("telegram:42"), true),
+            &base
+        ));
     }
 
     #[test]

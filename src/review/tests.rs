@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
@@ -14,12 +14,12 @@ use super::spawn::{ReviewGuard, review_kind, seeded_counters};
 use super::summary::{format_review_summary, summarize_action};
 
 use crate::session::{InterruptOutcome, PromptKind, QueuePlacement, StartOutcome};
-use crate::turn::TurnEvent;
-use crate::turn_loop::TurnStatus;
+use crate::turn::{TurnEvent, TurnInput};
 use crate::turn_loop::test_support::{
     harness, read_request, server_error, spawn, stop_stream, text_stream, tool_call_stream,
     usage_chunk,
 };
+use crate::turn_loop::{TurnOptions, TurnStatus};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -134,6 +134,38 @@ async fn wait_started(started: &Notify) {
         .expect("review never reached the provider");
 }
 
+/// First connection is the turn; the second is the review, held until the
+/// test releases it. Both request bodies are captured so a test can compare
+/// what the provider actually received.
+async fn capturing_review_server() -> (u16, Arc<Mutex<Vec<String>>>, Arc<Notify>, Arc<Notify>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let bodies_task = bodies.clone();
+    let started_task = started.clone();
+    let release_task = release.clone();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let body = read_request(&mut socket).await;
+        bodies_task.lock().unwrap().push(body);
+        respond(&mut socket, &text_stream("done")).await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let body = read_request(&mut socket).await;
+        bodies_task.lock().unwrap().push(body);
+        started_task.notify_one();
+        release_task.notified().await;
+        respond(&mut socket, &text_stream("review")).await;
+    });
+    (port, bodies, started, release)
+}
+
+fn request_json(body: &str) -> serde_json::Value {
+    let payload = body.split_once("\r\n\r\n").expect("HTTP head/body").1;
+    serde_json::from_str(payload).expect("request JSON")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_is_detached_and_records_usage() {
     let (port, started, release) = gated_review_server().await;
@@ -164,6 +196,71 @@ async fn review_is_detached_and_records_usage() {
     assert_eq!(info.prompt_tokens, 20, "{info:?}");
     assert_eq!(info.completion_tokens, 10, "{info:?}");
     assert_eq!(info.total_tokens, 30, "{info:?}");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_wire_tools_match_the_session_payload() {
+    let harness = harness(0, |_| {}).await;
+    let expected =
+        crate::daemon::tool_payload_for(&harness.state, harness.session.toolsets().as_deref(), &[]);
+    let actual = super::run::review_tool_payload(&harness.state, &harness.session);
+    assert!(Arc::ptr_eq(&expected.definitions, &actual.definitions));
+    assert!(
+        actual
+            .definitions
+            .iter()
+            .any(|tool| tool.function.name == "memory"),
+        "the session payload must include the review tools"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_request_reuses_the_parent_tools_and_system_prefix() {
+    let (port, bodies, started, release) = capturing_review_server().await;
+    let harness = harness(port, |config| {
+        config.memory.nudge_interval = 1;
+        config.skills.creation_nudge_interval = 0;
+    })
+    .await;
+    let (outcome, _) = harness
+        .run(
+            TurnInput {
+                origin: Some("telegram:42".to_string()),
+                ..TurnInput::text("hello")
+            },
+            None,
+            TurnOptions {
+                max_iterations: harness.state.config.max_turn_iterations,
+                ..TurnOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+
+    wait_started(&started).await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+        .await
+        .expect("review did not finish");
+
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    let turn = request_json(&bodies[0]);
+    let review = request_json(&bodies[1]);
+    let turn_system = turn["messages"][0]["content"]
+        .as_str()
+        .expect("the first turn message is a text system prompt");
+    assert!(
+        turn_system.contains(crate::prompt_text::TELEGRAM_PLATFORM_HINT),
+        "the turn request must carry the platform note"
+    );
+    assert_eq!(turn["tools"], review["tools"], "tool arrays differ");
+    assert_eq!(
+        turn["messages"][0], review["messages"][0],
+        "system prompt differs"
+    );
     harness.cleanup();
 }
 

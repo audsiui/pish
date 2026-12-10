@@ -296,7 +296,12 @@ where
             }
             Decision::CompactThenRetry => {
                 let history = ctx.session.messages_snapshot();
-                let tokens = state.budget(&history, &ctx.session.system_prompt(), tool_tokens);
+                let system_prompt = crate::prompt::request_system_prompt(
+                    ctx.session.system_prompt(),
+                    ctx.input.origin.as_deref(),
+                    ctx.session.cron(),
+                );
+                let tokens = state.budget(&history, &system_prompt, tool_tokens);
                 let window = compression::window_budget(&ctx.state, max_tokens);
                 let outcome = compression::maybe_compress(compression::CompressionRequest {
                     state: &ctx.state,
@@ -325,12 +330,25 @@ where
                         {
                             log::warn!("清除 usage anchor 失败: {clear_err:#}");
                         }
-                        if outcome.after_tokens.saturating_add(hint_tokens) > window {
+                        // `after_tokens` is measured from the bare session
+                        // prompt; the rebuilt request also carries the
+                        // request-only platform note.
+                        let note_tokens = crate::prompt::platform_note(
+                            ctx.input.origin.as_deref(),
+                            ctx.session.cron(),
+                        )
+                        .map_or(0, crate::compress::estimate_tokens_rough);
+                        if outcome
+                            .after_tokens
+                            .saturating_add(hint_tokens)
+                            .saturating_add(note_tokens)
+                            > window
+                        {
                             // The provider already rejected this request and the
                             // summary did not get it under the window: resending
                             // would spend one more doomed round trip.
                             log::warn!(
-                                "压缩后仍超窗口，停止重试: {tokens} -> {} + hint {hint_tokens} (可用 {window})",
+                                "压缩后仍超窗口，停止重试: {tokens} -> {} + hint {hint_tokens} + note {note_tokens} (可用 {window})",
                                 outcome.after_tokens
                             );
                             return Err(err);

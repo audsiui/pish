@@ -1,5 +1,7 @@
 use anyhow::Result;
-use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent, ChatMessageContentPart};
+use openai_dive::v1::resources::chat::{
+    ChatMessage, ChatMessageContent, ChatMessageContentPart, ChatMessageTextContentPart,
+};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -80,7 +82,7 @@ pub(crate) fn build_api_messages(
 ) -> Result<Vec<ChatMessage>> {
     let repaired = repair_sequence(history, calls);
 
-    let mut messages = Vec::with_capacity(repaired.len() + 1);
+    let mut messages = Vec::with_capacity(repaired.len() + 1 + usize::from(request_hint.is_some()));
     messages.push(system_message(system_prompt));
     let mut last_visible_role: Option<&str> = None;
     let mut slot = 0usize;
@@ -176,29 +178,46 @@ pub(crate) fn build_api_messages(
     Ok(messages)
 }
 
-fn append_request_hint(messages: &mut [ChatMessage], hint: &str) {
-    let Some(last) = messages.last_mut() else {
+fn append_request_hint(messages: &mut Vec<ChatMessage>, hint: &str) {
+    if hint.is_empty() {
         return;
-    };
-    let content = match last {
-        ChatMessage::User { content, .. } | ChatMessage::Tool { content, .. } => content,
-        _ => return,
-    };
-    match content {
-        ChatMessageContent::Text(text) => {
-            text.push_str("\n\n");
-            text.push_str(hint);
-        }
-        ChatMessageContent::ContentPart(parts) => {
-            if let Some(ChatMessageContentPart::Text(part)) = parts
-                .iter_mut()
-                .find(|part| matches!(part, ChatMessageContentPart::Text(_)))
-            {
-                part.text.push_str("\n\n");
-                part.text.push_str(hint);
+    }
+    // Merge only into a trailing user turn. Anything else — a tool result or an
+    // assistant answer — is stored history the next request must replay
+    // byte-identically, so the hint goes after it as its own user message
+    // instead of rewriting the last real row.
+    let merged = match messages.last_mut() {
+        Some(ChatMessage::User { content, .. }) => match content {
+            ChatMessageContent::Text(text) => {
+                text.push_str("\n\n");
+                text.push_str(hint);
+                true
             }
-        }
-        ChatMessageContent::None => {}
+            ChatMessageContent::ContentPart(parts) => {
+                match parts
+                    .iter_mut()
+                    .find(|part| matches!(part, ChatMessageContentPart::Text(_)))
+                {
+                    Some(ChatMessageContentPart::Text(part)) => {
+                        part.text.push_str("\n\n");
+                        part.text.push_str(hint);
+                    }
+                    _ => parts.push(ChatMessageContentPart::Text(ChatMessageTextContentPart {
+                        r#type: "text".to_string(),
+                        text: hint.to_string(),
+                    })),
+                }
+                true
+            }
+            ChatMessageContent::None => {
+                *content = ChatMessageContent::Text(hint.to_string());
+                true
+            }
+        },
+        _ => false,
+    };
+    if !merged {
+        messages.push(user_message(hint));
     }
 }
 
@@ -520,6 +539,74 @@ mod tests {
             panic!("expected text");
         };
         assert_eq!(text, "first\n\nsecond");
+    }
+
+    #[test]
+    fn hint_after_a_tool_is_a_separate_user_message() {
+        let history = vec![
+            message(1, "user", "ask"),
+            assistant_calls(2, "", &[("call-1", "read_file")]),
+            tool(3, "call-1", "big result"),
+        ];
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            Some("hint"),
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+            &cache(),
+        )
+        .unwrap();
+        assert_eq!(
+            roles(&messages),
+            vec!["system", "user", "assistant", "tool", "user"]
+        );
+        let value = serde_json::to_value(&messages).unwrap();
+        assert_eq!(
+            value[3]["content"],
+            serde_json::json!("big result"),
+            "the stored tool result must stay unchanged"
+        );
+        assert_eq!(value[4]["role"], serde_json::json!("user"));
+        assert_eq!(value[4]["content"], serde_json::json!("hint"));
+    }
+
+    #[test]
+    fn hint_after_a_user_stays_on_that_user_message() {
+        let history = vec![message(1, "user", "ask")];
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            Some("hint"),
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+            &cache(),
+        )
+        .unwrap();
+        assert_eq!(roles(&messages), vec!["system", "user"]);
+        let value = serde_json::to_value(&messages).unwrap();
+        assert_eq!(value[1]["content"], serde_json::json!("ask\n\nhint"));
+    }
+
+    #[test]
+    fn hint_after_an_assistant_is_a_separate_user_message() {
+        let history = vec![message(1, "user", "ask"), message(2, "assistant", "done")];
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            Some("hint"),
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+            &cache(),
+        )
+        .unwrap();
+        assert_eq!(
+            roles(&messages),
+            vec!["system", "user", "assistant", "user"]
+        );
+        let value = serde_json::to_value(&messages).unwrap();
+        assert_eq!(value[3]["role"], serde_json::json!("user"));
+        assert_eq!(value[3]["content"], serde_json::json!("hint"));
     }
 
     #[test]

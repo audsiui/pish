@@ -23,6 +23,21 @@ const REVIEW_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// nothing else.
 const REVIEW_TOOLS: [&str; 4] = ["memory", "skill_manage", "skill_view", "skills_list"];
 
+/// The wire carries the session's full toolset so the provider can reuse the
+/// parent turn's warm prefix; `review_call` still denies anything outside
+/// `REVIEW_TOOLS`, so this note keeps the model from spending a round on a
+/// call that will be rejected.
+const REVIEW_TOOLS_NOTE: &str = "[Review note: only the memory and skill tools are usable in this review; any other tool call is denied.]";
+
+/// The exact payload a normal user turn would send for this session: the same
+/// `(toolsets, excluded)` key, so the provider sees the parent's tool array.
+pub(super) fn review_tool_payload(
+    state: &crate::daemon::AppState,
+    session: &crate::session::Session,
+) -> Arc<crate::daemon::ToolPayload> {
+    crate::daemon::tool_payload_for(state, session.toolsets().as_deref(), &[])
+}
+
 pub(super) async fn run_review_task(input: ReviewInput) {
     let mut actions = Vec::new();
     let max_seconds = input.state.config.review.max_seconds;
@@ -94,8 +109,13 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
         .await;
     let mut messages = {
         let calls = input.session.tool_call_cache();
+        let system_prompt = crate::prompt::request_system_prompt(
+            Arc::clone(&input.system_prompt),
+            input.origin.as_deref(),
+            input.session.cron(),
+        );
         transcript::build_api_messages(
-            &input.system_prompt,
+            &system_prompt,
             &input.history,
             None,
             &images,
@@ -103,13 +123,16 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
             &calls,
         )?
     };
-    messages.push(provider::user_message(prompt_for(input.kind)));
-    let toolsets = vec!["skills".to_string(), "memory".to_string()];
-    let tools = tools::definitions_for(Some(&toolsets), &[]).map_err(anyhow::Error::msg)?;
-    if tools.is_empty() {
+    messages.push(provider::user_message(format!(
+        "{}\n\n{}",
+        prompt_for(input.kind),
+        REVIEW_TOOLS_NOTE
+    )));
+    let payload = review_tool_payload(&input.state, &input.session);
+    if payload.definitions.is_empty() {
         return Ok(());
     }
-    let tools = Arc::new(tools);
+    let tools = Arc::clone(&payload.definitions);
     let provider = crate::daemon::provider_for(&input.state, &input.model);
     let mut viewed: HashSet<(String, String)> = HashSet::new();
     let mut total = TokenUsage::default();

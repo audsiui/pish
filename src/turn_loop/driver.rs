@@ -256,10 +256,18 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         }
 
         // One snapshot per round: prune, compress, and the request itself all
-        // budget against the same view of the history.
-        let system_prompt = session.system_prompt();
+        // budget against the same view of the history. The platform note is
+        // request-only; the session keeps its bare prompt.
+        let note_tokens = crate::prompt::platform_note(ctx.input.origin.as_deref(), session.cron())
+            .map_or(0, compress::estimate_tokens_rough);
+        let mut system_prompt = crate::prompt::request_system_prompt(
+            session.system_prompt(),
+            ctx.input.origin.as_deref(),
+            session.cron(),
+        );
         let mut history = session.messages_snapshot();
         let mut tokens = state.budget(&history, &system_prompt, tool_tokens);
+        let attempts_before = state.compression_attempts;
         compact_for_round(
             &ctx,
             &session,
@@ -270,6 +278,17 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             tool_tokens,
         )
         .await;
+        // A successful compaction rebuilds and persists the prompt. The request
+        // must carry the rebuilt one, and the post-compaction count (measured
+        // from the bare base) needs the request-only note added back.
+        if state.compression_attempts != attempts_before {
+            system_prompt = crate::prompt::request_system_prompt(
+                session.system_prompt(),
+                ctx.input.origin.as_deref(),
+                session.cron(),
+            );
+            tokens = tokens.saturating_add(note_tokens);
+        }
         // Compaction can run for minutes; a cancel that landed inside it must
         // not be reported as a size failure by the checks below.
         if ctx.cancel.is_cancelled() {
@@ -313,11 +332,6 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         }
         if let Some(hint) = state.request_hint.take() {
             hints.push(hint);
-        }
-        if let Some(note) =
-            crate::prompt::platform_note(ctx.input.origin.as_deref(), session.cron())
-        {
-            hints.push(note.to_string());
         }
         if let Some(note) = crate::tools::skills::index_delta_note(&session, &ctx.state.paths) {
             hints.push(note);
@@ -399,8 +413,16 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                     replay_recent,
                 );
                 let calls = session.tool_call_cache();
+                // A forced compaction inside the retry rebuilt the persisted
+                // prompt; resend against the current one, not the round-start
+                // snapshot, so the bytes match the retry budget.
+                let system_prompt = crate::prompt::request_system_prompt(
+                    session.system_prompt(),
+                    ctx.input.origin.as_deref(),
+                    session.cron(),
+                );
                 transcript::build_api_messages(
-                    &session.system_prompt(),
+                    &system_prompt,
                     &history,
                     hint.as_deref(),
                     &images,

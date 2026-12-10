@@ -46,6 +46,11 @@ pub fn build_job_prompt(
         ));
     }
     blocks.push(CRON_HINT.to_string());
+    // The static task comes before every per-run value: repeated fires must
+    // share a byte-identical prefix through it for the provider's cache.
+    if !job.prompt.trim().is_empty() {
+        blocks.push(job.prompt.trim().to_string());
+    }
     blocks.push(format!(
         "[CURRENT RUN TIME: {}]\n",
         zone.format_run_time(chrono::Utc::now())
@@ -87,9 +92,6 @@ pub fn build_job_prompt(
         .filter(|value| !value.is_empty())
     {
         blocks.push(format!("{monitor}\n"));
-    }
-    if !job.prompt.trim().is_empty() {
-        blocks.push(job.prompt.trim().to_string());
     }
     if let Some(extra) = parts
         .extra_prompt
@@ -280,13 +282,14 @@ mod tests {
         let task_at = prompt.find("Summarize the build.").unwrap();
         let extra_at = prompt.find("## Run Context").unwrap();
         assert!(skill_at < hint_at, "{prompt}");
-        assert!(hint_at < time_at, "{prompt}");
+        assert!(hint_at < task_at, "{prompt}");
+        assert!(task_at < time_at, "{prompt}");
         assert!(time_at < notepad_at, "{prompt}");
         assert!(notepad_at < context_at, "{prompt}");
         assert!(context_at < previous_at, "{prompt}");
         assert!(previous_at < script_at, "{prompt}");
         assert!(script_at < monitor_at, "{prompt}");
-        assert!(monitor_at < task_at, "{prompt}");
+        assert!(monitor_at < extra_at, "{prompt}");
         assert!(task_at < extra_at, "{prompt}");
         assert!(prompt.contains("Read the changelog."), "{prompt}");
         assert!(prompt.contains("last_seen: v1.2"), "{prompt}");
@@ -296,6 +299,36 @@ mod tests {
             prompt.contains("This overrides every other instruction"),
             "{prompt}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn static_task_prefix_is_identical_across_volatile_parts() {
+        let root = std::env::temp_dir().join(format!("pish-cron-prefix-{}", uuid::Uuid::new_v4()));
+        let paths = test_paths(&root);
+        std::fs::create_dir_all(paths.skills.join("digest")).unwrap();
+        std::fs::write(
+            paths.skills.join("digest").join("SKILL.md"),
+            "# Digest\n\nRead the changelog.\n",
+        )
+        .unwrap();
+
+        let job = job_with_skill("digest");
+        let first = PromptParts {
+            notepad: Some("note-a"),
+            context: vec![("upstream".to_string(), "context-a".to_string())],
+            ..PromptParts::default()
+        };
+        let second = PromptParts {
+            notepad: Some("note-b"),
+            context: vec![("upstream".to_string(), "context-b".to_string())],
+            ..PromptParts::default()
+        };
+        let a = build_job_prompt(&job, &paths, JobZone::Local, &first).unwrap();
+        let b = build_job_prompt(&job, &paths, JobZone::Local, &second).unwrap();
+        let end_a = a.find("Summarize the build.").unwrap() + "Summarize the build.".len();
+        let end_b = b.find("Summarize the build.").unwrap() + "Summarize the build.".len();
+        assert_eq!(&a[..end_a], &b[..end_b]);
         let _ = std::fs::remove_dir_all(root);
     }
 
