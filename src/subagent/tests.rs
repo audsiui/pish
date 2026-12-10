@@ -2,9 +2,10 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::process::ProcessStatus;
 use crate::session::SessionNotice;
 use crate::subagent::registry::RunningSubagent;
-use crate::turn_loop::test_support::{Harness, harness, spawn, text_stream};
+use crate::turn_loop::test_support::{Harness, harness, spawn, text_stream, tool_call_stream};
 use crate::turn_loop::{TurnExitReason, TurnOutcome, TurnState, TurnStatus};
 
 use super::result::apply_summary_budget;
@@ -128,20 +129,57 @@ async fn list_steer_stop_and_cancel_use_the_live_registry() {
         cancel: tokio_util::sync::CancellationToken::new(),
         tool_count: std::sync::atomic::AtomicU32::new(2),
         last_tool: std::sync::Mutex::new("terminal".to_string()),
+        requests: std::sync::atomic::AtomicU32::new(0),
+        iteration: std::sync::atomic::AtomicU32::new(0),
+        max_iterations: std::sync::atomic::AtomicU32::new(0),
+        last_text: std::sync::Mutex::new(String::new()),
+        last_tool_preview: std::sync::Mutex::new(String::new()),
+        retry: std::sync::Mutex::new(None),
     });
+    harness.state.subagents.note_step("sa-0-live", 2, 10);
+    harness
+        .state
+        .subagents
+        .note_text("sa-0-live", &"x".repeat(2_000));
     harness
         .state
         .subagents
         .note_tool_started("sa-0-live", "read_file");
-    harness.state.subagents.note_tool_completed("sa-0-live");
+    harness
+        .state
+        .subagents
+        .note_tool_completed("sa-0-live", "ok\noutput");
+    harness.state.subagents.note_usage("sa-0-live");
+    harness
+        .state
+        .subagents
+        .note_retry("sa-0-live", 1, 3, 500, "rate limit");
 
     let listed: serde_json::Value =
         serde_json::from_str(&super::dispatch::delegate(&runtime, json!({"action": "list"})).await)
             .unwrap();
     assert_eq!(listed["count"], 1, "{listed}");
+    assert_eq!(listed["context_window"], 128_000, "{listed}");
     assert_eq!(listed["subagents"][0]["status"], "running");
     assert_eq!(listed["subagents"][0]["last_tool"], "read_file");
     assert_eq!(listed["subagents"][0]["tool_count"], 3);
+    assert_eq!(listed["subagents"][0]["requests"], 1, "{listed}");
+    assert_eq!(listed["subagents"][0]["iteration"], 2, "{listed}");
+    assert_eq!(listed["subagents"][0]["max_iterations"], 10, "{listed}");
+    let last_text = listed["subagents"][0]["last_text"].as_str().unwrap();
+    assert_eq!(last_text.chars().count(), 1_024, "{listed}");
+    assert_eq!(listed["subagents"][0]["last_tool_preview"], "ok output");
+    assert_eq!(listed["subagents"][0]["retry"]["attempt"], 1, "{listed}");
+    assert!(listed["subagents"][0]["context_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(listed["subagents"][0]["model"], "m");
+    assert_eq!(listed["subagents"][0]["prompt_tokens"], 0);
+
+    // Fresh progress clears the retry banner.
+    harness.state.subagents.note_text("sa-0-live", "more");
+    let listed: serde_json::Value =
+        serde_json::from_str(&super::dispatch::delegate(&runtime, json!({"action": "list"})).await)
+            .unwrap();
+    assert!(listed["subagents"][0]["retry"].is_null(), "{listed}");
 
     let steered: serde_json::Value = serde_json::from_str(
         &super::dispatch::delegate(
@@ -270,6 +308,12 @@ async fn deleting_a_parent_stops_children_first() {
         cancel: tokio_util::sync::CancellationToken::new(),
         tool_count: std::sync::atomic::AtomicU32::new(0),
         last_tool: std::sync::Mutex::new(String::new()),
+        requests: std::sync::atomic::AtomicU32::new(0),
+        iteration: std::sync::atomic::AtomicU32::new(0),
+        max_iterations: std::sync::atomic::AtomicU32::new(0),
+        last_text: std::sync::Mutex::new(String::new()),
+        last_tool_preview: std::sync::Mutex::new(String::new()),
+        retry: std::sync::Mutex::new(None),
     });
 
     let err = harness
@@ -367,6 +411,284 @@ async fn recovery_marks_unknown_and_delivers_exactly_once() {
             .is_err(),
         "a delivered delegation must not be re-sent"
     );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_budgets_a_long_summary() {
+    let server = spawn(Vec::new()).await;
+    let mut harness = harness(server.port, |config| {
+        config.context_window = 8_000;
+        config.delegation.max_summary_chars = 24_000;
+    })
+    .await;
+    let store = harness.state.sessions.store().clone();
+    store
+        .create_subagent_delegation("deleg_budget_rec", &harness.session.id, None)
+        .await
+        .unwrap();
+    let child = harness
+        .state
+        .sessions
+        .create_kind("m", "system".to_string(), "subagent")
+        .await
+        .unwrap();
+    store
+        .create_subagent_run("sa-0-budget-rec", "deleg_budget_rec", &child.id, 0, "goal")
+        .await
+        .unwrap();
+    let summary = "line\n".repeat(10_000);
+    let payload = serde_json::to_string(&result("sa-0-budget-rec", Some(&summary))).unwrap();
+    store
+        .finish_subagent_run("sa-0-budget-rec", "completed", Some(&payload))
+        .await
+        .unwrap();
+
+    super::recovery::recover(harness.state.clone()).await;
+    let notice = next_notice(&mut harness).await;
+    assert_eq!(
+        notice.delivery_id.as_deref(),
+        Some("deleg_budget_rec"),
+        "{}",
+        notice.text
+    );
+    assert!(notice.text.contains("SUMMARY TRUNCATED"), "{}", notice.text);
+    assert!(
+        notice.text.chars().count() < summary.chars().count(),
+        "the replay must be budgeted, got {} chars",
+        notice.text.chars().count()
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn result_action_reads_partial_and_finished_runs() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let runtime = harness.runtime();
+    let store = harness.state.sessions.store().clone();
+    store
+        .create_subagent_delegation("deleg_result", &harness.session.id, None)
+        .await
+        .unwrap();
+    let first = harness
+        .state
+        .sessions
+        .create_kind("m", "system".to_string(), "subagent")
+        .await
+        .unwrap();
+    let second = harness
+        .state
+        .sessions
+        .create_kind("m", "system".to_string(), "subagent")
+        .await
+        .unwrap();
+    store
+        .create_subagent_run("sa-0-result", "deleg_result", &first.id, 0, "first")
+        .await
+        .unwrap();
+    store
+        .create_subagent_run("sa-1-result", "deleg_result", &second.id, 1, "second")
+        .await
+        .unwrap();
+    let payload = serde_json::to_string(&result("sa-0-result", Some("child zero"))).unwrap();
+    store
+        .finish_subagent_run("sa-0-result", "completed", Some(&payload))
+        .await
+        .unwrap();
+    harness.state.subagents.register(RunningSubagent {
+        subagent_id: "sa-1-result".to_string(),
+        delegation_id: "deleg_result".to_string(),
+        parent_session_id: harness.session.id.clone(),
+        child_session_id: second.id.clone(),
+        goal: "second".to_string(),
+        started_at: std::time::Instant::now(),
+        status: "running".to_string(),
+        session: second.clone(),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        tool_count: std::sync::atomic::AtomicU32::new(0),
+        last_tool: std::sync::Mutex::new(String::new()),
+        requests: std::sync::atomic::AtomicU32::new(0),
+        iteration: std::sync::atomic::AtomicU32::new(0),
+        max_iterations: std::sync::atomic::AtomicU32::new(0),
+        last_text: std::sync::Mutex::new(String::new()),
+        last_tool_preview: std::sync::Mutex::new(String::new()),
+        retry: std::sync::Mutex::new(None),
+    });
+    harness
+        .state
+        .subagents
+        .note_tool_started("sa-1-result", "terminal");
+    harness.state.subagents.note_text("sa-1-result", "finding");
+    harness.state.subagents.note_step("sa-1-result", 2, 10);
+    harness.state.subagents.note_usage("sa-1-result");
+
+    let response = super::dispatch::delegate(
+        &runtime,
+        json!({"action": "result", "delegation_id": "deleg_result"}),
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(
+        value["runs"][0]["result"]["summary"], "child zero",
+        "{value}"
+    );
+    assert!(value["runs"][0]["live"].is_null(), "{value}");
+    assert_eq!(value["runs"][1]["status"], "running", "{value}");
+    assert_eq!(value["runs"][1]["live"]["last_tool"], "terminal", "{value}");
+    assert_eq!(value["runs"][1]["live"]["last_text"], "finding", "{value}");
+    assert!(value["delegation"]["delivered_at"].is_null(), "{value}");
+    assert_eq!(value["context_window"], 128_000, "{value}");
+
+    // Reading is side-effect free: the notice still counts as undelivered.
+    store
+        .mark_subagent_delegation_delivered("deleg_result")
+        .await
+        .unwrap();
+    let again = super::dispatch::delegate(
+        &runtime,
+        json!({"action": "result", "delegation_id": "deleg_result"}),
+    )
+    .await;
+    let again: serde_json::Value = serde_json::from_str(&again).unwrap();
+    assert!(!again["delegation"]["delivered_at"].is_null(), "{again}");
+
+    let by_child = super::dispatch::delegate(
+        &runtime,
+        json!({"action": "result", "subagent_id": "sa-0-result"}),
+    )
+    .await;
+    let by_child: serde_json::Value = serde_json::from_str(&by_child).unwrap();
+    assert_eq!(by_child["runs"].as_array().unwrap().len(), 1, "{by_child}");
+    assert_eq!(
+        by_child["runs"][0]["subagent_id"], "sa-0-result",
+        "{by_child}"
+    );
+
+    let both = super::dispatch::delegate(
+        &runtime,
+        json!({
+            "action": "result",
+            "delegation_id": "deleg_result",
+            "subagent_id": "sa-0-result",
+        }),
+    )
+    .await;
+    assert!(both.contains("一次只能查"), "{both}");
+    let missing = super::dispatch::delegate(
+        &runtime,
+        json!({"action": "result", "delegation_id": "deleg_missing"}),
+    )
+    .await;
+    assert!(missing.contains("没有找到子代理批次"), "{missing}");
+    let missing_child = super::dispatch::delegate(
+        &runtime,
+        json!({"action": "result", "subagent_id": "sa-missing"}),
+    )
+    .await;
+    assert!(missing_child.contains("没有找到子代理"), "{missing_child}");
+
+    let other = harness
+        .state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    store
+        .create_subagent_delegation("deleg_other", &other.id, None)
+        .await
+        .unwrap();
+    let foreign = super::dispatch::delegate(
+        &runtime,
+        json!({"action": "result", "delegation_id": "deleg_other"}),
+    )
+    .await;
+    assert!(foreign.contains("不属于当前会话"), "{foreign}");
+
+    let broken = harness
+        .state
+        .sessions
+        .create_kind("m", "system".to_string(), "subagent")
+        .await
+        .unwrap();
+    store
+        .create_subagent_run("sa-bad", "deleg_result", &broken.id, 2, "broken")
+        .await
+        .unwrap();
+    store
+        .finish_subagent_run("sa-bad", "failed", Some("{bad"))
+        .await
+        .unwrap();
+    let bad = super::dispatch::delegate(
+        &runtime,
+        json!({"action": "result", "delegation_id": "deleg_result"}),
+    )
+    .await;
+    let bad: serde_json::Value = serde_json::from_str(&bad).unwrap();
+    let bad_row = bad["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["subagent_id"] == "sa-bad")
+        .unwrap();
+    assert!(bad_row["result"].is_null(), "{bad}");
+    assert!(bad_row["result_parse_error"].is_string(), "{bad}");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn result_action_budgets_a_long_summary() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |config| {
+        config.context_window = 8_000;
+        config.delegation.max_summary_chars = 24_000;
+    })
+    .await;
+    let runtime = harness.runtime();
+    let store = harness.state.sessions.store().clone();
+    store
+        .create_subagent_delegation("deleg_result_budget", &harness.session.id, None)
+        .await
+        .unwrap();
+    let child = harness
+        .state
+        .sessions
+        .create_kind("m", "system".to_string(), "subagent")
+        .await
+        .unwrap();
+    store
+        .create_subagent_run(
+            "sa-0-result-budget",
+            "deleg_result_budget",
+            &child.id,
+            0,
+            "goal",
+        )
+        .await
+        .unwrap();
+    let summary = "line\n".repeat(10_000);
+    let payload = serde_json::to_string(&result("sa-0-result-budget", Some(&summary))).unwrap();
+    store
+        .finish_subagent_run("sa-0-result-budget", "completed", Some(&payload))
+        .await
+        .unwrap();
+
+    let response = super::dispatch::delegate(
+        &runtime,
+        json!({"action": "result", "delegation_id": "deleg_result_budget"}),
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(
+        value["runs"][0]["result"]["summary_truncated"], true,
+        "{value}"
+    );
+    let path = value["runs"][0]["result"]["summary_full_path"]
+        .as_str()
+        .expect("spill path");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), summary);
+    let text = value["runs"][0]["result"]["summary"].as_str().unwrap();
+    assert!(text.contains("[... middle omitted ...]"), "{text}");
     harness.cleanup();
 }
 
@@ -636,6 +958,57 @@ async fn steer_then_stop_interrupts_the_child_and_reports_missed_steering() {
     assert!(
         wait_for(|| harness.state.subagents.list(&harness.session.id).is_empty()).await,
         "the finished child must leave the registry"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_background_processes_are_killed_when_the_child_finishes() {
+    let cmd = if cfg!(windows) {
+        "Start-Sleep -Seconds 30"
+    } else {
+        "sleep 30"
+    };
+    let server = spawn(vec![
+        (
+            "200 OK".to_string(),
+            "text/event-stream".to_string(),
+            tool_call_stream(
+                "terminal",
+                &json!({"command": cmd, "background": true}).to_string(),
+            ),
+        ),
+        text_response("done"),
+    ])
+    .await;
+    let mut harness = harness(server.port, |_| {}).await;
+    let runtime = harness.runtime();
+    let response =
+        super::dispatch::delegate(&runtime, json!({"tasks": [{"goal": "start a long job"}]})).await;
+    let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(value["status"], "dispatched", "{value}");
+    let notice = next_notice(&mut harness).await;
+    assert!(notice.text.contains("status=completed"), "{}", notice.text);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let processes = harness.state.processes.list().await;
+    assert!(
+        processes
+            .iter()
+            .any(|process| process.status == ProcessStatus::Killed),
+        "the child's background job must be killed: {processes:?}"
+    );
+    assert!(
+        processes
+            .iter()
+            .all(|process| process.status != ProcessStatus::Running),
+        "nothing the child started may survive: {processes:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), harness.notice_rx.recv())
+            .await
+            .is_err(),
+        "a child-owned process must not start a child notice turn"
     );
     harness.cleanup();
 }

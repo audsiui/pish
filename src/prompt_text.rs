@@ -200,7 +200,9 @@ Complete this task using the tools available to you. When finished, provide a cl
 - Any files you created or modified
 - Any issues encountered
 
-Keep your final summary tight: lead with outcomes, prefer bullet points over paragraphs, and do not replay your whole process. Your response is returned to the parent agent as a summary; overlong summaries crowd out the parent's context window.";
+Keep your final summary tight: lead with outcomes, prefer bullet points over paragraphs, and do not replay your whole process. Your response is returned to the parent agent as a summary; overlong summaries crowd out the parent's context window.
+
+Do not leave background processes running. Use `process wait` to collect a background job's result, or `process kill` to stop it, before you finish; the daemon terminates anything you leave running.";
 
 /// Per-turn note for the Telegram surface.
 pub const TELEGRAM_PLATFORM_HINT: &str = "You are on Telegram. Prefer short messages; wide tables degrade unless rich messages are enabled; long answers are split automatically — write normally.";

@@ -153,6 +153,30 @@ impl Store {
         Ok(rows)
     }
 
+    pub async fn get_subagent_delegation(
+        &self,
+        delegation_id: &str,
+    ) -> Result<Option<SubagentDelegationRow>> {
+        Ok(sqlx::query_as::<_, SubagentDelegationRow>(
+            "SELECT delegation_id, parent_session_id, origin, status, created_at, updated_at, delivered_at
+             FROM subagent_delegations WHERE delegation_id = ?",
+        )
+        .bind(delegation_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn get_subagent_run(&self, subagent_id: &str) -> Result<Option<SubagentRunRow>> {
+        Ok(sqlx::query_as::<_, SubagentRunRow>(
+            "SELECT subagent_id, delegation_id, child_session_id, task_index, goal, status,
+                    result_json, created_at, updated_at
+             FROM subagent_runs WHERE subagent_id = ?",
+        )
+        .bind(subagent_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// Child sessions a parent owns, read before the parent row is deleted so
     /// the FK cascade cannot orphan their files on disk.
     pub async fn subagent_child_session_ids(&self, parent_session_id: &str) -> Result<Vec<String>> {

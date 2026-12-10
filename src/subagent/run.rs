@@ -50,6 +50,8 @@ pub(crate) async fn supervise(
     for seed in seeds {
         let state = state.clone();
         let options = options.clone();
+        let cleanup = state.clone();
+        let session_id = seed.child.id.clone();
         set.spawn(async move {
             let meta = (
                 seed.subagent_id.clone(),
@@ -62,7 +64,11 @@ pub(crate) async fn supervise(
                 .await
             {
                 Ok(result) => result,
-                Err(_) => panic_result(meta),
+                Err(_) => {
+                    // A panicked child never reached its cleanup point.
+                    cleanup.processes.kill_session(&session_id).await;
+                    panic_result(meta)
+                }
             }
         });
     }
@@ -164,9 +170,27 @@ async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) ->
                     TurnEvent::ToolStarted { name, .. } => {
                         registry.note_tool_started(&subagent_id, &name);
                     }
-                    TurnEvent::ToolCompleted { .. } => {
-                        registry.note_tool_completed(&subagent_id);
+                    TurnEvent::ToolCompleted { preview, .. } => {
+                        registry.note_tool_completed(&subagent_id, &preview);
                     }
+                    TurnEvent::Step {
+                        iteration,
+                        max_iterations,
+                        ..
+                    } => {
+                        registry.note_step(&subagent_id, iteration, max_iterations);
+                    }
+                    TurnEvent::Text { text, .. } => registry.note_text(&subagent_id, &text),
+                    TurnEvent::Retrying {
+                        attempt,
+                        max_attempts,
+                        delay_ms,
+                        reason,
+                        ..
+                    } => {
+                        registry.note_retry(&subagent_id, attempt, max_attempts, delay_ms, &reason)
+                    }
+                    TurnEvent::Usage { .. } => registry.note_usage(&subagent_id),
                     TurnEvent::Completed { .. }
                     | TurnEvent::Interrupted { .. }
                     | TurnEvent::Failed { .. } => break,
@@ -218,6 +242,15 @@ async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) ->
         Err(err) => return failed_result(&seed, "failed", "enqueue_failed", &err, start),
     };
     seed.child.finish_turn();
+    // A child has no later turn and no viewer: anything it left in the
+    // background would outlive its purpose, so the turn boundary reaps it.
+    let killed = state.processes.kill_session(&seed.child.id).await;
+    if killed > 0 {
+        log::info!(
+            "子代理 {} 结束时清理了 {killed} 个后台进程",
+            seed.subagent_id
+        );
+    }
     let missed = seed.child.take_steering();
     let mut after = seed.child.info();
     // The in-memory info is never refreshed: the turn writes its error straight

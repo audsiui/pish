@@ -10,8 +10,9 @@ use crate::tools::{ToolRuntime, tool_error};
 use crate::turn_loop::TurnOptions;
 
 use super::registry::RunningSubagent;
+use super::result::apply_summary_budget;
 use super::run::{RunSeed, supervise};
-use super::{BLOCKED_TOOLS, DelegationArgs, DelegationTask};
+use super::{BLOCKED_TOOLS, DelegationArgs, DelegationTask, SubagentResult};
 
 const MAX_GOAL_CHARS: usize = 16_000;
 const MAX_CONTEXT_CHARS: usize = 32_000;
@@ -34,7 +35,12 @@ pub(crate) async fn delegate(runtime: &ToolRuntime, args: Value) -> String {
     match action.as_str() {
         "list" => {
             let subagents = state.subagents.list(&parent.id);
-            json!({"subagents": subagents, "count": subagents.len()}).to_string()
+            json!({
+                "subagents": subagents,
+                "count": subagents.len(),
+                "context_window": state.config.context_window,
+            })
+            .to_string()
         }
         "steer" => {
             let Some(subagent_id) = args.subagent_id.as_deref() else {
@@ -68,10 +74,137 @@ pub(crate) async fn delegate(runtime: &ToolRuntime, args: Value) -> String {
             }
         }
         "spawn" => spawn(runtime, args).await,
+        "result" => read_result(runtime, args).await,
         other => tool_error(format!(
-            "未知 action: {other}；可用 action: spawn, list, steer, stop"
+            "未知 action: {other}；可用 action: spawn, list, result, steer, stop"
         )),
     }
+}
+
+/// `action=result`: read persisted results and live progress without touching
+/// the ledger, so the completion notice still arrives exactly once.
+async fn read_result(runtime: &ToolRuntime, args: DelegationArgs) -> String {
+    let state = runtime.state.clone();
+    let parent = runtime.session.clone();
+    let delegation_id = args
+        .delegation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let subagent_id = args
+        .subagent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let store = state.sessions.store();
+    let (delegation, runs) = match (delegation_id, subagent_id) {
+        (Some(_), Some(_)) => {
+            return tool_error("result 一次只能查 delegation_id 或 subagent_id 之一");
+        }
+        (None, None) => return tool_error("result 需要 delegation_id 或 subagent_id"),
+        (Some(id), None) => {
+            let delegation = match store.get_subagent_delegation(id).await {
+                Ok(Some(delegation)) => delegation,
+                Ok(None) => return tool_error(format!("没有找到子代理批次 '{id}'")),
+                Err(err) => return tool_error(format!("读取子代理批次失败: {err:#}")),
+            };
+            if delegation.parent_session_id != parent.id {
+                return tool_error(format!("子代理批次 '{id}' 不属于当前会话"));
+            }
+            let runs = match store.list_subagent_runs(id).await {
+                Ok(runs) => runs,
+                Err(err) => return tool_error(format!("读取子代理结果失败: {err:#}")),
+            };
+            (delegation, runs)
+        }
+        (None, Some(id)) => {
+            let run = match store.get_subagent_run(id).await {
+                Ok(Some(run)) => run,
+                Ok(None) => return tool_error(format!("没有找到子代理 '{id}'")),
+                Err(err) => return tool_error(format!("读取子代理失败: {err:#}")),
+            };
+            let delegation = match store.get_subagent_delegation(&run.delegation_id).await {
+                Ok(Some(delegation)) => delegation,
+                Ok(None) => return tool_error(format!("子代理 '{id}' 的记录缺少批次")),
+                Err(err) => return tool_error(format!("读取子代理批次失败: {err:#}")),
+            };
+            if delegation.parent_session_id != parent.id {
+                return tool_error(format!("子代理 '{id}' 不属于当前会话"));
+            }
+            (delegation, vec![run])
+        }
+    };
+    let mut slots: Vec<Option<SubagentResult>> = Vec::with_capacity(runs.len());
+    let mut parse_errors: Vec<Option<String>> = Vec::with_capacity(runs.len());
+    for run in &runs {
+        match run.result_json.as_deref() {
+            None => {
+                slots.push(None);
+                parse_errors.push(None);
+            }
+            Some(json) => match serde_json::from_str::<SubagentResult>(json) {
+                Ok(result) => {
+                    slots.push(Some(result));
+                    parse_errors.push(None);
+                }
+                Err(err) => {
+                    // Never echo the raw payload: it is unvalidated text and
+                    // could be arbitrarily large.
+                    slots.push(None);
+                    parse_errors.push(Some(format!("解析 result_json 失败: {err}")));
+                }
+            },
+        }
+    }
+    // The same budget the completion notice applies keeps `result` from
+    // flooding the parent's context window mid-turn.
+    let mut parsed = slots.iter().flatten().cloned().collect::<Vec<_>>();
+    apply_summary_budget(
+        &mut parsed,
+        &parent,
+        &state.paths,
+        state.config.context_window,
+        state.config.max_output_tokens,
+        state.config.delegation.max_summary_chars,
+    );
+    let mut parsed = parsed.into_iter();
+    for slot in slots.iter_mut().filter(|slot| slot.is_some()) {
+        *slot = parsed.next();
+    }
+    let live = state.subagents.list(&parent.id);
+    let rows = runs
+        .iter()
+        .zip(slots)
+        .zip(parse_errors)
+        .map(|((run, result), parse_error)| {
+            let snapshot = if result.is_none() {
+                live.iter()
+                    .find(|snapshot| snapshot.subagent_id == run.subagent_id)
+                    .cloned()
+            } else {
+                None
+            };
+            json!({
+                "subagent_id": run.subagent_id,
+                "task_index": run.task_index,
+                "goal": run.goal,
+                "status": run.status,
+                "live": snapshot,
+                "result": result,
+                "result_parse_error": parse_error,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "delegation": {
+            "delegation_id": delegation.delegation_id,
+            "status": delegation.status,
+            "delivered_at": delegation.delivered_at,
+        },
+        "runs": rows,
+        "context_window": state.config.context_window,
+    })
+    .to_string()
 }
 
 async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
@@ -214,6 +347,12 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
             cancel: seed.cancel.clone(),
             tool_count: std::sync::atomic::AtomicU32::new(0),
             last_tool: std::sync::Mutex::new(String::new()),
+            requests: std::sync::atomic::AtomicU32::new(0),
+            iteration: std::sync::atomic::AtomicU32::new(0),
+            max_iterations: std::sync::atomic::AtomicU32::new(0),
+            last_text: std::sync::Mutex::new(String::new()),
+            last_tool_preview: std::sync::Mutex::new(String::new()),
+            retry: std::sync::Mutex::new(None),
         });
     }
     let count = seeds.len();

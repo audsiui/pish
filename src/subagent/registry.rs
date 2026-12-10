@@ -12,6 +12,19 @@ use tokio_util::sync::CancellationToken;
 use crate::process::ProcessRegistry;
 use crate::session::{Session, SessionNotice};
 
+const MAX_LAST_TEXT_CHARS: usize = 1_024;
+const MAX_TOOL_PREVIEW_CHARS: usize = 200;
+const MAX_RETRY_REASON_CHARS: usize = 200;
+
+/// The provider retry a child is waiting on, if any.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SubagentRetry {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub delay_ms: u64,
+    pub reason: String,
+}
+
 /// One child that is currently running.
 pub(crate) struct RunningSubagent {
     pub subagent_id: String,
@@ -26,6 +39,32 @@ pub(crate) struct RunningSubagent {
     pub cancel: CancellationToken,
     pub tool_count: AtomicU32,
     pub last_tool: Mutex<String>,
+    pub requests: AtomicU32,
+    pub iteration: AtomicU32,
+    pub max_iterations: AtomicU32,
+    pub last_text: Mutex<String>,
+    pub last_tool_preview: Mutex<String>,
+    pub retry: Mutex<Option<SubagentRetry>>,
+}
+
+/// Everything one snapshot needs that lives behind the registry lock.
+struct SnapshotSeed {
+    subagent_id: String,
+    delegation_id: String,
+    parent_session_id: String,
+    child_session_id: String,
+    goal: String,
+    status: String,
+    started_at: Instant,
+    session: Arc<Session>,
+    requests: u32,
+    iteration: u32,
+    max_iterations: u32,
+    tool_count: u32,
+    last_tool: String,
+    last_tool_preview: String,
+    last_text: String,
+    retry: Option<SubagentRetry>,
 }
 
 /// The wire/CLI view of one child.
@@ -40,6 +79,17 @@ pub(crate) struct SubagentSnapshot {
     pub running_seconds: u64,
     pub tool_count: u32,
     pub last_tool: String,
+    pub model: String,
+    pub requests: u32,
+    pub iteration: u32,
+    pub max_iterations: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub context_tokens: u64,
+    pub last_tool_preview: String,
+    pub last_text: String,
+    pub retry: Option<SubagentRetry>,
 }
 
 /// Live children plus the concurrency gate. Cloned freely: every field is a
@@ -122,36 +172,117 @@ impl SubagentRegistry {
             return;
         };
         *record.last_tool.lock().expect("lock poisoned") = tool.to_string();
+        record
+            .last_tool_preview
+            .lock()
+            .expect("lock poisoned")
+            .clear();
+        *record.retry.lock().expect("lock poisoned") = None;
     }
 
-    /// Count a finished call. The counter moves only here: a single call emits
-    /// both `ToolStarted` and `ToolCompleted`, so counting either one elsewhere
-    /// would report twice the real number.
-    pub(crate) fn note_tool_completed(&self, subagent_id: &str) {
+    /// Count a finished call and keep one line of its output for `list`. The
+    /// counter moves only here: a single call emits both `ToolStarted` and
+    /// `ToolCompleted`, so counting either one elsewhere would report twice the
+    /// real number.
+    pub(crate) fn note_tool_completed(&self, subagent_id: &str, preview: &str) {
         let inner = self.inner.lock().expect("lock poisoned");
         let Some(record) = inner.get(subagent_id) else {
             return;
         };
         record.tool_count.fetch_add(1, Ordering::Relaxed);
+        *record.last_tool_preview.lock().expect("lock poisoned") =
+            single_line_preview(preview, MAX_TOOL_PREVIEW_CHARS);
+        *record.retry.lock().expect("lock poisoned") = None;
+    }
+
+    pub(crate) fn note_step(&self, subagent_id: &str, iteration: u32, max_iterations: u32) {
+        let inner = self.inner.lock().expect("lock poisoned");
+        let Some(record) = inner.get(subagent_id) else {
+            return;
+        };
+        record.iteration.store(iteration, Ordering::Relaxed);
+        record
+            .max_iterations
+            .store(max_iterations, Ordering::Relaxed);
+        *record.retry.lock().expect("lock poisoned") = None;
+    }
+
+    pub(crate) fn note_text(&self, subagent_id: &str, text: &str) {
+        let inner = self.inner.lock().expect("lock poisoned");
+        let Some(record) = inner.get(subagent_id) else {
+            return;
+        };
+        push_tail(
+            &mut record.last_text.lock().expect("lock poisoned"),
+            text,
+            MAX_LAST_TEXT_CHARS,
+        );
+        *record.retry.lock().expect("lock poisoned") = None;
+    }
+
+    pub(crate) fn note_usage(&self, subagent_id: &str) {
+        let inner = self.inner.lock().expect("lock poisoned");
+        let Some(record) = inner.get(subagent_id) else {
+            return;
+        };
+        record.requests.fetch_add(1, Ordering::Relaxed);
+        *record.retry.lock().expect("lock poisoned") = None;
+    }
+
+    pub(crate) fn note_retry(
+        &self,
+        subagent_id: &str,
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        reason: &str,
+    ) {
+        let inner = self.inner.lock().expect("lock poisoned");
+        let Some(record) = inner.get(subagent_id) else {
+            return;
+        };
+        *record.retry.lock().expect("lock poisoned") = Some(SubagentRetry {
+            attempt,
+            max_attempts,
+            delay_ms,
+            reason: reason.chars().take(MAX_RETRY_REASON_CHARS).collect(),
+        });
     }
 
     pub(crate) fn list(&self, parent_session_id: &str) -> Vec<SubagentSnapshot> {
-        let inner = self.inner.lock().expect("lock poisoned");
-        let mut snapshots = inner
-            .values()
-            .filter(|record| record.parent_session_id == parent_session_id)
-            .map(|record| SubagentSnapshot {
-                subagent_id: record.subagent_id.clone(),
-                delegation_id: record.delegation_id.clone(),
-                parent_session_id: record.parent_session_id.clone(),
-                child_session_id: record.child_session_id.clone(),
-                goal: record.goal.clone(),
-                status: record.status.clone(),
-                running_seconds: record.started_at.elapsed().as_secs(),
-                tool_count: record.tool_count.load(Ordering::Relaxed),
-                last_tool: record.last_tool.lock().expect("lock poisoned").clone(),
-            })
-            .collect::<Vec<_>>();
+        let seeds = {
+            let inner = self.inner.lock().expect("lock poisoned");
+            inner
+                .values()
+                .filter(|record| record.parent_session_id == parent_session_id)
+                .map(|record| SnapshotSeed {
+                    subagent_id: record.subagent_id.clone(),
+                    delegation_id: record.delegation_id.clone(),
+                    parent_session_id: record.parent_session_id.clone(),
+                    child_session_id: record.child_session_id.clone(),
+                    goal: record.goal.clone(),
+                    status: record.status.clone(),
+                    started_at: record.started_at,
+                    session: record.session.clone(),
+                    requests: record.requests.load(Ordering::Relaxed),
+                    iteration: record.iteration.load(Ordering::Relaxed),
+                    max_iterations: record.max_iterations.load(Ordering::Relaxed),
+                    tool_count: record.tool_count.load(Ordering::Relaxed),
+                    last_tool: record.last_tool.lock().expect("lock poisoned").clone(),
+                    last_tool_preview: record
+                        .last_tool_preview
+                        .lock()
+                        .expect("lock poisoned")
+                        .clone(),
+                    last_text: record.last_text.lock().expect("lock poisoned").clone(),
+                    retry: record.retry.lock().expect("lock poisoned").clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        // Session snapshots are taken after the registry lock is released: a
+        // child may be mid-turn, and holding the registry while waiting on its
+        // own locks would stall every other caller.
+        let mut snapshots = seeds.into_iter().map(snapshot).collect::<Vec<_>>();
         snapshots.sort_by(|left, right| left.subagent_id.cmp(&right.subagent_id));
         snapshots
     }
@@ -265,6 +396,60 @@ impl SubagentRegistry {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+fn snapshot(seed: SnapshotSeed) -> SubagentSnapshot {
+    let info = seed.session.info();
+    let context_tokens = (crate::compress::estimate_tokens_rough(&seed.session.system_prompt())
+        .saturating_add(seed.session.estimated_tokens())) as u64;
+    SubagentSnapshot {
+        subagent_id: seed.subagent_id,
+        delegation_id: seed.delegation_id,
+        parent_session_id: seed.parent_session_id,
+        child_session_id: seed.child_session_id,
+        goal: seed.goal,
+        status: seed.status,
+        running_seconds: seed.started_at.elapsed().as_secs(),
+        tool_count: seed.tool_count,
+        last_tool: seed.last_tool,
+        model: info.model,
+        requests: seed.requests,
+        iteration: seed.iteration,
+        max_iterations: seed.max_iterations,
+        prompt_tokens: info.prompt_tokens,
+        completion_tokens: info.completion_tokens,
+        estimated_cost_usd: info.estimated_cost_usd,
+        context_tokens,
+        last_tool_preview: seed.last_tool_preview,
+        last_text: seed.last_text,
+        retry: seed.retry,
+    }
+}
+
+/// Append streaming deltas while keeping only the last `max_chars` of them.
+fn push_tail(target: &mut String, text: &str, max_chars: usize) {
+    target.push_str(text);
+    let excess = target.chars().count().saturating_sub(max_chars);
+    if excess == 0 {
+        return;
+    }
+    let cut = target
+        .char_indices()
+        .nth(excess)
+        .map(|(index, _)| index)
+        .unwrap_or(target.len());
+    target.drain(..cut);
+}
+
+/// Collapse a tool result to one line so `list` stays compact.
+fn single_line_preview(preview: &str, max_chars: usize) -> String {
+    preview
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
 #[cfg(test)]

@@ -265,7 +265,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "delegate_task",
-            "Spawn background subagents with their own conversation, terminal and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. Results arrive after your turn; do not poll. Pass every path and constraint; verify external side effects yourself.",
+            "Spawn background subagents with their own conversation, terminal and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. Results arrive after your turn; do not poll. Use action=list for live progress and action=result to read partial or finished results by delegation_id/subagent_id. Pass every path and constraint; verify external side effects yourself.",
             schema::<delegation::DelegateTaskArgs>(),
         ),
         tool(
@@ -404,6 +404,12 @@ pub struct SendFileArgs {
     pub path: String,
 }
 
+/// Background completion notices only make sense for a session the user can
+/// read: a subagent closes at its turn boundary and cannot consume one.
+fn background_notify(is_subagent: bool, requested: bool) -> bool {
+    requested && !is_subagent
+}
+
 async fn terminal(runtime: &ToolRuntime, args: Value) -> String {
     if runtime.cancel.is_cancelled() {
         return tool_error("命令已中断");
@@ -435,7 +441,9 @@ async fn terminal(runtime: &ToolRuntime, args: Value) -> String {
         if runtime.cancel.is_cancelled() {
             return tool_error("命令已中断");
         }
-        return match runtime
+        let requested_notify = args.notify.unwrap_or(true);
+        let notify = background_notify(runtime.session.is_subagent(), requested_notify);
+        let info = match runtime
             .processes
             .start(
                 ProcessRequest {
@@ -443,7 +451,7 @@ async fn terminal(runtime: &ToolRuntime, args: Value) -> String {
                     cwd: workdir.unwrap_or(cwd),
                     env,
                     script_dir,
-                    notify: args.notify.unwrap_or(true),
+                    notify,
                 },
                 runtime.session.clone(),
                 runtime.store.clone(),
@@ -451,9 +459,16 @@ async fn terminal(runtime: &ToolRuntime, args: Value) -> String {
             )
             .await
         {
-            Ok(info) => json!({"process": info}).to_string(),
-            Err(err) => tool_error(format!("{err:#}")),
+            Ok(info) => info,
+            Err(err) => return tool_error(format!("{err:#}")),
         };
+        let mut value = json!({"process": info});
+        if runtime.session.is_subagent() && requested_notify {
+            value["note"] = json!(
+                "子代理的后台进程不会发送完成通知；请在结束前用 process wait 收结果，或用 process kill 停掉。"
+            );
+        }
+        return value.to_string();
     }
 
     let mut shell = runtime.session.shell.lock().await;
@@ -721,6 +736,14 @@ mod schema_tests {
         let cron = schema::<cron::CronJobArgs>();
         assert_eq!(cron["properties"]["action"]["type"], "string");
         assert_no_null_union(&cron);
+    }
+
+    #[test]
+    fn subagents_never_request_background_notices() {
+        assert!(background_notify(false, true));
+        assert!(!background_notify(true, true));
+        assert!(!background_notify(true, false));
+        assert!(!background_notify(false, false));
     }
 }
 

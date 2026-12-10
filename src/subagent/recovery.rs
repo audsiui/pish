@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::daemon::AppState;
 use crate::session::SessionNotice;
 
+use super::result::apply_summary_budget;
 use super::{SubagentResult, SubagentTokens, delivery};
 
 /// Startup recovery: nothing from the previous process can still be running, so
@@ -52,6 +53,22 @@ pub(crate) async fn recover(state: Arc<AppState>) {
             })
             .collect::<Vec<_>>();
         results.sort_by_key(|result| result.task_index);
+        // `result_json` keeps the full child output, so a restart must apply
+        // the same budget the live path applied before formatting the notice.
+        match state.sessions.resume(&delegation.parent_session_id).await {
+            Ok(parent) => apply_summary_budget(
+                &mut results,
+                &parent,
+                &state.paths,
+                state.config.context_window,
+                state.config.max_output_tokens,
+                state.config.delegation.max_summary_chars,
+            ),
+            Err(err) => log::warn!(
+                "恢复子代理结果时无法读取父会话 {}: {err:#}",
+                delegation.parent_session_id
+            ),
+        }
         let text = delivery::format_result_notice(&delegation.delegation_id, &results);
         if !state.subagents.send_notice(SessionNotice {
             session_id: delegation.parent_session_id,

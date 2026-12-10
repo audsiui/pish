@@ -17,12 +17,15 @@ pub struct DelegateTaskArgs {
     /// Single-task shorthand context for `goal`.
     #[serde(default)]
     pub context: Option<String>,
-    /// spawn (default), list, steer or stop.
+    /// spawn (default), list, result, steer or stop.
     #[serde(default)]
     pub action: Option<String>,
-    /// Child id for steer/stop, from the spawn response or `list`.
+    /// Child id for steer/stop/result, from the spawn response or list.
     #[serde(default)]
     pub subagent_id: Option<String>,
+    /// Batch id for action=result, from the spawn response or a result notice.
+    #[serde(default)]
+    pub delegation_id: Option<String>,
     /// Correction text for steer.
     #[serde(default)]
     pub message: Option<String>,

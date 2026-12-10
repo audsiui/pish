@@ -45,6 +45,8 @@ pub(crate) struct DelegationArgs {
     #[serde(default)]
     pub subagent_id: Option<String>,
     #[serde(default)]
+    pub delegation_id: Option<String>,
+    #[serde(default)]
     pub message: Option<String>,
 }
 
@@ -55,7 +57,8 @@ pub(crate) struct SubagentTokens {
 }
 
 /// What one child reports back. Persisted as `subagent_runs.result_json`, so the
-/// restart recovery path can replay the same notice text.
+/// restart recovery and `action=result` paths can read the full result; recovery
+/// re-applies the summary budget before formatting the notice.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SubagentResult {
     pub task_index: usize,
