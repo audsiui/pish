@@ -239,7 +239,7 @@ struct Piece {
     ///
     /// The sender derives this from the rendered length; the field exists so
     /// the splitter states the case and INV-TG-1 can assert on it.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Written by the splitter; read by the chunking tests.
     unsplittable: bool,
 }
 

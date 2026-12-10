@@ -433,6 +433,8 @@ fn check_private_home(paths: &PishPaths) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let metadata = std::fs::metadata(&paths.home)
         .with_context(|| format!("读取 PISH_HOME 权限失败: {}", paths.home.display()))?;
+    // SAFETY: `geteuid` has no preconditions and only reads the calling
+    // process's effective user id.
     let uid = unsafe { libc::geteuid() };
     if metadata.uid() != uid {
         bail!("PISH_HOME 不属于当前用户: {}", paths.home.display());
@@ -451,6 +453,8 @@ fn check_private_home(paths: &PishPaths) -> Result<()> {
 fn check_peer(stream: &Stream) -> Result<()> {
     let credentials = stream.peer_creds().context("读取 IPC peer 凭据失败")?;
     let uid = credentials.euid().context("IPC peer 没有可用的 uid 凭据")?;
+    // SAFETY: `geteuid` has no preconditions and only reads the calling
+    // process's effective user id.
     let current = unsafe { libc::geteuid() };
     if uid != current {
         bail!("拒绝非同用户 IPC 连接（peer uid={uid}, current={current}）");

@@ -1,19 +1,114 @@
 use super::*;
 
-pub(crate) fn status(paths: &PishPaths, rt: &Runtime) -> Result<()> {
+pub(crate) fn status(paths: &PishPaths, rt: &Runtime, json: bool) -> Result<()> {
     let service = crate::service::status(paths);
     match rt.block_on(IpcClient::connect(paths)) {
         Ok(mut client) => {
             let mut info = rt.block_on(client.call("runtime.describe", json!({})))?;
-            info["service"] = serde_json::to_value(&service)?;
-            println!("{}", serde_json::to_string_pretty(&info)?);
+            if json {
+                info["service"] = serde_json::to_value(&service)?;
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                let report: crate::report::RuntimeReport =
+                    serde_json::from_value(info).context("解析 daemon 状态失败")?;
+                print_status_human(&report, &service);
+            }
             Ok(())
         }
-        Err(_) => {
-            println!("pish daemon 未运行。");
-            println!("{}", serde_json::to_string_pretty(&service)?);
+        Err(err) => {
+            if json {
+                let payload = json!({
+                    "daemon": {"running": false, "error": format!("{err:#}")},
+                    "service": serde_json::to_value(&service)?,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                // `IpcClient::connect` only puts this context on the socket
+                // connect; auth and token failures keep their own context.
+                if err.to_string().contains("连接 pish daemon 失败") {
+                    println!("pish daemon 未运行。");
+                } else {
+                    println!("pish daemon 连接失败。");
+                }
+                println!("原因: {err:#}");
+                print_service(&service);
+            }
             Ok(())
         }
+    }
+}
+
+fn print_status_human(
+    report: &crate::report::RuntimeReport,
+    service: &crate::service::ServiceStatus,
+) {
+    println!("pish {}", report.version);
+    println!("home: {}", report.home.display());
+    println!("workspace: {}", report.workspace.display());
+    println!("daemon: 运行中 (pid {})", report.pid);
+    println!(
+        "model: {} (reasoning: {})",
+        report.model,
+        report.reasoning_effort.as_deref().unwrap_or("auto")
+    );
+    print_telegram(report);
+    println!(
+        "sessions: {}   usage: {} tokens (${:.4})",
+        report.sessions.max(0),
+        crate::report::thousands(report.usage.total_tokens.max(0) as u64),
+        report.usage.estimated_cost_usd
+    );
+    print_update(&report.update);
+    print_service(service);
+}
+
+fn print_telegram(report: &crate::report::RuntimeReport) {
+    if !report.telegram {
+        println!("telegram: 未启用");
+        return;
+    }
+    let state = match report.telegram_health.state.as_str() {
+        "starting" => "启动中",
+        "running" => "运行中",
+        "stopped" => "已停止",
+        "error" => "异常",
+        other => other,
+    };
+    let user = report
+        .telegram_allowed_user
+        .map(|id| format!("，用户 {id}"))
+        .unwrap_or_default();
+    match report.telegram_health.error.as_deref() {
+        Some(error) => println!("telegram: {state}（{error}）{user}"),
+        None => println!("telegram: {state}{user}"),
+    }
+}
+
+fn print_update(update: &crate::update::UpdateInfo) {
+    if update.available {
+        match update.latest_version.as_deref() {
+            Some(latest) => {
+                println!("update: 可更新到 {latest}");
+                if let Some(url) = update.release_url.as_deref() {
+                    println!("        {url}");
+                }
+            }
+            None => println!("update: 有新版本"),
+        }
+    } else if let Some(error) = update.error.as_deref() {
+        println!("update: 检查失败: {error}");
+    } else if update.current_version.trim().is_empty() {
+        println!("update: 已是最新");
+    } else {
+        println!("update: 已是最新（{}）", update.current_version);
+    }
+}
+
+fn print_service(service: &crate::service::ServiceStatus) {
+    if service.installed {
+        println!("service: 已安装（{}）", service.path.display());
+    } else {
+        println!("service: 未安装");
     }
 }
 

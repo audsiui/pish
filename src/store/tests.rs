@@ -668,3 +668,144 @@ async fn compression_summaries_are_counted() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_keeps_full_durability_and_allows_concurrent_reads() {
+    let dir = std::env::temp_dir().join(format!("pish-store-pool-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+
+    // sqlx applies the connect options to every pooled connection.
+    let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(synchronous, 2, "PRAGMA synchronous must remain FULL");
+    let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        foreign_keys, 1,
+        "foreign keys must be on for every connection"
+    );
+
+    store
+        .create_session("s1", "Pool", "mock", "system")
+        .await
+        .unwrap();
+    for index in 0..10 {
+        let content = format!("seed {index}");
+        store
+            .insert_message(
+                &format!("seed{index}"),
+                "s1",
+                NewMessage {
+                    role: "assistant",
+                    content: &content,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let writer = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            for index in 0..50 {
+                let content = format!("write {index}");
+                store
+                    .insert_message(
+                        &format!("write{index}"),
+                        "s1",
+                        NewMessage {
+                            role: "assistant",
+                            content: &content,
+                            tool_calls: None,
+                            tool_call_id: None,
+                            name: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let store = store.clone();
+        readers.push(tokio::spawn(async move {
+            for _ in 0..25 {
+                let rows = store.load_messages("s1").await.unwrap();
+                assert!(!rows.is_empty(), "reads must see committed rows");
+            }
+        }));
+    }
+    writer.await.unwrap();
+    for reader in readers {
+        reader.await.unwrap();
+    }
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_admissions_and_leases_do_not_surface_busy_snapshot() {
+    let dir = std::env::temp_dir().join(format!("pish-store-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session("s1", "Race", "mock", "system")
+        .await
+        .unwrap();
+
+    let (first, second) = tokio::join!(
+        async {
+            store
+                .enqueue_admission(SubmitAdmission {
+                    id: "a1",
+                    session_id: "s1",
+                    submission_id: "sub1",
+                    text: "one",
+                    origin: None,
+                    kind: "user",
+                    images_json: "[]",
+                })
+                .await
+        },
+        async {
+            store
+                .enqueue_admission(SubmitAdmission {
+                    id: "a2",
+                    session_id: "s1",
+                    submission_id: "sub2",
+                    text: "two",
+                    origin: None,
+                    kind: "user",
+                    images_json: "[]",
+                })
+                .await
+        },
+    );
+    first.unwrap();
+    second.unwrap();
+
+    let ttl = Duration::from_secs(60);
+    let (lease1, lease2) = tokio::join!(
+        async { store.acquire_turn_lease("s1", "holder-1", ttl).await },
+        async { store.acquire_turn_lease("s1", "holder-2", ttl).await },
+    );
+    let lease1 = lease1.unwrap();
+    let lease2 = lease2.unwrap();
+    assert!(
+        lease1.is_some() != lease2.is_some(),
+        "exactly one concurrent writer must win the lease"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

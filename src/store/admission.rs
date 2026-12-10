@@ -7,7 +7,10 @@ impl Store {
         &self,
         submit: SubmitAdmission<'_>,
     ) -> Result<(AdmissionRow, bool)> {
-        let mut tx = self.pool.begin().await?;
+        // Take the write lock before the read: with more than one pooled
+        // connection, a concurrent commit between the SELECT and the INSERT
+        // would surface SQLITE_BUSY_SNAPSHOT, which busy_timeout cannot retry.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing = sqlx::query_as::<_, AdmissionRow>(
             "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
                     turn_id, created_at, started_at, finished_at, error, exit_reason,

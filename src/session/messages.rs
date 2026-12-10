@@ -18,7 +18,6 @@ impl Session {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn push_message_full(
         &self,
         store: &Store,
@@ -40,7 +39,10 @@ impl Session {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+    )]
     pub async fn push_message_meta(
         &self,
         store: &Store,

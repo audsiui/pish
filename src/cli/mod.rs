@@ -38,7 +38,7 @@ pub fn run(cli: Cli, paths: PishPaths, rt: &Runtime) -> Result<()> {
             let config = Config::load(&paths)?;
             rt.block_on(crate::daemon::run(paths, config))
         }
-        Some(Command::Status) => status(&paths, rt),
+        Some(Command::Status { json }) => status(&paths, rt, json),
         Some(Command::Logs { follow }) => logs(&paths, follow),
         Some(Command::Start) => start(&paths, rt),
         Some(Command::Stop) => stop(&paths, rt),

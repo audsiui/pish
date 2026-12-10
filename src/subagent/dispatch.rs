@@ -297,7 +297,6 @@ async fn rollback(
 /// `delegate -> supervise -> run_child -> tool execute -> delegate` is a real
 /// cycle. Erasing the future at a plain function boundary keeps the
 /// auto-trait/opaque-type computation finite without changing behavior.
-#[allow(clippy::too_many_arguments)]
 fn spawn_supervisor(
     state: Arc<crate::daemon::AppState>,
     delegation_id: String,

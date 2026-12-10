@@ -1,10 +1,11 @@
 use super::*;
+use dialoguer::Password;
 
 pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     let mut existing = None;
     if paths.config.exists() {
         println!("配置文件已存在: {}", paths.config.display());
-        let overwrite = ask("覆盖现有配置? [y/N]（n = 保留现有值作为默认值继续）", "n");
+        let overwrite = ask("覆盖现有配置? [y/N]（n = 保留现有值作为默认值继续）", "n")?;
         if !overwrite.eq_ignore_ascii_case("y") {
             match Config::load_raw(paths) {
                 Ok(config) => {
@@ -29,11 +30,11 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
         .map(|config| config.api_base.clone())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-    let api_base = ask("API base URL", &api_base_default);
+    let api_base = ask("API base URL", &api_base_default)?;
 
     let existing_api_key = existing.as_ref().map(|config| config.api_key.as_str());
     let api_key = loop {
-        let value = ask_secret("API key", existing_api_key);
+        let value = ask_secret("API key", existing_api_key)?;
         if !value.trim().is_empty() {
             break value;
         }
@@ -55,7 +56,7 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
         let raw = ask(
             "思考强度 (auto/none/minimal/low/medium/high/xhigh/max)",
             reasoning_default,
-        );
+        )?;
         match ReasoningLevel::parse(&raw) {
             Ok(level) => break level,
             Err(err) => eprintln!("{err}"),
@@ -68,7 +69,7 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
         .filter(|value| *value > 0)
         .unwrap_or(128000)
         .to_string();
-    let context_window = ask("上下文窗口 tokens", &context_default)
+    let context_window = ask("上下文窗口 tokens", &context_default)?
         .parse::<u64>()
         .context("context_window 必须是整数")?;
 
@@ -77,7 +78,7 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
         .map(|config| config.workspace.display().to_string())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "~/pish-workspace".to_string());
-    let workspace = expand_tilde(Path::new(&ask("工作区目录", &workspace_default)));
+    let workspace = expand_tilde(Path::new(&ask("工作区目录", &workspace_default)?));
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("创建工作区失败: {}", workspace.display()))?;
     if ensure_workspace_agents(&workspace)? {
@@ -94,7 +95,7 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     let telegram_token = ask_secret(
         "Telegram bot token（留空则暂不启用；输入 - 清除）",
         existing_token,
-    );
+    )?;
     let mut telegram = existing
         .as_ref()
         .map(|config| config.telegram.clone())
@@ -112,7 +113,7 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
             let raw = ask(
                 "Telegram 用户 ID（可留空；输入 - 清除；之后私聊 bot 发送 /id 获取）",
                 &user_default,
-            );
+            )?;
             let raw = raw.trim();
             if raw.is_empty() || raw == "-" {
                 break None;
@@ -133,7 +134,7 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     let update_repo = ask(
         "GitHub 仓库 owner/name（用于 pish update，留空则禁用）",
         &update_default,
-    );
+    )?;
     let update_repo = if update_repo.trim().is_empty() {
         None
     } else {
@@ -210,47 +211,66 @@ pub(crate) fn ensure_workspace_agents(workspace: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn ask(label: &str, default: &str) -> String {
+/// Read one line, treating EOF as an error so an interactive setup cannot
+/// spin forever when stdin is closed.
+fn read_line_or_eof() -> Result<String> {
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line)? == 0 {
+        bail!("输入已结束（EOF）；请在终端中运行 `pish setup`");
+    }
+    Ok(line)
+}
+
+pub(crate) fn ask(label: &str, default: &str) -> Result<String> {
     print!("{label} [{default}]: ");
     io::stdout().flush().ok();
-    let mut line = String::new();
-    let _ = io::stdin().read_line(&mut line);
+    let line = read_line_or_eof()?;
     let value = line.trim();
-    if value.is_empty() {
+    Ok(if value.is_empty() {
         default.to_string()
     } else {
         value.to_string()
-    }
+    })
 }
 
-pub(crate) fn ask_required_with_default(label: &str, default: &str) -> String {
+pub(crate) fn ask_required_with_default(label: &str, default: &str) -> Result<String> {
     loop {
-        let value = ask(label, default);
+        let value = ask(label, default)?;
         if !value.trim().is_empty() {
-            return value;
+            return Ok(value);
         }
         eprintln!("不能为空，请重新输入。");
     }
 }
 
-pub(crate) fn ask_secret(label: &str, existing: Option<&str>) -> String {
+pub(crate) fn ask_secret(label: &str, existing: Option<&str>) -> Result<String> {
     let has_existing = existing.is_some_and(|value| !value.trim().is_empty());
-    if has_existing {
-        print!("{label} [已配置，回车保留，输入 - 清除]: ");
+    let prompt = if has_existing {
+        format!("{label} [已配置，回车保留，输入 - 清除]")
     } else {
-        print!("{label}: ");
-    }
-    io::stdout().flush().ok();
-    let mut line = String::new();
-    let _ = io::stdin().read_line(&mut line);
-    let value = line.trim();
-    if value.is_empty() {
+        label.to_string()
+    };
+    // Hide the secret on a terminal; piped setup has no echo to suppress and
+    // is often scripted.
+    let value = if io::stdin().is_terminal() {
+        Password::new()
+            .with_prompt(prompt.as_str())
+            .allow_empty_password(true)
+            .interact()
+            .context("读取密钥失败")?
+    } else {
+        print!("{prompt}: ");
+        io::stdout().flush().ok();
+        read_line_or_eof()?.trim().to_string()
+    };
+    let value = value.trim();
+    Ok(if value.is_empty() {
         existing.unwrap_or("").to_string()
     } else if value == "-" {
         String::new()
     } else {
         value.to_string()
-    }
+    })
 }
 
 pub(crate) fn choose_model(
@@ -267,10 +287,7 @@ pub(crate) fn choose_model(
         }
     };
     if models.is_empty() || !io::stdin().is_terminal() {
-        return Ok(ask_required_with_default(
-            "模型名（例如 deepseek-chat）",
-            current,
-        ));
+        return ask_required_with_default("模型名（例如 deepseek-chat）", current);
     }
 
     println!("从 /models 获取到 {} 个模型。", models.len());
@@ -297,19 +314,13 @@ pub(crate) fn choose_model(
         Ok(selection) => selection,
         Err(err) => {
             eprintln!("模型选择失败: {err}");
-            return Ok(ask_required_with_default(
-                "模型名（例如 deepseek-chat）",
-                current,
-            ));
+            return ask_required_with_default("模型名（例如 deepseek-chat）", current);
         }
     };
     if selection < models.len() {
         Ok(models[selection].clone())
     } else {
-        Ok(ask_required_with_default(
-            "模型名（例如 deepseek-chat）",
-            current,
-        ))
+        ask_required_with_default("模型名（例如 deepseek-chat）", current)
     }
 }
 

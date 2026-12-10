@@ -6,7 +6,7 @@ use anyhow::Result;
 /// delivered as exactly once.
 /// Mirrors `subagent_delegations`; not every column is read by the daemon, but
 /// keeping the full row avoids a second struct when one is needed.
-#[allow(dead_code)]
+#[allow(dead_code)] // Row fields come from one SELECT; not every column is read in production.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SubagentDelegationRow {
     pub delegation_id: String,
@@ -21,7 +21,7 @@ pub struct SubagentDelegationRow {
 /// One child task inside a delegation.
 /// Mirrors `subagent_runs`; `result_json` is the replayed result, the rest is
 /// ledger state for recovery and tests.
-#[allow(dead_code)]
+#[allow(dead_code)] // Row fields come from one SELECT; not every column is read in production.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SubagentRunRow {
     pub subagent_id: String,

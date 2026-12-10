@@ -212,7 +212,10 @@ async fn search_files_task(runtime: &ToolRuntime, args: Value) -> Result<Value> 
     .map_err(|err| anyhow!("search_files 任务失败: {err}"))?
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+)]
 fn search_files_blocking(
     workspace: &Path,
     base: &Path,

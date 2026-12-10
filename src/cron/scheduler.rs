@@ -475,7 +475,10 @@ impl Drop for InFlightGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+)]
 async fn run_and_finish(
     state: Arc<AppState>,
     job: CronJob,

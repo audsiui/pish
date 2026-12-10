@@ -1,7 +1,7 @@
 use super::*;
 use crate::paths::PishPaths;
 use anyhow::{Context, Result};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::time::Duration;
 
 impl Store {
@@ -10,11 +10,17 @@ impl Store {
             .filename(&paths.db)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            // Strong durability: a committed write survives power loss. Do not
+            // relax this to NORMAL without an explicit product decision.
+            .synchronous(SqliteSynchronous::Full)
             .busy_timeout(Duration::from_secs(5))
             .foreign_keys(true);
 
+        // WAL lets readers run while one writer commits. Four connections keep
+        // status/search/subagent reads from queueing behind a turn's writes;
+        // writes themselves still serialize on SQLite's write lock.
         let pool = SqlitePoolOptions::new()
-            .max_connections(1)
+            .max_connections(4)
             .connect_with(options)
             .await
             .with_context(|| format!("打开数据库失败: {}", paths.db.display()))?;

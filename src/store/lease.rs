@@ -9,7 +9,10 @@ impl Store {
         holder: &str,
         ttl: Duration,
     ) -> Result<Option<SessionLease>> {
-        let mut tx = self.pool.begin().await?;
+        // Write-first for the same reason as `enqueue_admission`: a read-then-
+        // write deferred transaction can fail with SQLITE_BUSY_SNAPSHOT once
+        // the pool has more than one connection.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing: Option<(String, i64, String)> = sqlx::query_as(
             "SELECT holder, generation, expires_at FROM session_turn_leases WHERE session_id = ?",
         )

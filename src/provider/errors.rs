@@ -166,7 +166,7 @@ fn api_body(raw: &str) -> String {
     raw.to_string()
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // Shared retry contract; read by `is_retryable` and the provider tests.
 pub fn is_retryable_status(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)
 }

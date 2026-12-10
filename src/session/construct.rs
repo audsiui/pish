@@ -58,7 +58,7 @@ impl Session {
             .collect::<crate::transcript::ToolCallCache>();
         Self {
             id: row.id.clone(),
-            system_prompt: Mutex::new(row.system_prompt.clone()),
+            system_prompt: Mutex::new(Arc::<str>::from(row.system_prompt.as_str())),
             shell: tokio::sync::Mutex::new(ShellSession::new(workspace.clone(), shell_dir)),
             info: Mutex::new(SessionInfo::from(&row)),
             messages: Mutex::new(messages.into_iter().map(Arc::new).collect()),

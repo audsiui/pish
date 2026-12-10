@@ -81,9 +81,9 @@ impl Default for TurnOptions {
 }
 
 pub(crate) struct TurnState {
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Kept for turn diagnostics and test assertions.
     pub turn_id: String,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Kept for turn diagnostics and test assertions.
     pub admission_id: Option<String>,
     pub iteration: u32,
     pub max_iterations: u32,
@@ -226,9 +226,9 @@ pub(crate) struct TurnOutcome {
     #[allow(dead_code)]
     pub final_response: Option<String>,
     pub message_id: Option<String>,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Reported by the subagent accounting tests.
     pub usage: TokenUsage,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Reported by the subagent accounting tests.
     pub estimated_cost_usd: f64,
     /// Model round-trips spent this turn (a subagent reports it as `api_calls`).
     pub iterations: u32,

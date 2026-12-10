@@ -241,7 +241,10 @@ pub struct PendingClarify {
 }
 
 impl PendingClarify {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+    )]
     pub fn new(
         id: String,
         question: String,
@@ -341,7 +344,7 @@ impl ReviewRun {
 
 pub struct Session {
     pub id: String,
-    pub(super) system_prompt: Mutex<String>,
+    pub(super) system_prompt: Mutex<Arc<str>>,
     pub shell: tokio::sync::Mutex<ShellSession>,
     pub(super) info: Mutex<SessionInfo>,
     pub(super) messages: Mutex<Vec<Arc<MessageRow>>>,

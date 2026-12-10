@@ -1,6 +1,9 @@
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+)]
 pub(crate) async fn run_turn_once(
     state: Arc<AppState>,
     session: Arc<Session>,

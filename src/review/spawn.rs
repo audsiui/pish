@@ -52,7 +52,7 @@ pub(super) struct ReviewInput {
     pub(super) origin: Option<String>,
     pub(super) kind: ReviewKind,
     pub(super) history: Vec<Arc<MessageRow>>,
-    pub(super) system_prompt: String,
+    pub(super) system_prompt: Arc<str>,
     pub(super) model: String,
     pub(super) reasoning: Option<ReasoningLevel>,
     pub(super) cancel: CancellationToken,

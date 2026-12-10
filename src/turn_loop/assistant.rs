@@ -17,7 +17,6 @@ use super::{
 };
 use super::{empty, normalize, output, tool_batch, truncation, validation};
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_assistant_turn(
     ctx: &TurnContext,
     session: &Arc<Session>,

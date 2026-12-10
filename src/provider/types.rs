@@ -30,7 +30,10 @@ pub struct AssistantTurn {
     pub usage: Option<TokenUsage>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+)]
 pub(super) fn apply_delta(
     content: Option<ChatMessageContent>,
     reasoning: Option<String>,

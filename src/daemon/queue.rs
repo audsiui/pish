@@ -76,7 +76,10 @@ pub(crate) struct SubmitOutcome {
 
 /// Persist the admission before it enters the in-memory queue, so a crash keeps
 /// the prompt and a duplicate `submission_id` is idempotent.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+)]
 pub(crate) async fn submit_turn(
     state: Arc<AppState>,
     session: Arc<Session>,

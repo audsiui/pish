@@ -683,10 +683,14 @@ pub(crate) async fn kill_process_tree(child: &mut Child) {
     #[cfg(unix)]
     {
         if let Some(pid) = child.id() {
+            // SAFETY: `kill(2)` only reads the supplied pid and signal. A
+            // missing process group makes it return -1, which is ignored here
+            // because the following SIGKILL is best-effort cleanup.
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGTERM);
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
+            // SAFETY: same call and same precondition as the SIGTERM above.
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGKILL);
             }

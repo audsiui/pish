@@ -51,7 +51,10 @@ impl Provider {
     /// in `turn_loop::retry`, which owns the message list between attempts.
     /// Taking `messages` by value lets the first attempt move the transcript
     /// into the request builder instead of cloning it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+    )]
     pub async fn stream_chat<F, G>(
         &self,
         messages: Vec<ChatMessage>,
@@ -108,7 +111,10 @@ impl Provider {
         log::info!("模型端点拒绝 stream_options，后续请求不再携带该字段");
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+    )]
     async fn stream_once<F, G>(
         &self,
         messages: Vec<ChatMessage>,

@@ -14,8 +14,12 @@ pub enum Command {
     Daemon,
     /// 交互式写入配置
     Setup,
-    /// 显示 daemon 状态
-    Status,
+    /// 显示 daemon、服务和更新状态
+    Status {
+        /// 以 JSON 输出（供脚本使用）
+        #[arg(long)]
+        json: bool,
+    },
     /// 查看最近日志
     Logs {
         /// 持续跟随新日志

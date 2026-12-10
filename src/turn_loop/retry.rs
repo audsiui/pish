@@ -164,7 +164,10 @@ pub(crate) fn is_context_overflow(message: &str) -> bool {
 
 /// One retrying stream request. The caller supplies `rebuild` so a forced
 /// compression can rebuild the message list from the new history.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+)]
 pub(crate) async fn stream_with_retry<F, G, R>(
     ctx: &TurnContext,
     state: &mut TurnState,

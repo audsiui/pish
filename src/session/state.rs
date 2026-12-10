@@ -137,7 +137,7 @@ impl Session {
         self.info.lock().expect("lock poisoned").model.clone()
     }
 
-    pub fn system_prompt(&self) -> String {
+    pub fn system_prompt(&self) -> Arc<str> {
         self.system_prompt.lock().expect("lock poisoned").clone()
     }
 
@@ -278,7 +278,7 @@ impl Session {
 
     pub async fn set_system_prompt(&self, store: &Store, prompt: &str) -> Result<()> {
         store.update_system_prompt(&self.id, prompt).await?;
-        *self.system_prompt.lock().expect("lock poisoned") = prompt.to_string();
+        *self.system_prompt.lock().expect("lock poisoned") = Arc::from(prompt);
         self.clear_skills_baseline();
         // The cached prompt size described the previous system prompt.
         self.clear_usage_anchor(store).await?;
