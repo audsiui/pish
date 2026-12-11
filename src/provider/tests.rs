@@ -461,6 +461,45 @@ async fn incomplete_tool_calls_are_returned_not_hidden() {
 }
 
 #[tokio::test]
+async fn repeated_tool_name_fragments_do_not_duplicate_the_name() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_request(&mut socket).await;
+        // Same call and index, with the provider resending the complete name
+        // on the argument fragment (observed with this gateway's SSE).
+        let body = sse(&[
+            r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"terminal"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"terminal","arguments":"{\"command\":\"uname -a\"}"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        let response = response("200 OK", "text/event-stream", &body);
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.flush().await.unwrap();
+        let _ = socket.shutdown().await;
+    });
+
+    let provider = Provider::new(&test_config(port), "m");
+    let turn = provider
+        .stream_chat(
+            vec![user_message("hi")],
+            None,
+            None,
+            None,
+            &CancellationToken::new(),
+            |_| {},
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert!(turn.tool_calls_complete);
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].name, "terminal");
+    assert_eq!(turn.tool_calls[0].arguments, r#"{"command":"uname -a"}"#);
+}
+
+#[tokio::test]
 async fn missing_finish_reason_rejects_content_only_streams() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

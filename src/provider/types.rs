@@ -84,12 +84,16 @@ pub(super) fn apply_delta(
                 calls.push(PartialCall::default());
             }
             let target = &mut calls[index];
-            if let Some(id) = tool_call.id {
+            if let Some(id) = tool_call.id.filter(|id| !id.is_empty()) {
                 target.id = id;
             }
             let function = tool_call.function;
-            if let Some(name) = function.name {
-                target.name.push_str(&name);
+            if let Some(name) = function.name.filter(|name| !name.is_empty()) {
+                // Tool names arrive complete, but some providers (MiniMax via
+                // NVIDIA NIM) resend the full name on every fragment. Assigning
+                // instead of appending keeps `terminal` from becoming
+                // `terminalterminal`.
+                target.name = name;
             }
             if let Some(arguments) = function.arguments {
                 target.arguments.push_str(&arguments);
