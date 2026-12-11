@@ -389,7 +389,10 @@ pub(crate) async fn cmd_queue(
                 if items.is_empty() {
                     reply(bot, chat_id, "队列为空。", Some(trigger)).await?;
                 } else {
-                    let mut text = format!("队列（{}）:", items.len());
+                    let mut text = format!(
+                        "队列（{}）:\n取消某条: /queue cancel <n>；清空: /queue clear",
+                        items.len()
+                    );
                     for item in items {
                         text.push_str(&format!(
                             "\n{}. [{}] {}",

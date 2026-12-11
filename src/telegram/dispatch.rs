@@ -29,7 +29,9 @@ pub(crate) const HELP: &str = "\
 /memory add <text> 写记忆
 /memory user <text> 写用户画像
 /compact          压缩当前会话
-/queue            查看/取消排队消息
+/queue            查看排队消息（含序号）
+/queue cancel <n> 取消第 n 条排队消息
+/queue clear      清空队列
 /discard          丢弃未知回合并恢复队列
 /skill [name]     列出或加载技能
 /learn [request]  从代码/文档/对话中提炼技能";
@@ -51,7 +53,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("status", "显示状态"),
     ("memory", "查看或写入记忆"),
     ("compact", "压缩当前会话"),
-    ("queue", "查看/取消排队消息"),
+    ("queue", "查看队列、取消第 n 条或清空"),
     ("discard", "丢弃未知回合并恢复队列"),
     ("skill", "列出或加载技能"),
     ("learn", "从代码/文档/对话中提炼技能"),
