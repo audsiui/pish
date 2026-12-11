@@ -92,6 +92,61 @@ impl SessionManager {
         self.create_kind(model, system_prompt, "user").await
     }
 
+    /// Create a user session and replay a conversation preset before the first
+    /// real user turn. The turns become ordinary history; the config-level
+    /// preset name is not stored on the session.
+    pub async fn create_with_preset(
+        &self,
+        model: &str,
+        system_prompt: String,
+        preset: Option<&crate::preset::Preset>,
+    ) -> Result<Arc<Session>> {
+        let session = self.create(model, system_prompt).await?;
+        if let Some(preset) = preset
+            && let Err(err) = self.inject_preset_messages(&session, preset).await
+        {
+            // A partially injected session must not become a route: it would
+            // keep a broken opening forever. Delete it best-effort.
+            let _ = self.delete(&session.id).await;
+            return Err(err);
+        }
+        Ok(session)
+    }
+
+    async fn inject_preset_messages(
+        &self,
+        session: &Arc<Session>,
+        preset: &crate::preset::Preset,
+    ) -> Result<()> {
+        for message in &preset.messages {
+            let reasoning = message
+                .reasoning
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+            let reasoning_carrier = reasoning
+                .as_ref()
+                .map(|_| crate::reasoning::ReasoningCarrier::All);
+            session
+                .push_message_meta(
+                    &self.store,
+                    &message.role,
+                    &message.content,
+                    None,
+                    None,
+                    None,
+                    crate::store::MessageMeta {
+                        reasoning_content: reasoning,
+                        reasoning_carrier,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn create_kind(
         &self,
         model: &str,
@@ -412,13 +467,16 @@ impl SessionManager {
         route: &str,
         model: &str,
         system_prompt: String,
+        preset: Option<&crate::preset::Preset>,
     ) -> Result<Arc<Session>> {
         if let Some(session_id) = self.store.get_route(route).await?
             && let Ok(session) = self.resume(&session_id).await
         {
             return Ok(session);
         }
-        let session = self.create(model, system_prompt).await?;
+        let session = self
+            .create_with_preset(model, system_prompt, preset)
+            .await?;
         self.store.set_route(route, &session.id).await?;
         Ok(session)
     }

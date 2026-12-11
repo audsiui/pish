@@ -62,6 +62,40 @@ async fn failed_turn_closes_history_with_assistant_boundary() {
     harness.cleanup();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preset_history_still_titles_the_first_real_message() {
+    let server = spawn(vec![stop_stream(&text_stream("ok"))]).await;
+    let harness = harness(server.port, |_| {}).await;
+    let preset = crate::preset::Preset {
+        name: "default".to_string(),
+        messages: vec![
+            crate::preset::PresetMessage {
+                role: "user".to_string(),
+                content: "预设里的用户消息".to_string(),
+                reasoning: None,
+            },
+            crate::preset::PresetMessage {
+                role: "assistant".to_string(),
+                content: "预设里的回答".to_string(),
+                reasoning: None,
+            },
+        ],
+    };
+    let session = harness
+        .state
+        .sessions
+        .create_with_preset("m", "system".to_string(), Some(&preset))
+        .await
+        .unwrap();
+    assert!(session.info().title.is_empty());
+    let (outcome, _) = harness
+        .run_on_text(session.clone(), "first real message")
+        .await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert_eq!(session.info().title, "first real message");
+    harness.cleanup();
+}
+
 fn test_png_bytes() -> Vec<u8> {
     let buffer = image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]));
     let mut bytes = std::io::Cursor::new(Vec::new());

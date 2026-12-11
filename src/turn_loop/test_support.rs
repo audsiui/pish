@@ -143,10 +143,21 @@ impl Harness {
         admission_id: Option<String>,
         options: TurnOptions,
     ) -> (TurnOutcome, Vec<TurnEvent>) {
+        self.run_on(self.session.clone(), input, admission_id, options)
+            .await
+    }
+
+    pub(crate) async fn run_on(
+        &self,
+        session: Arc<Session>,
+        input: TurnInput,
+        admission_id: Option<String>,
+        options: TurnOptions,
+    ) -> (TurnOutcome, Vec<TurnEvent>) {
         let (events, mut rx) = crate::turn::turn_events();
         let ctx = TurnContext {
             state: self.state.clone(),
-            session: self.session.clone(),
+            session,
             turn_id: Uuid::new_v4().to_string(),
             input,
             admission_id,
@@ -166,7 +177,16 @@ impl Harness {
     }
 
     pub(crate) async fn run_text(&self, text: &str) -> (TurnOutcome, Vec<TurnEvent>) {
-        self.run(
+        self.run_on_text(self.session.clone(), text).await
+    }
+
+    pub(crate) async fn run_on_text(
+        &self,
+        session: Arc<Session>,
+        text: &str,
+    ) -> (TurnOutcome, Vec<TurnEvent>) {
+        self.run_on(
+            session,
             TurnInput::text(text),
             None,
             TurnOptions {

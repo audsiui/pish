@@ -53,6 +53,7 @@ pub(crate) async fn handle_command(
         }
         "/new" => {
             let model = state.config.model.clone();
+            let preset = crate::preset::load_active(&state.paths, &state.config);
             let prompt = build_system_prompt(
                 &state.paths,
                 &state.config,
@@ -61,7 +62,10 @@ pub(crate) async fn handle_command(
                 None,
                 None,
             );
-            let new_session = state.sessions.create(&model, prompt).await?;
+            let new_session = state
+                .sessions
+                .create_with_preset(&model, prompt, preset.as_ref())
+                .await?;
             state.sessions.set_route(route, &new_session.id).await?;
             reply(
                 bot,

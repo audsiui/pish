@@ -1,6 +1,6 @@
 use super::*;
 use openai_dive::v1::resources::chat::{
-    ChatCompletionParametersBuilder, ChatCompletionStreamOptions,
+    ChatCompletionParametersBuilder, ChatCompletionStreamOptions, ChatMessage,
 };
 use openai_dive::v1::resources::shared::ReasoningEffort;
 use std::time::Duration;
@@ -238,6 +238,24 @@ async fn openrouter_reasoning_field_is_captured_once() {
     );
     assert_eq!(streamed_reasoning, "We need compare");
     assert_eq!(turn.text, "9.9");
+}
+
+#[test]
+fn all_carrier_replays_reasoning_on_both_wire_fields() {
+    let message = assistant_message("answer", Some("because"), Some(ReasoningCarrier::All));
+    let wire = serde_json::to_value(&message).unwrap();
+    assert_eq!(wire["reasoning"], "because");
+    assert_eq!(wire["reasoning_content"], "because");
+    let ChatMessage::Assistant {
+        reasoning,
+        reasoning_content,
+        ..
+    } = message
+    else {
+        panic!("expected assistant");
+    };
+    assert_eq!(reasoning.as_deref(), Some("because"));
+    assert_eq!(reasoning_content.as_deref(), Some("because"));
 }
 
 #[test]

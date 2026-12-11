@@ -59,12 +59,16 @@ pub fn user_message_with_image_refs(text: impl Into<String>, images: &[&ImageDat
 
 /// Put the stored text back on the wire field it arrived on. Rows written
 /// before the carrier column existed keep the historical `reasoning_content`
-/// placement.
+/// placement. `All` is only written by injected presets: it sends the text on
+/// both fields so the endpoint can use whichever one it expects.
 fn reasoning_fields(
     reasoning: Option<&str>,
     carrier: Option<ReasoningCarrier>,
 ) -> (Option<String>, Option<String>) {
     match reasoning {
+        Some(text) if carrier == Some(ReasoningCarrier::All) => {
+            (Some(text.to_string()), Some(text.to_string()))
+        }
         Some(text) if carrier == Some(ReasoningCarrier::Reasoning) => {
             (Some(text.to_string()), None)
         }

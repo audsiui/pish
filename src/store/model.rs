@@ -56,8 +56,9 @@ pub struct MessageRow {
     /// Raw thinking-mode `reasoning_content` returned with this assistant turn.
     /// Replayed verbatim; DeepSeek/Kimi require the field on later requests.
     pub reasoning_content: Option<String>,
-    /// Wire field `reasoning_content` arrived on (`reasoning_content` or
-    /// `reasoning`); replayed on the same field. `None` on pre-migration rows.
+    /// Wire field `reasoning_content` arrived on (`reasoning_content`, `reasoning`
+    /// or `all` for injected presets); replayed on the same field. `None` on
+    /// pre-migration rows.
     pub reasoning_carrier: Option<String>,
     /// Rough token count of `role` + `content` + `tool_calls`, filled at write
     /// time so a budget never re-encodes the transcript. `None` on rows written

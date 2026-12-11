@@ -336,6 +336,10 @@ pub struct Config {
     pub context_window: u64,
     #[serde(default = "default_workspace")]
     pub workspace: PathBuf,
+    /// Conversation preset under `~/.pish/presets/<name>.json`. It supplies
+    /// the persona.
+    #[serde(default = "default_preset")]
+    pub preset: String,
     #[serde(default)]
     pub telegram: TelegramConfig,
     #[serde(default = "default_update_repo")]
@@ -479,6 +483,10 @@ fn default_workspace() -> PathBuf {
         .join("pish-workspace")
 }
 
+fn default_preset() -> String {
+    crate::preset::DEFAULT_NAME.to_string()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -487,6 +495,7 @@ impl Default for Config {
             model: String::new(),
             context_window: default_context_window(),
             workspace: default_workspace(),
+            preset: default_preset(),
             telegram: TelegramConfig::default(),
             update_repo: default_update_repo(),
             cron: CronConfig::default(),
@@ -747,6 +756,7 @@ impl Config {
             "model" => Some(self.model.clone()),
             "context_window" => Some(self.context_window.to_string()),
             "workspace" => Some(self.workspace.display().to_string()),
+            "preset" => Some(self.preset.clone()),
             "telegram.bot_token" => Some(self.telegram.bot_token.clone()),
             "telegram.allowed_user_id" => Some(
                 self.telegram
@@ -820,6 +830,15 @@ impl Config {
                 }
             }
             "workspace" => self.workspace = expand_tilde(Path::new(value)),
+            "preset" => {
+                let name = value.trim();
+                if name.is_empty() {
+                    self.preset.clear();
+                } else {
+                    crate::preset::validate_name(name)?;
+                    self.preset = name.to_string();
+                }
+            }
             "telegram.bot_token" => self.telegram.bot_token = value.trim().to_string(),
             "telegram.allowed_user_id" => {
                 if value.trim().is_empty() {
@@ -1171,5 +1190,17 @@ mod tests {
         config.set("reasoning_effort", "auto").unwrap();
         assert_eq!(config.get("reasoning_effort").unwrap(), "");
         assert!(config.set("reasoning_effort", "turbo").is_err());
+    }
+
+    #[test]
+    fn preset_config_defaults_and_validates_names() {
+        let mut config = Config::default();
+        assert_eq!(config.get("preset").unwrap(), "default");
+        config.set("preset", "role-play_1").unwrap();
+        assert_eq!(config.get("preset").unwrap(), "role-play_1");
+        config.set("preset", "  ").unwrap();
+        assert_eq!(config.get("preset").unwrap(), "");
+        assert!(config.set("preset", "../escape").is_err());
+        assert!(config.set("preset", "a/b").is_err());
     }
 }

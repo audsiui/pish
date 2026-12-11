@@ -55,7 +55,8 @@ async fn reasoning_carrier_round_trips_and_legacy_rows_stay_null() {
     };
     insert("m1", Some(ReasoningCarrier::Reasoning)).await;
     insert("m2", Some(ReasoningCarrier::Content)).await;
-    insert("m3", None).await;
+    insert("m3", Some(ReasoningCarrier::All)).await;
+    insert("m4", None).await;
 
     let rows = store.load_messages("s1").await.unwrap();
     assert_eq!(rows[0].reasoning_carrier.as_deref(), Some("reasoning"));
@@ -63,8 +64,9 @@ async fn reasoning_carrier_round_trips_and_legacy_rows_stay_null() {
         rows[1].reasoning_carrier.as_deref(),
         Some("reasoning_content")
     );
+    assert_eq!(rows[2].reasoning_carrier.as_deref(), Some("all"));
     assert_eq!(
-        rows[2].reasoning_carrier, None,
+        rows[3].reasoning_carrier, None,
         "a pre-migration row keeps the legacy default"
     );
 

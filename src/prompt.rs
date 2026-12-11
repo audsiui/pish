@@ -40,7 +40,6 @@ pub fn build_system_prompt(
     .iter()
     .any(|tool| toolsets::allows(toolsets, tool));
 
-    stable.push(read_capped(&paths.home.join("SOUL.md"), CONTEXT_CAP).unwrap_or_default());
     stable.push(text::RESULT_HONESTY_GUIDANCE.to_string());
     if has_tools {
         stable.push(text::TASK_COMPLETION_GUIDANCE.to_string());
@@ -89,8 +88,9 @@ pub fn build_system_prompt(
         .join("\n\n")
 }
 
-/// System prompt for a delegated child session. It carries no SOUL, memory or
-/// runtime blocks: the child is scoped to one task and its output is a summary.
+/// System prompt for a delegated child session. It carries no preset persona,
+/// memory or runtime blocks: the child is scoped to one task and its output is
+/// a summary.
 pub fn build_subagent_system_prompt(
     _paths: &PishPaths,
     workspace: &Path,
@@ -327,11 +327,9 @@ mod tests {
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&paths.home).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(paths.home.join("SOUL.md"), crate::defaults::SOUL).unwrap();
 
         let prompt = build(&paths, &Config::default(), &workspace);
 
-        assert!(prompt.contains("pish, a personal AI agent"), "{prompt}");
         assert!(prompt.contains("# Finishing the job"), "{prompt}");
         assert!(prompt.contains("# Honest results"), "{prompt}");
         assert!(prompt.contains("# Parallel tool calls"), "{prompt}");
@@ -456,8 +454,8 @@ mod tests {
     }
 
     #[test]
-    fn missing_soul_has_no_builtin_identity() {
-        let root = std::env::temp_dir().join(format!("pish-prompt-soul-{}", Uuid::new_v4()));
+    fn prompt_has_no_builtin_identity() {
+        let root = std::env::temp_dir().join(format!("pish-prompt-identity-{}", Uuid::new_v4()));
         let paths = test_paths(&root);
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -514,21 +512,18 @@ mod tests {
     #[test]
     fn read_capped_keeps_head_and_tail_for_multibyte() {
         let root = std::env::temp_dir().join(format!("pish-prompt-cap-{}", Uuid::new_v4()));
-        let paths = test_paths(&root);
-        let workspace = root.join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
 
-        let mut soul = String::from("HEAD");
-        soul.push_str(&"中".repeat(30_000));
-        soul.push_str("TAIL");
-        std::fs::write(paths.home.join("SOUL.md"), &soul).unwrap();
+        let mut text = String::from("HEAD");
+        text.push_str(&"中".repeat(30_000));
+        text.push_str("TAIL");
+        let file = root.join("notes.md");
+        std::fs::write(&file, &text).unwrap();
 
-        let prompt = build(&paths, &Config::default(), &workspace);
-
-        assert!(prompt.contains("HEAD"), "head must survive");
-        assert!(prompt.contains("TAIL"), "tail must survive");
-        assert!(prompt.contains("[...truncated...]"), "marker must appear");
-        let clipped = read_capped(&paths.home.join("SOUL.md"), CONTEXT_CAP).unwrap();
+        let clipped = read_capped(&file, CONTEXT_CAP).unwrap();
+        assert!(clipped.contains("HEAD"), "head must survive");
+        assert!(clipped.contains("TAIL"), "tail must survive");
+        assert!(clipped.contains("[...truncated...]"), "marker must appear");
         assert!(
             clipped.chars().count() < 21_000,
             "clipped length {}",

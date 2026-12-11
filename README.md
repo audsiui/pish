@@ -60,9 +60,10 @@ pish update                # 更新 pish（aic 用 aic update）
 ## 配置
 
 配置文件：`~/.pish/config.json`（或 `$PISH_HOME/config.json`）。  
-主要配置：`api_base`、`api_key`、`model`、`context_window`、`workspace`、`telegram.*`、`update_repo`、`reasoning_effort`。
+主要配置：`api_base`、`api_key`、`model`、`context_window`、`workspace`、`preset`、`telegram.*`、`update_repo`、`reasoning_effort`。
 
-- `~/.pish/SOUL.md`：人格提示词，首次运行/`setup` 生成，可直接编辑。
+- `preset`：新会话使用的人格预设名，默认 `default`；空字符串或读不到文件时不注入人格。
+- `~/.pish/presets/<name>.json`：预设文件，顶层是 `role`/`content`/可选 `reasoning` 的消息数组；`reasoning` 只用于 assistant，并同时回放到 `reasoning_content` 与 `reasoning`；首次运行/`setup` 生成 `default.json`。
 - 工作区 `AGENTS.md`：项目上下文，`setup` 在文件不存在时生成。
 - `~/.pish/skills/pish-guide/SKILL.md`：默认使用指南，`setup` 生成。
 - `update_repo` 默认 `audsiui/pish`；`aic` 独立发版和更新。

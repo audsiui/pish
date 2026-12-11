@@ -21,6 +21,7 @@ mod paths;
 mod perf;
 #[cfg(test)]
 mod perf_tests;
+mod preset;
 mod process;
 mod prompt;
 mod prompt_text;

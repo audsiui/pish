@@ -963,6 +963,33 @@ mod tests {
     }
 
     #[test]
+    fn assistant_reasoning_replays_on_both_fields_when_carrier_is_all() {
+        let mut row = (*message(1, "assistant", "done")).clone();
+        row.reasoning_content = Some("because".to_string());
+        row.reasoning_carrier = Some("all".to_string());
+        let row = Arc::new(row);
+        let messages = build_api_messages(
+            "sys",
+            &[row],
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+            &cache(),
+        )
+        .unwrap();
+        let ChatMessage::Assistant {
+            reasoning,
+            reasoning_content,
+            ..
+        } = &messages[1]
+        else {
+            panic!("expected assistant");
+        };
+        assert_eq!(reasoning.as_deref(), Some("because"));
+        assert_eq!(reasoning_content.as_deref(), Some("because"));
+    }
+
+    #[test]
     fn rebuild_is_byte_stable() {
         let history = vec![
             message(1, "user", "a"),

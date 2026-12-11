@@ -19,10 +19,14 @@ pub enum ReasoningLevel {
 /// Wire field a turn's reasoning text arrived on. Replaying it on the same
 /// field keeps OpenRouter-style endpoints (`reasoning`) and DeepSeek/Kimi
 /// (`reasoning_content`) on the carrier each one actually emitted.
+///
+/// `All` is for injected preset reasoning: the preset cannot know which field
+/// the target endpoint will use on the next response, so both are sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningCarrier {
     Content,
     Reasoning,
+    All,
 }
 
 impl ReasoningCarrier {
@@ -30,6 +34,7 @@ impl ReasoningCarrier {
         match self {
             Self::Content => "reasoning_content",
             Self::Reasoning => "reasoning",
+            Self::All => "all",
         }
     }
 
@@ -37,6 +42,7 @@ impl ReasoningCarrier {
         match value {
             "reasoning_content" => Some(Self::Content),
             "reasoning" => Some(Self::Reasoning),
+            "all" => Some(Self::All),
             _ => None,
         }
     }
@@ -126,6 +132,18 @@ mod tests {
         );
         assert_eq!(ReasoningLevel::Max.to_effort(), Some(ReasoningEffort::Max));
         assert!(!ReasoningLevel::Low.is_auto());
+    }
+
+    #[test]
+    fn reasoning_carrier_names_round_trip() {
+        for carrier in [
+            ReasoningCarrier::Content,
+            ReasoningCarrier::Reasoning,
+            ReasoningCarrier::All,
+        ] {
+            assert_eq!(ReasoningCarrier::parse(carrier.as_str()), Some(carrier));
+        }
+        assert_eq!(ReasoningCarrier::parse("unknown"), None);
     }
 
     #[test]

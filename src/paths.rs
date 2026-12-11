@@ -42,40 +42,34 @@ impl PishPaths {
     }
 
     pub fn ensure(&self) -> Result<()> {
+        let presets = self.home.join("presets");
         for dir in [
             &self.home,
             &self.logs,
             &self.memories,
             &self.skills,
+            &presets,
             &self.attachments,
         ] {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("创建目录失败: {}", dir.display()))?;
             restrict_dir(dir);
         }
-        self.ensure_default_soul()?;
+        self.ensure_default_preset()?;
         Ok(())
     }
 
-    fn ensure_default_soul(&self) -> Result<()> {
-        let path = self.home.join("SOUL.md");
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                restrict_file(&file);
-                file.write_all(crate::defaults::SOUL.as_bytes())
-                    .with_context(|| format!("写入默认人格文件失败: {}", path.display()))?;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("创建默认人格文件失败: {}", path.display()));
-            }
+    fn ensure_default_preset(&self) -> Result<()> {
+        let path = self
+            .home
+            .join("presets")
+            .join(crate::preset::DEFAULT_NAME)
+            .with_extension("json");
+        if path.exists() {
+            return Ok(());
         }
-        Ok(())
+        write_private(&path, crate::defaults::PRESET_DEFAULT.as_bytes())
+            .with_context(|| format!("写入默认预设失败: {}", path.display()))
     }
 
     pub fn ipc_token(&self) -> PathBuf {

@@ -155,8 +155,13 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
 
     println!("配置已写入: {}", paths.config.display());
     println!(
-        "人格文件: {}（可直接编辑）",
-        paths.home.join("SOUL.md").display()
+        "人格预设: {}（可直接编辑；preset 默认 default）",
+        paths
+            .home
+            .join("presets")
+            .join(crate::preset::DEFAULT_NAME)
+            .with_extension("json")
+            .display()
     );
     if ensure_default_skill(paths)? {
         println!(

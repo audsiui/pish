@@ -17,7 +17,11 @@ pub(crate) async fn current_route_session(
 }
 
 pub(crate) async fn ensure_route_session(state: &AppState, route: &str) -> Result<Arc<Session>> {
+    if let Some(session) = current_route_session(state, route).await? {
+        return Ok(session);
+    }
     let model = state.config.model.clone();
+    let preset = crate::preset::load_active(&state.paths, &state.config);
     let prompt = build_system_prompt(
         &state.paths,
         &state.config,
@@ -28,6 +32,6 @@ pub(crate) async fn ensure_route_session(state: &AppState, route: &str) -> Resul
     );
     state
         .sessions
-        .get_or_create_route(route, &model, prompt)
+        .get_or_create_route(route, &model, prompt, preset.as_ref())
         .await
 }

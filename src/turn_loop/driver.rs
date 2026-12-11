@@ -140,7 +140,6 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         }
     };
     let stored_text = ctx.input.text.clone();
-    let first_user = session.messages_snapshot().is_empty();
     if let Err(err) = session
         .push_message_meta(
             &store,
@@ -168,7 +167,9 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         )
         .await;
     }
-    if first_user && session.info().title.trim().is_empty() {
+    // A session may already carry synthetic preset turns; the title is still
+    // derived from the first real user message because the title starts empty.
+    if !session.is_subagent() && session.info().title.trim().is_empty() {
         let title = derive_title(&stored_text);
         if let Err(err) = session.set_title(&store, &title).await {
             log::warn!("设置会话标题失败: {err:#}");

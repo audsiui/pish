@@ -204,6 +204,54 @@ async fn pages_and_token_estimate_never_copy_the_whole_history() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_with_preset_writes_the_opening_turns_in_order() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let preset = crate::preset::Preset {
+        name: "default".to_string(),
+        messages: vec![
+            crate::preset::PresetMessage {
+                role: "user".to_string(),
+                content: "开场用户".to_string(),
+                reasoning: None,
+            },
+            crate::preset::PresetMessage {
+                role: "assistant".to_string(),
+                content: "开场助手".to_string(),
+                reasoning: Some("示例思维链".to_string()),
+            },
+        ],
+    };
+
+    let session = harness
+        .state
+        .sessions
+        .create_with_preset("m", "system".to_string(), Some(&preset))
+        .await
+        .unwrap();
+    let messages = session.messages_snapshot();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].role, "user");
+    assert_eq!(messages[0].content, "开场用户");
+    assert_eq!(messages[1].role, "assistant");
+    assert_eq!(messages[1].content, "开场助手");
+    assert_eq!(messages[1].reasoning_content.as_deref(), Some("示例思维链"));
+    assert_eq!(messages[1].reasoning_carrier.as_deref(), Some("all"));
+
+    // The opening must survive a resume: it is ordinary persisted history.
+    drop(session);
+    let resumed = harness
+        .state
+        .sessions
+        .resume(&messages[0].session_id)
+        .await
+        .unwrap();
+    let again = resumed.messages_snapshot();
+    assert_eq!(again.len(), 2);
+    assert_eq!(again[1].content, "开场助手");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_rows_omit_the_system_prompt_and_filter_cron() {
     let server = spawn(Vec::new()).await;
     let harness = harness(server.port, |_| {}).await;

@@ -54,6 +54,7 @@ API key 明文保存；环境变量优先于文件。
 
 | 配置项 | 含义 |
 |---|---|
+| `preset` | 新会话使用的人格预设名，默认 `default`，对应 `~/.pish/presets/default.json`；空字符串或读不到文件时不注入人格 |
 | `telegram.bot_token` | Bot token；填了就启动 long-poll |
 | `telegram.allowed_user_id` | 白名单用户 ID；可留空 |
 | `telegram.rich_messages` | 是否使用 Bot API rich 消息，默认 true |
@@ -119,7 +120,7 @@ API key 明文保存；环境变量优先于文件。
 
 ## 人格与项目上下文
 
-- `~/.pish/SOUL.md`：人格提示词。首次运行或 `pish setup` 自动生成默认内容；之后完全以该文件为准，可直接编辑，setup 不覆盖已有文件。
+- `~/.pish/presets/<name>.json`：人格预设。顶层是消息数组，每条只有 `role`（`user`/`assistant`）、`content` 和可选 `reasoning`；`reasoning` 只能写在 assistant 消息上，新建会话时会同时回放到 `reasoning_content` 和 `reasoning` 两个字段。新建会话时，这些模拟消息会作为聊天记录的前几条写入；读不到预设文件时就不注入人格。首次运行或 `pish setup` 生成 `default.json`，不覆盖已有文件。如果目标 endpoint 不接受注入的 assistant reasoning，删掉该字段即可。
 - 工作区 `AGENTS.md`：项目上下文。`pish setup` 在文件不存在时生成默认模板；系统提示词只注入这个文件。
 
 ## 目录与状态
@@ -131,9 +132,9 @@ API key 明文保存；环境变量优先于文件。
 - `logs/`：日志
 - `memories/MEMORY.md`、`memories/USER.md`：记忆与用户画像
 - `skills/<name>/SKILL.md`：技能；本指南位于 `skills/pish-guide/SKILL.md`
+- `presets/<name>.json`：人格预设，默认 `default.json`
 - `attachments/<session-id>/`：图片和附件
 - `cron/`：定时任务、脚本和输出
-- `SOUL.md`：人格
 - `update.json`：更新检查缓存
 
 ## 服务与更新

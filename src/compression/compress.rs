@@ -446,8 +446,8 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     }
 
     // A subagent keeps its focused prompt: rebuilding with the parent builder
-    // would hand a compacting child the SOUL, memory and runtime blocks it is
-    // deliberately scoped out of.
+    // would hand a compacting child the preset persona, memory and runtime
+    // blocks it is deliberately scoped out of.
     let prompt = if session.is_subagent() {
         crate::prompt::build_subagent_system_prompt(
             &state.paths,
