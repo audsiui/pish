@@ -13,7 +13,6 @@ mod ipc;
 mod janitor;
 #[cfg(kani)]
 mod kani_proofs;
-mod learn;
 mod logging;
 mod memory;
 mod paths;

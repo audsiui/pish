@@ -10,7 +10,7 @@ use crate::tools::skills;
 use crate::turn::TurnInput;
 
 use super::commands_ops::{
-    cmd_compact, cmd_discard, cmd_memory, cmd_queue, cmd_restart, cmd_status, cmd_update, cmd_usage,
+    cmd_compact, cmd_discard, cmd_queue, cmd_restart, cmd_status, cmd_update, cmd_usage,
 };
 use super::dispatch::HELP;
 use super::events::interrupt_message;
@@ -249,7 +249,6 @@ pub(crate) async fn handle_command(
         "/update" => cmd_update(state.clone(), bot, chat_id, arg, trigger).await?,
         "/usage" => cmd_usage(state.clone(), bot, chat_id, route, trigger).await?,
         "/status" => cmd_status(state.clone(), bot, chat_id, route, trigger).await?,
-        "/memory" => cmd_memory(state.clone(), bot, chat_id, arg, trigger).await?,
         "/discard" => cmd_discard(state.clone(), bot, chat_id, route, trigger).await?,
         "/queue" => cmd_queue(state.clone(), bot, chat_id, arg, route, trigger).await?,
         "/compact" => cmd_compact(state.clone(), bot, chat_id, route, trigger).await?,
@@ -292,23 +291,6 @@ pub(crate) async fn handle_command(
                     }
                 }
             }
-        }
-        "/learn" => {
-            let prompt = crate::learn::build_prompt(arg);
-            let session = ensure_route_session(&state, route).await?;
-            start_turn(
-                state,
-                bot,
-                chat_id,
-                session,
-                TurnInput {
-                    origin: Some(format!("telegram:{}", chat_id.0)),
-                    ..TurnInput::text(prompt)
-                },
-                telegram_submission_id(chat_id, trigger),
-                trigger,
-            )
-            .await?;
         }
         _ => {
             reply(bot, chat_id, "未知命令，/help 查看", Some(trigger)).await?;

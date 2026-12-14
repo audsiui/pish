@@ -5,7 +5,6 @@ use teloxide::prelude::*;
 use teloxide::types::{ChatId, MessageId};
 
 use crate::daemon::{self, AppState};
-use crate::memory::{self, MemoryCommand, MemoryTarget};
 
 use super::events::telegram_compaction_events;
 use super::sending::{reply, send_markdown_path};
@@ -303,85 +302,6 @@ pub(crate) async fn cmd_status(
         log::warn!("清理 interrupted_at 失败: {err:#}");
     }
     Ok(())
-}
-
-pub(crate) async fn cmd_memory(
-    state: Arc<AppState>,
-    bot: &Bot,
-    chat_id: ChatId,
-    arg: &str,
-    trigger: MessageId,
-) -> Result<()> {
-    if arg.is_empty() {
-        let memory = memory::overview(&state.paths, MemoryTarget::Memory)?;
-        let user = memory::overview(&state.paths, MemoryTarget::User)?;
-        reply(bot, chat_id, &format!("{memory}\n\n{user}"), Some(trigger)).await?;
-    } else {
-        match memory::parse_command_argument(arg) {
-            Ok(MemoryCommand::Add { target, content }) => {
-                memory::append(&state.paths, target, content)?;
-                let mut text = "已写入记忆（新会话生效）".to_string();
-                // The write already succeeded; a failed overlap read must not
-                // turn it into an error.
-                if let Ok(similar) =
-                    memory::similar_entries(&state.paths, target, &[content.to_string()])
-                    && !similar.is_empty()
-                {
-                    text.push_str(&format!("\n注意：已有相似条目：{}", similar.join("；")));
-                }
-                reply(bot, chat_id, &text, Some(trigger)).await?;
-            }
-            Ok(MemoryCommand::Remove { target, content }) => {
-                let label = target_label(target);
-                let operation = memory::MemoryOperation {
-                    action: "remove".to_string(),
-                    content: None,
-                    old_text: Some(content.to_string()),
-                };
-                match memory::apply_operations(&state.paths, target, &[operation]) {
-                    Ok(_) => {
-                        reply(
-                            bot,
-                            chat_id,
-                            &format!("已删除{label}（新会话生效）"),
-                            Some(trigger),
-                        )
-                        .await?;
-                    }
-                    Err(err) => {
-                        let text = match err.kind {
-                            "no_match" => format!(
-                                "没有找到匹配的{label}条目；先用 /memory 查看原文，再复制其中一段。"
-                            ),
-                            "ambiguous" => {
-                                format!("匹配到多条{label}条目；请提供更具体的原文。")
-                            }
-                            _ => format!("删除{label}失败：{}", err.message),
-                        };
-                        reply(bot, chat_id, &text, Some(trigger)).await?;
-                    }
-                }
-            }
-            Err(_) => {
-                reply(
-                    bot,
-                    chat_id,
-                    "用法: /memory | /memory add <text> | /memory user <text> | /memory remove <text> | /memory user remove <text>",
-                    Some(trigger),
-                )
-                .await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Chinese name of a memory store, for chat replies.
-fn target_label(target: MemoryTarget) -> &'static str {
-    match target {
-        MemoryTarget::Memory => "记忆",
-        MemoryTarget::User => "用户画像",
-    }
 }
 
 pub(crate) async fn cmd_discard(

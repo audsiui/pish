@@ -86,52 +86,6 @@ impl MemoryTarget {
     }
 }
 
-/// One parsed `/memory ...` subcommand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryCommand<'a> {
-    Add {
-        target: MemoryTarget,
-        content: &'a str,
-    },
-    Remove {
-        target: MemoryTarget,
-        content: &'a str,
-    },
-}
-
-/// Parse the argument of `/memory [add|remove|user] <text>` for chat entries.
-pub fn parse_command_argument(arg: &str) -> anyhow::Result<MemoryCommand<'_>> {
-    let arg = arg.trim();
-    if arg.is_empty() || arg == "user" || arg == "add" || arg == "remove" {
-        bail!("缺少记忆内容");
-    }
-    let (target, rest) = match arg.strip_prefix("user ") {
-        Some(rest) => (MemoryTarget::User, rest.trim()),
-        None => (MemoryTarget::Memory, arg),
-    };
-    if rest.is_empty() || rest == "add" || rest == "remove" {
-        bail!("缺少记忆内容");
-    }
-    if let Some(content) = rest.strip_prefix("remove ") {
-        let content = content.trim();
-        if content.is_empty() {
-            bail!("缺少要删除的记忆内容");
-        }
-        return Ok(MemoryCommand::Remove { target, content });
-    }
-    if let Some(content) = rest.strip_prefix("add ") {
-        let content = content.trim();
-        if content.is_empty() {
-            bail!("缺少记忆内容");
-        }
-        return Ok(MemoryCommand::Add { target, content });
-    }
-    Ok(MemoryCommand::Add {
-        target,
-        content: rest,
-    })
-}
-
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct MemoryOperation {
     /// One of: add, patch, remove.
@@ -148,30 +102,6 @@ pub struct MemoryOperation {
 /// "nothing stored yet".
 pub fn read(paths: &PishPaths, target: MemoryTarget) -> Result<String, MemoryError> {
     read_entries(paths, target).map(|(raw, _)| raw)
-}
-
-/// `/memory` without arguments: a one-line health header (usage against the
-/// hard limit, entry count) followed by the stored text.
-pub fn overview(paths: &PishPaths, target: MemoryTarget) -> Result<String, MemoryError> {
-    // Measure the same view the hard-limit check uses: entries trimmed, blanks
-    // dropped and duplicates removed. A hand-edited file can differ from it.
-    let (raw, entries) = read_entries(paths, target)?;
-    let count = entries.join(ENTRY_DELIMITER).chars().count();
-    let limit = target.char_limit();
-    let percent = (count.saturating_mul(100) / limit.max(1)).min(100);
-    let label = match target {
-        MemoryTarget::Memory => "MEMORY",
-        MemoryTarget::User => "USER",
-    };
-    let header = format!(
-        "== {label} {count}/{limit} chars ({percent}%), {} 条 ==",
-        entries.len()
-    );
-    let body = raw.trim();
-    if body.is_empty() {
-        return Ok(format!("{header}\n（空）"));
-    }
-    Ok(format!("{header}\n{body}"))
 }
 
 /// Existing entries whose text overlaps `contents`, as previews for a warning.
@@ -221,44 +151,6 @@ pub fn similar_entries(
         }
     }
     Ok(previews)
-}
-
-/// Append one entry. Re-appending an entry that already exists is a no-op, so a
-/// repeated save never duplicates.
-pub fn append(
-    paths: &PishPaths,
-    target: MemoryTarget,
-    content: &str,
-) -> Result<String, MemoryError> {
-    let content = content.trim();
-    if content.is_empty() {
-        return Err(MemoryError::new("missing_content", "content 不能为空"));
-    }
-    with_memory_lock(paths, target, || {
-        let (raw, mut entries) = read_entries(paths, target)?;
-        if entries.iter().any(|entry| entry == content) {
-            return Ok(entries.join(ENTRY_DELIMITER));
-        }
-        let current = entries.join(ENTRY_DELIMITER).chars().count();
-        let before = entries.clone();
-        entries.push(content.to_string());
-        // Drift first: a file carrying an oversized entry is the real obstacle,
-        // and rewriting it would drop text the model cannot see.
-        guard_drift(paths, target, &raw, &before, &entries)?;
-        let total = entries.join(ENTRY_DELIMITER).chars().count();
-        if total > target.char_limit() {
-            let existing = &entries[..entries.len().saturating_sub(1)];
-            return Err(add_overflow_error(
-                target,
-                existing,
-                current,
-                total,
-                content.chars().count(),
-            ));
-        }
-        write_entries(paths, target, &entries)?;
-        Ok(entries.join(ENTRY_DELIMITER))
-    })
 }
 
 /// Apply a batch of add/patch/remove operations as one atomic edit. The char
@@ -673,27 +565,6 @@ fn list_entries(entries: &[String]) -> Vec<String> {
     listed
 }
 
-/// One entry over budget: the model has not consolidated yet, so the live
-/// entries come back with it (its own snapshot may predate other sessions).
-fn add_overflow_error(
-    target: MemoryTarget,
-    existing: &[String],
-    current: usize,
-    total: usize,
-    added: usize,
-) -> MemoryError {
-    let limit = target.char_limit();
-    let over = total.saturating_sub(limit);
-    MemoryError {
-        message: format!(
-            "Memory at {current}/{limit} chars; adding this entry ({added} chars) would exceed the limit by {over} chars. Retry as ONE 'operations' batch that removes or shortens (patch) stale entries from current_entries below to free at least {over} chars AND adds this entry — the limit is checked only on the batch result. If this is an exact detail rather than an every-session rule, save it with memory_ref_manage first, then remove or shorten the core entry."
-        ),
-        kind: "over_budget",
-        current_entries: Some(list_entries(existing)),
-        closest_entries: None,
-    }
-}
-
 /// The final size is the only budget check, so one batch can free room and add.
 fn check_budget(target: MemoryTarget, entries: &[String]) -> Result<(), MemoryError> {
     let limit = target.char_limit();
@@ -888,13 +759,18 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_appends_do_not_drop_entries() {
+    fn concurrent_adds_do_not_drop_entries() {
         let (_root, paths) = setup("concurrent");
         let mut handles = Vec::new();
         for index in 0..20 {
             let paths = paths.clone();
             handles.push(std::thread::spawn(move || {
-                append(&paths, MemoryTarget::Memory, &format!("entry-{index}")).unwrap();
+                apply_operations(
+                    &paths,
+                    MemoryTarget::Memory,
+                    &[op("add", Some(&format!("entry-{index}")), None)],
+                )
+                .unwrap();
             }));
         }
         for handle in handles {
@@ -1006,33 +882,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text, "deploys use make ship --target staging", "{text}");
-    }
-
-    #[test]
-    fn memory_limits_reject_growth_but_allow_shrinking() {
-        let (_root, paths) = setup("limit");
-        let too_big = "x".repeat(MEMORY_CHAR_LIMIT + 1);
-        assert!(append(&paths, MemoryTarget::Memory, &too_big).is_err());
-
-        let existing = format!(
-            "{}\n§\nkeep",
-            "y".repeat(MEMORY_CHAR_LIMIT - "\n§\nkeep".len())
-        );
-        std::fs::write(path(&paths, MemoryTarget::Memory), &existing).unwrap();
-        let err = append(&paths, MemoryTarget::Memory, "another").unwrap_err();
-        assert_eq!(err.kind, "over_budget", "{err:?}");
-        assert!(err.message.contains("would exceed the limit by"), "{err:?}");
-
-        apply_operations(
-            &paths,
-            MemoryTarget::Memory,
-            &[op("remove", None, Some("keep"))],
-        )
-        .unwrap();
-        assert_eq!(
-            read(&paths, MemoryTarget::Memory).unwrap().chars().count(),
-            MEMORY_CHAR_LIMIT - "\n§\nkeep".len()
-        );
     }
 
     #[test]
@@ -1163,71 +1012,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_command_does_not_treat_target_as_content() {
-        assert!(parse_command_argument("").is_err());
-        assert!(parse_command_argument("user").is_err());
-        assert!(parse_command_argument("add").is_err());
-        assert!(parse_command_argument("remove").is_err());
-        assert!(parse_command_argument("user remove").is_err());
-        assert_eq!(
-            parse_command_argument("user likes tea").unwrap(),
-            MemoryCommand::Add {
-                target: MemoryTarget::User,
-                content: "likes tea"
-            }
-        );
-        assert_eq!(
-            parse_command_argument("add note").unwrap(),
-            MemoryCommand::Add {
-                target: MemoryTarget::Memory,
-                content: "note"
-            }
-        );
-        assert_eq!(
-            parse_command_argument("plain note").unwrap(),
-            MemoryCommand::Add {
-                target: MemoryTarget::Memory,
-                content: "plain note"
-            }
-        );
-        assert_eq!(
-            parse_command_argument("remove note").unwrap(),
-            MemoryCommand::Remove {
-                target: MemoryTarget::Memory,
-                content: "note"
-            }
-        );
-        assert_eq!(
-            parse_command_argument("user remove likes tea").unwrap(),
-            MemoryCommand::Remove {
-                target: MemoryTarget::User,
-                content: "likes tea"
-            }
-        );
-        assert_eq!(
-            parse_command_argument("user add likes tea").unwrap(),
-            MemoryCommand::Add {
-                target: MemoryTarget::User,
-                content: "likes tea"
-            }
-        );
-    }
-
-    #[test]
-    fn overview_reports_usage_and_entries() {
-        let (_root, paths) = setup("overview");
-        std::fs::write(path(&paths, MemoryTarget::Memory), "alpha\n§\nbeta").unwrap();
-        assert_eq!(
-            overview(&paths, MemoryTarget::Memory).unwrap(),
-            "== MEMORY 12/2200 chars (0%), 2 条 ==\nalpha\n§\nbeta"
-        );
-        assert_eq!(
-            overview(&paths, MemoryTarget::User).unwrap(),
-            "== USER 0/1375 chars (0%), 0 条 ==\n（空）"
-        );
-    }
-
-    #[test]
     fn similar_entries_flags_overlap_only() {
         let (_root, paths) = setup("similar");
         let vim = "User prefers vim for Rust development";
@@ -1258,23 +1042,6 @@ mod tests {
         assert_eq!(
             read(&paths, MemoryTarget::User).unwrap(),
             format!("{vim}\n§\n{terse}\n§\n{quoted}")
-        );
-    }
-
-    #[test]
-    fn overview_measures_canonical_entries() {
-        let (_root, paths) = setup("overview-canonical");
-        std::fs::write(
-            path(&paths, MemoryTarget::Memory),
-            "  alpha  \n§\nbeta\n§\nalpha",
-        )
-        .unwrap();
-        // Padded and duplicated entries collapse in the write path, so the
-        // header must report 12 chars / 2 entries, not the raw 22 / 3.
-        let out = overview(&paths, MemoryTarget::Memory).unwrap();
-        assert!(
-            out.starts_with("== MEMORY 12/2200 chars (0%), 2 条 ==\n"),
-            "{out}"
         );
     }
 }

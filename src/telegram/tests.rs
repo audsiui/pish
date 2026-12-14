@@ -456,6 +456,14 @@ fn cron_slash_command_is_gone() {
 }
 
 #[test]
+fn memory_and_learn_commands_are_gone() {
+    for name in ["memory", "learn"] {
+        assert!(!HELP.contains(&format!("/{name}")), "{name}");
+        assert!(!COMMANDS.iter().any(|(n, _)| *n == name), "{name}");
+    }
+}
+
+#[test]
 fn removed_session_query_commands_are_gone() {
     for name in ["delete", "history", "search", "read"] {
         assert!(!HELP.contains(&format!("/{name}")), "{name}");

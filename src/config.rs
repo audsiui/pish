@@ -248,7 +248,7 @@ impl Default for SkillsSettings {
 /// Background self-review settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewSettings {
-    /// 关闭后台 self-review（/learn 不受影响）。
+    /// 关闭后台 self-review（记忆复盘与技能沉淀都不再自动进行）。
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// 单次后台自审的总时限（秒）；0 表示不限制。
