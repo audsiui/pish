@@ -46,6 +46,26 @@ pub(super) fn summarize_action(name: &str, args: &Value, content: &str) -> Optio
             }
             Some(format!("{label} {}", parts.join("、")))
         }
+        "memory_ref_manage" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("?");
+            let label = match action.as_str() {
+                "create" => "新增引用",
+                "edit" | "patch" | "append" => "更新引用",
+                "delete" => "删除引用",
+                _ => return None,
+            };
+            Some(format!("记忆引用 {name} {label}"))
+        }
         "skill_manage" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             let skill = args.get("name").and_then(Value::as_str).unwrap_or("?");

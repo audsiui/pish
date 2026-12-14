@@ -686,7 +686,7 @@ fn add_overflow_error(
     let over = total.saturating_sub(limit);
     MemoryError {
         message: format!(
-            "Memory at {current}/{limit} chars; adding this entry ({added} chars) would exceed the limit by {over} chars. Retry as ONE 'operations' batch that removes or shortens (patch) stale entries from current_entries below to free at least {over} chars AND adds this entry — the limit is checked only on the batch result."
+            "Memory at {current}/{limit} chars; adding this entry ({added} chars) would exceed the limit by {over} chars. Retry as ONE 'operations' batch that removes or shortens (patch) stale entries from current_entries below to free at least {over} chars AND adds this entry — the limit is checked only on the batch result. If this is an exact detail rather than an every-session rule, save it with memory_ref_manage first, then remove or shorten the core entry."
         ),
         kind: "over_budget",
         current_entries: Some(list_entries(existing)),
@@ -704,7 +704,7 @@ fn check_budget(target: MemoryTarget, entries: &[String]) -> Result<(), MemoryEr
     let over = total - limit;
     Err(MemoryError {
         message: format!(
-            "Applying all operations would put memory at {total}/{limit} chars, {over} over the limit. Add removes or shortening patches of other stale entries to the same batch, then retry — no operation was applied (the batch is all-or-nothing) and the limit is checked only on the batch result."
+            "Applying all operations would put memory at {total}/{limit} chars, {over} over the limit. Add removes or shortening patches of other stale entries to the same batch, then retry — no operation was applied (the batch is all-or-nothing) and the limit is checked only on the batch result. If a detail belongs in a ref, save it with memory_ref_manage first, then shorten or remove the core entry."
         ),
         kind: "over_budget",
         current_entries: Some(list_entries(entries)),

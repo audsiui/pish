@@ -183,16 +183,32 @@ pub struct MemorySettings {
     /// 每 N 个完成的用户回合触发一次 memory review；0 关闭。
     #[serde(default = "default_memory_nudge_interval")]
     pub nudge_interval: u32,
+    /// 记忆引用索引的描述字符上限，20..=200。
+    #[serde(default = "default_ref_index_desc_limit")]
+    pub ref_index_desc_limit: usize,
+    /// 记忆引用索引的总字符预算，400..=10000。
+    #[serde(default = "default_ref_index_max_chars")]
+    pub ref_index_max_chars: usize,
 }
 
 fn default_memory_nudge_interval() -> u32 {
     10
 }
 
+fn default_ref_index_desc_limit() -> usize {
+    crate::tools::memory_refs::DEFAULT_REF_DESC_LIMIT
+}
+
+fn default_ref_index_max_chars() -> usize {
+    2_000
+}
+
 impl Default for MemorySettings {
     fn default() -> Self {
         Self {
             nudge_interval: default_memory_nudge_interval(),
+            ref_index_desc_limit: default_ref_index_desc_limit(),
+            ref_index_max_chars: default_ref_index_max_chars(),
         }
     }
 }
@@ -570,6 +586,8 @@ impl Config {
             bail!("config.max_queued_prompts 必须大于 0");
         }
         config.skills.index_desc_limit = config.skills.index_desc_limit.clamp(60, 1024);
+        config.memory.ref_index_desc_limit = config.memory.ref_index_desc_limit.clamp(20, 200);
+        config.memory.ref_index_max_chars = config.memory.ref_index_max_chars.clamp(400, 10_000);
         config.delegation.max_concurrent_children =
             config.delegation.max_concurrent_children.clamp(1, 32);
         config.delegation.max_tasks = config.delegation.max_tasks.clamp(1, 32);

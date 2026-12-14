@@ -88,6 +88,7 @@ impl Session {
             toolsets,
             kind: row.kind.clone(),
             skills_baseline: Mutex::new(None),
+            memory_refs_baseline: Mutex::new(None),
             turns_since_memory_review: std::sync::atomic::AtomicU32::new(0),
             iters_since_skill_review: std::sync::atomic::AtomicU32::new(0),
             review_counters_seeded: std::sync::atomic::AtomicBool::new(false),

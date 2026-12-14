@@ -168,15 +168,25 @@ pub const FILE_TOOL_PREFERENCE: &str = "For text files, prefer read_file, search
 
 /// Which store a fact belongs in, plus the grounding bar for saving it at all.
 pub const MEMORY_GUIDANCE: &str = "\
-You have persistent memory, loaded into every new session; the memory tool schema defines what belongs there. \
-Skills come first: when you learn a procedure, a pitfall, or task-specific user preferences, record it in the \
-skill you used or built (skill_manage), where it loads only when relevant. Memory is the narrow exception for \
-facts that apply to EVERY session (who the user is, environment facts, standing conventions); it has a hard \
-character budget, so consolidate stale entries when it fills. Write declarative facts, not instructions: 'User \
-prefers concise responses' ✓ — 'Always respond concisely' ✗. A fact stale within a week belongs in session \
-history, not memory. When the user explicitly asks you to remember or forget something, act in that turn with \
-the memory tool; do not wait for the periodic review. Before adding, check the MEMORY/USER block already in your \
-prompt and patch an existing entry that covers the same fact instead of adding a near-duplicate.";
+You have persistent memory, loaded into every new session; the memory tool schema defines what belongs in core \
+memory. Skills come first: when you learn a procedure, a pitfall, or task-specific user preferences, record it \
+in the skill you used or built (skill_manage), where it loads only when relevant. Core memory is the narrow \
+exception for facts that apply to EVERY session (who the user is, environment facts, standing conventions); it \
+has a hard character budget, so consolidate stale entries when it fills. Write declarative facts, not \
+instructions: 'User prefers concise responses' ✓ — 'Always respond concisely' ✗. A fact stale within a week \
+belongs in session history, not core memory or a reference. When the user explicitly asks you to remember or \
+forget something, act in that turn with the memory tools: standing rules in core, durable exact details in a \
+memory reference (memory_ref_manage; delete a ref there when the user asks to forget it). Exact details that do \
+not need every-session attention belong in a reference; load it with memory_view only when the task needs its \
+content. Never copy the same detail into both core and a reference. If a reference and a core entry disagree, \
+reconcile them and update the stale one rather than assuming either side wins. Before adding to core, check the \
+MEMORY/USER block already in your prompt and patch an existing entry that covers the same fact instead of \
+adding a near-duplicate.";
+
+pub const MEMORY_REFS_INDEX_GUIDANCE: &str = "\
+Reference bodies are not shown here. Load a matching ref with memory_view(name) only when the current task \
+needs its exact content; do not load refs speculatively. If no ref matches, state what is uncertain; never \
+guess.";
 
 pub const SESSION_SEARCH_GUIDANCE: &str = "\
 When the user references something from a past conversation or you suspect relevant cross-session context exists, \

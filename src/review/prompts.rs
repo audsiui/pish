@@ -7,18 +7,19 @@ pub(crate) enum ReviewKind {
     Combined,
 }
 
-/// Shared by the memory-only and combined prompts: the memory tool has two
-/// targets and the fork must pick one per fact.
+/// Shared by the memory-only and combined prompts: three stores, and the fork
+/// must pick the right one for each fact.
 const MEMORY_ROUTING_BLOCK: &str = "\
-TWO distinct stores — pick the right one for each fact:
-  • USER.md (memory tool, target='user'): who the user is — persona, preferences, communication and work style, personal details they revealed, and expectations about how you should behave.
-  • MEMORY.md (memory tool, target='memory'): facts about the ENVIRONMENT you operate in — tool quirks, project conventions, config gotchas, paths and endpoints that matter.
+THREE stores — route each fact to exactly one:
+  • USER.md (memory tool, target='user'): who the user is — persona, preferences, communication and work style, personal details, and expectations about your behavior.
+  • MEMORY.md (memory tool, target='memory'): standing environment facts, conventions and gotchas that matter every session; keep it to short rules and summaries.
+  • Memory references (memory_ref_manage): durable exact details — paths, commands, IDs, dates, error strings, decisions and their reasons. The index appears in the system prompt when refs exist (a truncated index points to memory_refs_list); bodies load only with memory_view(name).
 
-One fact goes to ONE store, never both — writing it to both bloats both files until they hit their size limits and crowds out the facts that matter; misrouting it puts it where the next session won't look. If the tool schema lists only one target, that store is the only one enabled — use it and skip the other.
+A standing rule and its exact evidence are two deliberately linked records: the rule in MEMORY.md, the verbatim evidence in a ref. A fact stale within a week belongs in session history, not core memory or a ref.
 
-Save only facts GROUNDED in this conversation — a user message or tool result you can point to. Never infer the user's traits, skill level, role, mood or preferences from topic, tone or tools used, and never turn a one-off request into a standing preference (in either store) unless the user marked it general ('always', 'from now on', 'remember') or stated a standing like/dislike ('I hate X', 'stop doing Y'). If unsure, leave it out — a wrong fact misleads every future session.
+Save only facts GROUNDED in this conversation — a user message or tool result you can point to. Never infer the user's traits, skill level, role, mood or preferences from topic, tone or tools used, and never turn a one-off request into a standing preference (in any store) unless the user marked it general ('always', 'from now on', 'remember') or stated a standing like/dislike ('I hate X', 'stop doing Y'). If unsure, leave it out — a wrong fact misleads every future session.
 
-Before adding, compare against the MEMORY/USER entries in the system prompt; if an existing entry already covers the fact, patch it instead of adding a near-duplicate.
+If MEMORY.md is at or above ~80% of its budget, move exact details to refs and keep one-line rules in core. Before editing, appending, patching or deleting an existing ref during review, call memory_view(name) first; the review guard requires that read.
 
 ";
 
@@ -60,7 +61,7 @@ pub(crate) fn prompt_for(kind: ReviewKind) -> &'static str {
 fn memory_prompt() -> &'static str {
     static PROMPT: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "Review the conversation above and consider saving to memory if appropriate.\n\nMemory has {MEMORY_ROUTING_BLOCK}If something stands out, save it once, in the right store, using the memory tool with the matching target. If nothing is worth saving, just say 'Nothing to save.' and stop."
+            "Review the conversation above and consider saving to memory if appropriate.\n\nMemory has {MEMORY_ROUTING_BLOCK}If something stands out, save it in the matching store. If nothing is worth saving, just say 'Nothing to save.' and stop."
         )
     });
     PROMPT.as_str()

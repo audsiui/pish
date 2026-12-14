@@ -707,8 +707,16 @@ async fn skill_delete_requires_a_view_in_review() {
     assert!(created.contains("\"success\":true"), "{created}");
 
     let mut viewed = HashSet::new();
+    let mut viewed_refs = HashSet::new();
     let delete = serde_json::json!({"action": "delete", "name": "del-guard"});
-    let refused = review_call(&runtime, "skill_manage", &delete, &mut viewed).await;
+    let refused = review_call(
+        &runtime,
+        "skill_manage",
+        &delete,
+        &mut viewed,
+        &mut viewed_refs,
+    )
+    .await;
     assert!(
         refused.contains("Refusing background review delete"),
         "{refused}"
@@ -719,11 +727,85 @@ async fn skill_delete_requires_a_view_in_review() {
         "skill_view",
         &serde_json::json!({"name": "del-guard"}),
         &mut viewed,
+        &mut viewed_refs,
     )
     .await;
     assert!(!view.contains("\"error\""), "{view}");
-    let deleted = review_call(&runtime, "skill_manage", &delete, &mut viewed).await;
+    let deleted = review_call(
+        &runtime,
+        "skill_manage",
+        &delete,
+        &mut viewed,
+        &mut viewed_refs,
+    )
+    .await;
     assert!(deleted.contains("\"success\":true"), "{deleted}");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_requires_memory_view_before_ref_write() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let runtime = harness.runtime();
+    let mut viewed = HashSet::new();
+    let mut viewed_refs = HashSet::new();
+
+    let create = json!({
+        "action": "create",
+        "name": "ref-guard",
+        "description": "guard test",
+        "content": "old value"
+    });
+    let created = review_call(
+        &runtime,
+        "memory_ref_manage",
+        &create,
+        &mut viewed,
+        &mut viewed_refs,
+    )
+    .await;
+    assert!(
+        created.contains("\"success\":true"),
+        "create needs no prior view: {created}"
+    );
+
+    let patch = json!({
+        "action": "patch",
+        "name": "ref-guard",
+        "old_string": "old value",
+        "new_string": "new value"
+    });
+    let refused = review_call(
+        &runtime,
+        "memory_ref_manage",
+        &patch,
+        &mut viewed,
+        &mut viewed_refs,
+    )
+    .await;
+    assert!(refused.contains("memory_view(name)"), "{refused}");
+
+    let view = review_call(
+        &runtime,
+        "memory_view",
+        &json!({"name": "ref-guard"}),
+        &mut viewed,
+        &mut viewed_refs,
+    )
+    .await;
+    assert!(!view.contains("\"error\""), "{view}");
+    let patched = review_call(
+        &runtime,
+        "memory_ref_manage",
+        &patch,
+        &mut viewed,
+        &mut viewed_refs,
+    )
+    .await;
+    assert!(patched.contains("\"success\":true"), "{patched}");
+    let (_, body) = crate::tools::memory_refs::read_ref(&runtime.paths, "ref-guard").unwrap();
+    assert!(body.contains("new value"), "{body}");
     harness.cleanup();
 }
 
@@ -738,6 +820,14 @@ fn review_prompt_selection_is_combined_when_both_due() {
     assert!(combined.contains("USER.md"), "{combined}");
     assert!(combined.contains("skill_manage"), "{combined}");
     assert!(combined.contains("Memory") && combined.contains("Skills"));
+    let memory = prompt_for(ReviewKind::Memory);
+    assert!(combined.contains("memory_ref_manage"), "{combined}");
+    assert!(memory.contains("memory_ref_manage"), "{memory}");
+    // The skills block legitimately cites repo AGENTS.md as something a skill
+    // must not duplicate; the memory routing must not send facts there.
+    let combined_memory = combined.split("**Skills**").next().unwrap_or_default();
+    assert!(!combined_memory.contains("AGENTS.md"), "{combined_memory}");
+    assert!(!memory.contains("AGENTS.md"), "{memory}");
 }
 
 #[test]
@@ -828,6 +918,42 @@ fn review_summary_names_successful_writes_only() {
         )
         .as_deref(),
         Some("技能 pish-tools 更新")
+    );
+    assert_eq!(
+        summarize_action(
+            "memory_ref_manage",
+            &json!({"action": "create", "name": "deploy"}),
+            &ok
+        )
+        .as_deref(),
+        Some("记忆引用 deploy 新增引用")
+    );
+    // `manage` normalizes action and name; the summary must do the same.
+    assert_eq!(
+        summarize_action(
+            "memory_ref_manage",
+            &json!({"action": " Create ", "name": " deploy "}),
+            &ok
+        )
+        .as_deref(),
+        Some("记忆引用 deploy 新增引用")
+    );
+    assert_eq!(
+        summarize_action(
+            "memory_ref_manage",
+            &json!({"action": " DELETE ", "name": "deploy"}),
+            &ok
+        )
+        .as_deref(),
+        Some("记忆引用 deploy 删除引用")
+    );
+    assert!(
+        summarize_action(
+            "memory_ref_manage",
+            &json!({"action": "flip", "name": "deploy"}),
+            &ok
+        )
+        .is_none()
     );
     assert_eq!(
         summarize_action(

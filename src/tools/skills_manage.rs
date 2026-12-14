@@ -265,7 +265,7 @@ pub(crate) fn delete_skill(paths: &PishPaths, name: &str) -> Result<PathBuf> {
     Ok(meta.dir)
 }
 
-fn validate_name(name: &str) -> Result<String> {
+pub(crate) fn validate_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
         bail!("name 不能为空");

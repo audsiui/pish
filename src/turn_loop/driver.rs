@@ -337,6 +337,14 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         if let Some(note) = crate::tools::skills::index_delta_note(&session, &ctx.state.paths) {
             hints.push(note);
         }
+        if let Some(note) = crate::tools::memory_refs::index_delta_note(
+            &session,
+            &ctx.state.paths,
+            ctx.state.config.memory.ref_index_desc_limit,
+            ctx.state.config.memory.ref_index_max_chars,
+        ) {
+            hints.push(note);
+        }
         let hint = (!hints.is_empty()).then(|| hints.join("\n\n"));
         let replay_recent = ctx.state.config.vision.replay_recent_images;
         let replay = crate::attachments::ImageReplayPlan::new(

@@ -14,7 +14,15 @@ pub const TOOLSETS: [(&str, &[&str]); 11] = [
     ),
     ("session", &["session_search", "session_delete"]),
     ("skills", &["skill_view", "skills_list", "skill_manage"]),
-    ("memory", &["memory"]),
+    (
+        "memory",
+        &[
+            "memory",
+            "memory_view",
+            "memory_refs_list",
+            "memory_ref_manage",
+        ],
+    ),
     ("todo", &["todo_list"]),
     ("vision", &["view_image"]),
     ("messaging", &["send_file"]),
