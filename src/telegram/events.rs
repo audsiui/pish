@@ -8,7 +8,7 @@ use crate::daemon::AppState;
 use crate::session::{PendingClarifyInfo, Session};
 use crate::turn::TurnEvent;
 
-use super::progress::{EDIT_INTERVAL, Finish, ProgressBubble};
+use super::progress::{EDIT_INTERVAL, Finish, ProgressBubble, plan_lines};
 use super::reactions::{set_reaction, terminal_reaction};
 use super::sending::send_text_with_id;
 
@@ -196,9 +196,8 @@ pub(crate) async fn telegram_events(
                         if let Err(err) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
                             log::debug!("telegram typing failed: {err}");
                         }
-                        let mut bubble = ProgressBubble::new(chat_id, trigger);
-                        bubble.start(&bot).await;
-                        progress = Some(bubble);
+                        progress =
+                            Some(start_progress(&state, &bot, chat_id, trigger, &session).await);
                     }
                     TurnEvent::Interrupted { reason, .. } => {
                         if let Some(text) = segments.take() {
@@ -316,9 +315,9 @@ pub(crate) async fn telegram_events(
                         // A cancellation is followed by an interruption, so it
                         // must not leave a fresh "thinking" message behind.
                         if progress.is_none() && reason != "cancelled" {
-                            let mut bubble = ProgressBubble::new(chat_id, trigger);
-                            bubble.start(&bot).await;
-                            progress = Some(bubble);
+                            progress = Some(
+                                start_progress(&state, &bot, chat_id, trigger, &session).await,
+                            );
                         }
                     }
                     TurnEvent::Retrying { .. } => {
@@ -351,6 +350,17 @@ pub(crate) async fn telegram_events(
                             }
                         }
                     }
+                    // The list this call just rewrote is exactly what the
+                    // status message should show; one small read here beats
+                    // carrying the rows on every event. No `break`: the turn
+                    // continues, and the prose buffer ignores this event.
+                    TurnEvent::ToolCompleted { name, .. } if name == "todo_list" => {
+                        if let Some(plan) = load_plan(&state, &session).await
+                            && let Some(bubble) = progress.as_mut()
+                        {
+                            bubble.set_plan(plan);
+                        }
+                    }
                     settled => {
                         let completed = matches!(settled, TurnEvent::Completed { .. });
                         let outcome = match segments.apply(&settled) {
@@ -376,6 +386,36 @@ pub(crate) async fn telegram_events(
             }
         }
     }
+}
+
+/// The task list to show in the status message. `None` is a read failure and
+/// leaves the previous plan in place; an empty list is a real answer and
+/// clears it.
+async fn load_plan(state: &AppState, session: &Session) -> Option<Vec<String>> {
+    match state.sessions.store().list_todos(&session.id).await {
+        Ok(rows) => Some(plan_lines(&rows)),
+        Err(err) => {
+            log::warn!("读取 todo 清单用于进度显示失败: {err:#}");
+            None
+        }
+    }
+}
+
+/// Create the turn's status message with the session's current plan already
+/// attached, then send it. A read failure still sends the plain status.
+async fn start_progress(
+    state: &AppState,
+    bot: &Bot,
+    chat_id: ChatId,
+    trigger: MessageId,
+    session: &Session,
+) -> ProgressBubble {
+    let mut bubble = ProgressBubble::new(chat_id, trigger);
+    if let Some(plan) = load_plan(state, session).await {
+        bubble.set_plan(plan);
+    }
+    bubble.start(bot).await;
+    bubble
 }
 
 /// `/compact` returns before the work finishes; report only its terminal event.
@@ -505,5 +545,61 @@ pub(crate) async fn deliver_text(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn load_plan_reads_session_todos() {
+        let fake = crate::turn_loop::test_support::spawn(Vec::new()).await;
+        let harness = crate::turn_loop::test_support::harness(fake.port, |_| {}).await;
+        let store = harness.state.sessions.store();
+        store
+            .replace_todos(
+                &harness.session.id,
+                &[
+                    crate::store::NewTodo {
+                        id: Some("t1"),
+                        content: "查文档",
+                        status: "completed",
+                        parent: None,
+                    },
+                    crate::store::NewTodo {
+                        id: Some("t2"),
+                        content: "跑测试",
+                        status: "in_progress",
+                        parent: None,
+                    },
+                    crate::store::NewTodo {
+                        id: Some("t3"),
+                        content: "总结",
+                        status: "pending",
+                        parent: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            load_plan(&harness.state, &harness.session).await,
+            Some(vec![
+                "✅ 查文档".to_string(),
+                "▸ 跑测试".to_string(),
+                "▢ 总结".to_string(),
+            ])
+        );
+
+        store.replace_todos(&harness.session.id, &[]).await.unwrap();
+        // A cleared list is a successful read, not a failure: the bubble must
+        // stop showing tasks that no longer exist.
+        assert_eq!(
+            load_plan(&harness.state, &harness.session).await,
+            Some(Vec::new())
+        );
+
+        harness.cleanup();
     }
 }

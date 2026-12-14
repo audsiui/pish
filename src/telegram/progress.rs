@@ -2,15 +2,18 @@
 //!
 //! Telegram has no live status field, so the turn edits a single message it
 //! sends on `Started`: a Chinese tool action, never a path, a command or tool
-//! output. It is deleted once the answer is confirmed sent or queued; when no
-//! send path accepted the text, the bubble keeps a truthful terminal failure.
+//! output. The user's own task list may ride along as one plan line per item;
+//! tool arguments and tool output never do. It is deleted once the answer is
+//! confirmed sent or queued; when no send path accepted the text, the bubble
+//! keeps a truthful terminal failure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, MessageId};
 
+use crate::store::TodoRow;
 use crate::turn::TurnEvent;
 
 /// Telegram rate-limits edits per chat; a per-event edit would also race the
@@ -24,7 +27,17 @@ const MIN_VISIBLE: Duration = Duration::from_secs(2);
 /// Three refused edits (deleted message, revoked rights) retire the bubble; a
 /// status line is never worth retrying against a chat that will not take it.
 const MAX_FAILURES: u8 = 3;
-const TEXT_LIMIT: usize = 300;
+/// Long enough for a status line plus the rendered plan window, still far
+/// below Telegram's 4096-character message limit.
+const TEXT_LIMIT: usize = 1200;
+/// The plan shows this many items around the focus instead of the whole list.
+const PLAN_MAX_CONTENT_LINES: usize = 6;
+/// One task longer than this is cut so it cannot crowd out its siblings.
+const PLAN_LINE_CHARS: usize = 100;
+const PLAN_INDENT: &str = "  ";
+/// A real list nests a level or two; deeper parent chains are dirty data (a
+/// skipped parent, a cycle), so the walk stops here and the render follows.
+const PLAN_MAX_DEPTH: usize = 4;
 const INITIAL: &str = "正在思考…";
 
 /// The tool's action in Chinese, never its arguments. An unknown name is a
@@ -54,6 +67,112 @@ pub(crate) fn tool_label(name: &str) -> &'static str {
     }
 }
 
+/// The plan line for one task, in the status message's own vocabulary.
+fn plan_marker(status: &str) -> char {
+    match status {
+        "completed" => '✅',
+        "in_progress" => '▸',
+        // Pending and any status this version does not know are still work
+        // not done, which is what the box says.
+        _ => '▢',
+    }
+}
+
+/// One task's text on a single line. A task the model split across lines must
+/// not turn into several plan entries, and a blank one still shows a row so
+/// the reader sees the list did not drop it.
+fn plan_content(content: &str) -> String {
+    let text = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return "（空任务）".to_string();
+    }
+    if text.chars().count() <= PLAN_LINE_CHARS {
+        return text;
+    }
+    let mut cut: String = text.chars().take(PLAN_LINE_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// How deep a task sits under ancestors the status message actually shows.
+/// A cancelled ancestor, or one the window cut off, must not indent a line
+/// the reader cannot connect to it. The cap and the visited set also keep a
+/// parent cycle in dirty data from looping forever.
+fn plan_visible_depth(
+    row: &TodoRow,
+    by_id: &HashMap<&str, &TodoRow>,
+    visible: &HashSet<&str>,
+) -> usize {
+    let mut depth = 0;
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut parent = row.parent.as_deref();
+    while depth < PLAN_MAX_DEPTH {
+        let Some(id) = parent else {
+            break;
+        };
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(above) = by_id.get(id) else {
+            break;
+        };
+        if visible.contains(id) {
+            depth += 1;
+        }
+        parent = above.parent.as_deref();
+    }
+    depth
+}
+
+/// The plan window for the status message: the tasks the robot is working on,
+/// never their ids. A long list is shown around the focus item rather than its
+/// head, because the head is exactly what the reader already knows.
+pub(crate) fn plan_lines(rows: &[TodoRow]) -> Vec<String> {
+    let by_id: HashMap<&str, &TodoRow> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
+    // Cancelled tasks are not work in either sense the reader cares about, so
+    // they neither render nor count toward the window.
+    let entries: Vec<(&TodoRow, char, String)> = rows
+        .iter()
+        .filter(|row| row.status != "cancelled")
+        .map(|row| (row, plan_marker(&row.status), plan_content(&row.content)))
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let (start, end) = if entries.len() <= PLAN_MAX_CONTENT_LINES {
+        (0, entries.len())
+    } else {
+        // The first running task is what the reader wants to see, then the first
+        // untouched one, then the tail of a finished list.
+        let focus = entries
+            .iter()
+            .position(|entry| entry.1 == '▸')
+            .or_else(|| entries.iter().position(|entry| entry.1 == '▢'))
+            .unwrap_or(entries.len() - 1);
+        let start = focus
+            .saturating_sub(1)
+            .min(entries.len() - PLAN_MAX_CONTENT_LINES);
+        (start, start + PLAN_MAX_CONTENT_LINES)
+    };
+    let window = &entries[start..end];
+    // Indentation follows the visible tree, not the database: a parent outside
+    // the window must not leave its child looking orphaned.
+    let visible: HashSet<&str> = window.iter().map(|(row, _, _)| row.id.as_str()).collect();
+    let render = |entry: &(&TodoRow, char, String)| {
+        let depth = plan_visible_depth(entry.0, &by_id, &visible);
+        format!("{}{} {}", PLAN_INDENT.repeat(depth), entry.1, entry.2)
+    };
+    let mut lines = Vec::with_capacity(window.len() + 2);
+    if start > 0 {
+        lines.push(format!("… 之前 {start} 项"));
+    }
+    lines.extend(window.iter().map(render));
+    if end < entries.len() {
+        lines.push(format!("… 还有 {} 项", entries.len() - end));
+    }
+    lines
+}
+
 /// The turn-wide state that outranks a running tool: a retry and a compaction
 /// leave no tool call of their own to report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +189,7 @@ pub(crate) fn status_text(
     phase: Phase,
     elapsed: Duration,
     heartbeat: bool,
+    plan: &[String],
 ) -> String {
     let base = match phase {
         Phase::Retrying => "模型请求重试中…".to_string(),
@@ -87,7 +207,7 @@ pub(crate) fn status_text(
             running => format!("正在同时执行 {running} 个工具…"),
         },
     };
-    let text = if heartbeat {
+    let mut text = if heartbeat {
         // The stem already ends in an ellipsis; the elapsed suffix replaces it
         // so a heartbeat reads as the same status, now timed.
         let stem = base.strip_suffix('…').unwrap_or(&base);
@@ -96,10 +216,16 @@ pub(crate) fn status_text(
     } else {
         base
     };
+    // The plan is the reader's text, not the status: a heartbeat rewrites the
+    // line above it and leaves these lines exactly as they were.
+    if !plan.is_empty() {
+        text.push('\n');
+        text.push_str(&plan.join("\n"));
+    }
     truncated(&text)
 }
 
-/// Telegram accepts far more than 300 characters; the limit only keeps a
+/// Telegram accepts far more than 1200 characters; the limit only keeps a
 /// pathological status from growing the edit payload.
 fn truncated(text: &str) -> String {
     if text.chars().count() <= TEXT_LIMIT {
@@ -152,6 +278,7 @@ pub(crate) struct ProgressBubble {
     dirty: bool,
     phase: Phase,
     active: BTreeMap<String, String>,
+    plan: Vec<String>,
 }
 
 impl ProgressBubble {
@@ -173,14 +300,26 @@ impl ProgressBubble {
             dirty: true,
             phase: Phase::Thinking,
             active: BTreeMap::new(),
+            plan: Vec::new(),
         }
+    }
+
+    /// Adopt a freshly read task list and wake the edit clock. The next tick
+    /// compares the rendered text, so an unchanged list still costs no edit.
+    pub(crate) fn set_plan(&mut self, plan: Vec<String>) {
+        self.plan = plan;
+        self.touch();
     }
 
     /// Send the bubble. A refused send disables it: the turn itself must never
     /// depend on a status message.
     pub(crate) async fn start(&mut self, bot: &Bot) {
+        // The plan may already be known by now (the turn read the list before
+        // the bubble existed), and the first message is the one place it can
+        // appear without an edit.
+        let text = status_text(&self.active, self.phase, Duration::ZERO, false, &self.plan);
         let request = bot
-            .send_message(self.chat_id, INITIAL)
+            .send_message(self.chat_id, text.as_str())
             .reply_parameters(super::sending::reply_parameters(self.trigger));
         match request.await {
             Ok(message) => {
@@ -189,7 +328,7 @@ impl ProgressBubble {
                 self.visible_at = now;
                 self.last_edit_at = now;
                 self.last_heartbeat_at = now;
-                self.last_text = INITIAL.to_string();
+                self.last_text = text;
                 self.dirty = false;
             }
             Err(err) => {
@@ -263,7 +402,7 @@ impl ProgressBubble {
         }
         let elapsed = now.saturating_duration_since(self.started_at);
         if self.dirty && now.saturating_duration_since(self.last_edit_at) >= EDIT_INTERVAL {
-            let text = status_text(&self.active, self.phase, elapsed, false);
+            let text = status_text(&self.active, self.phase, elapsed, false, &self.plan);
             if text == self.last_text {
                 // Nothing the reader has not seen; wait for the next change.
                 self.dirty = false;
@@ -273,7 +412,7 @@ impl ProgressBubble {
         } else if now.saturating_duration_since(self.last_change_at) >= HEARTBEAT_INTERVAL
             && now.saturating_duration_since(self.last_heartbeat_at) >= HEARTBEAT_INTERVAL
         {
-            let text = status_text(&self.active, self.phase, elapsed, true);
+            let text = status_text(&self.active, self.phase, elapsed, true, &self.plan);
             self.edit(bot, id, text, true).await;
         }
     }
@@ -372,6 +511,17 @@ impl ProgressBubble {
 mod tests {
     use super::*;
 
+    fn todo(id: &str, content: &str, status: &str, parent: Option<&str>) -> TodoRow {
+        TodoRow {
+            id: id.to_string(),
+            session_id: "s".to_string(),
+            content: content.to_string(),
+            status: status.to_string(),
+            parent: parent.map(ToString::to_string),
+            created_at: "now".to_string(),
+        }
+    }
+
     #[test]
     fn tool_labels_cover_every_known_tool() {
         let expectations = [
@@ -405,13 +555,13 @@ mod tests {
     fn status_text_counts_active_tools() {
         let mut active = BTreeMap::new();
         assert_eq!(
-            status_text(&active, Phase::Thinking, Duration::ZERO, false),
+            status_text(&active, Phase::Thinking, Duration::ZERO, false, &[]),
             "正在思考…"
         );
 
         active.insert("call-1".to_string(), "write_file".to_string());
         assert_eq!(
-            status_text(&active, Phase::Thinking, Duration::ZERO, false),
+            status_text(&active, Phase::Thinking, Duration::ZERO, false, &[]),
             "正在写文件…"
         );
 
@@ -419,19 +569,19 @@ mod tests {
         active.insert("call-2".to_string(), "read_file".to_string());
         active.insert("call-3".to_string(), "read_file".to_string());
         assert_eq!(
-            status_text(&active, Phase::Thinking, Duration::ZERO, false),
+            status_text(&active, Phase::Thinking, Duration::ZERO, false, &[]),
             "正在同时执行 3 个工具…"
         );
 
         active.remove("call-2");
         assert_eq!(
-            status_text(&active, Phase::Thinking, Duration::ZERO, false),
+            status_text(&active, Phase::Thinking, Duration::ZERO, false, &[]),
             "正在同时执行 2 个工具…"
         );
 
         active.clear();
         assert_eq!(
-            status_text(&active, Phase::Thinking, Duration::ZERO, false),
+            status_text(&active, Phase::Thinking, Duration::ZERO, false, &[]),
             "正在思考…"
         );
     }
@@ -440,15 +590,15 @@ mod tests {
     fn status_text_phases_and_heartbeat() {
         let active = BTreeMap::new();
         assert_eq!(
-            status_text(&active, Phase::Retrying, Duration::ZERO, false),
+            status_text(&active, Phase::Retrying, Duration::ZERO, false, &[]),
             "模型请求重试中…"
         );
         assert_eq!(
-            status_text(&active, Phase::Compacting, Duration::ZERO, false),
+            status_text(&active, Phase::Compacting, Duration::ZERO, false, &[]),
             "正在压缩上下文…"
         );
 
-        let heartbeat = status_text(&active, Phase::Thinking, Duration::from_secs(25), true);
+        let heartbeat = status_text(&active, Phase::Thinking, Duration::from_secs(25), true, &[]);
         assert_eq!(heartbeat, "正在思考（已 25 秒）…");
 
         let long = "正在同时执行 ".to_string() + &"很多".repeat(TEXT_LIMIT);
@@ -456,6 +606,168 @@ mod tests {
         assert!(cut.chars().count() <= TEXT_LIMIT, "{}", cut.chars().count());
         assert_eq!(cut.chars().count(), TEXT_LIMIT);
         assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn plan_lines_renders_statuses_without_ids() {
+        let rows = vec![
+            todo("t1", "查文档", "completed", None),
+            todo("t2", "跑测试", "in_progress", None),
+            todo("t3", "总结", "pending", None),
+            todo("t4", "已经不要了", "cancelled", None),
+        ];
+        assert_eq!(
+            plan_lines(&rows),
+            vec![
+                "✅ 查文档".to_string(),
+                "▸ 跑测试".to_string(),
+                "▢ 总结".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_lines_sanitizes_and_truncates_content() {
+        let long = "长".repeat(151);
+        let rows = vec![
+            todo("t1", "第一行\n第二行", "pending", None),
+            todo("t2", &long, "pending", None),
+            todo("t3", "   ", "pending", None),
+        ];
+        let lines = plan_lines(&rows);
+        assert_eq!(lines[0], "▢ 第一行 第二行");
+        assert_eq!(lines[1].chars().count(), PLAN_LINE_CHARS + 2);
+        assert!(lines[1].ends_with('…'), "{}", lines[1]);
+        assert_eq!(lines[2], "▢ （空任务）");
+    }
+
+    #[test]
+    fn plan_lines_indents_nested_items() {
+        let rows = vec![
+            todo("t1", "父任务", "pending", None),
+            todo("t2", "子任务", "pending", Some("t1")),
+        ];
+        assert_eq!(
+            plan_lines(&rows),
+            vec!["▢ 父任务".to_string(), "  ▢ 子任务".to_string()]
+        );
+    }
+
+    #[test]
+    fn plan_lines_does_not_indent_under_a_hidden_parent() {
+        let rows = vec![
+            todo("t1", "已取消的父任务", "cancelled", None),
+            todo("t2", "子任务", "pending", Some("t1")),
+        ];
+        assert_eq!(plan_lines(&rows), vec!["▢ 子任务".to_string()]);
+    }
+
+    #[test]
+    fn plan_lines_window_does_not_indent_under_a_cut_parent() {
+        let rows: Vec<TodoRow> = (0..10)
+            .map(|index| {
+                let status = if index == 7 { "in_progress" } else { "pending" };
+                let parent = (index == 4).then_some("t2");
+                todo(
+                    &format!("t{index}"),
+                    &format!("任务{index}"),
+                    status,
+                    parent,
+                )
+            })
+            .collect();
+        let lines = plan_lines(&rows);
+        assert_eq!(lines[0], "… 之前 4 项");
+        // t4's parent t2 fell outside the window, so it renders as a root.
+        assert_eq!(lines[1], "▢ 任务4");
+    }
+
+    #[test]
+    fn plan_lines_windows_a_long_list() {
+        let rows: Vec<TodoRow> = (0..10)
+            .map(|index| {
+                let status = if index == 7 { "in_progress" } else { "pending" };
+                todo(&format!("t{index}"), &format!("任务{index}"), status, None)
+            })
+            .collect();
+        assert_eq!(
+            plan_lines(&rows),
+            vec![
+                "… 之前 4 项".to_string(),
+                "▢ 任务4".to_string(),
+                "▢ 任务5".to_string(),
+                "▢ 任务6".to_string(),
+                "▸ 任务7".to_string(),
+                "▢ 任务8".to_string(),
+                "▢ 任务9".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_lines_all_completed_shows_last_window() {
+        let rows: Vec<TodoRow> = (0..8)
+            .map(|index| {
+                todo(
+                    &format!("t{index}"),
+                    &format!("任务{index}"),
+                    "completed",
+                    None,
+                )
+            })
+            .collect();
+        let lines = plan_lines(&rows);
+        assert_eq!(lines.len(), PLAN_MAX_CONTENT_LINES + 1);
+        assert_eq!(lines[0], "… 之前 2 项");
+        assert_eq!(lines[1], "✅ 任务2");
+        assert_eq!(lines[PLAN_MAX_CONTENT_LINES], "✅ 任务7");
+    }
+
+    #[test]
+    fn set_plan_adopts_and_marks_dirty() {
+        let mut bubble = ProgressBubble::new(ChatId(1), MessageId(2));
+        bubble.dirty = false;
+        bubble.set_plan(vec!["✅ 查文档".to_string()]);
+        assert!(bubble.dirty);
+        assert_eq!(bubble.plan, vec!["✅ 查文档".to_string()]);
+
+        // Every adoption wakes the edit clock; `tick` drops a rewrite whose
+        // text did not change.
+        bubble.dirty = false;
+        bubble.set_plan(vec!["✅ 查文档".to_string()]);
+        assert!(bubble.dirty);
+        bubble.set_plan(vec!["✅ 查文档".to_string(), "▸ 跑测试".to_string()]);
+        assert!(bubble.dirty);
+        assert_eq!(
+            bubble.plan,
+            vec!["✅ 查文档".to_string(), "▸ 跑测试".to_string()]
+        );
+    }
+
+    #[test]
+    fn status_text_appends_plan() {
+        let active = BTreeMap::new();
+        let plan = vec!["✅ 查文档".to_string(), "▸ 跑测试".to_string()];
+        assert_eq!(
+            status_text(&active, Phase::Thinking, Duration::ZERO, false, &plan),
+            "正在思考…\n✅ 查文档\n▸ 跑测试"
+        );
+    }
+
+    #[test]
+    fn status_text_heartbeat_keeps_plan() {
+        let active = BTreeMap::new();
+        let plan = vec!["✅ 查文档".to_string()];
+        assert_eq!(
+            status_text(
+                &active,
+                Phase::Thinking,
+                Duration::from_secs(25),
+                true,
+                &plan,
+            ),
+            "正在思考（已 25 秒）…\n✅ 查文档"
+        );
     }
 
     #[test]
