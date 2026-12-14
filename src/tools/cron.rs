@@ -1,5 +1,3 @@
-//! `cronjob_manage`: agent-facing cron administration.
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -403,7 +401,6 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
     }
 }
 
-/// Parse `on`/`off`/`inherit` into an optional override.
 fn parse_wrap(value: Option<&str>) -> Result<Option<Option<bool>>, String> {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
         None => Ok(None),

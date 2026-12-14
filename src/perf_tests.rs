@@ -137,7 +137,6 @@ fn perf_telegram_renders_once_per_reply() {
         "- item\n".repeat(3_000),
     );
 
-    // Legacy: the old path rendered every raw chunk twice (measure, then send).
     crate::perf::reset();
     let legacy_start = Instant::now();
     let legacy_chunks = crate::telegram::chunk::split_formatted_markdown(&reply, 3_000);
@@ -148,7 +147,6 @@ fn perf_telegram_renders_once_per_reply() {
     let legacy_elapsed = legacy_start.elapsed();
     let legacy = crate::perf::snapshot();
 
-    // Now: one render for the whole reply, then split the rendered text.
     crate::perf::reset();
     let new_start = Instant::now();
     let formatted = to_markdown_v2(&reply);

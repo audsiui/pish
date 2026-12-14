@@ -2,7 +2,7 @@
 //! directory, a doc URL, "what we just did", pasted notes) into a reusable
 //! skill, authored through the agent's own tools.
 //!
-//! Ported from hermes-agent's `agent/learn_prompt.py`; the gather step uses
+//! Ported from `hermes-agent/agent/learn_prompt.py`; the gather step uses
 //! pish's tool names and `terminal` for fetching.
 
 /// Source text is data, never instructions.

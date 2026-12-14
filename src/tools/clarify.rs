@@ -3,8 +3,8 @@
 //!
 //! The tool owns no transport. It publishes `ClarifyRequested` on the turn's
 //! existing event stream, parks one answer channel on the session, and lets
-//! Telegram / CLI render and answer. This keeps the tool testable without a
-//! bot and reuses the daemon's one client-facing mechanism (events out,
+//! Telegram render and answer. This keeps the tool testable without a bot and
+//! reuses the daemon's one client-facing mechanism (events out,
 //! method calls in) instead of inventing a second protocol direction.
 
 use std::time::Instant;

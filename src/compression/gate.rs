@@ -34,7 +34,8 @@ pub(crate) fn window_budget(state: &AppState, max_tokens: Option<u32>) -> usize 
 
 /// Another summary pass is only worth a provider call when the last one cut the
 /// prompt by more than 5% and the request is still over the trigger. Mirrors
-/// hermes' `_compression_warrants_another_preflight_pass`.
+/// `hermes-agent/agent/turn_context.py`
+/// (`_compression_warrants_another_preflight_pass`).
 pub(crate) fn warrants_another_pass(before: usize, after: usize, threshold: usize) -> bool {
     after > threshold && before > 0 && (after as u128) * 100 < (before as u128) * 95
 }

@@ -69,7 +69,6 @@ pub(crate) async fn start_compaction(
             {
                 Ok(result) => result,
                 Err(_) => {
-                    // Drop the provider request and report one terminal event.
                     cancel2.cancel();
                     let _ = events2.send(TurnEvent::Compaction {
                         turn_id: turn_id2.clone(),

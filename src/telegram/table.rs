@@ -1,9 +1,10 @@
 //! GFM pipe tables rewritten into Telegram-friendly bullet groups.
 //!
 //! MarkdownV2 has no table syntax: Telegram either refuses a `| a | b |` block
-//! (`can't parse entities`) or shows escaped pipes. Ported from hermes-agent's
-//! `gateway/platforms/helpers.py` (`convert_table_to_bullets`) and
-//! `agent/markdown_tables.py` (`split_table_row`), so a table becomes
+//! (`can't parse entities`) or shows escaped pipes. Ported from
+//! `hermes-agent/gateway/platforms/helpers.py` (`convert_table_to_bullets`) and
+//! `hermes-agent/agent/markdown_tables.py` (`split_table_row`), so a table
+//! becomes
 //!
 //! ```text
 //! **heading**

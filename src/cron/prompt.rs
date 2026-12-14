@@ -1,6 +1,3 @@
-//! Cron prompt assembly: skills, hint, run time, notepad, context, script and
-//! monitor blocks.
-
 use anyhow::{Context, Result};
 use std::path::Path;
 

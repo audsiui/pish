@@ -5,9 +5,9 @@
 //! for a wide table. Only constructs MarkdownV2 degrades are sent this way:
 //! ordinary replies stay on MarkdownV2 for consistent font weight and spacing.
 //!
-//! Ported from hermes-agent's `plugins/platforms/telegram/adapter.py`
+//! Ported from `hermes-agent/plugins/platforms/telegram/adapter.py`
 //! (`_needs_rich_rendering`, `_rich_message_payload`, `_try_send_rich`) and
-//! `rich_parts.py`.
+//! `hermes-agent/plugins/platforms/telegram/rich_parts.py`.
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,7 +137,6 @@ fn normalize_rich_linebreaks(text: &str) -> String {
     out
 }
 
-/// Lines that belong to a fenced code block (including the fence lines).
 fn fence_lines(lines: &[&str]) -> Vec<bool> {
     let mut fenced = vec![false; lines.len()];
     let mut inside = false;
@@ -151,7 +150,6 @@ fn fence_lines(lines: &[&str]) -> Vec<bool> {
     fenced
 }
 
-/// Lines that belong to a pipe table block.
 fn table_lines(lines: &[&str]) -> Vec<bool> {
     let mut table = vec![false; lines.len()];
     let mut index = 0usize;

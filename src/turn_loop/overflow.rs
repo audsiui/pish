@@ -1,5 +1,3 @@
-//! Terminal copy for requests that do not fit the model window.
-
 /// Terminal copy for a request this process already knows is too large: the
 /// numbers are our own estimate, so they explain the failure.
 pub(crate) fn local_overflow_message(window: usize, request: usize, attempts: u32) -> String {

@@ -1,6 +1,3 @@
-//! Model provider: streaming chat completions, error mapping, and message
-//! builders over the OpenAI wire format.
-
 mod client;
 mod errors;
 mod messages;

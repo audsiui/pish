@@ -1,7 +1,3 @@
-//! Normalize one assistant turn's tool calls before they are persisted:
-//! repair same-name spelling variants, drop identical duplicate calls and make
-//! every `tool_call_id` unique.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 

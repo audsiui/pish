@@ -1,9 +1,10 @@
 //! Compile a user search string into the expressions pish's search routes consume.
 //!
-//! Ported from hermes' `_sanitize_fts5_query` / `_or_relaxed_query`: balanced
-//! quoted phrases survive, FTS5 syntax characters are neutralised, dotted and
-//! hyphenated words stay whole phrases, uppercase `AND` / `OR` / `NOT` keep their
-//! meaning and a trailing `*` stays a prefix query. One compile result feeds the
+//! Ported from `hermes-agent/persistence/sqlite/conversation/_store/search.py`
+//! (`_sanitize_fts5_query` / `_or_relaxed_query`): balanced quoted phrases
+//! survive, FTS5 syntax characters are neutralised, dotted and hyphenated words
+//! stay whole phrases, uppercase `AND` / `OR` / `NOT` keep their meaning and a
+//! trailing `*` stays a prefix query. One compile result feeds the
 //! FTS5 exact query, the any-term retry, the trigram gate and the LIKE fallback,
 //! so every route agrees on what the user asked for.
 
@@ -121,16 +122,18 @@ fn sanitize(input: &str) -> String {
         return String::new();
     }
 
-    // 1. Protect balanced quoted phrases behind placeholders. A stray quote is
-    //    dropped in step 2, so it can never reach FTS5's parser.
+    // Balanced quoted phrases are hidden behind placeholders; an unmatched
+    // quote becomes whitespace in the next pass, so it never reaches FTS5's
+    // parser.
     let mut phrases: Vec<String> = Vec::new();
     let mut protected = String::with_capacity(text.len());
     let mut last = 0;
     for found in QUOTED_PHRASE.find_iter(&text) {
         protected.push_str(&text[last..found.start()]);
         if found.as_str().len() > 2 {
-            // Padding keeps punctuation glued to the quote (`"foo".`) in its own
-            // token, so step 5b can drop it without touching the phrase.
+            // Padding keeps punctuation glued to the quote (`"foo".`) in its
+            // own token, so the later token cleanup can drop it without
+            // touching the phrase.
             protected.push_str(&format!(" \u{0}{}\u{0} ", phrases.len()));
             phrases.push(found.as_str().to_string());
         } else {
@@ -141,11 +144,10 @@ fn sanitize(input: &str) -> String {
     protected.push_str(&text[last..]);
     text = protected;
 
-    // 2. Quotes and every other FTS5 syntax character become whitespace.
     text = text.replace('"', " ");
     text = FTS_SPECIAL.replace_all(&text, " ").into_owned();
 
-    // 3. `*` is only a prefix operator: collapse runs and drop a leading one.
+    // `*` is only a prefix operator; collapse runs and drop a leading one.
     let mut collapsed = String::with_capacity(text.len());
     let mut previous_star = false;
     for ch in text.chars() {
@@ -165,8 +167,8 @@ fn sanitize(input: &str) -> String {
     }
     text = collapsed;
 
-    // 4. A dangling boolean operator is an FTS5 syntax error; one at each end
-    //    carries no meaning anyway.
+    // A dangling boolean operator is an FTS5 syntax error; one at each end
+    // carries no meaning anyway.
     let mut words: Vec<&str> = text.split_whitespace().collect();
     while words.first().is_some_and(|word| is_operator(word)) {
         words.remove(0);
@@ -176,19 +178,18 @@ fn sanitize(input: &str) -> String {
     }
     text = words.join(" ");
 
-    // 5. Dotted / hyphenated words stay one phrase.
+    // Dotted and hyphenated words stay one phrase.
     text = DOTTED_TERM.replace_all(&text, "\"$1\"").into_owned();
 
-    // 5b. Punctuation glued to a word (`Rust.`, `-quick`, `100%`) is not part
-    //     of the term, but FTS5 rejects it as a bareword and the caller would
-    //     then answer from the LIKE OR-scan, silently widening the query.
+    // Punctuation glued to a word (`Rust.`, `-quick`, `100%`) is not part of
+    // the term, but FTS5 rejects it as a bareword and the caller would then
+    // answer from the LIKE OR-scan, silently widening the query.
     text = text
         .split_whitespace()
         .filter_map(normalize_token)
         .collect::<Vec<_>>()
         .join(" ");
 
-    // 6. Restore the protected phrases.
     for (index, phrase) in phrases.iter().enumerate() {
         text = text.replace(&format!("\u{0}{index}\u{0}"), phrase);
     }

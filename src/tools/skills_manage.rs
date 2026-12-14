@@ -265,7 +265,6 @@ pub(crate) fn delete_skill(paths: &PishPaths, name: &str) -> Result<PathBuf> {
     Ok(meta.dir)
 }
 
-/// Validate a skill name; returns it trimmed.
 fn validate_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
@@ -280,7 +279,6 @@ fn validate_name(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-/// Validate an optional slash-separated category; returns it normalized.
 fn validate_category(category: Option<&str>) -> Result<Option<String>> {
     let Some(category) = category.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);

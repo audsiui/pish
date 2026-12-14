@@ -291,10 +291,10 @@ fn is_word_char(ch: char) -> bool {
 
 /// Strip MarkdownV2 escapes and formatting markers for the plain-text fallback.
 ///
-/// Ported from hermes-agent's `telegram_split._strip_mdv2`, except that a
-/// literal `\*` stays literal: unescaping first would let a pair of escaped
-/// asterisks delete itself as bold. `_` only pairs on word boundaries, so
-/// `snake_case` survives.
+/// Ported from `hermes-agent/plugins/platforms/telegram/telegram_split.py`
+/// (`_strip_mdv2`), except that a literal `\*` stays literal: unescaping first
+/// would let a pair of escaped asterisks delete itself as bold. `_` only pairs
+/// on word boundaries, so `snake_case` survives.
 pub(crate) fn strip_markdown_v2(text: &str) -> String {
     strip_mdv2_chars(&text.chars().collect::<Vec<_>>())
 }

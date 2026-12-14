@@ -1,5 +1,3 @@
-//! The in-daemon scheduler: 60s tick, due scan, dispatch, and in-flight runs.
-
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};

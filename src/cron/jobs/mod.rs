@@ -1,5 +1,3 @@
-//! Job records, JSON storage, and lifecycle operations.
-
 mod lifecycle;
 mod record;
 mod run_state;

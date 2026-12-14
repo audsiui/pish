@@ -67,7 +67,7 @@ struct SnapshotSeed {
     retry: Option<SubagentRetry>,
 }
 
-/// The wire/CLI view of one child.
+/// Serialized view of one child's live state for `delegate_task` list/result.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SubagentSnapshot {
     pub subagent_id: String,

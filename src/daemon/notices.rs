@@ -91,7 +91,7 @@ pub(crate) async fn start_notice_turn(
     let origin = notices.iter().find_map(|notice| notice.origin.clone());
     let text = format_notice_batch(&notices);
     // Only a delegation result is mirrored to the notice stream; a background
-    // process or cron notice stays a history row and keeps no CLI header.
+    // process or cron notice stays a history row.
     let kind = if delivery_ids.is_empty() {
         PromptKind::Notice
     } else {
@@ -334,8 +334,8 @@ pub(crate) async fn deliver_notice(state: &AppState, chat_id: i64, text: &str) {
 }
 
 /// Review summaries are display-only: they use the outbox directly instead of
-/// becoming a notice turn (which would spend another model call). CLI origins
-/// have no display channel here, so their summary goes to the log.
+/// becoming a notice turn (which would spend another model call). Only a
+/// Telegram origin has a display channel; other origins go to the log.
 pub(crate) async fn deliver_review_summary(state: &AppState, origin: Option<&str>, text: &str) {
     if let Some(chat_id) = origin
         .and_then(|origin| origin.strip_prefix("telegram:"))

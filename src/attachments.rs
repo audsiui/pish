@@ -715,7 +715,6 @@ mod properties {
             }
         }
 
-        /// A content-addressed image round-trips through disk unchanged.
         #[test]
         fn stored_images_round_trip(data in proptest::collection::vec(any::<u8>(), 1..2048)) {
             let dir = std::env::temp_dir().join(format!("pish-sha-{}", uuid::Uuid::new_v4()));

@@ -25,8 +25,7 @@ impl Session {
         std::mem::take(&mut *self.steering.lock().expect("lock poisoned"))
     }
 
-    /// The session's notice-turn stream; a CLI subscribes to it to render
-    /// background subagent results.
+    /// Mirror of the session's notice-turn events.
     pub fn notice_events(&self) -> TurnEvents {
         self.notice_events.clone()
     }

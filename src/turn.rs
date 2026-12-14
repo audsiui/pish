@@ -1,7 +1,7 @@
 use crate::usage::TokenUsage;
 
-/// Every subscription point (wire, Telegram, cron) shares one broadcast sender
-/// so a turn can be re-attached after a reconnect or a daemon restart.
+/// Every subscriber shares one broadcast sender so a turn can be re-attached
+/// after a reconnect or a daemon restart.
 pub type TurnEvents = tokio::sync::broadcast::Sender<TurnEvent>;
 pub const TURN_EVENT_BUFFER: usize = 1024;
 

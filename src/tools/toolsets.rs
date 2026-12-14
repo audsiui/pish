@@ -1,5 +1,3 @@
-//! Tool groups an agent (or a cron job) can be restricted to.
-
 /// Every tool belongs to exactly one toolset. `cron` jobs may select a subset;
 /// plain sessions always get all of them.
 pub const TOOLSETS: [(&str, &[&str]); 11] = [
@@ -25,7 +23,7 @@ pub const TOOLSETS: [(&str, &[&str]); 11] = [
     ("clarify", &["clarify"]),
 ];
 
-/// Names of every known toolset, for error messages and CLI help.
+/// Names of every known toolset, for error messages.
 pub fn names() -> Vec<&'static str> {
     TOOLSETS.iter().map(|(name, _)| *name).collect()
 }

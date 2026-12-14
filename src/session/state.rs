@@ -167,9 +167,7 @@ impl Session {
             .fold(0usize, usize::saturating_add)
     }
 
-    /// One page of the in-memory history for the wire/UI, without copying the
-    /// whole transcript. Returns `(rows, total, filtered_total)`.
-    #[cfg(test)] // CLI history paging removed; tests pin the store contract.
+    #[cfg(test)]
     pub fn page_messages(
         &self,
         limit: usize,

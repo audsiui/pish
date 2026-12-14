@@ -1,6 +1,6 @@
 //! System-prompt text blocks.
 //!
-//! Ported from hermes-agent's `agent/prompt_builder.py`, with the surface
+//! Ported from `hermes-agent/agent/prompt_builder.py`, with the surface
 //! references rewritten for pish: no web tools, no `execute_code`, and no
 //! bundled hermes-agent skill or docs site. Keeping the text in one module makes
 //! it diffable against the source and testable on its own.
@@ -152,7 +152,6 @@ pub fn execution_guidance(terminal: bool, file_tools: bool) -> String {
     text
 }
 
-/// Drop a whole `<tag>…</tag>` section, including its trailing blank line.
 fn remove_tag_block(text: &mut String, open: &str, close: &str) {
     let (Some(start), Some(end)) = (text.find(open), text.find(close)) else {
         return;

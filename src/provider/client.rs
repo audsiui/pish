@@ -270,8 +270,7 @@ impl Provider {
         // truncated answer must never be persisted as complete. Tool-call
         // fragments are the exception and fall through with
         // `tool_calls_complete = false`, so the truncation policy retries the
-        // turn instead of executing half-written arguments (the behaviour
-        // before the provider migration).
+        // turn instead of executing half-written arguments.
         if finish_reason.is_none() && !calls.iter().any(|call| !call.name.is_empty()) {
             return Err(ChatError {
                 kind: ChatErrorKind::Stream,

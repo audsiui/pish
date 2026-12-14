@@ -518,7 +518,7 @@ fn render_update_outcome(outcome: &UpdateOutcome, notify: Option<&HandoffNotify>
     }
 }
 
-/// Telegram 与 IPC 共用的忙碌摘要。
+/// Busy summary for Telegram replies.
 pub(crate) fn format_busy(ids: &[String]) -> String {
     let shown = ids.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
     let suffix = if ids.len() > 3 { " 等" } else { "" };

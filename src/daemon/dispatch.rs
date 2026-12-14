@@ -1,8 +1,7 @@
 use super::*;
 
 /// The daemon's control socket: lifecycle and status only. Chat, sessions,
-/// memory and cron are driven in-process by the Telegram surface, so their
-/// wire methods were removed with the CLI chat clients.
+/// memory and cron are handled in-process.
 pub(crate) async fn dispatch(
     state: &Arc<AppState>,
     id: u64,

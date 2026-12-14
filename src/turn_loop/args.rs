@@ -1,6 +1,3 @@
-//! Shared handling for tool-call argument text: fence stripping, object
-//! parsing and the canonical form used to detect duplicate calls.
-
 use std::borrow::Cow;
 
 use serde_json::Value;

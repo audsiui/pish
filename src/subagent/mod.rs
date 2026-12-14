@@ -1,7 +1,3 @@
-//! Background subagents: `delegate_task` dispatches child sessions that run
-//! their own turn, report a tight summary, and deliver it back to the parent as
-//! one notice turn.
-
 pub(crate) mod delivery;
 pub(crate) mod dispatch;
 pub(crate) mod prompt;

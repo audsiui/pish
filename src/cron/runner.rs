@@ -1,6 +1,3 @@
-//! Executing one cron run: preflight, script/monitor gates, agent session,
-//! result judgement, output document, delivery, and bookkeeping.
-
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,7 +69,7 @@ pub async fn execute(
         return run_no_agent(state, job, ctx, &scripts_dir, script_timeout, &cancel).await;
     }
 
-    // Monitor gate: unchanged output suppresses the agent entirely.
+    // Unchanged monitor output suppresses the agent entirely.
     let mut monitor_block = None;
     if job.has_monitor() {
         let snapshot = monitor::snapshot_path(&output_root(&state.paths), &job.id);
@@ -104,7 +101,7 @@ pub async fn execute(
         monitor_block = outcome.context_block;
     }
 
-    // Script preprocessing: output is injected, failure is evidence for the agent.
+    // Script output is injected; failure is evidence for the agent.
     let mut script_block = None;
     if let Some(script_path) = job
         .script
@@ -604,7 +601,7 @@ async fn fail_with_notice(
             .any(|message| matches!(message.role.as_str(), "assistant" | "tool"))
     });
 
-    // Retry parking: only agent failures, only when nothing reached the model.
+    // Only agent failures park the job, and only when nothing reached the model.
     let mut retry_parked = false;
     let mut quota_note = None;
     let mut retry_plan = None;

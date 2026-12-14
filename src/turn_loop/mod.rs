@@ -161,7 +161,6 @@ impl TurnState {
         }
     }
 
-    /// Prompt size for the next request, from the anchor when it still fits.
     fn budget(
         &self,
         history: &[std::sync::Arc<crate::store::MessageRow>],

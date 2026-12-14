@@ -632,7 +632,6 @@ fn normalize_with_map(text: &str) -> (String, Vec<(usize, usize)>) {
     (normalized, map)
 }
 
-/// Replace a `span` whose typography no longer matches the stored entry.
 fn replace_folded(entry: &str, span: &str, replacement: &str) -> Option<String> {
     let needle = normalize_for_match(span);
     if needle.is_empty() {

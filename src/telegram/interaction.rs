@@ -1,5 +1,5 @@
 //! Telegram inline pickers: the button surface for `/resume` and agent
-//! questions. Text commands stay in `telegram.rs`; this module owns callback
+//! questions. Text commands stay in `telegram/commands.rs`; this module owns callback
 //! data, keyboards and the callback handler so the two surfaces do not grow
 //! into each other.
 //!

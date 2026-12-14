@@ -27,12 +27,6 @@ pub fn install(paths: &PishPaths) -> Result<()> {
     platform_install(paths)
 }
 
-#[allow(dead_code)] // unwired service-uninstall entry point
-pub fn uninstall(paths: &PishPaths) -> Result<()> {
-    platform_stop(paths, None).ok();
-    platform_uninstall(paths)
-}
-
 pub fn installed(paths: &PishPaths) -> bool {
     platform_installed(paths).unwrap_or(false)
 }
@@ -325,17 +319,6 @@ fn platform_install(paths: &PishPaths) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn platform_uninstall(paths: &PishPaths) -> Result<()> {
-    let task = service_name(paths);
-    let _ = Command::new("reg")
-        .args(["delete", REGISTRY_KEY, "/v", &task, "/f"])
-        .output();
-    let _ = fs::remove_file(paths.home.join("daemon.vbs"));
-    let _ = fs::remove_file(paths.home.join("daemon.cmd"));
-    Ok(())
-}
-
-#[cfg(windows)]
 fn platform_installed(paths: &PishPaths) -> Result<bool> {
     let task = service_name(paths);
     let output = Command::new("reg")
@@ -466,20 +449,6 @@ fn platform_install(paths: &PishPaths) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_uninstall(paths: &PishPaths) -> Result<()> {
-    require_root()?;
-    let _ = Command::new("systemctl")
-        .args(["disable", "--now", "pish.service"])
-        .output();
-    let _ = fs::remove_file(service_artifact(paths));
-    if let Some(config) = dirs::config_dir() {
-        let _ = fs::remove_file(config.join("systemd/user/pish.service"));
-    }
-    let _ = Command::new("systemctl").args(["daemon-reload"]).output();
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 fn platform_installed(paths: &PishPaths) -> Result<bool> {
     Ok(service_artifact(paths).exists())
 }
@@ -503,11 +472,6 @@ fn platform_stop(_paths: &PishPaths, _pid: Option<u32>) -> Result<()> {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn platform_install(_paths: &PishPaths) -> Result<()> {
     bail!("当前系统不支持安装系统服务")
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn platform_uninstall(_paths: &PishPaths) -> Result<()> {
-    Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

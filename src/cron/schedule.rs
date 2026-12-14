@@ -1,5 +1,3 @@
-//! Schedule parsing, timezone handling, and next-run computation.
-
 use anyhow::{Context, Result, bail};
 use chrono::{
     DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc,

@@ -117,8 +117,9 @@ pub fn compression_threshold(
     ((effective as f64 * fraction) as usize).max(1)
 }
 
-/// Hermes-style lean tail budget: 2.5% of the window, clamped to 10K/25K,
-/// never more than half the threshold and never more than 20% of the window.
+/// Lean tail budget from `hermes-agent/agent/context_compressor.py`: 2.5% of
+/// the window, clamped to 10K/25K, never more than half the threshold and never
+/// more than 20% of the window.
 pub fn tail_token_budget(context_window: u64, threshold_tokens: usize) -> usize {
     let half_threshold = (threshold_tokens / 2).max(1);
     let floor = TAIL_TOKEN_FLOOR.min(half_threshold);
@@ -189,7 +190,6 @@ pub fn plan_window<M: MessageRef>(
         tail_start = drop_to;
     }
 
-    // Spend leftover budget on older messages.
     while tail_start > head_end + 1 {
         let candidate = tail_start - 1;
         let added = message_tokens(messages[candidate].message());

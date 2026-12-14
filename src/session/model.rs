@@ -18,8 +18,8 @@ pub enum PromptKind {
     User,
     Notice,
     /// A notice turn that carries background subagent results. Only this kind
-    /// is mirrored to the session's notice stream: a CLI renders it as a
-    /// subagent result, while a plain notice stays in history.
+    /// is mirrored to the session's notice stream; a plain notice stays in
+    /// history.
     SubagentNotice,
 }
 
@@ -41,7 +41,7 @@ impl PromptKind {
     }
 
     /// Both notice kinds jump the queue and batch together; only
-    /// `SubagentNotice` is mirrored to the CLI stream.
+    /// `SubagentNotice` is mirrored to the notice stream.
     pub fn is_notice(self) -> bool {
         matches!(self, Self::Notice | Self::SubagentNotice)
     }
@@ -62,7 +62,7 @@ pub struct QueuedPrompt {
     pub kind: PromptKind,
     pub created_at: String,
     pub cancel: CancellationToken,
-    /// Broadcast source every subscriber (wire, Telegram, cron) attaches to.
+    /// Broadcast source every subscriber attaches to.
     pub events: TurnEvents,
 }
 
@@ -271,8 +271,8 @@ impl PendingClarify {
     }
 }
 
-/// The wire/UI view of a pending question: enough to re-render it after a CLI
-/// reconnect, without exposing the answer channel.
+/// Serializable view of a pending question: enough to re-render it without
+/// exposing the answer channel.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PendingClarifyInfo {
     pub id: String,

@@ -156,7 +156,6 @@ pub(crate) async fn supervise(
     }
 }
 
-/// Run one child's turn and turn the outcome into a result row.
 async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) -> SubagentResult {
     let before = seed.child.info();
     let start = Instant::now();

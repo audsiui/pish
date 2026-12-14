@@ -87,7 +87,7 @@ pub(super) async fn run_review_task(input: ReviewInput) {
         let state = input.state.clone();
         let origin = input.origin.clone();
         // Display-only: never hold the review slot (or `/delete`) on a network
-        // send. Telegram has an outbox; CLI has no push channel here.
+        // send. Only Telegram has a push channel; other origins are logged.
         tokio::spawn(async move {
             crate::daemon::deliver_review_summary(&state, origin.as_deref(), &summary).await;
         });

@@ -1,6 +1,3 @@
-//! Shared cron state: job store, ledger, delivery, in-flight registry, and the
-//! trigger channel used by IPC and tools.
-
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -115,7 +115,7 @@ fn skills_list_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
 }
 
 /// Read a skill's SKILL.md (or a linked file) by name. Platform gating applies
-/// here so every caller — the tool, the CLI, Telegram and cron — shares it.
+/// here so every caller — the tool, Telegram and cron — shares it.
 pub fn read_skill(paths: &PishPaths, name: &str, file: Option<&str>) -> Result<String> {
     let meta = resolve_skill(paths, name)?;
     if !platform_supported(&meta) {

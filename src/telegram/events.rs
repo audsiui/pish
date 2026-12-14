@@ -33,7 +33,7 @@ pub(crate) enum DeliveryOutcome {
 /// sequence that repeats a boundary still delivers each distinct segment
 /// exactly once, and nothing assumes a `Step` arrives before the `Text` of
 /// its own iteration. Ported from the interim-message dedup in
-/// hermes-agent's `agent/stream_delivery.py`.
+/// `hermes-agent/agent/stream_delivery.py`.
 #[derive(Debug, Default)]
 pub(crate) struct ReplySegments {
     text: String,

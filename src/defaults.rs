@@ -1,5 +1,3 @@
-//! Default user-editable files written on first run / setup.
-
 pub const PRESET_DEFAULT: &str = include_str!("../templates/presets/default.json");
 pub const AGENTS: &str = include_str!("../templates/AGENTS.md");
 pub const SKILL: &str = include_str!("../templates/skills/pish-guide/SKILL.md");

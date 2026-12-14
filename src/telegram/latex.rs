@@ -3,9 +3,10 @@
 //! Models write `A \rightarrow B` or `$x \leq y$` in ordinary chat replies.
 //! MarkdownV2 has no math, so Telegram showed the raw backslash macro; the rich
 //! message endpoint typesets math itself, so there only the macros outside a
-//! math span are mapped. Ported from hermes-agent's
-//! `plugins/platforms/telegram/telegram_latex.py`: unknown macros, code, paths
-//! (`C:\in`, `a/\to`, `.\to\x`, `%APPDATA%\top`) and URLs stay as written.
+//! math span are mapped. Ported from
+//! `hermes-agent/plugins/platforms/telegram/telegram_latex.py`: unknown macros,
+//! code, paths (`C:\in`, `a/\to`, `.\to\x`, `%APPDATA%\top`) and URLs stay as
+//! written.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -13,10 +14,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// Known macro names and the symbol each one names. Ported verbatim from
-/// hermes-agent's `_MACROS`.
+/// `hermes-agent/plugins/platforms/telegram/telegram_latex.py` (`_MACROS`).
 fn macro_symbol(name: &str) -> Option<&'static str> {
     Some(match name {
-        // arrows
         "to" | "rightarrow" => "→",
         "leftarrow" | "gets" => "←",
         "leftrightarrow" => "↔",
@@ -33,7 +33,6 @@ fn macro_symbol(name: &str) -> Option<&'static str> {
         "downarrow" => "↓",
         "nearrow" => "↗",
         "searrow" => "↘",
-        // relations
         "leq" | "le" => "≤",
         "geq" | "ge" => "≥",
         "neq" | "ne" => "≠",
@@ -47,7 +46,6 @@ fn macro_symbol(name: &str) -> Option<&'static str> {
         "gg" => "≫",
         "perp" => "⊥",
         "parallel" => "∥",
-        // operators
         "times" => "×",
         "div" => "÷",
         "pm" => "±",
@@ -58,7 +56,6 @@ fn macro_symbol(name: &str) -> Option<&'static str> {
         "star" => "⋆",
         "oplus" => "⊕",
         "otimes" => "⊗",
-        // sets and logic
         "in" => "∈",
         "notin" => "∉",
         "ni" => "∋",
@@ -78,7 +75,6 @@ fn macro_symbol(name: &str) -> Option<&'static str> {
         "neg" | "lnot" => "¬",
         "top" => "⊤",
         "bot" => "⊥",
-        // calculus
         "infty" => "∞",
         "partial" => "∂",
         "nabla" => "∇",
@@ -87,7 +83,6 @@ fn macro_symbol(name: &str) -> Option<&'static str> {
         "int" => "∫",
         "oint" => "∮",
         "sqrt" => "√",
-        // greek
         "alpha" => "α",
         "beta" => "β",
         "gamma" => "γ",
@@ -123,7 +118,6 @@ fn macro_symbol(name: &str) -> Option<&'static str> {
         "Phi" => "Φ",
         "Psi" => "Ψ",
         "Omega" => "Ω",
-        // misc
         "ldots" | "dots" => "…",
         "cdots" => "⋯",
         "langle" => "⟨",

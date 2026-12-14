@@ -1,8 +1,3 @@
-//! Recovery helpers for untrusted model output: continuation stitching and
-//! runaway-repetition detection.
-//!
-//! These are pure functions so the turn loop can test them without a provider.
-
 use std::collections::{HashMap, HashSet};
 
 /// Below this overlap a repeated prefix is more likely ordinary phrasing than

@@ -1141,7 +1141,6 @@ async fn clarify_answers_and_skips_keep_question_order() {
     answer_session
         .answer_clarify(&clarify_id, vec!["b".to_string()])
         .unwrap();
-    // The first question settles before the next is asked.
     let (clarify_id, index) = loop {
         match events.recv().await.unwrap() {
             TurnEvent::ClarifyRequested {

@@ -21,10 +21,9 @@ pub(crate) fn reply_parameters(message_id: MessageId) -> ReplyParameters {
 
 /// Render a reply once, then split the rendered text.
 ///
-/// Rendering per chunk was the expensive half of the old path: every chunk was
-/// re-parsed from raw markdown (twice, once to measure and once to send), so a
-/// long reply paid the full CommonMark walk several times and could still lose
-/// an entity the renderer had emitted across a cut.
+/// Rendering per chunk would re-parse raw markdown for every part (twice, once
+/// to measure and once to send), so a long reply would pay the full CommonMark
+/// walk several times and could still lose an entity emitted across a cut.
 pub(crate) fn render_markdown_chunks(text: &str) -> (Vec<String>, bool) {
     let formatted = to_markdown_v2(text);
     let chunks = crate::telegram::chunk::split_formatted_markdown(&formatted, MAX_MESSAGE_UTF16);

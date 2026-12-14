@@ -31,6 +31,8 @@ pub struct DelegateTaskArgs {
     pub message: Option<String>,
 }
 
+/// Schema-only mirror of one delegated task; its fields are read by `schemars`,
+/// never by this module.
 #[allow(dead_code)]
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct DelegationTaskArgs {

@@ -70,7 +70,7 @@ impl CompactionPhase {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // `cancelled`/`restated_user` are read by tests and phase-5 callers
+#[allow(dead_code)] // `cancelled`/`restated_user` are read by tests.
 pub(crate) struct CompressionOutcome {
     pub compressed: bool,
     pub before_tokens: usize,
@@ -118,7 +118,6 @@ impl CompressionOutcome {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(dead_code)] // fields are asserted by tests and future queue diagnostics
 pub struct PruneOutcome {
     pub reclaimed_tokens: usize,
     pub pruned: usize,

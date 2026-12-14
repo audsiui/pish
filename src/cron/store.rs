@@ -1,5 +1,3 @@
-//! SQLite ledger for cron executions, incidents, and job notepads.
-
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use regex::Regex;
