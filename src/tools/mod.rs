@@ -245,7 +245,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "memory",
-            "Save durable facts across sessions. Batch all changes for one target in one call via operations [{action, content?, old_text?}]; applied atomically, the char limit is checked on the final result. target='user' = who the user is; target='memory' = environment, conventions and your notes. Skip trivia, progress and temporary state.",
+            "Save durable facts across sessions. Batch all changes for one target in one call via operations [{action, content?, old_text?}]; applied atomically, the char limit is checked on the final result. target='user' = who the user is; target='memory' = environment, conventions and your notes. Skip trivia, progress and temporary state. Use it immediately when the user explicitly asks to remember or forget something. Before add, check the MEMORY/USER block in the prompt and patch an existing entry that covers the fact.",
             schema::<memory::MemoryArgs>(),
         ),
         tool(

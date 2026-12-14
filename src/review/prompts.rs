@@ -18,6 +18,8 @@ One fact goes to ONE store, never both — writing it to both bloats both files 
 
 Save only facts GROUNDED in this conversation — a user message or tool result you can point to. Never infer the user's traits, skill level, role, mood or preferences from topic, tone or tools used, and never turn a one-off request into a standing preference (in either store) unless the user marked it general ('always', 'from now on', 'remember') or stated a standing like/dislike ('I hate X', 'stop doing Y'). If unsure, leave it out — a wrong fact misleads every future session.
 
+Before adding, compare against the MEMORY/USER entries in the system prompt; if an existing entry already covers the fact, patch it instead of adding a near-duplicate.
+
 ";
 
 /// Shared shape contract for anything written into a skill.

@@ -34,16 +34,39 @@ pub async fn memory_tool(runtime: &ToolRuntime, args: Value) -> String {
             } else {
                 text.split("\n§\n").count()
             };
-            json!({
+            let added = args
+                .operations
+                .iter()
+                .filter(|operation| operation.action == "add")
+                .filter_map(|operation| operation.content.as_deref())
+                .map(str::trim)
+                .filter(|content| !content.is_empty())
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            // A failed overlap read must not turn a successful write into an
+            // error: the warning is advisory only.
+            let similar =
+                memory::similar_entries(&runtime.paths, target, &added).unwrap_or_default();
+            let mut result = json!({
                 "success": true,
                 "done": true,
                 "target": target.as_str(),
                 "usage": format!("{}/{}", text.chars().count(), target.char_limit()),
                 "entry_count": entries,
                 "message": format!("Applied {count} operation(s)."),
-                "note": "Write saved. This update is complete — do not repeat it."
-            })
-            .to_string()
+                "note": if similar.is_empty() {
+                    "Write saved. This update is complete — do not repeat it."
+                } else {
+                    "Write saved, but it overlaps existing entries. If this is the same fact, patch or merge instead of adding another duplicate."
+                }
+            });
+            if !similar.is_empty() {
+                result["warning"] = json!(
+                    "This add overlaps an existing memory entry. If it records the same fact, patch or merge the existing entry instead of keeping both."
+                );
+                result["similar_entries"] = json!(similar);
+            }
+            result.to_string()
         }
         Err(err) => {
             let mut guard = failures(runtime);

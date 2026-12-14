@@ -49,7 +49,7 @@ impl std::fmt::Display for MemoryError {
 
 impl std::error::Error for MemoryError {}
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryTarget {
     Memory,
     User,
@@ -86,27 +86,50 @@ impl MemoryTarget {
     }
 }
 
-/// Parse the argument of `/memory [add|user] <text>` for chat entries.
-pub fn parse_command_argument(arg: &str) -> anyhow::Result<(MemoryTarget, &str)> {
+/// One parsed `/memory ...` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryCommand<'a> {
+    Add {
+        target: MemoryTarget,
+        content: &'a str,
+    },
+    Remove {
+        target: MemoryTarget,
+        content: &'a str,
+    },
+}
+
+/// Parse the argument of `/memory [add|remove|user] <text>` for chat entries.
+pub fn parse_command_argument(arg: &str) -> anyhow::Result<MemoryCommand<'_>> {
     let arg = arg.trim();
-    if arg.is_empty() || arg == "user" || arg == "add" {
+    if arg.is_empty() || arg == "user" || arg == "add" || arg == "remove" {
         bail!("缺少记忆内容");
     }
-    if let Some(rest) = arg.strip_prefix("user ") {
-        let rest = rest.trim();
-        if rest.is_empty() {
-            bail!("缺少用户记忆内容");
-        }
-        return Ok((MemoryTarget::User, rest));
+    let (target, rest) = match arg.strip_prefix("user ") {
+        Some(rest) => (MemoryTarget::User, rest.trim()),
+        None => (MemoryTarget::Memory, arg),
+    };
+    if rest.is_empty() || rest == "add" || rest == "remove" {
+        bail!("缺少记忆内容");
     }
-    if let Some(rest) = arg.strip_prefix("add ") {
-        let rest = rest.trim();
-        if rest.is_empty() {
+    if let Some(content) = rest.strip_prefix("remove ") {
+        let content = content.trim();
+        if content.is_empty() {
+            bail!("缺少要删除的记忆内容");
+        }
+        return Ok(MemoryCommand::Remove { target, content });
+    }
+    if let Some(content) = rest.strip_prefix("add ") {
+        let content = content.trim();
+        if content.is_empty() {
             bail!("缺少记忆内容");
         }
-        return Ok((MemoryTarget::Memory, rest));
+        return Ok(MemoryCommand::Add { target, content });
     }
-    Ok((MemoryTarget::Memory, arg))
+    Ok(MemoryCommand::Add {
+        target,
+        content: rest,
+    })
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -125,6 +148,79 @@ pub struct MemoryOperation {
 /// "nothing stored yet".
 pub fn read(paths: &PishPaths, target: MemoryTarget) -> Result<String, MemoryError> {
     read_entries(paths, target).map(|(raw, _)| raw)
+}
+
+/// `/memory` without arguments: a one-line health header (usage against the
+/// hard limit, entry count) followed by the stored text.
+pub fn overview(paths: &PishPaths, target: MemoryTarget) -> Result<String, MemoryError> {
+    // Measure the same view the hard-limit check uses: entries trimmed, blanks
+    // dropped and duplicates removed. A hand-edited file can differ from it.
+    let (raw, entries) = read_entries(paths, target)?;
+    let count = entries.join(ENTRY_DELIMITER).chars().count();
+    let limit = target.char_limit();
+    let percent = (count.saturating_mul(100) / limit.max(1)).min(100);
+    let label = match target {
+        MemoryTarget::Memory => "MEMORY",
+        MemoryTarget::User => "USER",
+    };
+    let header = format!(
+        "== {label} {count}/{limit} chars ({percent}%), {} 条 ==",
+        entries.len()
+    );
+    let body = raw.trim();
+    if body.is_empty() {
+        return Ok(format!("{header}\n（空）"));
+    }
+    Ok(format!("{header}\n{body}"))
+}
+
+/// Existing entries whose text overlaps `contents`, as previews for a warning.
+/// Conservative on purpose: a normalized containment in either direction, with
+/// entries identical to the just-added text and text too short to be meaningful
+/// filtered out. Typography-only variants still warn because the store dedupes
+/// on exact text only. Read-only.
+pub fn similar_entries(
+    paths: &PishPaths,
+    target: MemoryTarget,
+    contents: &[String],
+) -> Result<Vec<String>, MemoryError> {
+    /// A shorter needle matches too much to be a useful warning.
+    const MIN_NEEDLE_CHARS: usize = 16;
+    /// A short existing entry would be "contained" by everything.
+    const MIN_HAYSTACK_CHARS: usize = 8;
+    const MAX_SIMILAR: usize = 3;
+
+    // Entries written by this call: warning about the text that was just stored
+    // is noise, and an exact duplicate is not a near-duplicate. Compare raw
+    // trimmed text, not the normalized form — a typography-only variant is
+    // still stored as a second entry, so it must still warn.
+    let added: Vec<&str> = contents.iter().map(|content| content.trim()).collect();
+    let (_, entries) = read_entries(paths, target)?;
+    let mut previews: Vec<String> = Vec::new();
+    for content in contents {
+        let needle = normalize_for_match(content);
+        if needle.chars().count() < MIN_NEEDLE_CHARS {
+            continue;
+        }
+        for entry in &entries {
+            let haystack = normalize_for_match(entry);
+            if added.contains(&entry.as_str()) || haystack.chars().count() < MIN_HAYSTACK_CHARS {
+                continue;
+            }
+            if !(haystack.contains(&needle) || needle.contains(&haystack)) {
+                continue;
+            }
+            let preview = clip(entry.as_str(), LISTED_ENTRY_CHARS);
+            if previews.iter().any(|seen| seen == &preview) {
+                continue;
+            }
+            if previews.len() == MAX_SIMILAR {
+                return Ok(previews);
+            }
+            previews.push(preview);
+        }
+    }
+    Ok(previews)
 }
 
 /// Append one entry. Re-appending an entry that already exists is a no-op, so a
@@ -1072,14 +1168,114 @@ mod tests {
         assert!(parse_command_argument("").is_err());
         assert!(parse_command_argument("user").is_err());
         assert!(parse_command_argument("add").is_err());
-        let (target, content) = parse_command_argument("user likes tea").unwrap();
-        assert!(matches!(target, MemoryTarget::User));
-        assert_eq!(content, "likes tea");
-        let (target, content) = parse_command_argument("add note").unwrap();
-        assert!(matches!(target, MemoryTarget::Memory));
-        assert_eq!(content, "note");
-        let (target, content) = parse_command_argument("plain note").unwrap();
-        assert!(matches!(target, MemoryTarget::Memory));
-        assert_eq!(content, "plain note");
+        assert!(parse_command_argument("remove").is_err());
+        assert!(parse_command_argument("user remove").is_err());
+        assert_eq!(
+            parse_command_argument("user likes tea").unwrap(),
+            MemoryCommand::Add {
+                target: MemoryTarget::User,
+                content: "likes tea"
+            }
+        );
+        assert_eq!(
+            parse_command_argument("add note").unwrap(),
+            MemoryCommand::Add {
+                target: MemoryTarget::Memory,
+                content: "note"
+            }
+        );
+        assert_eq!(
+            parse_command_argument("plain note").unwrap(),
+            MemoryCommand::Add {
+                target: MemoryTarget::Memory,
+                content: "plain note"
+            }
+        );
+        assert_eq!(
+            parse_command_argument("remove note").unwrap(),
+            MemoryCommand::Remove {
+                target: MemoryTarget::Memory,
+                content: "note"
+            }
+        );
+        assert_eq!(
+            parse_command_argument("user remove likes tea").unwrap(),
+            MemoryCommand::Remove {
+                target: MemoryTarget::User,
+                content: "likes tea"
+            }
+        );
+        assert_eq!(
+            parse_command_argument("user add likes tea").unwrap(),
+            MemoryCommand::Add {
+                target: MemoryTarget::User,
+                content: "likes tea"
+            }
+        );
+    }
+
+    #[test]
+    fn overview_reports_usage_and_entries() {
+        let (_root, paths) = setup("overview");
+        std::fs::write(path(&paths, MemoryTarget::Memory), "alpha\n§\nbeta").unwrap();
+        assert_eq!(
+            overview(&paths, MemoryTarget::Memory).unwrap(),
+            "== MEMORY 12/2200 chars (0%), 2 条 ==\nalpha\n§\nbeta"
+        );
+        assert_eq!(
+            overview(&paths, MemoryTarget::User).unwrap(),
+            "== USER 0/1375 chars (0%), 0 条 ==\n（空）"
+        );
+    }
+
+    #[test]
+    fn similar_entries_flags_overlap_only() {
+        let (_root, paths) = setup("similar");
+        let vim = "User prefers vim for Rust development";
+        let terse = "用户希望所有回复都保持简洁";
+        // Only typography differs, so the store will hold both (it dedupes on
+        // exact text) and the second write must still warn.
+        let quoted = "User's editor is \u{201c}nvim\u{201d}";
+        let straight = "User's editor is \"nvim\"";
+        std::fs::write(
+            path(&paths, MemoryTarget::User),
+            format!("{vim}\n§\n{terse}\n§\n{quoted}"),
+        )
+        .unwrap();
+
+        let similar =
+            |text: &str| similar_entries(&paths, MemoryTarget::User, &[text.to_string()]).unwrap();
+        assert_eq!(similar("User prefers vim"), vec![vim.to_string()]);
+        assert_eq!(
+            similar("用户希望所有回复都保持简洁，不要长篇解释"),
+            vec![terse.to_string()]
+        );
+        assert_eq!(similar(straight), vec![quoted.to_string()]);
+        // Unrelated, exact duplicate, and text too short to judge: no warning.
+        assert!(similar("User prefers tea over coffee").is_empty());
+        assert!(similar(vim).is_empty());
+        assert!(similar("vim").is_empty());
+        // Read-only: the store is unchanged.
+        assert_eq!(
+            read(&paths, MemoryTarget::User).unwrap(),
+            format!("{vim}\n§\n{terse}\n§\n{quoted}")
+        );
+    }
+
+    #[test]
+    fn overview_measures_canonical_entries() {
+        let (_root, paths) = setup("overview-canonical");
+        std::fs::write(
+            path(&paths, MemoryTarget::Memory),
+            "  alpha  \n§\nbeta\n§\nalpha",
+        )
+        .unwrap();
+        // Padded and duplicated entries collapse in the write path, so the
+        // header must report 12 chars / 2 entries, not the raw 22 / 3.
+        let out = overview(&paths, MemoryTarget::Memory).unwrap();
+        assert!(
+            out.starts_with("== MEMORY 12/2200 chars (0%), 2 条 ==\n"),
+            "{out}"
+        );
     }
 }

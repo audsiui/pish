@@ -18,11 +18,33 @@ pub(super) fn summarize_action(name: &str, args: &Value, content: &str) -> Optio
             } else {
                 "记忆"
             };
-            let count = args
+            let operations = args
                 .get("operations")
                 .and_then(Value::as_array)
-                .map_or(0, |operations| operations.len());
-            Some(format!("{label} +{count} 条"))
+                .map_or(&[][..], |operations| operations.as_slice());
+            let (mut added, mut patched, mut removed) = (0, 0, 0);
+            for operation in operations {
+                match operation.get("action").and_then(Value::as_str) {
+                    Some("add") => added += 1,
+                    Some("patch") => patched += 1,
+                    Some("remove") => removed += 1,
+                    _ => {}
+                }
+            }
+            let mut parts: Vec<String> = Vec::new();
+            if added > 0 {
+                parts.push(format!("新增 {added} 条"));
+            }
+            if patched > 0 {
+                parts.push(format!("更新 {patched} 条"));
+            }
+            if removed > 0 {
+                parts.push(format!("删除 {removed} 条"));
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            Some(format!("{label} {}", parts.join("、")))
         }
         "skill_manage" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");

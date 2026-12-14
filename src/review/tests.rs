@@ -217,7 +217,7 @@ async fn review_wire_tools_match_the_session_payload() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_request_reuses_the_parent_tools_and_system_prefix() {
+async fn review_request_reuses_the_parent_tools() {
     let (port, bodies, started, release) = capturing_review_server().await;
     let harness = harness(port, |config| {
         config.memory.nudge_interval = 1;
@@ -257,9 +257,74 @@ async fn review_request_reuses_the_parent_tools_and_system_prefix() {
         "the turn request must carry the platform note"
     );
     assert_eq!(turn["tools"], review["tools"], "tool arrays differ");
-    assert_eq!(
-        turn["messages"][0], review["messages"][0],
-        "system prompt differs"
+    let review_system = review["messages"][0]["content"]
+        .as_str()
+        .expect("the first review message is a text system prompt");
+    assert!(
+        review_system.contains(crate::prompt_text::TELEGRAM_PLATFORM_HINT),
+        "the review request must carry the same platform note"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_prompt_reads_current_memory() {
+    let (port, bodies, started, release) = capturing_review_server().await;
+    let harness = harness(port, |config| {
+        config.memory.nudge_interval = 1;
+        config.skills.creation_nudge_interval = 0;
+    })
+    .await;
+    // Written after the session built its prompt: only a review that reads the
+    // store when it runs can see this entry.
+    std::fs::write(
+        harness.state.paths.memories.join("MEMORY.md"),
+        "fresh-memory-entry",
+    )
+    .unwrap();
+
+    let (outcome, _) = harness
+        .run(
+            TurnInput {
+                origin: Some("telegram:42".to_string()),
+                ..TurnInput::text("hello")
+            },
+            None,
+            TurnOptions {
+                max_iterations: harness.state.config.max_turn_iterations,
+                ..TurnOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+
+    wait_started(&started).await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), harness.session.wait_review_done())
+        .await
+        .expect("review did not finish");
+
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    let turn = request_json(&bodies[0]);
+    let review = request_json(&bodies[1]);
+    let turn_system = turn["messages"][0]["content"]
+        .as_str()
+        .expect("the first turn message is a text system prompt");
+    assert!(
+        !turn_system.contains("fresh-memory-entry"),
+        "the turn request was built before the memory write"
+    );
+    let review_system = review["messages"][0]["content"]
+        .as_str()
+        .expect("the first review message is a text system prompt");
+    assert!(
+        review_system.contains("fresh-memory-entry"),
+        "the review must read memory when it runs, not the session snapshot"
+    );
+    assert!(
+        review_system.contains("MEMORY (your personal notes)"),
+        "the review prompt must still carry the memory block"
     );
     harness.cleanup();
 }
@@ -286,7 +351,7 @@ async fn review_records_summary_and_memory_write() {
 
     assert_eq!(
         harness.session.last_review_summary().as_deref(),
-        Some("[自审] 记忆 +1 条")
+        Some("[自审] 记忆 新增 1 条")
     );
     let memory =
         std::fs::read_to_string(harness.state.paths.memories.join("MEMORY.md")).unwrap_or_default();
@@ -717,15 +782,44 @@ fn reseeding_counts_prior_history_and_current_turn() {
 #[test]
 fn review_summary_names_successful_writes_only() {
     let ok = json!({"success": true}).to_string();
+    let memory = |operations: serde_json::Value| {
+        summarize_action("memory", &json!({ "operations": operations }), &ok)
+    };
+    assert_eq!(
+        memory(json!([{"action": "add", "content": "a"}])).as_deref(),
+        Some("记忆 新增 1 条")
+    );
+    assert_eq!(
+        memory(json!([{"action": "patch", "content": "a", "old_text": "b"}])).as_deref(),
+        Some("记忆 更新 1 条")
+    );
+    assert_eq!(
+        memory(json!([{"action": "remove", "old_text": "b"}])).as_deref(),
+        Some("记忆 删除 1 条")
+    );
+    assert_eq!(
+        memory(json!([
+            {"action": "add", "content": "a"},
+            {"action": "patch", "content": "a", "old_text": "b"},
+            {"action": "remove", "old_text": "c"}
+        ]))
+        .as_deref(),
+        Some("记忆 新增 1 条、更新 1 条、删除 1 条")
+    );
     assert_eq!(
         summarize_action(
             "memory",
-            &json!({"target": "user", "operations": [{}, {}]}),
+            &json!({"target": "user", "operations": [
+                {"action": "add", "content": "a"},
+                {"action": "add", "content": "b"}
+            ]}),
             &ok
         )
         .as_deref(),
-        Some("用户画像 +2 条")
+        Some("用户画像 新增 2 条")
     );
+    // Unknown action: no summary line rather than a fake count.
+    assert!(memory(json!([{"content": "a"}])).is_none());
     assert_eq!(
         summarize_action(
             "skill_manage",
@@ -747,13 +841,13 @@ fn review_summary_names_successful_writes_only() {
     assert!(
         summarize_action(
             "memory",
-            &json!({"target": "memory", "operations": [{}]}),
+            &json!({"target": "memory", "operations": [{"action": "add", "content": "a"}]}),
             &json!({"error": "nope"}).to_string()
         )
         .is_none()
     );
     assert_eq!(
-        format_review_summary(&["记忆 +1 条".to_string(), "技能 foo 更新".to_string()]),
-        "[自审] 记忆 +1 条；技能 foo 更新"
+        format_review_summary(&["记忆 新增 1 条".to_string(), "技能 foo 更新".to_string()]),
+        "[自审] 记忆 新增 1 条；技能 foo 更新"
     );
 }

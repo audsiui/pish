@@ -560,6 +560,45 @@ async fn background_process_publishes_notice() {
 }
 
 #[tokio::test]
+async fn memory_tool_warns_on_near_duplicate_add() {
+    let (state, session) = test_app(0).await;
+    let runtime = test_runtime(&state, &session);
+    std::fs::write(
+        state.paths.memories.join("MEMORY.md"),
+        "User prefers vim for Rust development",
+    )
+    .unwrap();
+
+    let result = tools::execute(
+        &runtime,
+        "memory",
+        json!({"operations": [{"action": "add", "content": "User prefers vim"}]}),
+    )
+    .await;
+    let parsed: serde_json::Value = serde_json::from_str(&result).expect("memory tool JSON");
+    assert_eq!(parsed["success"], json!(true), "{result}");
+    assert!(
+        parsed["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("overlaps"),
+        "{result}"
+    );
+    let similar = parsed["similar_entries"]
+        .as_array()
+        .expect("similar_entries array");
+    assert!(
+        similar
+            .iter()
+            .any(|entry| entry.as_str().unwrap_or_default().contains("vim for Rust")),
+        "{result}"
+    );
+
+    state.sessions.delete(&session.id).await.unwrap();
+    let _ = std::fs::remove_dir_all(state.paths.home.clone());
+}
+
+#[tokio::test]
 async fn terminal_workdir_does_not_change_session_cwd() {
     let (state, session) = test_app(0).await;
     let runtime = test_runtime(&state, &session);

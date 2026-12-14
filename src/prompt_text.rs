@@ -175,7 +175,9 @@ skill you used or built (skill_manage), where it loads only when relevant. Memor
 facts that apply to EVERY session (who the user is, environment facts, standing conventions); it has a hard \
 character budget, so consolidate stale entries when it fills. Write declarative facts, not instructions: 'User \
 prefers concise responses' ✓ — 'Always respond concisely' ✗. A fact stale within a week belongs in session \
-history, not memory.";
+history, not memory. When the user explicitly asks you to remember or forget something, act in that turn with \
+the memory tool; do not wait for the periodic review. Before adding, check the MEMORY/USER block already in your \
+prompt and patch an existing entry that covers the same fact instead of adding a near-duplicate.";
 
 pub const SESSION_SEARCH_GUIDANCE: &str = "\
 When the user references something from a past conversation or you suspect relevant cross-session context exists, \

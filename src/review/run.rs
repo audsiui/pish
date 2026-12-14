@@ -107,13 +107,22 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
         .session
         .load_replay_images(&input.state.paths, &input.history, replay)
         .await;
+    // Rebuilt from disk, not from the session snapshot: the point of a review
+    // is what memory holds now, so it must see writes made after the turn.
+    let system_prompt = crate::prompt::request_system_prompt(
+        Arc::from(crate::prompt::build_system_prompt(
+            &input.state.paths,
+            &input.state.config,
+            &input.session.workspace(),
+            &input.session.model(),
+            input.session.toolsets().as_deref(),
+            Some(input.session.info().created_at.as_str()),
+        )),
+        input.origin.as_deref(),
+        input.session.cron(),
+    );
     let mut messages = {
         let calls = input.session.tool_call_cache();
-        let system_prompt = crate::prompt::request_system_prompt(
-            Arc::clone(&input.system_prompt),
-            input.origin.as_deref(),
-            input.session.cron(),
-        );
         transcript::build_api_messages(
             &system_prompt,
             &input.history,

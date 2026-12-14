@@ -44,15 +44,15 @@ pub(super) fn seeded_counters(
 pub(crate) const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owned inputs captured before the review is detached. Nothing here borrows
-/// the finished turn; the history and system prompt are the snapshot the
-/// review replays, even if the next turn starts immediately.
+/// the finished turn; the history is the snapshot the review replays, even if
+/// the next turn starts immediately. The system prompt is rebuilt from disk
+/// when the review runs, so a memory write made after scheduling is visible.
 pub(super) struct ReviewInput {
     pub(super) state: Arc<AppState>,
     pub(super) session: Arc<Session>,
     pub(super) origin: Option<String>,
     pub(super) kind: ReviewKind,
     pub(super) history: Vec<Arc<MessageRow>>,
-    pub(super) system_prompt: Arc<str>,
     pub(super) model: String,
     pub(super) reasoning: Option<ReasoningLevel>,
     pub(super) cancel: CancellationToken,
@@ -140,7 +140,6 @@ pub(crate) fn maybe_spawn(ctx: &TurnContext, state: &TurnState, outcome: &TurnOu
         origin: ctx.input.origin.clone(),
         kind,
         history: session.messages_snapshot(),
-        system_prompt: session.system_prompt(),
         model: session.model(),
         reasoning: session.reasoning_level(ctx.state.config.reasoning_effort),
         cancel: run.cancel_token(),

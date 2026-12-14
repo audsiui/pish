@@ -28,6 +28,8 @@ pub(crate) const HELP: &str = "\
 /memory           查看记忆
 /memory add <text> 写记忆
 /memory user <text> 写用户画像
+/memory remove <text> 删除记忆条目
+/memory user remove <text> 删除用户画像条目
 /compact          压缩当前会话
 /queue            查看排队消息（含序号）
 /queue cancel <n> 取消第 n 条排队消息
@@ -51,7 +53,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("restart", "重启 daemon"),
     ("update", "更新 pish 到最新版本"),
     ("status", "显示状态"),
-    ("memory", "查看或写入记忆"),
+    ("memory", "查看、写入或删除记忆"),
     ("compact", "压缩当前会话"),
     ("queue", "查看队列、取消第 n 条或清空"),
     ("discard", "丢弃未知回合并恢复队列"),
