@@ -395,6 +395,17 @@ struct ContentBlock {
     has_before: bool,
 }
 
+/// One minified line must not blow up a result page: the path prefix is extra.
+const MAX_RESULT_LINE_CHARS: usize = 4_000;
+
+fn clip_result_line(line: &str) -> String {
+    let mut clipped: String = line.chars().take(MAX_RESULT_LINE_CHARS).collect();
+    if line.chars().count() > MAX_RESULT_LINE_CHARS {
+        clipped.push_str(" [… line truncated]");
+    }
+    clipped
+}
+
 /// Content-mode output: one block per match, so a page can be cut at match
 /// boundaries and each match keeps its context after paging.
 struct ContentSink<'a> {
@@ -420,6 +431,7 @@ impl Sink for ContentSink<'_> {
             return Ok(false);
         }
         let line = String::from_utf8_lossy(mat.bytes());
+        let line = clip_result_line(line.trim_end());
         let mut rows = std::mem::take(&mut self.pending);
         let match_index = rows.len();
         let has_before = match_index > 0;
@@ -427,7 +439,7 @@ impl Sink for ContentSink<'_> {
             "{}:{}:{}",
             self.display,
             mat.line_number().unwrap_or(0),
-            line.trim_end()
+            line
         ));
         self.blocks.push(ContentBlock {
             rows,
@@ -447,11 +459,12 @@ impl Sink for ContentSink<'_> {
             return Ok(false);
         }
         let line = String::from_utf8_lossy(ctx.bytes());
+        let line = clip_result_line(line.trim_end());
         let row = format!(
             "{}-{}-{}",
             self.display,
             ctx.line_number().unwrap_or(0),
-            line.trim_end()
+            line
         );
         // Before-context belongs to the match that follows it.
         match ctx.kind() {
@@ -759,6 +772,58 @@ mod tests {
         assert_eq!(listed["total_count"], 2, "{listed}");
         assert_eq!(listed["truncated"], false, "{listed}");
 
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn long_match_line_is_clipped() {
+        let workspace = temp_workspace("search-long-line");
+        let long = "x".repeat(20_000);
+        fs::write(workspace.join("long.txt"), format!("{long}\n")).unwrap();
+        fs::write(workspace.join("context.txt"), format!("{long}\nhit\n")).unwrap();
+
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "x",
+            None,
+            10,
+            SearchOutput::Content,
+            0,
+            0,
+        )
+        .unwrap();
+        let rendered = found.to_string();
+        assert!(rendered.contains("line truncated"), "{rendered}");
+        assert!(
+            !rendered.contains(&"x".repeat(20_000)),
+            "an unbounded line must not reach the result"
+        );
+        let rows = found["matches"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "both files hold the long line: {found}");
+        assert!(
+            rows.iter()
+                .all(|row| row.as_str().unwrap().chars().count() <= MAX_RESULT_LINE_CHARS + 100),
+            "the clip bound applies to the line itself"
+        );
+
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "hit",
+            None,
+            10,
+            SearchOutput::Content,
+            1,
+            0,
+        )
+        .unwrap();
+        let rendered = found.to_string();
+        assert!(
+            rendered.contains("line truncated"),
+            "context lines are clipped too: {rendered}"
+        );
+        assert!(!rendered.contains(&"x".repeat(20_000)), "{rendered}");
         let _ = fs::remove_dir_all(workspace);
     }
 

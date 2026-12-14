@@ -167,9 +167,29 @@ impl SessionManager {
         kind: &str,
     ) -> Result<Arc<Session>> {
         let id = Uuid::new_v4().to_string();
+        // Only a deviation from the defaults is stored: a `NULL` row reads back
+        // as "inherit the manager's workspace / every tool", so an old row and
+        // a fresh user session take the same path.
+        let persisted_workspace =
+            (workspace != self.workspace).then(|| workspace.to_string_lossy().into_owned());
+        let persisted_toolsets = toolsets
+            .as_ref()
+            .map(|list| serde_json::to_string(list).expect("Vec<String> is serializable"));
         self.store
             .create_session_with_kind(&id, "", model, &system_prompt, kind)
             .await?;
+        if let Err(err) = self
+            .store
+            .set_session_runtime(
+                &id,
+                persisted_workspace.as_deref(),
+                persisted_toolsets.as_deref(),
+            )
+            .await
+        {
+            let _ = self.store.delete_session(&id).await;
+            return Err(err);
+        }
         let row = self
             .store
             .get_session(&id)
@@ -220,11 +240,28 @@ impl SessionManager {
             .await?
             .with_context(|| format!("会话不存在: {id}"))?;
         let messages = self.store.load_messages(id).await?;
-        let session = Arc::new(Session::from_row(
+        let runtime = self.store.session_runtime(id).await?;
+        let workspace = runtime
+            .as_ref()
+            .and_then(|row| row.workspace.clone())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.workspace.clone());
+        let toolsets = match runtime
+            .as_ref()
+            .and_then(|row| row.toolsets_json.as_deref())
+        {
+            Some(json) => Some(
+                serde_json::from_str::<Vec<String>>(json)
+                    .with_context(|| format!("会话工具集损坏: {id}"))?,
+            ),
+            None => None,
+        };
+        let session = Arc::new(Session::from_row_with(
             row,
             messages,
-            self.workspace.clone(),
+            workspace,
             self.shell_dir.join(id),
+            toolsets,
         ));
         self.cache_session(session.clone());
         Ok(session)
@@ -279,53 +316,36 @@ impl SessionManager {
         true
     }
 
-    /// Delete cron sessions beyond the retention window, together with their
-    /// shell and attachment directories. A running session is left alone: the
-    /// next pass (or the next run) will catch it.
-    pub async fn prune_cron_sessions(&self, keep: usize) -> Result<usize> {
-        if keep == 0 {
-            return Ok(0);
-        }
-        let _guard = self.cron_prune.lock().await;
-        let ids = self.store.cron_session_ids_beyond(keep as i64).await?;
-        let mut removed = 0;
-        for id in ids {
-            let cached = self
-                .sessions
-                .lock()
-                .expect("lock poisoned")
-                .entries
-                .get(&id)
-                .cloned();
-            if cached.as_ref().is_some_and(|session| {
-                session.is_busy() || session.review_running() || session.queued_len() > 0
-            }) {
-                continue;
-            }
-            if let Err(err) = self
-                .store
-                .cancel_queued_admissions(&id, "cron session expired")
-                .await
-            {
-                log::warn!("取消过期 cron 会话的排队回合失败 {id}: {err:#}");
-            }
-            if let Err(err) = self.store.delete_session(&id).await {
-                log::warn!("删除过期 cron 会话失败 {id}: {err:#}");
-                continue;
-            }
-            self.sessions.lock().expect("lock poisoned").remove(&id);
-            self.remove_session_dirs(&id);
-            removed += 1;
-        }
-        if removed > 0 {
-            log::info!("清理 {removed} 个超出保留窗口的 cron 会话");
-        }
-        Ok(removed)
+    /// Serializes cron retention passes so two parallel jobs cannot both delete
+    /// the same candidate.
+    pub(crate) fn cron_prune_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.cron_prune
+    }
+
+    /// Clone a cached session without loading it from the database.
+    pub(crate) fn peek_cached(&self, id: &str) -> Option<Arc<Session>> {
+        self.sessions
+            .lock()
+            .expect("lock poisoned")
+            .entries
+            .get(id)
+            .cloned()
     }
 
     pub(super) fn cache_session(&self, session: Arc<Session>) {
         let mut cache = self.sessions.lock().expect("lock poisoned");
         cache.insert(session);
+        self.evict_locked(&mut cache);
+    }
+
+    /// Re-run eviction against the sessions' current sizes.
+    ///
+    /// `cache_session` measures a session when it enters the map, before it has
+    /// any history; a session that grows during its turn can leave the cache
+    /// over the byte limit. Callers invoke this once the last external `Arc`
+    /// is gone, so the strong-count gate can actually free it.
+    pub(crate) fn enforce_limits(&self) {
+        let mut cache = self.sessions.lock().expect("lock poisoned");
         self.evict_locked(&mut cache);
     }
 
@@ -380,6 +400,15 @@ impl SessionManager {
         }
     }
 
+    /// Retry directory cleanup after the caller has stopped background
+    /// processes. The first pass may have lost a race against a script file.
+    pub(crate) fn cleanup_deleted_dirs(&self, id: &str, child_ids: &[String]) {
+        for child_id in child_ids {
+            self.remove_session_dirs(child_id);
+        }
+        self.remove_session_dirs(id);
+    }
+
     pub async fn resolve_unknown(&self, session_id: &str) -> Result<usize> {
         let resolved = self.store.resolve_unknown(session_id).await?;
         let session = self.resume(session_id).await?;
@@ -387,7 +416,7 @@ impl SessionManager {
         Ok(resolved)
     }
 
-    pub async fn delete(&self, id: &str) -> Result<()> {
+    pub async fn delete(&self, id: &str) -> Result<Vec<String>> {
         let session = self
             .sessions
             .lock()
@@ -437,29 +466,24 @@ impl SessionManager {
             }
             return Err(err);
         }
-        if let Err(err) = self.store.delete_session(id).await {
+        if let Err(err) = self.store.delete_session_tree(id, &child_ids).await {
             if let Some(session) = &session {
                 session.restore_after_failed_delete();
             }
             return Err(err);
         }
-        self.sessions.lock().expect("lock poisoned").remove(id);
-        // Child sessions are unreachable once the parent is gone; drop their
-        // rows and directories explicitly so nothing is left orphaned on disk.
-        for child_id in child_ids {
-            self.sessions
-                .lock()
-                .expect("lock poisoned")
-                .remove(&child_id);
-            match self.store.delete_session(&child_id).await {
-                Ok(()) => self.remove_session_dirs(&child_id),
-                Err(err) => log::warn!("删除子代理会话失败 {child_id}: {err:#}"),
+        // The rows are already committed: cache and file cleanup are best-effort,
+        // like Hermes' post-delete retention work. A failure must not resurrect
+        // the session.
+        {
+            let mut cache = self.sessions.lock().expect("lock poisoned");
+            cache.remove(id);
+            for child_id in &child_ids {
+                cache.remove(child_id);
             }
         }
-        // The row is already committed: file cleanup is best-effort, like Hermes'
-        // post-delete retention work. A failure must not resurrect the session.
-        self.remove_session_dirs(id);
-        Ok(())
+        self.cleanup_deleted_dirs(id, &child_ids);
+        Ok(child_ids)
     }
 
     pub async fn get_or_create_route(

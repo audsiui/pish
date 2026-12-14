@@ -26,16 +26,22 @@ pub(crate) async fn handle_assistant_turn(
     mut turn: AssistantTurn,
     catalog: &ToolCatalog,
 ) -> TurnStep {
-    let usage = turn.usage.unwrap_or_else(|| {
-        let prompt =
-            compress::estimate_tokens(&session.system_prompt(), &session.messages_snapshot())
-                as u64;
-        let mut completion = turn.text.clone();
-        for call in &turn.tool_calls {
-            completion.push_str(&call.arguments);
+    let usage = match turn.usage {
+        Some(usage) => usage,
+        None => {
+            // The rough fallback does not include the tool schema, so it cannot
+            // become a provider-anchored prompt count for a later request.
+            state.request_anchor = None;
+            let prompt =
+                compress::estimate_tokens(&session.system_prompt(), &session.messages_snapshot())
+                    as u64;
+            let mut completion = turn.text.clone();
+            for call in &turn.tool_calls {
+                completion.push_str(&call.arguments);
+            }
+            TokenUsage::new(prompt, compress::estimate_tokens_rough(&completion) as u64)
         }
-        TokenUsage::new(prompt, compress::estimate_tokens_rough(&completion) as u64)
-    });
+    };
     record_response_usage(ctx, session, state, usage).await;
     state.touch();
 

@@ -22,6 +22,48 @@ pub(super) fn test_paths(dir: &Path) -> PishPaths {
 }
 
 #[tokio::test]
+async fn delete_session_tree_removes_parent_and_children_atomically() {
+    let dir = std::env::temp_dir().join(format!("pish-store-tree-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session("parent", "Parent", "m", "system")
+        .await
+        .unwrap();
+    store
+        .create_session("child", "Child", "m", "system")
+        .await
+        .unwrap();
+    store
+        .create_subagent_delegation("delegation", "parent", None)
+        .await
+        .unwrap();
+    store
+        .create_subagent_run("subagent", "delegation", "child", 0, "goal")
+        .await
+        .unwrap();
+
+    store
+        .delete_session_tree("parent", &["child".to_string()])
+        .await
+        .unwrap();
+
+    assert!(store.get_session("parent").await.unwrap().is_none());
+    assert!(store.get_session("child").await.unwrap().is_none());
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subagent_runs")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0, "the child row cascade must remove its ledger row");
+    let delegations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subagent_delegations")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(delegations, 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn archived_messages_stay_searchable_but_leave_active_history() {
     let dir = std::env::temp_dir().join(format!("pish-store-archive-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

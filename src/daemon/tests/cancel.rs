@@ -844,6 +844,26 @@ async fn stop_kills_session_background_processes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_session_kills_background_processes() {
+    let (state, session) = test_app(0).await;
+    let info = start_sleep_process(&state, &session).await;
+    state.delete_session(&session.id).await.unwrap();
+    let polled = state.processes.poll(&info.id).await.unwrap();
+    assert_eq!(polled.info.status, crate::process::ProcessStatus::Killed);
+    assert!(
+        state
+            .sessions
+            .store()
+            .get_session(&session.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the row is gone with the process"
+    );
+    let _ = std::fs::remove_dir_all(state.paths.home.clone());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_wait_honors_cancel() {
     let (state, session) = test_app(0).await;
     let info = start_sleep_process(&state, &session).await;
@@ -1646,7 +1666,7 @@ async fn write_file_requires_read() {
         json!({"path": path_arg.clone(), "content": "v2"}),
     )
     .await;
-    assert!(refused.contains("完整 read_file"), "{refused}");
+    assert!(refused.contains("尚未完整读取"), "{refused}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
 
     let full = tools::execute(&runtime, "read_file", json!({"path": path_arg.clone()})).await;

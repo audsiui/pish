@@ -44,6 +44,60 @@ async fn retries_server_errors_then_completes() {
     harness.cleanup();
 }
 
+/// A stream that reports usage and then ends without a finish reason: the
+/// request failed, but the provider already billed the tokens.
+fn usage_only_truncated_stream() -> (String, String, String) {
+    stop_stream(&sse(&[&chunk("{}", "null"), &usage_chunk(11, 3, 0, 0)]))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_stream_usage_is_billed() {
+    let server = spawn(vec![
+        usage_only_truncated_stream(),
+        usage_only_truncated_stream(),
+        usage_only_truncated_stream(),
+    ])
+    .await;
+    let harness = harness(server.port, |_| {}).await;
+    let (outcome, _events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Failed, "{outcome:?}");
+    assert_eq!(
+        outcome.usage.prompt_tokens, 33,
+        "each of the three failed attempts is billed"
+    );
+    assert_eq!(outcome.usage.completion_tokens, 9);
+    assert!(outcome.estimated_cost_usd >= 0.0);
+    let info = harness.session.info();
+    assert!(
+        info.total_tokens >= 42,
+        "failed attempts reach the session ledger: {info:?}"
+    );
+    assert!(
+        harness.session.usage_anchor().is_none(),
+        "a failed request must not move the compression anchor"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_without_usage_does_not_persist_anchor() {
+    // The provider finishes the response but omits the usage object. The
+    // fallback estimate does not know the tool schema, so no anchor may be
+    // stored for the next request.
+    let delta = serde_json::json!({ "content": "ok" }).to_string();
+    let body = sse(&[&chunk(&delta, "null"), &chunk("{}", "\"stop\"")]);
+    let server = spawn(vec![stop_stream(&body)]).await;
+    let harness = harness(server.port, |_| {}).await;
+    let (outcome, _events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert!(outcome.usage.prompt_tokens > 0, "{outcome:?}");
+    assert!(
+        harness.session.usage_anchor().is_none(),
+        "a fallback estimate must not become a persisted anchor"
+    );
+    harness.cleanup();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_turn_closes_history_with_assistant_boundary() {
     let server = spawn(vec![unauthorized()]).await;

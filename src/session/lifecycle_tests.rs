@@ -66,6 +66,106 @@ async fn cache_bounds_idle_sessions_and_resume_restores_history() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_session_keeps_workspace_and_toolsets_after_resume() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let manager = manager(&harness.state, &harness.dir, 8);
+    let cron_workspace = harness.dir.join("cron-workspace");
+    std::fs::create_dir_all(&cron_workspace).unwrap();
+    let toolsets = Some(vec!["memory".to_string()]);
+
+    let session = manager
+        .create_cron(
+            "m",
+            "system".to_string(),
+            cron_workspace.clone(),
+            toolsets.clone(),
+            "cron",
+        )
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    assert_eq!(session.workspace(), cron_workspace);
+    assert_eq!(session.toolsets(), toolsets);
+    drop(session);
+    assert!(
+        manager.forget(&id),
+        "an idle session can be dropped from cache"
+    );
+
+    let resumed = manager.resume(&id).await.unwrap();
+    assert_eq!(
+        resumed.workspace(),
+        cron_workspace,
+        "a restored cron session keeps the workspace it ran in"
+    );
+    assert_eq!(
+        resumed.toolsets(),
+        toolsets,
+        "a restored cron session keeps its tool restriction"
+    );
+    let definitions = crate::tools::definitions_for(resumed.toolsets().as_deref(), &[]).unwrap();
+    assert!(
+        !definitions
+            .iter()
+            .any(|tool| tool.function.name == "terminal"),
+        "the restored toolset must still hide terminal"
+    );
+
+    // A plain user session inherits the manager defaults after a resume.
+    let user = manager.create("m", "system".to_string()).await.unwrap();
+    let user_id = user.id.clone();
+    drop(user);
+    manager.forget(&user_id);
+    let resumed = manager.resume(&user_id).await.unwrap();
+    assert_eq!(resumed.workspace(), harness.state.config.workspace);
+    assert!(
+        resumed.toolsets().is_none(),
+        "an unrestricted session stays unrestricted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_byte_limit_applies_after_session_growth() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let manager = SessionManager::new_with_limits(
+        harness.state.sessions.store().clone(),
+        harness.state.config.workspace.clone(),
+        harness.dir.join("shell"),
+        harness.dir.join("attachments"),
+        32,
+        1024,
+    );
+
+    let session = manager.create("m", "system".to_string()).await.unwrap();
+    let id = session.id.clone();
+    for index in 0..8 {
+        session
+            .push_message(manager.store(), "user", &format!("{index:064}"))
+            .await
+            .unwrap();
+    }
+    assert!(
+        session.estimated_bytes() > 1024,
+        "the session outgrew the byte limit: {}",
+        session.estimated_bytes()
+    );
+    assert!(manager.is_cached(&id), "a live session stays cached");
+    drop(session);
+
+    manager.enforce_limits();
+    assert!(
+        !manager.is_cached(&id),
+        "a session over the byte limit is evicted once unreferenced"
+    );
+
+    let resumed = manager.resume(&id).await.unwrap();
+    assert_eq!(resumed.messages_len(), 8);
+    assert_eq!(resumed.messages_snapshot()[7].content, format!("{:064}", 7));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eviction_never_drops_a_running_or_queued_session() {
     let server = spawn(Vec::new()).await;
     let harness = harness(server.port, |_| {}).await;
@@ -117,6 +217,55 @@ async fn forget_only_removes_idle_sessions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_coverage_accumulates_across_pages() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let session = &harness.session;
+    let path = harness.dir.join("paged.txt");
+
+    assert!(
+        !session.mark_read(&path, 7, 0, 100, 200),
+        "half of the file is not a full read"
+    );
+    assert_eq!(session.read_baseline(&path), Some((7, false)));
+    assert!(
+        session.mark_read(&path, 7, 100, 200, 200),
+        "the second page completes the coverage"
+    );
+    assert_eq!(session.read_baseline(&path), Some((7, true)));
+
+    // New content invalidates what was read: coverage starts over.
+    assert!(!session.mark_read(&path, 8, 0, 50, 200));
+    assert!(
+        !session
+            .read_baseline(&path)
+            .is_some_and(|(_, complete)| complete)
+    );
+    assert!(session.mark_read(&path, 8, 50, 200, 200));
+    assert_eq!(session.read_baseline(&path), Some((8, true)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_baseline_survives_partial_read() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let session = &harness.session;
+    let path = harness.dir.join("written-then-read.txt");
+
+    session.mark_written(&path, 7);
+    assert_eq!(session.read_baseline(&path), Some((7, true)));
+    assert!(
+        session.mark_read(&path, 7, 0, 10, 100),
+        "a partial read of the bytes just written must keep the write baseline"
+    );
+    assert_eq!(session.read_baseline(&path), Some((7, true)));
+
+    // A different hash still invalidates the baseline.
+    assert!(!session.mark_read(&path, 8, 0, 10, 100));
+    assert_eq!(session.read_baseline(&path), Some((8, false)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cron_retention_trims_rows_and_directories() {
     let server = spawn(Vec::new()).await;
     let harness = harness(server.port, |_| {}).await;
@@ -149,7 +298,7 @@ async fn cron_retention_trims_rows_and_directories() {
         manager.cached_len()
     );
 
-    let removed = manager.prune_cron_sessions(2).await.unwrap();
+    let removed = harness.state.prune_cron_sessions(2).await.unwrap();
     assert_eq!(removed, 3);
     let rows = manager.list(50, true).await.unwrap();
     assert_eq!(rows.iter().filter(|row| row.kind == "cron").count(), 2);

@@ -85,8 +85,9 @@ pub(crate) fn build_api_messages(
     let mut messages = Vec::with_capacity(repaired.len() + 1 + usize::from(request_hint.is_some()));
     messages.push(system_message(system_prompt));
     let mut last_visible_role: Option<&str> = None;
+    let mut pending_summary: Option<String> = None;
     let mut slot = 0usize;
-    for row in repaired.iter() {
+    for (index, row) in repaired.iter().enumerate() {
         #[cfg(test)]
         crate::perf::bump_api_message_build();
         match row.role.as_str() {
@@ -125,6 +126,14 @@ pub(crate) fn build_api_messages(
                 last_visible_role = Some("user");
             }
             "assistant" => {
+                let mut content = row.content.clone();
+                if let Some(summary) = pending_summary.take() {
+                    content = if content.trim().is_empty() {
+                        summary
+                    } else {
+                        format!("{summary}\n\n{content}")
+                    };
+                }
                 if row.tool_calls.is_some() {
                     let parsed = calls_for(calls, row);
                     let parsed = parsed
@@ -132,14 +141,14 @@ pub(crate) fn build_api_messages(
                         .as_ref()
                         .map_err(|err| anyhow::anyhow!("解析历史 tool_calls 失败: {err}"))?;
                     messages.push(assistant_tool_calls_message(
-                        &row.content,
+                        &content,
                         parsed,
                         row.reasoning_content.as_deref(),
                         reasoning_carrier(row),
                     ));
                 } else {
                     messages.push(assistant_message(
-                        &row.content,
+                        &content,
                         row.reasoning_content.as_deref(),
                         reasoning_carrier(row),
                     ));
@@ -155,16 +164,27 @@ pub(crate) fn build_api_messages(
                 // Strict ChatML routes reject a system message in the middle of
                 // the transcript. Use a normal role that alternates with the row
                 // before the handoff.
+                let summary = format!("{SUMMARY_PREFIX}{}", row.content);
+                if last_visible_role == Some("user")
+                    && repaired
+                        .get(index + 1)
+                        .is_some_and(|next| next.role == "assistant")
+                {
+                    // A summary written between a user turn and the answer to
+                    // it would become a second assistant row. The answer
+                    // absorbs it instead, keeping the alternation intact.
+                    pending_summary = Some(summary);
+                    continue;
+                }
                 let role = if last_visible_role == Some("user") {
                     "assistant"
                 } else {
                     "user"
                 };
-                let content = format!("{SUMMARY_PREFIX}{}", row.content);
                 if role == "assistant" {
-                    messages.push(assistant_message(&content, None, None));
+                    messages.push(assistant_message(&summary, None, None));
                 } else {
-                    messages.push(user_message(&content));
+                    messages.push(user_message(&summary));
                 }
                 last_visible_role = Some(role);
             }
@@ -414,6 +434,16 @@ fn merge_alternating_roles(rows: Vec<Arc<MessageRow>>, session_id: &str) -> Vec<
                 crate::perf::bump_history_content_copy();
                 let merged = Arc::make_mut(last);
                 merged.content = format!("{}\n\n{}", merged.content, row.content);
+                merged.attachments_json = crate::attachments::merge_stored_images(
+                    merged.attachments_json.as_deref(),
+                    row.attachments_json.as_deref(),
+                );
+                merged.image_count = merged.image_count.saturating_add(row.image_count);
+                merged.rough_text_tokens = Some(crate::compress::estimate_message_rough(
+                    "user",
+                    &merged.content,
+                    None,
+                ) as i64);
                 continue;
             }
             if last.role == "assistant" && row.role == "assistant" {
@@ -422,6 +452,11 @@ fn merge_alternating_roles(rows: Vec<Arc<MessageRow>>, session_id: &str) -> Vec<
                     crate::perf::bump_history_content_copy();
                     let merged = Arc::make_mut(last);
                     merged.content = format!("{}\n\n{}", merged.content, row.content);
+                    merged.rough_text_tokens = Some(crate::compress::estimate_message_rough(
+                        "assistant",
+                        &merged.content,
+                        None,
+                    ) as i64);
                     continue;
                 }
                 out.push(separator_row(session_id));
@@ -738,6 +773,43 @@ mod tests {
     }
 
     #[test]
+    fn summary_between_user_and_assistant_merges_forward() {
+        let history = vec![
+            message(1, "user", "hi"),
+            message(2, "summary", "we talked"),
+            message(3, "assistant", "next"),
+        ];
+        let messages = build_api_messages(
+            "sys",
+            &history,
+            None,
+            &no_images(),
+            ImageReplayPlan::new(0, 0),
+            &cache(),
+        )
+        .unwrap();
+        assert_eq!(roles(&messages), vec!["system", "user", "assistant"]);
+        let ChatMessage::Assistant { content, .. } = &messages[2] else {
+            panic!("expected assistant");
+        };
+        let Some(ChatMessageContent::Text(text)) = content else {
+            panic!("expected text");
+        };
+        assert!(
+            text.starts_with(SUMMARY_PREFIX),
+            "the summary leads the assistant answer: {text}"
+        );
+        assert!(text.contains("next"), "{text}");
+        let ChatMessage::User { content, .. } = &messages[1] else {
+            panic!("expected the original user row");
+        };
+        let ChatMessageContent::Text(text) = content else {
+            panic!("expected text");
+        };
+        assert_eq!(text, "hi", "the only user row is the original prompt");
+    }
+
+    #[test]
     fn summary_alternates_with_the_visible_role() {
         let history = vec![
             message(1, "user", "hi"),
@@ -769,6 +841,7 @@ mod tests {
 
     fn image_row(seq: i64, count: usize) -> Arc<MessageRow> {
         let mut row = raw_message(seq, "user", "look");
+        row.image_count = count as i64;
         let stored = (0..count)
             .map(|index| {
                 serde_json::json!({
@@ -809,6 +882,42 @@ mod tests {
                 _ => 0,
             })
             .sum()
+    }
+
+    #[test]
+    fn merged_user_rows_keep_both_image_sets() {
+        let first = image_row(1, 1);
+        let second = image_row(2, 1);
+        let history = vec![first.clone(), second, message(3, "assistant", "ok")];
+        let calls = cache();
+        let prepared = repair_sequence(&history, &calls);
+        assert_eq!(prepared.len(), 2, "two adjacent user rows merge into one");
+        let merged = &prepared[0];
+        assert_eq!(merged.id, first.id, "the first row keeps its identity");
+        assert_eq!(
+            crate::attachments::count_images(merged.attachments_json.as_deref()),
+            2,
+            "both attachment lists survive the merge: {:?}",
+            merged.attachments_json
+        );
+        assert_eq!(merged.image_count, 2);
+
+        let images = image_map(&first, 2);
+        let messages = build_api_messages(
+            "sys",
+            prepared.as_ref(),
+            None,
+            &images,
+            ImageReplayPlan::new(2, 3),
+            &calls,
+        )
+        .unwrap();
+        assert_eq!(image_parts(&messages), 2);
+        let value = serde_json::to_string(&messages).unwrap();
+        assert!(
+            !value.contains("image attachment unavailable"),
+            "both images are present: {value}"
+        );
     }
 
     #[test]

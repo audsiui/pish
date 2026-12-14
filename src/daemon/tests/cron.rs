@@ -197,6 +197,77 @@ fn write_script(dir: &std::path::Path, stem: &str, unix: &str, windows: &str) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_cron_sessions_removes_tree_and_dirs() {
+    let dir = temp_dir("cron-prune");
+    let (api_port, _requests) = fake_reply_stream("ok").await;
+    let (state, _delivery, _trigger_rx) = test_state(
+        &dir,
+        api_port,
+        CronConfig::default(),
+        TelegramConfig::default(),
+    )
+    .await;
+    let store = state.sessions.store().clone();
+    let workspace = dir.join("ws");
+
+    let old = state
+        .sessions
+        .create_cron("m", "system".to_string(), workspace.clone(), None, "old")
+        .await
+        .unwrap();
+    // Distinct `updated_at` values: retention orders by recency.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let child = state
+        .sessions
+        .create_with_kind(
+            "m",
+            "system".to_string(),
+            workspace.clone(),
+            None,
+            "child",
+            "subagent",
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let newest = state
+        .sessions
+        .create_cron("m", "system".to_string(), workspace, None, "newest")
+        .await
+        .unwrap();
+    store
+        .create_subagent_delegation("delegation", &old.id, None)
+        .await
+        .unwrap();
+    store
+        .create_subagent_run("subagent", "delegation", &child.id, 0, "goal")
+        .await
+        .unwrap();
+    for id in [&old.id, &child.id] {
+        std::fs::create_dir_all(dir.join("shell").join(id)).unwrap();
+        std::fs::create_dir_all(dir.join("attachments").join(id)).unwrap();
+    }
+
+    let removed = state.prune_cron_sessions(1).await.unwrap();
+    assert_eq!(removed, 1, "only the oldest cron session is trimmed");
+    assert!(store.get_session(&old.id).await.unwrap().is_none());
+    assert!(
+        store.get_session(&child.id).await.unwrap().is_none(),
+        "the delegated child row goes with the parent"
+    );
+    assert!(store.get_session(&newest.id).await.unwrap().is_some());
+    assert!(
+        store.get_subagent_run("subagent").await.unwrap().is_none(),
+        "the ledger row is cascaded away with the child session"
+    );
+    assert!(!dir.join("shell").join(&old.id).exists());
+    assert!(!dir.join("attachments").join(&old.id).exists());
+    assert!(!dir.join("shell").join(&child.id).exists());
+    assert!(!dir.join("attachments").join(&child.id).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cron_tick_runs_agent_job() {
     let dir = temp_dir("cron-agent");
     let (port, requests) = fake_reply_stream("cron-reply").await;

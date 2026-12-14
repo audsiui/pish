@@ -38,6 +38,18 @@ pub struct SessionRow {
     pub last_seq: i64,
 }
 
+/// Per-session runtime that must survive an eviction: the workspace it was
+/// created with and the toolset it is restricted to.
+///
+/// Both columns are `NULL` for sessions that inherit the manager's workspace
+/// and every tool. `toolsets_json = "[]"` is an explicit empty set, which is
+/// not the same thing as `NULL`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SessionRuntimeRow {
+    pub workspace: Option<String>,
+    pub toolsets_json: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct MessageRow {
     pub id: String,

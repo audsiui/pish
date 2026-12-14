@@ -7,7 +7,14 @@ use super::{ToolRuntime, parse_args, result_json};
 use crate::paths::PishPaths;
 use crate::session::Session;
 
-const MAX_SKILL_BYTES: usize = 100_000;
+/// One limit for every skill file: a CJK or emoji body of 100k *characters*
+/// is far more than 100k bytes, so a byte cap that low truncated real skills.
+/// `MAX_SKILL_CONTENT_CHARS * 4` must stay below this value.
+pub(crate) const MAX_SKILL_BYTES: usize = 1_048_576;
+/// Prompt-injected skill bodies are capped separately from the on-disk file
+/// limit: a large reference is legitimate, but it must not arrive as one
+/// unbounded system-prompt or cron block.
+pub(crate) const MAX_SKILL_PROMPT_CHARS: usize = 100_000;
 const LINKED_GROUP_LIMIT: usize = 100;
 const LINKED_TOTAL_LIMIT: usize = 200;
 /// Default description budget for the skills index (`skills.index_desc_limit`).
@@ -112,6 +119,32 @@ fn skills_list_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     Ok(json!({ "skills": skills }))
+}
+
+/// Read a skill for prompt injection, truncating to [`MAX_SKILL_PROMPT_CHARS`].
+///
+/// The on-disk limit stays wider so `skill_view` can page through large
+/// references; a prompt block cannot be paged, so it gets a bounded prefix.
+pub(crate) fn read_skill_for_prompt(
+    paths: &PishPaths,
+    name: &str,
+    file: Option<&str>,
+) -> Result<String> {
+    let mut content = read_skill(paths, name, file)?;
+    let chars = content.chars().count();
+    if chars > MAX_SKILL_PROMPT_CHARS {
+        let cut = content
+            .char_indices()
+            .nth(MAX_SKILL_PROMPT_CHARS)
+            .map(|(index, _)| index)
+            .unwrap_or(content.len());
+        content.truncate(cut);
+        content.push_str(&format!(
+            "\n\n[skill truncated: {} characters omitted; read the rest in parts with skill_view(name, file_path=...)]",
+            chars - MAX_SKILL_PROMPT_CHARS
+        ));
+    }
+    Ok(content)
 }
 
 /// Read a skill's SKILL.md (or a linked file) by name. Platform gating applies
@@ -640,6 +673,60 @@ mod tests {
         assert_eq!(metas[0].description, "does alpha");
         assert_eq!(metas[0].category, "general");
         assert_eq!(skill_names(&skills), vec!["alpha-skill".to_string()]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prompt_skill_read_truncates_at_the_prompt_budget() {
+        let root = std::env::temp_dir().join(format!("pish-skill-prompt-{}", Uuid::new_v4()));
+        let skills = test_paths(&root);
+        let dir = skills.skills.join("huge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "字".repeat(MAX_SKILL_PROMPT_CHARS + 10);
+        let content = format!("---\nname: huge\ndescription: huge body\n---\n{body}末尾标记");
+        std::fs::write(dir.join("SKILL.md"), &content).unwrap();
+
+        let full = read_skill(&skills, "huge", None).unwrap();
+        assert!(full.contains("末尾标记"), "the full read keeps the tail");
+        let prompt = read_skill_for_prompt(&skills, "huge", None).unwrap();
+        assert!(
+            !prompt.contains("末尾标记"),
+            "the prompt read drops the tail"
+        );
+        assert!(prompt.contains("[skill truncated:"), "{prompt}");
+        assert!(
+            prompt.chars().count() <= MAX_SKILL_PROMPT_CHARS + 200,
+            "the marker must not defeat the budget"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cjk_skill_body_over_100k_bytes_is_readable() {
+        let root = std::env::temp_dir().join(format!("pish-skill-cjk-{}", Uuid::new_v4()));
+        let skills = test_paths(&root);
+        let dir = skills.skills.join("cjk");
+        std::fs::create_dir_all(&dir).unwrap();
+        let content = format!(
+            "---\nname: cjk\ndescription: cjk body\n---\n{}末尾标记",
+            "中".repeat(40_000)
+        );
+        assert!(
+            content.len() > 100_000,
+            "the body must exceed the old cap: {} bytes",
+            content.len()
+        );
+        std::fs::write(dir.join("SKILL.md"), &content).unwrap();
+        let read = read_skill(&skills, "cjk", None).unwrap();
+        assert_eq!(read, content);
+        assert!(read.contains("末尾标记"), "the whole body must come back");
+
+        let support = dir.join("references");
+        std::fs::create_dir_all(&support).unwrap();
+        let support_content = "参".repeat(150_000);
+        std::fs::write(support.join("big.md"), &support_content).unwrap();
+        let read = read_skill(&skills, "cjk", Some("references/big.md")).unwrap();
+        assert_eq!(read, support_content);
         let _ = std::fs::remove_dir_all(root);
     }
 

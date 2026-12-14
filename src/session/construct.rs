@@ -14,15 +14,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 impl Session {
-    pub(super) fn from_row(
-        row: SessionRow,
-        messages: Vec<MessageRow>,
-        workspace: PathBuf,
-        shell_dir: PathBuf,
-    ) -> Self {
-        Self::from_row_with(row, messages, workspace, shell_dir, None)
-    }
-
     pub(super) fn from_row_with(
         row: SessionRow,
         messages: Vec<MessageRow>,

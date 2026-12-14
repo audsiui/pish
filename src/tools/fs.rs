@@ -56,6 +56,44 @@ fn content_hash(bytes: &[u8]) -> u64 {
 
 const MAX_READ_CHARS: usize = 100_000;
 
+/// Bound the whole file, not just the rendered window: a read loads every byte
+/// before it can page through lines, so an unbounded file would be an unbounded
+/// allocation.
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn guard_regular_file_with_limit(path: &Path, limit: u64) -> Result<u64> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("读取文件失败: {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("只支持普通文件: {}", path.display());
+    }
+    if metadata.len() > limit {
+        bail!(
+            "文件超过 {limit} 字节上限，请用 terminal 或 patch 处理: {}",
+            path.display()
+        );
+    }
+    Ok(metadata.len())
+}
+
+/// `std::fs::metadata` follows symlinks, so a link to a regular file is allowed
+/// and a link to a directory is not.
+fn guard_regular_file(path: &Path) -> Result<u64> {
+    guard_regular_file_with_limit(path, MAX_FILE_BYTES)
+}
+
+/// Check the size that actually reaches the disk, after line-ending alignment
+/// and encoding can expand the input.
+fn guard_write_size(path: &Path, bytes: usize) -> Result<()> {
+    if bytes > MAX_FILE_BYTES as usize {
+        bail!(
+            "写入后文件超过 {MAX_FILE_BYTES} 字节上限，请用 terminal 分段处理: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextEncoding {
     Utf8,
@@ -239,6 +277,7 @@ pub async fn read_file(runtime: &ToolRuntime, args: Value) -> String {
 fn read_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     let args: ReadFileArgs = parse_args(args).map_err(anyhow::Error::msg)?;
     let path = resolve_path(&runtime.workspace, &args.path);
+    guard_regular_file(&path)?;
     let bytes =
         std::fs::read(&path).with_context(|| format!("读取文件失败: {}", path.display()))?;
     let (text, encoding) = TextEncoding::decode_for_read(&bytes)
@@ -250,12 +289,13 @@ fn read_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     let limit = args.limit.unwrap_or(2000).clamp(1, 5000);
     let start = offset.saturating_sub(1).min(total);
     let end = (start + limit).min(total);
-    let (content, truncated) = render_lines(&lines, start, end);
-    // Only a read that covered the whole file authorizes a later overwrite.
-    let full_read = offset <= 1 && start == 0 && end == total && !truncated;
-    runtime
-        .session
-        .mark_read(&path, content_hash(&bytes), full_read);
+    let (content, truncated, rendered) = render_lines(&lines, start, end);
+    // Every page accounts for the lines it fully rendered, so reading all
+    // pages authorizes a later overwrite exactly like one full read did.
+    let full_read =
+        runtime
+            .session
+            .mark_read(&path, content_hash(&bytes), start, start + rendered, total);
 
     Ok(json!({
         "path": path.display().to_string(),
@@ -273,9 +313,10 @@ fn read_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     }))
 }
 
-fn render_lines(lines: &[&str], start: usize, end: usize) -> (String, bool) {
+fn render_lines(lines: &[&str], start: usize, end: usize) -> (String, bool, usize) {
     let mut content = String::new();
     let mut used = 0usize;
+    let mut rendered = 0usize;
     let mut truncated = end < lines.len();
     for (index, line) in lines[start..end].iter().enumerate() {
         let entry = format!("{:>6}\t{}\n", start + index + 1, line);
@@ -289,8 +330,9 @@ fn render_lines(lines: &[&str], start: usize, end: usize) -> (String, bool) {
         }
         used += width;
         content.push_str(&entry);
+        rendered += 1;
     }
-    (content, truncated)
+    (content, truncated, rendered)
 }
 
 pub async fn write_file(runtime: &ToolRuntime, args: Value) -> String {
@@ -300,7 +342,11 @@ pub async fn write_file(runtime: &ToolRuntime, args: Value) -> String {
 fn write_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     let args: WriteFileArgs = parse_args(args).map_err(anyhow::Error::msg)?;
     let path = resolve_path(&runtime.workspace, &args.path);
+    guard_write_size(&path, args.content.len())?;
     let existed = path.exists();
+    if existed {
+        guard_regular_file(&path)?;
+    }
     let old_bytes = if existed {
         Some(std::fs::read(&path).with_context(|| format!("读取文件失败: {}", path.display()))?)
     } else {
@@ -313,14 +359,15 @@ fn write_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         .with_context(|| format!("拒绝写入：无法识别原文件编码 {}", path.display()))?;
     if let Some(bytes) = &old_bytes {
         let current = content_hash(bytes);
-        match runtime.session.read_hash(&path) {
-            Some(seen) if seen == current => {}
-            Some(_) => {
+        match runtime.session.read_baseline(&path) {
+            Some((seen, true)) if seen == current => {}
+            Some((_, true)) => {
                 bail!("write_file 拒绝：文件在完整读取后已变化，请重新完整 read_file 后再写")
             }
-            None => bail!(
-                "write_file 拒绝：请先完整 read_file 读取该文件（offset=1 且读到文件末尾），再重试"
-            ),
+            Some((_, false)) => {
+                bail!("write_file 拒绝：文件尚未完整读取（请分页读到文件末尾），再重试")
+            }
+            None => bail!("write_file 拒绝：请先完整 read_file 读取该文件，再重试"),
         }
     }
     if let Some(parent) = path.parent() {
@@ -338,8 +385,9 @@ fn write_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         .map(|(_, encoding)| *encoding)
         .unwrap_or(TextEncoding::Utf8);
     let bytes = encoding.encode(&content);
+    guard_write_size(&path, bytes.len())?;
     write_atomic(&path, &bytes).with_context(|| format!("写入文件失败: {}", path.display()))?;
-    runtime.session.mark_read(&path, content_hash(&bytes), true);
+    runtime.session.mark_written(&path, content_hash(&bytes));
     let old_text = old_text.as_ref().map(|(text, _)| text.as_str());
     let syntax_error = syntax_error(&path, old_text, &content);
     Ok(json!({
@@ -386,6 +434,8 @@ fn patch_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         return Err(anyhow!("old 不能为空"));
     }
     let path = resolve_path(&runtime.workspace, &args.path);
+    guard_write_size(&path, args.new.len())?;
+    guard_regular_file(&path)?;
     let bytes =
         std::fs::read(&path).with_context(|| format!("读取文件失败: {}", path.display()))?;
     let (text, encoding) = TextEncoding::decode(&bytes)
@@ -398,6 +448,7 @@ fn patch_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         &path,
     )?;
     let bytes = encoding.encode(&patch.text);
+    guard_write_size(&path, bytes.len())?;
     write_atomic(&path, &bytes).with_context(|| format!("写入文件失败: {}", path.display()))?;
     // The model now holds a patched view, not the full file: it must read the
     // file again before write_file may overwrite it.
@@ -564,14 +615,75 @@ mod tests {
         assert!(syntax_error(Path::new("x.yml"), None, "a: 1").is_none());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paged_read_allows_write() {
+        use crate::turn_loop::test_support::{harness, spawn};
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let runtime = harness.runtime();
+        let dir = runtime.workspace.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paged.txt");
+        let content: String = (1..=6000).map(|line| format!("line {line}\n")).collect();
+        std::fs::write(&path, &content).unwrap();
+
+        let first = read_file_inner(
+            &runtime,
+            json!({"path": "paged.txt", "offset": 1, "limit": 5000}),
+        )
+        .unwrap();
+        assert_eq!(first["full_read"], json!(false), "{first}");
+        assert_eq!(first["total_lines"], json!(6000), "{first}");
+
+        let refused = write_file_inner(
+            &runtime,
+            json!({"path": "paged.txt", "content": "too soon\n"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("尚未完整读取"), "{refused}");
+
+        let second = read_file_inner(
+            &runtime,
+            json!({"path": "paged.txt", "offset": 5001, "limit": 5000}),
+        )
+        .unwrap();
+        assert_eq!(second["full_read"], json!(true), "{second}");
+
+        let written = write_file_inner(
+            &runtime,
+            json!({"path": "paged.txt", "content": "replaced\n"}),
+        );
+        assert!(written.is_ok(), "{:?}", written.err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replaced\n");
+        harness.cleanup();
+    }
+
+    #[test]
+    fn guard_regular_file_rejects_non_regular_and_oversized() {
+        let root = std::env::temp_dir().join(format!("pish-fs-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("small.txt");
+        std::fs::write(&file, b"0123456789").unwrap();
+
+        let err = guard_regular_file_with_limit(&file, 4).unwrap_err();
+        assert!(err.to_string().contains("上限"), "{err:#}");
+        let err = guard_regular_file(&root).unwrap_err();
+        assert!(err.to_string().contains("普通文件"), "{err:#}");
+        assert_eq!(guard_regular_file_with_limit(&file, 10).unwrap(), 10);
+        assert_eq!(guard_regular_file(&file).unwrap(), 10);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn read_file_caps_returned_content() {
         let big = "x".repeat(60_000);
         let lines = vec![big.as_str(), big.as_str(), big.as_str()];
-        let (content, truncated) = render_lines(&lines, 0, lines.len());
+        let (content, truncated, rendered) = render_lines(&lines, 0, lines.len());
         assert!(truncated);
         assert!(content.ends_with("[truncated]\n"));
         assert!(content.chars().count() <= MAX_READ_CHARS + 16);
+        assert_eq!(rendered, 1, "the clipped line does not count as read");
     }
 
     #[test]

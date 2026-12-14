@@ -117,7 +117,7 @@ fn skill_blocks(job: &CronJob, paths: &PishPaths) -> (Vec<String>, Vec<String>) 
     for name in names {
         // A skill listed when the job was created may be gone or unreadable by
         // run time; the run continues and says which ones it lost.
-        match skills::read_skill(paths, &name, None) {
+        match skills::read_skill_for_prompt(paths, &name, None) {
             Ok(content) => blocks.push(format!("# Skill: {name}\n\n{}", content.trim_end())),
             Err(err) => {
                 log::warn!("cron skill 读取失败 {name}: {err:#}");

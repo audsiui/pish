@@ -295,6 +295,19 @@ pub fn parse_stored_images(json: Option<&str>) -> Vec<StoredImage> {
     }
 }
 
+/// Concatenate the attachment lists of two rows the transcript repair merges.
+///
+/// The merged row replays both image sets in stored order, so a second prompt
+/// sent in the same breath never drops the pictures of the first.
+pub(crate) fn merge_stored_images(first: Option<&str>, second: Option<&str>) -> Option<String> {
+    let mut stored = parse_stored_images(first);
+    stored.extend(parse_stored_images(second));
+    if stored.is_empty() {
+        return None;
+    }
+    Some(serde_json::to_string(&stored).expect("StoredImage is serializable"))
+}
+
 /// How many images one stored attachment list holds. Pure JSON parsing: no disk
 /// access, so a 300-image session can budget a whole request in microseconds.
 pub fn count_images(json: Option<&str>) -> usize {
@@ -478,6 +491,35 @@ mod tests {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
         bytes.into_inner()
+    }
+
+    #[test]
+    fn merge_stored_images_preserves_order_and_count() {
+        let first = serde_json::to_string(&vec![StoredImage {
+            mime: "image/png".to_string(),
+            sha256: "a".repeat(64),
+            bytes: 4,
+            ..Default::default()
+        }])
+        .unwrap();
+        let second = serde_json::to_string(&vec![StoredImage {
+            mime: "image/jpeg".to_string(),
+            sha256: "b".repeat(64),
+            bytes: 5,
+            ..Default::default()
+        }])
+        .unwrap();
+        let merged = merge_stored_images(Some(&first), Some(&second)).expect("two lists");
+        let stored = parse_stored_images(Some(&merged));
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].sha256, "a".repeat(64));
+        assert_eq!(stored[1].sha256, "b".repeat(64));
+        assert_eq!(count_images(Some(&merged)), 2);
+        assert!(merge_stored_images(None, None).is_none());
+        assert_eq!(
+            parse_stored_images(merge_stored_images(None, Some(&first)).as_deref()).len(),
+            1
+        );
     }
 
     #[test]

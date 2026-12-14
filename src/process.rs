@@ -87,8 +87,17 @@ struct ProcessState {
     info: ProcessInfo,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    /// Serializes stdin writers without holding the process-state lock across
+    /// a full pipe; kill must never wait for a blocked write.
+    stdin_lock: Arc<Mutex<()>>,
+    /// The last `MAX_OUTPUT` characters the process produced.
     output: String,
+    /// Characters produced so far; monotonic, never clamped, so a poll that
+    /// lags behind a truncation can still tell what it has already read.
     output_chars: usize,
+    /// Characters currently held in `output` (always `<= MAX_OUTPUT`).
+    buffer_chars: usize,
+    /// Character position in the cumulative output a poll has consumed.
     read_offset: usize,
     truncated: bool,
     script_path: Option<PathBuf>,
@@ -173,8 +182,10 @@ impl ProcessRegistry {
             info: info.clone(),
             child: Some(child),
             stdin,
+            stdin_lock: Arc::new(Mutex::new(())),
             output: String::new(),
             output_chars: 0,
+            buffer_chars: 0,
             read_offset: 0,
             truncated: false,
             script_path: Some(script_path),
@@ -231,8 +242,7 @@ impl ProcessRegistry {
     pub async fn poll(&self, id: &str) -> Result<ProcessOutput> {
         let state = self.state(id).await?;
         let mut state = state.lock().await;
-        let fresh = output_since(&state.output, state.read_offset);
-        state.read_offset = state.output_chars;
+        let fresh = take_poll_output(&mut state);
         let output = strip_ansi_escapes::strip_str(&fresh);
         let output = if state.truncated {
             format!("[...truncated...]\n{output}")
@@ -300,23 +310,35 @@ impl ProcessRegistry {
     /// Kill every running background process owned by one session. The watcher
     /// sees a non-running state and exits without publishing a notice.
     pub async fn kill_session(&self, session_id: &str) -> usize {
-        let inner = self.inner.lock().await;
+        // Copy the handles before locking any state: the registry lock must not
+        // be held across the process-tree kill.
+        let states: Vec<Arc<Mutex<ProcessState>>> = {
+            let inner = self.inner.lock().await;
+            inner.values().cloned().collect()
+        };
         let mut killed = 0usize;
-        for state in inner.values() {
+        for state in states {
             let mut state = state.lock().await;
-            if state.info.status != ProcessStatus::Running || state.session_id != session_id {
-                continue;
+            if state.session_id == session_id && kill_state_locked(&mut state).await {
+                killed += 1;
             }
-            if let Some(mut child) = state.child.take() {
-                crate::shell::kill_process_tree(&mut child).await;
+        }
+        killed
+    }
+
+    /// Kill every running background process, whoever owns it. Shutdown uses
+    /// this so no child outlives the daemon.
+    pub async fn kill_all(&self) -> usize {
+        let states: Vec<Arc<Mutex<ProcessState>>> = {
+            let inner = self.inner.lock().await;
+            inner.values().cloned().collect()
+        };
+        let mut killed = 0usize;
+        for state in states {
+            let mut state = state.lock().await;
+            if kill_state_locked(&mut state).await {
+                killed += 1;
             }
-            state.stdin.take();
-            state.info.status = ProcessStatus::Killed;
-            state.info.exit_code = None;
-            if let Some(path) = state.script_path.take() {
-                let _ = std::fs::remove_file(path);
-            }
-            killed += 1;
         }
         killed
     }
@@ -324,22 +346,46 @@ impl ProcessRegistry {
     /// Write raw text to the process stdin; `submit` appends a newline.
     pub async fn write(&self, id: &str, data: &str, submit: bool) -> Result<()> {
         let state = self.state(id).await?;
-        let mut state = state.lock().await;
-        let stdin = state
-            .stdin
-            .as_mut()
-            .with_context(|| format!("进程 stdin 已关闭或不可用: {id}"))?;
-        stdin.write_all(data.as_bytes()).await?;
-        if submit {
-            stdin.write_all(b"\n").await?;
+        let write_lock = {
+            let state = state.lock().await;
+            state.stdin_lock.clone()
+        };
+        let _write_guard = write_lock.lock().await;
+        let mut stdin = {
+            let mut state = state.lock().await;
+            state
+                .stdin
+                .take()
+                .with_context(|| format!("进程 stdin 已关闭或不可用: {id}"))?
+        };
+        let result = async {
+            stdin.write_all(data.as_bytes()).await?;
+            if submit {
+                stdin.write_all(b"\n").await?;
+            }
+            stdin.flush().await?;
+            Ok::<(), anyhow::Error>(())
         }
-        stdin.flush().await?;
-        Ok(())
+        .await;
+        if result.is_ok() {
+            let mut state = state.lock().await;
+            // A kill may have landed while the write was in flight; do not
+            // reattach a pipe whose child is gone.
+            if state.info.status == ProcessStatus::Running {
+                state.stdin = Some(stdin);
+            }
+        }
+        result
     }
 
     /// Close the process stdin (EOF) without killing the process.
     pub async fn close(&self, id: &str) -> Result<()> {
         let state = self.state(id).await?;
+        let write_lock = {
+            let state = state.lock().await;
+            state.stdin_lock.clone()
+        };
+        let _write_guard = write_lock.lock().await;
         let mut state = state.lock().await;
         state.stdin.take();
         Ok(())
@@ -480,11 +526,31 @@ where
     }
 }
 
+/// Kill one process while its state lock is held. Returns whether it was
+/// actually running, so callers count real kills only.
+async fn kill_state_locked(state: &mut ProcessState) -> bool {
+    if state.info.status != ProcessStatus::Running {
+        return false;
+    }
+    if let Some(mut child) = state.child.take() {
+        crate::shell::kill_process_tree(&mut child).await;
+    }
+    state.stdin.take();
+    state.info.status = ProcessStatus::Killed;
+    state.info.exit_code = None;
+    if let Some(path) = state.script_path.take() {
+        let _ = std::fs::remove_file(path);
+    }
+    true
+}
+
 fn append_output(state: &mut ProcessState, text: &str) {
+    let added = text.chars().count();
     state.output.push_str(text);
-    state.output_chars += text.chars().count();
-    if state.output_chars > MAX_OUTPUT {
-        let skip = state.output_chars - MAX_OUTPUT;
+    state.output_chars = state.output_chars.saturating_add(added);
+    state.buffer_chars = state.buffer_chars.saturating_add(added);
+    if state.buffer_chars > MAX_OUTPUT {
+        let skip = state.buffer_chars - MAX_OUTPUT;
         let end = state
             .output
             .char_indices()
@@ -492,9 +558,20 @@ fn append_output(state: &mut ProcessState, text: &str) {
             .map(|(index, _)| index)
             .unwrap_or(state.output.len());
         state.output.drain(..end);
-        state.output_chars = MAX_OUTPUT;
+        state.buffer_chars = MAX_OUTPUT;
         state.truncated = true;
     }
+}
+
+/// Output produced since the previous poll, mapped from the cumulative
+/// positions onto the retained window. Once the read pointer falls behind the
+/// window, everything still buffered is new.
+fn take_poll_output(state: &mut ProcessState) -> String {
+    let buffer_start = state.output_chars.saturating_sub(state.buffer_chars);
+    let start = state.read_offset.saturating_sub(buffer_start);
+    let fresh = output_since(&state.output, start);
+    state.read_offset = state.output_chars;
+    fresh
 }
 
 fn stripped_output(state: &ProcessState) -> String {
@@ -643,8 +720,10 @@ mod tests {
             },
             child: None,
             stdin: None,
+            stdin_lock: Arc::new(Mutex::new(())),
             output: String::new(),
             output_chars: 0,
+            buffer_chars: 0,
             read_offset: 0,
             truncated: false,
             script_path: None,
@@ -676,10 +755,52 @@ mod tests {
         let mut state = test_state();
         append_output(&mut state, &"a".repeat(MAX_OUTPUT + 10));
         assert!(state.truncated);
+        assert_eq!(state.output_chars, MAX_OUTPUT + 10);
+        assert_eq!(state.buffer_chars, MAX_OUTPUT);
         assert_eq!(state.output.chars().count(), MAX_OUTPUT);
         assert!(state.output.ends_with('a'));
         append_output(&mut state, "b");
+        assert_eq!(state.output_chars, MAX_OUTPUT + 11);
+        assert_eq!(state.buffer_chars, MAX_OUTPUT);
         assert_eq!(state.output.chars().count(), MAX_OUTPUT);
         assert!(state.output.ends_with('b'));
+    }
+
+    #[tokio::test]
+    async fn kill_all_marks_every_session() {
+        let registry = ProcessRegistry::default();
+        {
+            let mut inner = registry.inner.lock().await;
+            for index in 0..2 {
+                let mut state = test_state();
+                state.session_id = format!("session-{index}");
+                inner.insert(format!("proc-{index}"), Arc::new(Mutex::new(state)));
+            }
+        }
+        assert_eq!(registry.kill_all().await, 2);
+        for info in registry.list().await {
+            assert_eq!(info.status, ProcessStatus::Killed);
+        }
+    }
+
+    #[test]
+    fn poll_after_truncation_sees_new_tail() {
+        let mut state = test_state();
+        // 150k characters: the poll starts 50k behind the retained window.
+        let produced = "a".repeat(150_000);
+        append_output(&mut state, &produced);
+        assert_eq!(state.output_chars, produced.chars().count());
+        let first = take_poll_output(&mut state);
+        assert_eq!(first.chars().count(), MAX_OUTPUT);
+        assert_eq!(state.read_offset, state.output_chars);
+
+        append_output(&mut state, "NEW");
+        let second = take_poll_output(&mut state);
+        assert!(
+            second.contains("NEW"),
+            "output appended after a truncation is still new: {second:?}"
+        );
+        assert_eq!(second.trim(), "NEW");
+        assert_eq!(state.read_offset, state.output_chars);
     }
 }

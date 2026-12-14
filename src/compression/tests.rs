@@ -970,6 +970,72 @@ async fn prune_commits_only_when_it_clears_threshold() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_updates_rough_tokens_and_clears_anchor() {
+    let server = spawn(Vec::new()).await;
+    let harness = test_harness(server.port, |config| {
+        config.context_window = 10_000;
+        config.compression_threshold = 0.05;
+        config.compression_keep_last_messages = 2;
+    })
+    .await;
+    let tool_id = prune_fixture(&harness).await;
+    let anchor = UsageAnchor {
+        prompt_tokens: 900,
+        completion_tokens: 10,
+        base_len: 1,
+        base_last_id: "first".to_string(),
+        base_last_seq: 1,
+    };
+    harness
+        .session
+        .set_usage_anchor(harness.state.sessions.store(), &anchor)
+        .await
+        .unwrap();
+    assert!(harness.session.usage_anchor().is_some());
+    let estimated_before = harness.session.estimated_tokens();
+    let (events, _rx) = crate::turn::turn_events();
+    let outcome = maybe_prune(
+        &harness.state,
+        &harness.session,
+        &CancellationToken::new(),
+        CompactionPhase::PreApi,
+        budget_tokens(
+            None,
+            &harness.session.messages_snapshot(),
+            &harness.session.system_prompt(),
+            0,
+        ),
+        &harness.session.messages_snapshot(),
+        &events,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.pruned, 1, "{outcome:?}");
+    assert!(
+        harness.session.usage_anchor().is_none(),
+        "pruning the prompt invalidates the provider anchor"
+    );
+    let messages = harness.session.messages_snapshot();
+    let tool = messages
+        .iter()
+        .find(|message| message.id == tool_id)
+        .unwrap();
+    let expected =
+        compress::estimate_message_rough("tool", &tool.content, tool.tool_calls.as_deref()) as i64;
+    assert_eq!(
+        tool.rough_text_tokens,
+        Some(expected),
+        "the cached rough count must follow the stub"
+    );
+    assert!(
+        harness.session.estimated_tokens() < estimated_before,
+        "the session accounts for the reclaimed size"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prune_archives_original_and_updates_fts() {
     let server = spawn(Vec::new()).await;
     let harness = test_harness(server.port, |config| {
@@ -979,6 +1045,18 @@ async fn prune_archives_original_and_updates_fts() {
     })
     .await;
     let tool_id = prune_fixture(&harness).await;
+    let anchor = UsageAnchor {
+        prompt_tokens: 900,
+        completion_tokens: 10,
+        base_len: 1,
+        base_last_id: "first".to_string(),
+        base_last_seq: 1,
+    };
+    harness
+        .session
+        .set_usage_anchor(harness.state.sessions.store(), &anchor)
+        .await
+        .unwrap();
     let (events, _rx) = crate::turn::turn_events();
     let outcome = maybe_prune(
         &harness.state,
@@ -998,6 +1076,16 @@ async fn prune_archives_original_and_updates_fts() {
     .await
     .unwrap();
     assert_eq!(outcome.pruned, 1, "{outcome:?}");
+    assert!(harness.session.usage_anchor().is_none());
+    let tool = harness
+        .session
+        .messages_snapshot()
+        .into_iter()
+        .find(|message| message.id == tool_id)
+        .expect("the pruned tool row");
+    let expected =
+        compress::estimate_message_rough("tool", &tool.content, tool.tool_calls.as_deref()) as i64;
+    assert_eq!(tool.rough_text_tokens, Some(expected));
     assert!(outcome.reclaimed_tokens >= compress::PRUNE_MIN_RECLAIM_TOKENS);
     let messages = harness.session.messages_snapshot();
     let tool = messages

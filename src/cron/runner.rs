@@ -229,7 +229,6 @@ pub async fn execute(
         log::debug!("cron 会话 {session_id} 已离开内存缓存");
     }
     if let Err(err) = state
-        .sessions
         .prune_cron_sessions(state.config.cron.session_retention)
         .await
     {

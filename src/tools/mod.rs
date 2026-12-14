@@ -182,7 +182,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
     let tools = vec![
         tool(
             "read_file",
-            "Read a text file with line numbers. offset is 1-based; limit pages large files. Output caps at 100,000 characters. Only a full read (offset 1 through EOF) lets write_file overwrite the file.",
+            "Read a text file with line numbers. offset is 1-based; limit pages large files. Output caps at 100,000 characters. Reading consecutive pages that cover the whole file lets write_file overwrite it.",
             schema::<fs::ReadFileArgs>(),
         ),
         tool(

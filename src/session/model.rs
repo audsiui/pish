@@ -342,6 +342,18 @@ impl ReviewRun {
     }
 }
 
+/// How much of one file a read has covered.
+///
+/// `covered` holds 0-based half-open line ranges; a write is allowed only when
+/// the union covers the whole file *and* the hash still matches, so paging
+/// through 6000 lines authorizes the rewrite exactly like one big read did.
+#[derive(Debug, Clone)]
+pub(super) struct ReadState {
+    pub(super) hash: u64,
+    pub(super) covered: Vec<std::ops::Range<usize>>,
+    pub(super) complete: bool,
+}
+
 pub struct Session {
     pub id: String,
     pub(super) system_prompt: Mutex<Arc<str>>,
@@ -368,7 +380,7 @@ pub struct Session {
     pub(super) clarify_available: std::sync::atomic::AtomicBool,
     pub(super) review: Mutex<Option<ReviewRun>>,
     pub(super) last_review_summary: Mutex<Option<String>>,
-    pub(super) read_files: Mutex<HashMap<PathBuf, u64>>,
+    pub(super) read_files: Mutex<HashMap<PathBuf, ReadState>>,
     pub(super) compression_failures: Mutex<u32>,
     pub(super) compression_cooldown_until: Mutex<Option<DateTime<Utc>>>,
     pub(super) compression_ineffective: Mutex<u32>,

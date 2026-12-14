@@ -145,6 +145,9 @@ pub(crate) async fn maintenance_loop(state: Arc<AppState>) {
             Ok(_) => {}
             Err(err) => log::warn!("磁盘维护失败: {err:#}"),
         }
+        // Fallback for a session whose turn ended while another task still
+        // held its `Arc`: its growth is measured again on the next pass.
+        state.sessions.enforce_limits();
         tokio::select! {
             _ = state.shutdown.cancelled() => break,
             _ = tokio::time::sleep(MAINTENANCE_INTERVAL) => {}

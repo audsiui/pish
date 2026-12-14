@@ -140,10 +140,15 @@ impl Session {
     }
 
     /// Replace one message's content in the in-memory snapshot after a prune.
-    pub fn replace_message_content(&self, id: &str, content: &str) {
+    ///
+    /// The rough token count is written in the same step: leaving the old count
+    /// would make the pruned row bill its pre-prune size on every budget.
+    pub fn replace_message_content(&self, id: &str, content: &str, rough_text_tokens: usize) {
         let mut messages = self.messages.lock().expect("lock poisoned");
         if let Some(message) = messages.iter_mut().find(|message| message.id == id) {
-            Arc::make_mut(message).content = content.to_string();
+            let message = Arc::make_mut(message);
+            message.content = content.to_string();
+            message.rough_text_tokens = Some(rough_text_tokens as i64);
         }
     }
 

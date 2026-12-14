@@ -107,13 +107,17 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
         return Ok(());
     }
     let runtime = review_runtime(input);
+    let prepared = {
+        let calls = input.session.tool_call_cache();
+        transcript::repair_sequence(&input.history, &calls)
+    };
     let replay = crate::attachments::ImageReplayPlan::new(
-        crate::attachments::count_history_images(&input.history),
+        crate::attachments::count_history_images(prepared.as_ref()),
         input.state.config.vision.replay_recent_images,
     );
     let images = input
         .session
-        .load_replay_images(&input.state.paths, &input.history, replay)
+        .load_replay_images(&input.state.paths, prepared.as_ref(), replay)
         .await;
     // Rebuilt from disk, not from the session snapshot: the point of a review
     // is what memory holds now, so it must see writes made after the turn.
@@ -133,7 +137,7 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
         let calls = input.session.tool_call_cache();
         transcript::build_api_messages(
             &system_prompt,
-            &input.history,
+            prepared.as_ref(),
             None,
             &images,
             replay,

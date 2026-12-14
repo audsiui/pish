@@ -23,7 +23,7 @@ mod tests;
 pub use model::{
     AdmissionRow, AdmissionStatus, MessageMeta, MessagePreview, MessageRef, MessageRow, NewMessage,
     NewTodo, RecoveryReport, SearchNeighbors, SearchOptions, SearchRow, SearchSort, SessionLease,
-    SessionRow, Store, SubmitAdmission, TelegramOutboxRow, TodoRow, UsageTotals,
+    SessionRow, SessionRuntimeRow, Store, SubmitAdmission, TelegramOutboxRow, TodoRow, UsageTotals,
 };
 pub use subagent::{SubagentDelegationRow, SubagentRunRow};
 

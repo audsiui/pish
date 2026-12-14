@@ -168,7 +168,49 @@ impl AppState {
         {
             bail!("子代理仍在停止中，请稍后再删除会话");
         }
-        self.sessions.delete(session_id).await
+        // Commit the row deletion first. If it fails, the session is still
+        // usable and its background processes must not be collateral damage.
+        let child_ids = self.sessions.delete(session_id).await?;
+        self.processes.kill_session(session_id).await;
+        for child_id in &child_ids {
+            self.processes.kill_session(child_id).await;
+        }
+        // The manager removed the directories before the processes were killed;
+        // retry now that their script files can be released.
+        self.sessions.cleanup_deleted_dirs(session_id, &child_ids);
+        Ok(())
+    }
+
+    /// Delete cron sessions beyond the retention window through the same
+    /// tree-aware delete every other frontend uses, so a trimmed parent never
+    /// leaves its child rows, directories or background processes behind.
+    pub(crate) async fn prune_cron_sessions(&self, keep: usize) -> Result<usize> {
+        if keep == 0 {
+            return Ok(0);
+        }
+        let _guard = self.sessions.cron_prune_lock().lock().await;
+        let ids = self
+            .sessions
+            .store()
+            .cron_session_ids_beyond(keep as i64)
+            .await?;
+        let mut removed = 0;
+        for id in ids {
+            if self.sessions.peek_cached(&id).is_some_and(|session| {
+                session.is_busy() || session.review_running() || session.queued_len() > 0
+            }) {
+                continue;
+            }
+            if let Err(err) = self.delete_session(&id).await {
+                log::warn!("删除过期 cron 会话失败 {id}: {err:#}");
+                continue;
+            }
+            removed += 1;
+        }
+        if removed > 0 {
+            log::info!("清理 {removed} 个超出保留窗口的 cron 会话");
+        }
+        Ok(removed)
     }
 }
 
@@ -329,7 +371,6 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     // Trim cron sessions left behind by a previous process before the
     // scheduler starts issuing new runs.
     if let Err(err) = state
-        .sessions
         .prune_cron_sessions(state.config.cron.session_retention)
         .await
     {
@@ -410,6 +451,8 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     // Ask every live child to stop. Anything that cannot finish is marked
     // `unknown` by the next startup's recovery, not re-run.
     state.subagents.cancel_all().await;
+    // Every background process is a child of this daemon; none may survive it.
+    state.processes.kill_all().await;
     let _ = std::fs::remove_file(paths.pid_file());
     #[cfg(windows)]
     let _ = std::fs::remove_file(paths.ipc_token());

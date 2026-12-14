@@ -236,6 +236,11 @@ where
             Ok(turn) => return Ok(turn),
             Err(err) => err,
         };
+        // The attempt consumed tokens even though it failed; bill what the
+        // provider reported before deciding whether to retry it.
+        if let Some(usage) = err.usage {
+            super::accounting::record_error_usage(ctx, state, usage).await;
+        }
 
         // Endpoint-proven rejections: drop the parameter and resend once.
         if !err.emitted && attempt < MAX_API_ATTEMPTS {

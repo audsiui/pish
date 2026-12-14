@@ -14,7 +14,6 @@ use crate::tools::skills;
 pub(crate) const MAX_NAME_LEN: usize = 64;
 pub(crate) const MAX_DESCRIPTION_LEN: usize = 1024;
 pub(crate) const MAX_SKILL_CONTENT_CHARS: usize = 100_000;
-pub(crate) const MAX_SKILL_FILE_BYTES: usize = 1_048_576;
 pub(crate) const ALLOWED_SUBDIRS: [&str; 4] = ["references", "templates", "scripts", "assets"];
 const MAX_CATEGORY_DEPTH: usize = 2;
 
@@ -227,8 +226,8 @@ pub(crate) fn write_skill_file(
     file_path: &str,
     content: &str,
 ) -> Result<PathBuf> {
-    if content.len() > MAX_SKILL_FILE_BYTES {
-        bail!("技能文件超过 {} 字节", MAX_SKILL_FILE_BYTES);
+    if content.len() > skills::MAX_SKILL_BYTES {
+        bail!("技能文件超过 {} 字节", skills::MAX_SKILL_BYTES);
     }
     let meta = skills::resolve_skill(paths, name)?;
     let target = target_file(&meta.dir, file_path)?;

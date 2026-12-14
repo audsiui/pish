@@ -46,7 +46,10 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
         }
         next = session.finish_turn();
     }
-    deliver_pending_notices(state, session).await;
+    deliver_pending_notices(state.clone(), session).await;
+    // The turn's history is what made this session grow; measure it again now
+    // that the last external `Arc` is gone.
+    state.sessions.enforce_limits();
 }
 
 /// Type-erased spawn for `run_queue`.

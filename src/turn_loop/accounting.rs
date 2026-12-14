@@ -21,18 +21,22 @@ pub(crate) async fn budget_exhausted(
     state: &mut TurnState,
 ) -> (TurnExit, TurnExitReason) {
     let history = session.messages_snapshot();
+    let prepared = {
+        let calls = session.tool_call_cache();
+        transcript::repair_sequence(&history, &calls)
+    };
     let replay = crate::attachments::ImageReplayPlan::new(
-        crate::attachments::count_history_images(&history),
+        crate::attachments::count_history_images(prepared.as_ref()),
         ctx.state.config.vision.replay_recent_images,
     );
     let images = session
-        .load_replay_images(&ctx.state.paths, &history, replay)
+        .load_replay_images(&ctx.state.paths, prepared.as_ref(), replay)
         .await;
     let mut messages = {
         let calls = session.tool_call_cache();
         match transcript::build_api_messages(
             &session.system_prompt(),
-            &history,
+            prepared.as_ref(),
             None,
             &images,
             replay,
@@ -65,6 +69,9 @@ pub(crate) async fn budget_exhausted(
                     compress::estimate_tokens_rough(&summary) as u64,
                 )
             });
+            // This request deliberately omitted tools. Its prompt count must
+            // not overwrite a valid anchor from the last real tool request.
+            state.request_anchor = None;
             record_response_usage(ctx, session, state, usage).await;
             if !summary.trim().is_empty() {
                 emit(
@@ -167,6 +174,48 @@ pub(crate) async fn record_response_usage(
     )
     .await;
     cost
+}
+
+/// Bill a failed attempt that still reported usage. It must not move the
+/// compression anchor: the request did not complete, so the provider's prompt
+/// count does not describe a history prefix this turn can reuse.
+pub(crate) async fn record_error_usage(
+    ctx: &TurnContext,
+    state: &mut TurnState,
+    usage: TokenUsage,
+) {
+    if usage == TokenUsage::default() {
+        return;
+    }
+    let price = usage::price_for(&ctx.state.config, &ctx.session.model());
+    let cost = usage.estimated_cost_usd(&price);
+    state.usage.add(usage);
+    state.estimated_cost_usd += cost;
+    if let Err(err) = ctx
+        .session
+        .add_usage(ctx.state.sessions.store(), &usage, cost)
+        .await
+    {
+        log::warn!("累计失败请求 usage 失败: {err:#}");
+    }
+    if let Some(admission_id) = ctx.admission_id.as_deref()
+        && let Err(err) = ctx
+            .state
+            .sessions
+            .store()
+            .update_admission_usage(admission_id, usage, cost)
+            .await
+    {
+        log::warn!("累计 admission 失败请求 usage 失败: {err:#}");
+    }
+    emit(
+        ctx,
+        TurnEvent::Usage {
+            turn_id: ctx.turn_id.clone(),
+            usage,
+            estimated_cost_usd: cost,
+        },
+    );
 }
 
 pub(crate) async fn record_compaction_usage(

@@ -139,7 +139,11 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
             log::warn!("写回裁剪后的工具结果失败: {err:#}");
             continue;
         }
-        session.replace_message_content(&candidate.message_id, &candidate.stub);
+        session.replace_message_content(
+            &candidate.message_id,
+            &candidate.stub,
+            candidate.stub_rough,
+        );
         pruned += 1;
         reclaimed = reclaimed.saturating_add(candidate.reclaim);
         log::debug!(
@@ -148,6 +152,12 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
             candidate.content.chars().count(),
             candidate.index
         );
+    }
+    if pruned > 0
+        && let Err(err) = session.clear_usage_anchor(store).await
+    {
+        // The anchor described a prompt that contained the unpruned text.
+        log::warn!("清除 usage anchor 失败: {err:#}");
     }
     let outcome = PruneOutcome {
         reclaimed_tokens: reclaimed,

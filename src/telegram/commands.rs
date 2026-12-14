@@ -264,7 +264,7 @@ pub(crate) async fn handle_command(
                 let mut skill_parts = arg.splitn(2, ' ');
                 let name = skill_parts.next().unwrap_or("");
                 let request = skill_parts.next().unwrap_or("").trim();
-                match skills::read_skill(&state.paths, name, None) {
+                match skills::read_skill_for_prompt(&state.paths, name, None) {
                     Ok(content) => {
                         let prompt = if request.is_empty() {
                             format!("[Skill: {name}]\n\n{content}")

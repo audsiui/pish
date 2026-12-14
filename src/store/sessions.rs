@@ -40,6 +40,34 @@ impl Store {
         Ok(())
     }
 
+    /// Persist the workspace and toolset a session was created with. `None`
+    /// keeps the column `NULL`, meaning "inherit the manager defaults".
+    pub async fn set_session_runtime(
+        &self,
+        id: &str,
+        workspace: Option<&str>,
+        toolsets_json: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE sessions SET workspace = ?, toolsets_json = ? WHERE id = ?")
+            .bind(workspace)
+            .bind(toolsets_json)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The persisted runtime of one session; `None` when the row is gone.
+    pub async fn session_runtime(&self, id: &str) -> Result<Option<SessionRuntimeRow>> {
+        let row = sqlx::query_as::<_, SessionRuntimeRow>(
+            "SELECT workspace, toolsets_json FROM sessions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     pub async fn get_session(&self, id: &str) -> Result<Option<SessionRow>> {
         let row = sqlx::query_as::<_, SessionRow>(
             "SELECT id, title, model, system_prompt, kind, created_at, updated_at,
@@ -213,6 +241,29 @@ impl Store {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Delete one parent session and its delegated child sessions as one
+    /// transaction.
+    ///
+    /// Children go first so `subagent_runs.child_session_id` cascades while the
+    /// delegation still exists; deleting the parent then cascades the
+    /// delegation. A failure rolls the whole tree back instead of leaving half
+    /// of it behind with a dangling child process.
+    pub async fn delete_session_tree(&self, parent_id: &str, child_ids: &[String]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for child_id in child_ids {
+            sqlx::query("DELETE FROM sessions WHERE id = ?")
+                .bind(child_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(parent_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

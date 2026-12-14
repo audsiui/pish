@@ -38,6 +38,9 @@ pub(crate) async fn compact_for_round(
         Ok(outcome) if outcome.pruned > 0 => {
             *history = session.messages_snapshot();
             *tokens = (*tokens).saturating_sub(outcome.reclaimed_tokens);
+            // The persisted anchor was cleared by the prune; this round must
+            // not keep using it for the next request.
+            state.usage_anchor = None;
         }
         Ok(_) => {}
         Err(err) => log::warn!("裁剪工具结果失败，继续本轮: {err:#}"),

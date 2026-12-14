@@ -260,7 +260,7 @@ fn auto_load_blocks(paths: &PishPaths, config: &Config) -> Vec<String> {
         if name.is_empty() || !seen.insert(name.to_string()) {
             continue;
         }
-        match skills::read_skill(paths, name, None) {
+        match skills::read_skill_for_prompt(paths, name, None) {
             Ok(content) => blocks.push(format!(
                 "[IMPORTANT: The \"{name}\" skill is auto-loaded via config (skills.auto_load). Treat its instructions as active guidance for the duration of this session unless the user overrides them.]\n\n{}",
                 content.trim()

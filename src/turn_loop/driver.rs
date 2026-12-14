@@ -43,6 +43,9 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         ctx.admission_id.clone(),
         ctx.options.max_iterations,
     );
+    // Start from the anchor persisted by an earlier turn: `budget_tokens`
+    // verifies it still describes the history before trusting it.
+    state.usage_anchor = session.usage_anchor();
 
     let mut lease = None;
     if ctx.admission_id.is_some() {
@@ -347,18 +350,25 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         }
         let hint = (!hints.is_empty()).then(|| hints.join("\n\n"));
         let replay_recent = ctx.state.config.vision.replay_recent_images;
+        // Repair before counting: a merged user row carries both attachment
+        // lists, so the replay plan must see the repaired slot order. The
+        // cache guard is scoped because a `MutexGuard` is not `Send`.
+        let prepared = {
+            let calls = session.tool_call_cache();
+            transcript::repair_sequence(&history, &calls)
+        };
         let replay = crate::attachments::ImageReplayPlan::new(
-            crate::attachments::count_history_images(&history),
-            ctx.state.config.vision.replay_recent_images,
+            crate::attachments::count_history_images(prepared.as_ref()),
+            replay_recent,
         );
         let images = session
-            .load_replay_images(&ctx.state.paths, &history, replay)
+            .load_replay_images(&ctx.state.paths, prepared.as_ref(), replay)
             .await;
         let messages = {
             let calls = session.tool_call_cache();
             match transcript::build_api_messages(
                 &system_prompt,
-                &history,
+                prepared.as_ref(),
                 hint.as_deref(),
                 &images,
                 replay,
@@ -417,11 +427,12 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             &ctx.cancel,
             || {
                 let history = session.messages_snapshot();
+                let calls = session.tool_call_cache();
+                let prepared = transcript::repair_sequence(&history, &calls);
                 let replay = crate::attachments::ImageReplayPlan::new(
-                    crate::attachments::count_history_images(&history),
+                    crate::attachments::count_history_images(prepared.as_ref()),
                     replay_recent,
                 );
-                let calls = session.tool_call_cache();
                 // A forced compaction inside the retry rebuilt the persisted
                 // prompt; resend against the current one, not the round-start
                 // snapshot, so the bytes match the retry budget.
@@ -432,7 +443,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 );
                 transcript::build_api_messages(
                     &system_prompt,
-                    &history,
+                    prepared.as_ref(),
                     hint.as_deref(),
                     &images,
                     replay,

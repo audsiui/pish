@@ -234,6 +234,14 @@ pub fn apply_operations(
                             ),
                         ));
                     }
+                    if patched.trim().is_empty() {
+                        return Err(MemoryError::new(
+                            "empty_content",
+                            format!(
+                                "{label}: replacement text is empty. To delete an entry, use action 'remove' with old_text instead."
+                            ),
+                        ));
+                    }
                     working[index] = patched;
                 }
                 "remove" => {
@@ -259,6 +267,14 @@ pub fn apply_operations(
             }
         }
 
+        // Last line of defense: no path may leave an empty entry behind, because
+        // a blank entry is invisible on the next read and silently lost.
+        if working.iter().any(|entry| entry.trim().is_empty()) {
+            return Err(MemoryError::new(
+                "empty_entry",
+                "Refusing to write an empty memory entry; use remove to delete an entry.",
+            ));
+        }
         let single_remove = operations.len() == 1 && operations[0].action == "remove";
         if !before.is_empty() && working.is_empty() && !single_remove {
             return Err(MemoryError::new(
@@ -1009,6 +1025,31 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".bak."))
             .count();
         assert_eq!(backups, 1, "exactly one snapshot must exist");
+    }
+
+    #[test]
+    fn patch_to_empty_is_refused_and_keeps_store() {
+        let (_root, paths) = setup("patch-empty");
+        let file = path(&paths, MemoryTarget::Memory);
+        std::fs::write(&file, "only-entry").unwrap();
+        let err = apply_operations(
+            &paths,
+            MemoryTarget::Memory,
+            &[op("patch", Some(""), Some("only-entry"))],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "empty_content", "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "only-entry",
+            "a refused patch must not touch the store"
+        );
+        let backups = std::fs::read_dir(&paths.memories)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".bak."))
+            .count();
+        assert_eq!(backups, 0, "a refused patch writes no snapshot");
     }
 
     #[test]
