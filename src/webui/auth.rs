@@ -228,12 +228,17 @@ pub fn host_and_origin_allowed(
     let Some(origin) = origin.map(str::trim).filter(|value| !value.is_empty()) else {
         return true;
     };
-    let Some(authority) = origin.split_once("://").map(|(_, rest)| rest) else {
+    let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
     let origin_authority = authority.split('/').next().unwrap_or("");
     if loopback_bind {
-        is_loopback_host(origin_authority) && is_loopback_host(host)
+        is_loopback_host(origin_authority)
+            && is_loopback_host(host)
+            && origin_authority.eq_ignore_ascii_case(host)
     } else {
         origin_authority.eq_ignore_ascii_case(host)
     }

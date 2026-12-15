@@ -258,7 +258,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "memory",
-            "Save durable standing facts across sessions. Batch all changes for one target in one call via operations [{action, content?, old_text?}]; applied atomically, the char limit is checked on the final result. target='user' = who the user is; target='memory' = standing environment facts, conventions and notes. Keep this core to short rules/summaries. Exact details (paths, commands, IDs, dates, error strings, decisions) belong in memory references via memory_ref_manage; for a linked rule, keep only a one-line pointer here. Skip trivia, progress and temporary state. Use it immediately when the user explicitly asks to remember or forget a standing fact; exact details go to refs. Before add, check the MEMORY/USER block in the prompt and patch an existing entry that covers the fact.",
+            "Save durable standing facts across sessions. Batch all changes for one target in one call via operations [{action, content?, old_text?}]; applied atomically, the char limit is checked on the final result. target='user' = who the user is; target='memory' = standing environment facts, conventions and notes. Keep core entries to short declarative facts, conventions and summaries. Exact details (paths, commands, IDs, dates, error strings, decisions) belong in memory references via memory_ref_manage; for a linked convention, keep only a one-line pointer here. Skip trivia, progress and temporary state. Use it immediately when the user explicitly asks to remember or forget a standing fact; exact details go to refs. Before add, check the MEMORY/USER block in the prompt and patch an existing entry that covers the fact.",
             schema::<memory::MemoryArgs>(),
         ),
         tool(
@@ -530,16 +530,19 @@ async fn process_tool(runtime: &ToolRuntime, args: Value) -> String {
         Ok(args) => args,
         Err(err) => return tool_error(err),
     };
+    let session_id = &runtime.session.id;
     match args.action.as_str() {
-        "list" => match serde_json::to_string(&runtime.processes.list().await) {
-            Ok(text) => text,
-            Err(err) => tool_error(format!("{err:#}")),
-        },
+        "list" => {
+            match serde_json::to_string(&runtime.processes.list_for_session(session_id).await) {
+                Ok(text) => text,
+                Err(err) => tool_error(format!("{err:#}")),
+            }
+        }
         "poll" => {
             let Some(id) = args.id else {
                 return tool_error("poll 需要 id");
             };
-            match runtime.processes.poll(&id).await {
+            match runtime.processes.poll_for_session(session_id, &id).await {
                 Ok(output) => serde_json::to_string(&output)
                     .unwrap_or_else(|err| tool_error(format!("{err:#}"))),
                 Err(err) => tool_error(format!("{err:#}")),
@@ -549,7 +552,11 @@ async fn process_tool(runtime: &ToolRuntime, args: Value) -> String {
             let Some(id) = args.id else {
                 return tool_error("log 需要 id");
             };
-            match runtime.processes.log(&id, args.offset, args.limit).await {
+            match runtime
+                .processes
+                .log_for_session(session_id, &id, args.offset, args.limit)
+                .await
+            {
                 Ok(output) => serde_json::to_string(&output)
                     .unwrap_or_else(|err| tool_error(format!("{err:#}"))),
                 Err(err) => tool_error(format!("{err:#}")),
@@ -560,7 +567,11 @@ async fn process_tool(runtime: &ToolRuntime, args: Value) -> String {
                 return tool_error("wait 需要 id");
             };
             let timeout = Duration::from_secs(args.timeout.unwrap_or(30));
-            match runtime.processes.wait(&id, timeout, &runtime.cancel).await {
+            match runtime
+                .processes
+                .wait_for_session(session_id, &id, timeout, &runtime.cancel)
+                .await
+            {
                 Ok((output, timed_out)) => {
                     json!({"timed_out": timed_out, "process": output}).to_string()
                 }
@@ -571,7 +582,7 @@ async fn process_tool(runtime: &ToolRuntime, args: Value) -> String {
             let Some(id) = args.id else {
                 return tool_error("kill 需要 id");
             };
-            match runtime.processes.kill(&id).await {
+            match runtime.processes.kill_for_session(session_id, &id).await {
                 Ok(info) => json!({"process": info}).to_string(),
                 Err(err) => tool_error(format!("{err:#}")),
             }
@@ -585,7 +596,7 @@ async fn process_tool(runtime: &ToolRuntime, args: Value) -> String {
             };
             match runtime
                 .processes
-                .write(&id, &data, args.action == "submit")
+                .write_for_session(session_id, &id, &data, args.action == "submit")
                 .await
             {
                 Ok(()) => json!({"ok": true}).to_string(),
@@ -596,7 +607,7 @@ async fn process_tool(runtime: &ToolRuntime, args: Value) -> String {
             let Some(id) = args.id else {
                 return tool_error("close 需要 id");
             };
-            match runtime.processes.close(&id).await {
+            match runtime.processes.close_for_session(session_id, &id).await {
                 Ok(()) => json!({"ok": true}).to_string(),
                 Err(err) => tool_error(format!("{err:#}")),
             }

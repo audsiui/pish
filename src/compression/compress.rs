@@ -222,10 +222,9 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     }
     source.push_str(&transcript);
     source.push_str(&format!(
-        "\n\nKeep every section. Preserve all still-relevant information from the previous summary, \
-         continue numbered actions, move answered questions to Resolved Questions, and update \
-         Active Task to the user's most recent unfulfilled request. Target ~{budget} tokens. \
-         Write only the summary body."
+        "\n\nPreserve all still-relevant information from the previous summary, continue numbered \
+         actions, move answered questions to Resolved Questions, and update Active Task to the \
+         user's most recent unfulfilled request. Target ~{budget} tokens."
     ));
     let model = state
         .config

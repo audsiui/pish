@@ -452,6 +452,10 @@ fn merge_alternating_roles(rows: Vec<Arc<MessageRow>>, session_id: &str) -> Vec<
                 );
                 merged.image_count =
                     crate::attachments::count_images(merged.attachments_json.as_deref()) as i64;
+                merged.files_json = crate::attachments::merge_stored_files(
+                    merged.files_json.as_deref(),
+                    row.files_json.as_deref(),
+                );
                 merged.rough_text_tokens = Some(crate::compress::estimate_message_rough(
                     "user",
                     &merged.content,
@@ -465,6 +469,10 @@ fn merge_alternating_roles(rows: Vec<Arc<MessageRow>>, session_id: &str) -> Vec<
                     crate::perf::bump_history_content_copy();
                     let merged = Arc::make_mut(last);
                     merged.content = format!("{}\n\n{}", merged.content, row.content);
+                    merged.files_json = crate::attachments::merge_stored_files(
+                        merged.files_json.as_deref(),
+                        row.files_json.as_deref(),
+                    );
                     merged.rough_text_tokens = Some(crate::compress::estimate_message_rough(
                         "assistant",
                         &merged.content,

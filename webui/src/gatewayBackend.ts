@@ -140,6 +140,7 @@ export class GatewayBackend {
   private reconnectAttempts = 0;
   private reconnectTimer: number | null = null;
   private manualClose = false;
+  private hasConnected = false;
   private authLostHandler: (() => void) | null = null;
 
   setAuthLostHandler(handler: (() => void) | null): void {
@@ -180,6 +181,7 @@ export class GatewayBackend {
     );
     this.manualClose = true;
     this.ready = false;
+    this.hasConnected = false;
     this.ws?.close(1000, 'logout');
     this.ws = null;
     this.rejectPending(new AuthRequiredError('已退出登录'));
@@ -250,6 +252,11 @@ export class GatewayBackend {
               this.emitGlobal({ type: 'conversation_upsert', meta });
             }
             finishResolve();
+            if (this.hasConnected) {
+              this.emitGlobal({ type: 'reconnected' });
+            } else {
+              this.hasConnected = true;
+            }
             void this.resubscribeAll();
           },
           (error: unknown) => {
@@ -555,6 +562,19 @@ export class GatewayBackend {
         } satisfies ConversationIdParams).catch(() => undefined);
       }
     };
+  }
+
+  /** Drop a subscription whose listener never got attached (e.g. a disposed
+   * React effect racing an in-flight getConversation). */
+  releaseConversation(conversationId: string): void {
+    if ((this.conversationListeners.get(conversationId)?.size ?? 0) > 0) return;
+    this.subscriptions.delete(conversationId);
+    this.bufferedEvents.delete(conversationId);
+    if (this.ready) {
+      void this.sendFrame<OkResult>('conversation.unsubscribe', {
+        id: conversationId,
+      } satisfies ConversationIdParams).catch(() => undefined);
+    }
   }
 
   async listConversations(params?: {

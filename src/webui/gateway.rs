@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,7 +44,10 @@ use crate::webui::protocol::{
 };
 use crate::webui::view;
 
-const MAX_PAYLOAD_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_PAYLOAD_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_USER_MESSAGE_BYTES: usize = 512 * 1024;
+const MAX_CLARIFY_VALUES: usize = 32;
+const MAX_CLARIFY_VALUE_BYTES: usize = 16 * 1024;
 const TICK_INTERVAL_MS: u64 = 15_000;
 
 const METHODS: &[&str] = &[
@@ -125,9 +128,17 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                 };
                 match message {
                     Message::Text(text) => {
-                        let parsed = serde_json::from_str::<RequestFrame>(text.as_str());
-                        let response = match parsed {
-                            Ok(frame) => {
+            let parsed = if text.len() as u64 > MAX_PAYLOAD_BYTES {
+                Err(gateway_error(
+                    "payload_too_large",
+                    format!("请求超过 {MAX_PAYLOAD_BYTES} 字节上限"),
+                ))
+            } else {
+                serde_json::from_str::<RequestFrame>(text.as_str())
+                    .map_err(|err| gateway_error("invalid_frame", format!("无效的请求帧: {err}")))
+            };
+            let response = match parsed {
+                Ok(frame) => {
                                 let RequestFrame { id, method, params, .. } = frame;
                                 let params = params.unwrap_or(Value::Null);
                                 let result = if method == "connect" {
@@ -164,15 +175,12 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                                     },
                                 }
                             }
-                            Err(err) => ResponseFrame {
+                            Err(error) => ResponseFrame {
                                 kind: ResponseFrameType::Res,
                                 id: String::new(),
                                 ok: false,
                                 payload: None,
-                                error: Some(gateway_error(
-                                    "invalid_frame",
-                                    format!("无效的请求帧: {err}"),
-                                )),
+                                error: Some(error),
                             },
                         };
                         if !send_frame(&mut sink, &response).await {
@@ -466,10 +474,10 @@ pub(crate) async fn handle_request(
         "notifications.list" => list_notifications(state, params).await,
         "notifications.mark_read" => mark_notification_read(state, params).await,
         "notifications.mark_all_read" => mark_all_notifications_read(state).await,
-        "settings.get" => settings_get(state),
-        "settings.update" => settings_update(state, params),
+        "settings.get" => settings_get(state).await,
+        "settings.update" => settings_update(state, params).await,
         "runtime.status" => runtime_status(state).await,
-        "runtime.logs" => runtime_logs(state, params),
+        "runtime.logs" => runtime_logs(state, params).await,
         "runtime.restart" => runtime_restart(state, params).await,
         "runtime.update" => runtime_update(state, params).await,
         "runtime.update.check" => runtime_update_check(state).await,
@@ -483,6 +491,10 @@ pub(crate) async fn handle_request(
 }
 
 async fn publish_upsert(state: &AppState, session: &Arc<Session>) {
+    let info = session.info();
+    if !crate::channel::is_webui_conversation(&info.channel, &info.kind) {
+        return;
+    }
     if let Ok(meta) = view::conversation_meta(state, session).await {
         state.webui.publish_upsert(meta);
     }
@@ -518,7 +530,6 @@ async fn delete_conversation(state: &Arc<AppState>, params: Value) -> Result<Val
         .delete_session(&session.id)
         .await
         .map_err(internal_error)?;
-    state.webui.publish_removed(session.id.clone());
     to_json(OkResult { ok: true })
 }
 
@@ -547,6 +558,9 @@ async fn subscribe_conversation(
     params: Value,
 ) -> Result<Value, GatewayError> {
     let params: ConversationSubscribeParams = parse_params(params)?;
+    // Block event publication while reading the snapshot and its cursor:
+    // every event after this cursor is queued and delivered after the reply.
+    let _snapshot = state.webui.begin_snapshot().await;
     let snapshot = view::conversation_detail_by_id(state, &params.id)
         .await
         .map_err(internal_error)?
@@ -656,12 +670,15 @@ async fn discard_conversation(state: &Arc<AppState>, params: Value) -> Result<Va
         .map_err(internal_error)?;
     daemon::start_next_queued(state, &session);
     if let Ok(detail) = view::conversation_detail(state, &session).await {
-        state.webui.publish_event(
-            &session.id,
-            ConversationEvent::Snapshot {
-                conversation: Box::new(detail),
-            },
-        );
+        state
+            .webui
+            .publish_event(
+                &session.id,
+                ConversationEvent::Snapshot {
+                    conversation: Box::new(detail),
+                },
+            )
+            .await;
     }
     publish_upsert(state, &session).await;
     to_json(ConversationDiscardResult { ok: true, resolved })
@@ -762,11 +779,8 @@ async fn cron_job_action(
     let params: CronJobActionParams = parse_params(params)?;
     let jobs = &state.cron.jobs;
     let job = jobs
-        .resolve(&params.id)
+        .resolve_for_channel(&params.id, "webui")
         .map_err(|_| gateway_error("not_found", "计划任务不存在"))?;
-    if job.origin_channel != "webui" {
-        return Err(gateway_error("not_found", "计划任务不存在"));
-    }
     match action {
         CronAction::Pause => {
             crate::cron::jobs::pause_job(jobs, &job.id, Some("通过 WebUI 暂停".to_string()))
@@ -808,18 +822,23 @@ async fn list_cron_runs(state: &Arc<AppState>, params: Value) -> Result<Value, G
         return Err(gateway_error("not_found", "计划任务不存在"));
     }
     let limit = params.limit.unwrap_or(50).clamp(1, 100) as usize;
-    let rows = state
-        .cron
-        .store
-        .list_executions(params.job_id.as_deref(), limit)
-        .await
-        .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
+    let rows = if let Some(job_id) = params.job_id.as_deref() {
+        state.cron.store.list_executions(Some(job_id), limit).await
+    } else {
+        let mut job_ids: Vec<String> = jobs.keys().cloned().collect();
+        job_ids.sort();
+        state
+            .cron
+            .store
+            .list_executions_for_jobs(&job_ids, limit)
+            .await
+    }
+    .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
     let runs = rows
         .into_iter()
-        .filter(|row| jobs.contains_key(&row.job_id))
-        .map(|row| {
-            let job_name = jobs.get(&row.job_id).map(String::as_str).unwrap_or("");
-            view::cron_run_info(&row, job_name)
+        .filter_map(|row| {
+            jobs.get(&row.job_id)
+                .map(|job_name| view::cron_run_info(&row, job_name))
         })
         .collect();
     to_json(CronRunsListResult { runs })
@@ -1082,7 +1101,14 @@ async fn list_notifications(state: &Arc<AppState>, params: Value) -> Result<Valu
     let offset = params.offset.unwrap_or(0).min(10_000) as i64;
     let store = state.sessions.store();
     let jobs = webui_cron_jobs(state)?;
-    let mut rows = store
+    let job_ids: Vec<String> = jobs.keys().cloned().collect();
+    if let Err(err) = store
+        .delete_orphan_cron_notifications(ChannelKind::WebUi.as_str(), &job_ids)
+        .await
+    {
+        log::warn!("清理失效通知失败: {err:#}");
+    }
+    let rows = store
         .list_notifications(
             ChannelKind::WebUi.as_str(),
             limit,
@@ -1091,23 +1117,6 @@ async fn list_notifications(state: &Arc<AppState>, params: Value) -> Result<Valu
         )
         .await
         .map_err(internal_error)?;
-    let mut orphan_jobs = HashSet::new();
-    rows.retain(|row| match row.source_job_id.as_deref() {
-        Some(job_id) if row.kind.starts_with("cron_") => {
-            if jobs.contains_key(job_id) {
-                true
-            } else {
-                orphan_jobs.insert(job_id.to_string());
-                false
-            }
-        }
-        _ => true,
-    });
-    for job_id in orphan_jobs {
-        if let Err(err) = store.delete_notifications_for_job(&job_id).await {
-            log::warn!("清理失效通知失败（{job_id}）: {err:#}");
-        }
-    }
     let notifications = rows.iter().map(view::notification_info).collect();
     let unread_count = store
         .unread_notification_count(ChannelKind::WebUi.as_str())
@@ -1147,15 +1156,27 @@ async fn mark_all_notifications_read(state: &Arc<AppState>) -> Result<Value, Gat
     to_json(OkResult { ok: true })
 }
 
-fn settings_get(state: &AppState) -> Result<Value, GatewayError> {
-    let snapshot = crate::webui::ops::snapshot(&state.paths, &state.config)
-        .map_err(|err| gateway_error("settings_failed", format!("{err:#}")))?;
+async fn settings_get(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    let paths = state.paths.clone();
+    let config = state.config.clone();
+    let snapshot =
+        tokio::task::spawn_blocking(move || crate::webui::ops::snapshot(&paths, &config))
+            .await
+            .map_err(|err| gateway_error("settings_failed", err.to_string()))?
+            .map_err(|err| gateway_error("settings_failed", format!("{err:#}")))?;
     to_json(snapshot)
 }
 
-fn settings_update(state: &AppState, params: Value) -> Result<Value, GatewayError> {
+async fn settings_update(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: SettingsUpdateParams = parse_params(params)?;
-    match crate::webui::ops::update(&state.paths, &state.config, &params.changes) {
+    let paths = state.paths.clone();
+    let config = state.config.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::webui::ops::update(&paths, &config, &params.changes)
+    })
+    .await
+    .map_err(|err| gateway_error("settings_failed", err.to_string()))?;
+    match result {
         Ok(snapshot) => to_json(snapshot),
         Err(crate::webui::ops::SettingsError::Invalid(message)) => {
             Err(gateway_error("invalid_params", message))
@@ -1171,13 +1192,18 @@ async fn runtime_status(state: &Arc<AppState>) -> Result<Value, GatewayError> {
     to_json(status)
 }
 
-fn runtime_logs(state: &AppState, params: Value) -> Result<Value, GatewayError> {
+async fn runtime_logs(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: RuntimeLogsParams = if params.is_null() {
         RuntimeLogsParams::default()
     } else {
         parse_params(params)?
     };
-    let result = crate::webui::ops::logs(&state.paths, params.limit).map_err(internal_error)?;
+    let paths = state.paths.clone();
+    let limit = params.limit;
+    let result = tokio::task::spawn_blocking(move || crate::webui::ops::logs(&paths, limit))
+        .await
+        .map_err(internal_error)?
+        .map_err(internal_error)?;
     to_json(result)
 }
 
@@ -1218,8 +1244,11 @@ async fn refresh_update_with_repo(
     }
 }
 
-fn complete_config_for_update(state: &Arc<AppState>) -> Result<(), GatewayError> {
-    let added = crate::config::Config::complete(&state.paths)
+async fn complete_config_for_update(state: &Arc<AppState>) -> Result<(), GatewayError> {
+    let paths = state.paths.clone();
+    let added = tokio::task::spawn_blocking(move || crate::config::Config::complete(&paths))
+        .await
+        .map_err(|err| gateway_error("config_failed", err.to_string()))?
         .map_err(|err| gateway_error("config_failed", format!("读取配置失败：{err:#}")))?;
     if !added.is_empty() {
         log::info!("已自动补全配置项: {}", added.join(", "));
@@ -1228,7 +1257,7 @@ fn complete_config_for_update(state: &Arc<AppState>) -> Result<(), GatewayError>
 }
 
 async fn runtime_update_check(state: &Arc<AppState>) -> Result<Value, GatewayError> {
-    complete_config_for_update(state)?;
+    complete_config_for_update(state).await?;
     let update = refresh_update(state).await?;
     to_json(RuntimeUpdateCheckResult { update })
 }
@@ -1295,7 +1324,7 @@ async fn runtime_update(state: &Arc<AppState>, params: Value) -> Result<Value, G
     } else {
         parse_params(params)?
     };
-    complete_config_for_update(state)?;
+    complete_config_for_update(state).await?;
     // Disk config, not the startup snapshot: the settings page may have just
     // written a new update_repo.
     let config = crate::config::Config::load(&state.paths)
@@ -1391,14 +1420,34 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         let paths = state.paths.clone();
         let session_id = session.id.clone();
         let id = attachment_id.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
-            crate::attachments::load_upload(&paths, &session_id, &id)
+        let stored = tokio::task::spawn_blocking(move || {
+            crate::attachments::load_upload_meta(&paths, &session_id, &id)
         })
         .await
-        .map_err(|err| gateway_error("attachment_failed", err.to_string()))?
-        .map_err(|err| gateway_error("invalid_attachment", format!("{err:#}")))?;
-        let (stored, data) = loaded;
+        .map_err(|err| {
+            log::warn!("读取附件元数据任务失败: {err}");
+            gateway_error("attachment_failed", "读取附件失败")
+        })?
+        .map_err(|err| {
+            log::warn!("读取附件元数据失败: {err:#}");
+            gateway_error("invalid_attachment", "附件不存在或无效")
+        })?;
         if stored.is_image() {
+            let paths = state.paths.clone();
+            let session_id = session.id.clone();
+            let id = attachment_id.clone();
+            let (_, data) = tokio::task::spawn_blocking(move || {
+                crate::attachments::load_upload(&paths, &session_id, &id)
+            })
+            .await
+            .map_err(|err| {
+                log::warn!("读取图片附件任务失败: {err}");
+                gateway_error("attachment_failed", "读取附件失败")
+            })?
+            .map_err(|err| {
+                log::warn!("读取图片附件失败: {err:#}");
+                gateway_error("invalid_attachment", "附件不存在或无效")
+            })?;
             images.push(crate::turn::ImageData {
                 mime: stored.mime.clone(),
                 data,
@@ -1407,6 +1456,12 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         attachments.push(stored);
     }
     let text = params.text.trim().to_string();
+    if text.len() > MAX_USER_MESSAGE_BYTES {
+        return Err(gateway_error(
+            "invalid_params",
+            format!("消息过长，上限 {MAX_USER_MESSAGE_BYTES} 字节"),
+        ));
+    }
     if text.is_empty() && attachments.is_empty() {
         return Err(gateway_error("invalid_params", "消息不能为空"));
     }
@@ -1448,12 +1503,15 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
     })?;
     spawn_turn_bridge(state.clone(), session.clone(), text, attachments, false, rx);
     if outcome.queued {
-        state.webui.publish_event(
-            &session.id,
-            ConversationEvent::QueueUpdated {
-                queue: view::queue_items(&session),
-            },
-        );
+        state
+            .webui
+            .publish_event(
+                &session.id,
+                ConversationEvent::QueueUpdated {
+                    queue: view::queue_items(&session),
+                },
+            )
+            .await;
         publish_upsert(state, &session).await;
     }
     to_json(ConversationSendResult {
@@ -1499,6 +1557,14 @@ async fn interrupt_conversation(
 
 async fn clarify_answer(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: ConversationClarifyAnswerParams = parse_params(params)?;
+    if params.values.len() > MAX_CLARIFY_VALUES
+        || params
+            .values
+            .iter()
+            .any(|value| value.len() > MAX_CLARIFY_VALUE_BYTES)
+    {
+        return Err(gateway_error("invalid_params", "澄清答案过长或数量过多"));
+    }
     let session = require_conversation(state, &params.id).await?;
     session
         .answer_clarify(&params.clarify_id, params.values)
@@ -1516,6 +1582,9 @@ async fn set_model(state: &Arc<AppState>, params: Value) -> Result<Value, Gatewa
     let model = params.model.trim();
     if model.is_empty() {
         return Err(gateway_error("invalid_params", "模型名不能为空"));
+    }
+    if model.len() > 256 {
+        return Err(gateway_error("invalid_params", "模型名过长"));
     }
     let session = require_conversation(state, &params.id).await?;
     session
@@ -1585,12 +1654,15 @@ async fn remove_queue_item(state: &Arc<AppState>, params: Value) -> Result<Value
         }
         None => false,
     };
-    state.webui.publish_event(
-        &session.id,
-        ConversationEvent::QueueUpdated {
-            queue: view::queue_items(&session),
-        },
-    );
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::QueueUpdated {
+                queue: view::queue_items(&session),
+            },
+        )
+        .await;
     publish_upsert(state, &session).await;
     to_json(OkResult { ok })
 }
@@ -1610,12 +1682,15 @@ async fn clear_queue(state: &Arc<AppState>, params: Value) -> Result<Value, Gate
             session.restore_queued_at(index, prompt);
         }
     }
-    state.webui.publish_event(
-        &session.id,
-        ConversationEvent::QueueUpdated {
-            queue: view::queue_items(&session),
-        },
-    );
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::QueueUpdated {
+                queue: view::queue_items(&session),
+            },
+        )
+        .await;
     publish_upsert(state, &session).await;
     to_json(OkResult { ok: true })
 }
@@ -1628,6 +1703,13 @@ pub(crate) fn spawn_turn_bridge(
     notice: bool,
     rx: Receiver<TurnEvent>,
 ) {
+    let info = session.info();
+    if !crate::channel::is_webui_conversation(&info.channel, &info.kind) {
+        // Dropping the receiver is safe: turn events are best-effort broadcast
+        // emissions and a cron/other-channel session has no WebUI live surface.
+        drop(rx);
+        return;
+    }
     tokio::spawn(async move {
         run_turn_bridge(state, session, user_text, attachments, notice, rx).await;
     });
@@ -1666,12 +1748,15 @@ async fn run_turn_bridge(
                 let message_id = format!("turn-{turn_id}");
                 assistant_message_id = Some(message_id.clone());
                 started = true;
-                state.webui.publish_event(
-                    &session.id,
-                    ConversationEvent::QueueUpdated {
-                        queue: view::queue_items(&session),
-                    },
-                );
+                state
+                    .webui
+                    .publish_event(
+                        &session.id,
+                        ConversationEvent::QueueUpdated {
+                            queue: view::queue_items(&session),
+                        },
+                    )
+                    .await;
                 if notice {
                     let message = view::system_message(
                         format!("后台任务通知\n\n{user_text}"),
@@ -1679,7 +1764,8 @@ async fn run_turn_bridge(
                     );
                     state
                         .webui
-                        .publish_event(&session.id, ConversationEvent::SystemMessage { message });
+                        .publish_event(&session.id, ConversationEvent::SystemMessage { message })
+                        .await;
                 } else {
                     let user_message_id = format!(
                         "user-{}",
@@ -1689,48 +1775,60 @@ async fn run_turn_bridge(
                         .iter()
                         .map(|file| view::attachment_info_from_file(&session.id, file))
                         .collect();
-                    state.webui.publish_event(
-                        &session.id,
-                        ConversationEvent::UserMessage {
-                            message: crate::webui::protocol::UserMessage {
-                                id: user_message_id,
-                                role: crate::webui::protocol::UserRole::User,
-                                text: user_text.clone(),
-                                at: now_iso(),
-                                attachments,
+                    state
+                        .webui
+                        .publish_event(
+                            &session.id,
+                            ConversationEvent::UserMessage {
+                                message: crate::webui::protocol::UserMessage {
+                                    id: user_message_id,
+                                    role: crate::webui::protocol::UserRole::User,
+                                    text: user_text.clone(),
+                                    at: now_iso(),
+                                    attachments,
+                                },
                             },
-                        },
-                    );
+                        )
+                        .await;
                 }
-                state.webui.publish_event(
-                    &session.id,
-                    ConversationEvent::AssistantStarted {
-                        message_id: message_id.clone(),
-                        turn_id: turn_id.clone(),
-                    },
-                );
+                state
+                    .webui
+                    .publish_event(
+                        &session.id,
+                        ConversationEvent::AssistantStarted {
+                            message_id: message_id.clone(),
+                            turn_id: turn_id.clone(),
+                        },
+                    )
+                    .await;
                 publish_upsert(&state, &session).await;
             }
             TurnEvent::Text { text, .. } if started => {
                 if let Some(message_id) = &assistant_message_id {
-                    state.webui.publish_event(
-                        &session.id,
-                        ConversationEvent::TextDelta {
-                            message_id: message_id.clone(),
-                            delta: text,
-                        },
-                    );
+                    state
+                        .webui
+                        .publish_event(
+                            &session.id,
+                            ConversationEvent::TextDelta {
+                                message_id: message_id.clone(),
+                                delta: text,
+                            },
+                        )
+                        .await;
                 }
             }
             TurnEvent::Reasoning { text, .. } if started => {
                 if let Some(message_id) = &assistant_message_id {
-                    state.webui.publish_event(
-                        &session.id,
-                        ConversationEvent::ReasoningDelta {
-                            message_id: message_id.clone(),
-                            delta: text,
-                        },
-                    );
+                    state
+                        .webui
+                        .publish_event(
+                            &session.id,
+                            ConversationEvent::ReasoningDelta {
+                                message_id: message_id.clone(),
+                                delta: text,
+                            },
+                        )
+                        .await;
                 }
             }
             TurnEvent::ToolStarted {
@@ -1744,17 +1842,20 @@ async fn run_turn_bridge(
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
-                state.webui.publish_event(
-                    &session.id,
-                    ConversationEvent::ToolStarted {
-                        message_id,
-                        call_id,
-                        name,
-                        arguments,
-                        index: index as u32,
-                        total: total as u32,
-                    },
-                );
+                state
+                    .webui
+                    .publish_event(
+                        &session.id,
+                        ConversationEvent::ToolStarted {
+                            message_id,
+                            call_id,
+                            name,
+                            arguments,
+                            index: index as u32,
+                            total: total as u32,
+                        },
+                    )
+                    .await;
             }
             TurnEvent::ToolCompleted {
                 turn_id,
@@ -1774,16 +1875,19 @@ async fn run_turn_bridge(
                     ToolStatus::Error
                 };
                 let todo_changed = ok && name == "todo_list";
-                state.webui.publish_event(
-                    &session.id,
-                    ConversationEvent::ToolCompleted {
-                        message_id,
-                        call_id,
-                        name,
-                        status,
-                        duration_ms,
-                    },
-                );
+                state
+                    .webui
+                    .publish_event(
+                        &session.id,
+                        ConversationEvent::ToolCompleted {
+                            message_id,
+                            call_id,
+                            name,
+                            status,
+                            duration_ms,
+                        },
+                    )
+                    .await;
                 if todo_changed {
                     publish_todos(&state, &session.id).await;
                 }
@@ -1798,20 +1902,23 @@ async fn run_turn_bridge(
                 ..
             } if started => {
                 if let Some(message_id) = &assistant_message_id {
-                    state.webui.publish_event(
-                        &session.id,
-                        ConversationEvent::ClarifyRequested {
-                            message_id: message_id.clone(),
-                            clarify: PendingClarify {
-                                clarify_id,
-                                question,
-                                choices: view::clarify_choices_info(&choices),
-                                multi_select,
-                                index: index as u32,
-                                total: total as u32,
+                    state
+                        .webui
+                        .publish_event(
+                            &session.id,
+                            ConversationEvent::ClarifyRequested {
+                                message_id: message_id.clone(),
+                                clarify: PendingClarify {
+                                    clarify_id,
+                                    question,
+                                    choices: view::clarify_choices_info(&choices),
+                                    multi_select,
+                                    index: index as u32 + 1,
+                                    total: total as u32,
+                                },
                             },
-                        },
-                    );
+                        )
+                        .await;
                 }
             }
             TurnEvent::ClarifySettled {
@@ -1819,26 +1926,32 @@ async fn run_turn_bridge(
                 reason,
                 detail,
             } if started => {
-                state.webui.publish_event(
-                    &session.id,
-                    ConversationEvent::ClarifySettled {
-                        clarify_id,
-                        reason: ClarifyReason::parse(&reason),
-                        detail,
-                    },
-                );
+                state
+                    .webui
+                    .publish_event(
+                        &session.id,
+                        ConversationEvent::ClarifySettled {
+                            clarify_id,
+                            reason: ClarifyReason::parse(&reason),
+                            detail,
+                        },
+                    )
+                    .await;
             }
             TurnEvent::FileSent { turn_id, file } if started => {
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
-                state.webui.publish_event(
-                    &session.id,
-                    ConversationEvent::AttachmentAdded {
-                        message_id,
-                        attachment: view::attachment_info_from_file(&session.id, &file),
-                    },
-                );
+                state
+                    .webui
+                    .publish_event(
+                        &session.id,
+                        ConversationEvent::AttachmentAdded {
+                            message_id,
+                            attachment: view::attachment_info_from_file(&session.id, &file),
+                        },
+                    )
+                    .await;
             }
             TurnEvent::Usage {
                 turn_id,
@@ -1848,19 +1961,22 @@ async fn run_turn_bridge(
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
-                state.webui.publish_event(
-                    &session.id,
-                    ConversationEvent::Usage {
-                        message_id,
-                        usage: UsageInfo {
-                            prompt_tokens: usage.prompt_tokens,
-                            completion_tokens: usage.completion_tokens,
-                            total_tokens: usage.total_tokens,
-                            cached_tokens: usage.cached_tokens,
-                            cost_usd: estimated_cost_usd,
+                state
+                    .webui
+                    .publish_event(
+                        &session.id,
+                        ConversationEvent::Usage {
+                            message_id,
+                            usage: UsageInfo {
+                                prompt_tokens: usage.prompt_tokens,
+                                completion_tokens: usage.completion_tokens,
+                                total_tokens: usage.total_tokens,
+                                cached_tokens: usage.cached_tokens,
+                                cost_usd: estimated_cost_usd,
+                            },
                         },
-                    },
-                );
+                    )
+                    .await;
             }
             TurnEvent::Completed { turn_id, .. } if started => {
                 let message_id = assistant_message_id
@@ -1868,7 +1984,8 @@ async fn run_turn_bridge(
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
                 state
                     .webui
-                    .publish_event(&session.id, ConversationEvent::Completed { message_id });
+                    .publish_event(&session.id, ConversationEvent::Completed { message_id })
+                    .await;
                 publish_upsert(&state, &session).await;
                 break;
             }
@@ -1882,10 +1999,13 @@ async fn run_turn_bridge(
                     "lease_lost" => "回合租约丢失".to_string(),
                     other => other.to_string(),
                 };
-                state.webui.publish_event(
-                    &session.id,
-                    ConversationEvent::Interrupted { message_id, reason },
-                );
+                state
+                    .webui
+                    .publish_event(
+                        &session.id,
+                        ConversationEvent::Interrupted { message_id, reason },
+                    )
+                    .await;
                 publish_upsert(&state, &session).await;
                 break;
             }
@@ -1895,7 +2015,8 @@ async fn run_turn_bridge(
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
                 state
                     .webui
-                    .publish_event(&session.id, ConversationEvent::Failed { message_id, error });
+                    .publish_event(&session.id, ConversationEvent::Failed { message_id, error })
+                    .await;
                 publish_upsert(&state, &session).await;
                 break;
             }
@@ -1960,17 +2081,21 @@ pub(crate) fn spawn_compaction_bridge(
             }
         }
         if let Ok(detail) = view::conversation_detail(&state, &session).await {
-            state.webui.publish_event(
-                &session.id,
-                ConversationEvent::Snapshot {
-                    conversation: Box::new(detail),
-                },
-            );
+            state
+                .webui
+                .publish_event(
+                    &session.id,
+                    ConversationEvent::Snapshot {
+                        conversation: Box::new(detail),
+                    },
+                )
+                .await;
         }
         if let Some(message) = notice {
             state
                 .webui
-                .publish_event(&session.id, ConversationEvent::SystemMessage { message });
+                .publish_event(&session.id, ConversationEvent::SystemMessage { message })
+                .await;
         }
         publish_upsert(&state, &session).await;
     });
@@ -1982,7 +2107,8 @@ async fn publish_todos(state: &AppState, session_id: &str) {
             let todos = rows.iter().map(view::todo_info).collect();
             state
                 .webui
-                .publish_event(session_id, ConversationEvent::TodoUpdated { todos });
+                .publish_event(session_id, ConversationEvent::TodoUpdated { todos })
+                .await;
         }
         Err(err) => log::warn!("读取 todo 快照失败（{session_id}）: {err:#}"),
     }

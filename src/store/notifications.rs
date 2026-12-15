@@ -99,6 +99,77 @@ impl Store {
         Ok(result.rows_affected())
     }
 
+    /// Delete cron notifications in `channel` whose job no longer exists for
+    /// that channel, before applying pagination so pages stay dense and
+    /// unread counts stay truthful.
+    pub async fn delete_orphan_cron_notifications(
+        &self,
+        channel: &str,
+        job_ids: &[String],
+    ) -> Result<u64> {
+        let result = if job_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM notifications
+                 WHERE channel = ? AND kind LIKE 'cron_%' AND source_job_id IS NOT NULL",
+            )
+            .bind(channel)
+            .execute(&self.pool)
+            .await?
+        } else {
+            let placeholders = std::iter::repeat_n("?", job_ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "DELETE FROM notifications
+                 WHERE channel = ? AND kind LIKE 'cron_%' AND source_job_id IS NOT NULL
+                   AND source_job_id NOT IN ({placeholders})"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            query = query.bind(channel);
+            for job_id in job_ids {
+                query = query.bind(job_id);
+            }
+            query.execute(&self.pool).await?
+        };
+        Ok(result.rows_affected())
+    }
+
+    /// Drop links to a deleted session while keeping the notification body.
+    pub async fn clear_notification_session_refs(&self, session_id: &str) -> Result<u64> {
+        let result = sqlx::query(
+            "UPDATE notifications
+             SET source_session_id = NULL, files_json = NULL
+             WHERE source_session_id = ?",
+        )
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Keep only the newest `keep` notifications per channel.
+    pub async fn prune_notifications(&self, keep: i64) -> Result<u64> {
+        if keep <= 0 {
+            return Ok(0);
+        }
+        let result = sqlx::query(
+            "DELETE FROM notifications WHERE id IN (
+                 SELECT id FROM (
+                     SELECT id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY channel
+                                ORDER BY created_at DESC, id DESC
+                            ) AS rn
+                     FROM notifications
+                 ) WHERE rn > ?
+             )",
+        )
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn mark_all_notifications_read(&self, channel: &str) -> Result<u64> {
         let result = sqlx::query(
             "UPDATE notifications SET read_at = ?

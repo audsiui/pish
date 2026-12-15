@@ -423,6 +423,33 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       }
       if (event.type === 'conversation_removed') {
         setConversations((prev) => prev.filter((item) => item.id !== event.id));
+        setDetail((prev) => (prev && prev.meta.id === event.id ? null : prev));
+        return;
+      }
+      if (event.type === 'reconnected') {
+        void backend
+          .listConversations({ limit: CONVERSATION_PAGE_SIZE, offset: 0 })
+          .then((result) => {
+            if (disposed) return;
+            setConversations(result.conversations);
+            setConversationsHasMore(result.hasMore);
+          })
+          .catch(() => undefined);
+        void backend
+          .listNotifications({ limit: NOTIFICATION_PAGE_SIZE, offset: 0 })
+          .then((result) => {
+            if (disposed) return;
+            setNotifications(result.notifications);
+            setUnreadCount(result.unreadCount);
+            setNotificationsHasMore(result.notifications.length >= NOTIFICATION_PAGE_SIZE);
+          })
+          .catch(() => undefined);
+        void backend
+          .listSkills()
+          .then((loaded) => {
+            if (!disposed) setSkills(loaded);
+          })
+          .catch(() => undefined);
         return;
       }
       if (event.type === 'notification_created') {
@@ -528,7 +555,10 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     void (async () => {
       try {
         const loaded = await backend.getConversation(activeId);
-        if (disposed) return;
+        if (disposed) {
+          backend.releaseConversation(activeId);
+          return;
+        }
         setDetail(loaded);
         unsubscribe = backend.subscribe(activeId, (event) => {
           if (disposed) return;

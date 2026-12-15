@@ -129,8 +129,10 @@ pub(crate) async fn start_notice_turn(
             }
             return Err(err);
         }
+        let info = session.info();
         if matches!(origin.as_ref(), Some(ChannelRoute::WebUi { .. }))
             && state.config.webui.enabled()
+            && crate::channel::is_webui_conversation(&info.channel, &info.kind)
         {
             crate::webui::spawn_turn_bridge(
                 state.clone(),
@@ -171,7 +173,11 @@ pub(crate) async fn start_notice_turn(
     }
     // Start the wire consumer only after the admission is durable; otherwise a
     // cancelled or failed enqueue still sends the fallback to the user.
-    if matches!(origin.as_ref(), Some(ChannelRoute::WebUi { .. })) && state.config.webui.enabled() {
+    let info = session.info();
+    if matches!(origin.as_ref(), Some(ChannelRoute::WebUi { .. }))
+        && state.config.webui.enabled()
+        && crate::channel::is_webui_conversation(&info.channel, &info.kind)
+    {
         crate::webui::spawn_turn_bridge(state.clone(), session.clone(), text, Vec::new(), true, rx);
     } else {
         tokio::spawn(deliver_notice_events(

@@ -112,7 +112,10 @@ pub fn build_subagent_system_prompt(
     }
     blocks.push(text::SUBAGENT_COMPLETION_GUIDANCE.to_string());
     if toolsets::allows(toolsets, "skill_view") {
-        blocks.push(text::SKILLS_GUIDANCE.to_string());
+        blocks.push(
+            "Use skills_list and skill_view only if the task needs an existing skill; do not modify skills."
+                .to_string(),
+        );
     }
     blocks.join("\n\n")
 }

@@ -10,12 +10,12 @@ pub(crate) enum ReviewKind {
 /// Shared by the memory-only and combined prompts: three stores, and the fork
 /// must pick the right one for each fact.
 const MEMORY_ROUTING_BLOCK: &str = "\
-THREE stores — route each fact to exactly one:
-  • USER.md (memory tool, target='user'): who the user is — persona, preferences, communication and work style, personal details, and expectations about your behavior.
+Route each fact to exactly one of three stores:
+  • USER.md (memory tool, target='user'): who the user is — persona, communication and work style, personal details, and cross-cutting expectations not owned by a task-specific skill. Do not copy task-specific style or workflow preferences here; they belong in the governing skill.
   • MEMORY.md (memory tool, target='memory'): standing environment facts, conventions and gotchas that matter every session; keep it to short rules and summaries.
   • Memory references (memory_ref_manage): durable exact details — paths, commands, IDs, dates, error strings, decisions and their reasons. The index appears in the system prompt when refs exist (a truncated index points to memory_refs_list); bodies load only with memory_view(name).
 
-A standing rule and its exact evidence are two deliberately linked records: the rule in MEMORY.md, the verbatim evidence in a ref. A fact stale within a week belongs in session history, not core memory or a ref.
+A standing rule and its exact evidence are two linked records — the rule in MEMORY.md, the verbatim evidence in a ref; do not copy the same detail into both. A fact stale within a week belongs in session history, not core memory or a ref.
 
 Save only facts GROUNDED in this conversation — a user message or tool result you can point to. Never infer the user's traits, skill level, role, mood or preferences from topic, tone or tools used, and never turn a one-off request into a standing preference (in any store) unless the user marked it general ('always', 'from now on', 'remember') or stated a standing like/dislike ('I hate X', 'stop doing Y'). If unsure, leave it out — a wrong fact misleads every future session.
 
@@ -61,7 +61,7 @@ pub(crate) fn prompt_for(kind: ReviewKind) -> &'static str {
 fn memory_prompt() -> &'static str {
     static PROMPT: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "Review the conversation above and consider saving to memory if appropriate.\n\nMemory has {MEMORY_ROUTING_BLOCK}If something stands out, save it in the matching store. If nothing is worth saving, just say 'Nothing to save.' and stop."
+            "Review the conversation above and consider saving to memory if appropriate.\n\n{MEMORY_ROUTING_BLOCK}If something stands out, save it in the matching store. If nothing is worth saving, just say 'Nothing to save.' and stop."
         )
     });
     PROMPT.as_str()
@@ -70,7 +70,7 @@ fn memory_prompt() -> &'static str {
 fn skill_prompt() -> &'static str {
     static PROMPT: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "Review the conversation above and update the skill library. Be ACTIVE — most sessions produce at least one skill update, even if small. A pass that does nothing is a missed learning opportunity, not a neutral outcome.\n\n\
+            "Review the conversation above and update the skill library only when a concrete, reusable lesson emerged or an existing skill needs correcting. A pass with no real signal should leave the library unchanged.\n\n\
 Target shape of the library: CLASS-LEVEL skills, each with a SKILL.md of always-on rules and a small `references/` set of topical depth. Not a flat list of narrow one-session skills, and not an umbrella hoarding a references/ file per session. This shapes HOW you update, not WHETHER you update.\n\n\
 {LESSON_LAYER_BLOCK}\
 Signals to look for (any one of these warrants action):
@@ -91,11 +91,11 @@ Preference order — prefer the earliest action that fits, but do pick one when 
 
 This review refuses patch, edit, write_file and remove_file on an existing skill or supporting file until you load it with skill_view(name) in this review (pass file_path for a supporting file); content quoted earlier in the transcript may be stale. New skills and new supporting files need no prior read.
 
-User-preference embedding (important): when the user expressed a style/format/workflow preference, the update belongs in the SKILL.md body, not just in memory. Memory captures 'who the user is and what the current situation and state of your operations are'; skills capture 'how to do this class of task for this user'. When they complain about how you handled a task, the skill that governs that task needs to carry the lesson.
+User-preference embedding (important): when the user expressed a style/format/workflow preference for a task class, put the lesson in the SKILL.md body of the skill that governs that task, not duplicated in memory. If no skill owns the preference, store the cross-cutting preference in USER.md instead. Memory captures 'who the user is and what the current situation and state of your operations are'; skills capture 'how to do this class of task for this user'.
 
 If two existing skills overlap, note it in your reply — pish has no automatic curator. Never delete a skill here.
 
-Do NOT capture{DO_NOT_CAPTURE_BLOCK}'Nothing to save.' is a real option but should NOT be the default. If the session ran smoothly with no corrections and produced no new technique, just say 'Nothing to save.' and stop. Otherwise, act."
+Do NOT capture{DO_NOT_CAPTURE_BLOCK}'Nothing to save.' is a valid outcome when the session produced no reusable lesson; if a signal above fired, act rather than decline by default."
         )
     });
     PROMPT.as_str()
@@ -106,7 +106,7 @@ fn combined_prompt() -> &'static str {
         format!(
             "Review the conversation above and update two things:\n\n\
 **Memory**: {MEMORY_ROUTING_BLOCK}\
-**Skills**: how to do this class of task. Be ACTIVE — most sessions produce at least one skill update. A pass that does nothing is a missed learning opportunity, not a neutral outcome.\n\n\
+**Skills**: how to do this class of task. Update skills only when a concrete, reusable lesson emerged or an existing skill needs correcting; a pass with no real signal should leave the library unchanged.\n\n\
 Target shape of the skill library: CLASS-LEVEL skills with a SKILL.md of always-on rules and a small `references/` set of topical depth — not narrow one-session skills, and not an umbrella hoarding a references/ file per session.\n\n\
 {LESSON_LAYER_BLOCK}\
 Signals that warrant a skill update (any one is enough):
@@ -127,7 +127,7 @@ User-preference embedding: when the user complains about how you handled a task,
 If two existing skills overlap, note it in your reply — pish has no automatic curator. Never delete a skill here.
 
 Do NOT capture as skills{DO_NOT_CAPTURE_BLOCK}\
-Act on whichever of the two dimensions has real signal. If genuinely nothing stands out on either, say 'Nothing to save.' and stop — but don't reach for that conclusion as a default."
+Act on whichever of the two dimensions has real signal. If neither dimension has a grounded signal, say 'Nothing to save.' and stop."
         )
     });
     PROMPT.as_str()

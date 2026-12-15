@@ -176,10 +176,42 @@ pub(crate) async fn finish(
     {
         state.persistence_error = Some(err);
     }
-    if let Some(runtime) = runtime {
-        // A tool may have produced a file after the last saved assistant row.
-        // Emit the live event even if there is no new row left to attach it to.
-        let _ = super::take_pending_files(ctx, runtime);
+    if let Some(runtime) = runtime
+        && let Some(files_json) = super::take_pending_files(ctx, runtime)
+    {
+        // Content-filter and context-overflow exits intentionally skip the
+        // normal assistant row. Keep the files reachable by attaching them to
+        // the current turn's assistant row, or a minimal file-only boundary.
+        let attached = match store
+            .append_files_to_current_assistant(&ctx.session.id, &files_json)
+            .await
+        {
+            Ok(attached) => attached,
+            Err(err) => {
+                log::warn!("附加待发文件到当前助手消息失败: {err:#}");
+                false
+            }
+        };
+        if !attached
+            && let Err(err) = ctx
+                .session
+                .push_message_meta(
+                    &store,
+                    "assistant",
+                    "",
+                    None,
+                    None,
+                    None,
+                    MessageMeta {
+                        finish_reason: Some("files_attached".to_string()),
+                        files_json: Some(files_json),
+                        ..Default::default()
+                    },
+                )
+                .await
+        {
+            log::warn!("保存待发文件边界消息失败: {err:#}");
+        }
     }
     if let TurnExit::Failed { error } = &mut exit
         && let Some(persist_error) = state.persistence_error.as_ref()

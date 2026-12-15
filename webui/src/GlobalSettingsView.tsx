@@ -580,10 +580,10 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
       setPricingDraft(nextPricing ? (nextPricing.entries ?? []) : null);
       if (next.restartRequired) {
         message.success('配置已保存；重启 daemon 后生效');
-        setStatus((prev) => (prev ? { ...prev, restartRequired: true } : prev));
       } else {
         message.success('配置已保存');
       }
+      setStatus((prev) => (prev ? { ...prev, restartRequired: next.restartRequired } : prev));
     } catch (error) {
       const detail = describeError(error);
       setSaveError(detail);

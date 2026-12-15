@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::{Notify, Semaphore};
@@ -33,6 +33,7 @@ pub struct CronService {
     pub trigger_tx: UnboundedSender<CronTrigger>,
     pub in_flight: Mutex<HashMap<String, InFlight>>,
     pub parallel: Option<Arc<Semaphore>>,
+    deleting: Mutex<HashSet<String>>,
     cancel_root: CancellationToken,
     shutting_down: std::sync::atomic::AtomicBool,
 }
@@ -58,6 +59,7 @@ impl CronService {
             trigger_tx,
             in_flight: Mutex::new(HashMap::new()),
             parallel,
+            deleting: Mutex::new(HashSet::new()),
             cancel_root: CancellationToken::new(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
         });
@@ -71,6 +73,14 @@ impl CronService {
     /// Register a run and hand back its cancellation token.
     pub fn begin(&self, job_id: &str, execution_id: &str) -> Result<CancellationToken> {
         let mut in_flight = self.in_flight.lock().expect("lock poisoned");
+        if self
+            .deleting
+            .lock()
+            .expect("lock poisoned")
+            .contains(job_id)
+        {
+            bail!("job is being deleted");
+        }
         if in_flight.contains_key(job_id) {
             bail!("job is already running");
         }
@@ -86,9 +96,17 @@ impl CronService {
         Ok(cancel)
     }
 
-    /// Mark a run finished and wake anyone waiting on it.
-    pub fn finish(&self, job_id: &str) {
-        let removed = self.in_flight.lock().expect("lock poisoned").remove(job_id);
+    /// Mark a run finished and wake anyone waiting on it. Only the execution
+    /// that owns the slot may release it; a losing concurrent dispatch must
+    /// never remove the winner's in-flight entry.
+    pub fn finish(&self, job_id: &str, execution_id: &str) {
+        let removed = {
+            let mut in_flight = self.in_flight.lock().expect("lock poisoned");
+            let owned = in_flight
+                .get(job_id)
+                .is_some_and(|entry| entry.execution_id == execution_id);
+            owned.then(|| in_flight.remove(job_id)).flatten()
+        };
         if let Some(in_flight) = removed {
             log::debug!(
                 "cron job {job_id} finished (execution {})",
@@ -103,6 +121,18 @@ impl CronService {
             .lock()
             .expect("lock poisoned")
             .contains_key(job_id)
+    }
+
+    /// Prevent new dispatches while a job is being deleted.
+    pub fn mark_deleting(&self, job_id: &str) {
+        self.deleting
+            .lock()
+            .expect("lock poisoned")
+            .insert(job_id.to_string());
+    }
+
+    pub fn unmark_deleting(&self, job_id: &str) {
+        self.deleting.lock().expect("lock poisoned").remove(job_id);
     }
 
     pub fn running_ids(&self) -> Vec<String> {
@@ -130,19 +160,22 @@ impl CronService {
 
     /// Cancel a run and wait up to `timeout` for it to record its outcome.
     pub async fn cancel_and_wait(&self, job_id: &str, timeout: std::time::Duration) -> bool {
-        let Some(done) = ({
+        let Some(notified) = ({
             let in_flight = self.in_flight.lock().expect("lock poisoned");
             match in_flight.get(job_id) {
                 Some(entry) => {
                     entry.cancel.cancel();
-                    Some(entry.done.clone())
+                    // Register the waiter while still holding the registry lock:
+                    // a finish between lock release and first poll would otherwise
+                    // wake nobody and stall deletion for the full timeout.
+                    Some(entry.done.clone().notified_owned())
                 }
                 None => None,
             }
         }) else {
             return false;
         };
-        tokio::time::timeout(timeout, done.notified()).await.is_ok()
+        tokio::time::timeout(timeout, notified).await.is_ok()
     }
 
     /// Cancel every run; used when the daemon is shutting down.
@@ -162,7 +195,10 @@ impl CronService {
     /// Incident de-duplication window for repeated failure alerts.
     pub fn repeat_alert_after(&self) -> Option<std::time::Duration> {
         let hours = self.cfg.failure_repeat_alert_hours;
-        (hours > 0.0).then(|| std::time::Duration::from_secs_f64(hours * 3600.0))
+        if !hours.is_finite() || hours <= 0.0 {
+            return None;
+        }
+        std::time::Duration::try_from_secs_f64(hours * 3600.0).ok()
     }
 }
 
@@ -202,7 +238,7 @@ mod tests {
         assert!(cron.cancel("job-1"));
         assert!(token.is_cancelled());
         assert!(!cron.cancel("missing"));
-        cron.finish("job-1");
+        cron.finish("job-1", "exec-1");
         assert!(!cron.is_running("job-1"));
 
         let _ = std::fs::remove_dir_all(root);

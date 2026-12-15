@@ -288,8 +288,10 @@ pub(crate) async fn restore_queued_admissions_with(
                 sender.clone(),
             ));
         }
+        let session_info = session.info();
         if matches!(origin.as_ref(), Some(ChannelRoute::WebUi { .. }))
             && state.config.webui.enabled()
+            && crate::channel::is_webui_conversation(&session_info.channel, &session_info.kind)
             && let Some(rx) = deferred_rx.take()
         {
             let attachments =

@@ -897,7 +897,7 @@ async fn cronjob_tool_create_list_pause_run_cancel() {
     .await;
     let cancelled: Value = serde_json::from_str(&cancelled).unwrap();
     assert_eq!(cancelled["ok"], true, "{cancelled}");
-    state.cron.finish(&job_id);
+    state.cron.finish(&job_id, "exec-test");
 
     let cancelled = tools::execute(
         &runtime,

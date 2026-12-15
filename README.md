@@ -60,7 +60,7 @@ pish update                # 更新 pish（aic 用 aic update）
 ## 配置
 
 配置文件：`~/.pish/config.json`（或 `$PISH_HOME/config.json`）。  
-主要配置：`api_base`、`api_key`、`model`、`context_window`、`workspace`、`preset`、`telegram.*`、`update_repo`、`reasoning_effort`。
+主要配置：`api_base`、`api_key`、`model`、`context_window`、`workspace`、`preset`、`telegram.*`、`webui.*`、`update_repo`、`reasoning_effort`。
 
 - `preset`：新会话使用的人格预设名，默认 `default`；空字符串或读不到文件时不注入人格。
 - `~/.pish/presets/<name>.json`：预设文件，顶层是 `role`/`content`/可选 `reasoning` 的消息数组；`reasoning` 只用于 assistant，并同时回放到 `reasoning_content` 与 `reasoning`；首次运行/`setup` 生成 `default.json`。
@@ -68,8 +68,23 @@ pish update                # 更新 pish（aic 用 aic update）
 - `~/.pish/skills/pish-guide/SKILL.md`：默认使用指南，`setup` 生成。
 - `update_repo` 默认 `audsiui/pish`；`aic` 独立发版和更新。
 
-## 从源码构建
+## WebUI
+
+WebUI 默认关闭。启用并启动 daemon：
 
 ```bash
+pish config set webui.enabled true
+pish restart
+```
+
+默认监听 `127.0.0.1:8787`，也可配置 `webui.host`、`webui.port`。登录 token 来自 `webui.token`、
+环境变量 `PISH_WEBUI_TOKEN`，或首次启动时生成的 `$PISH_HOME/webui.token` 文件。
+
+## 从源码构建
+
+`webui/dist` 不入库；编译 Rust 前可先构建前端（未构建时二进制仍可编译，但 WebUI 页面会提示尚未构建）：
+
+```bash
+cd webui && pnpm install --frozen-lockfile && pnpm build && cd ..
 cargo build --release
 ```

@@ -291,6 +291,38 @@ impl Store {
         Ok(rows)
     }
 
+    /// Attach files to the latest assistant row created after the current
+    /// turn's last user row. Returns false when that row does not exist.
+    pub async fn append_files_to_current_assistant(
+        &self,
+        session_id: &str,
+        files_json: &str,
+    ) -> Result<bool> {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT id, files_json FROM messages
+             WHERE session_id = ? AND role = 'assistant' AND archived = 0
+               AND seq > COALESCE((
+                   SELECT MAX(seq) FROM messages
+                   WHERE session_id = ? AND role = 'user' AND archived = 0
+               ), 0)
+             ORDER BY seq DESC, id DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((id, existing)) = row else {
+            return Ok(false);
+        };
+        let merged = crate::attachments::merge_stored_files(existing.as_deref(), Some(files_json));
+        sqlx::query("UPDATE messages SET files_json = ? WHERE id = ?")
+            .bind(merged)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(true)
+    }
+
     pub async fn has_visible_messages_before(&self, session_id: &str, seq: i64) -> Result<bool> {
         let found: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM messages

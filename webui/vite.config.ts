@@ -13,6 +13,15 @@ export default defineConfig({
         target: backend,
         ws: true,
         changeOrigin: true,
+        configure: (proxy) => {
+          // Match the backend's origin guard: rewrite the dev-server Origin to
+          // the backend authority for both HTTP and WebSocket upgrades.
+          const rewriteOrigin = (proxyReq: { setHeader(name: string, value: string): void }) => {
+            proxyReq.setHeader('origin', backend)
+          }
+          proxy.on('proxyReq', rewriteOrigin)
+          proxy.on('proxyReqWs', rewriteOrigin)
+        },
       },
     },
   },

@@ -233,6 +233,7 @@ impl ProcessRegistry {
         Ok(info)
     }
 
+    #[cfg(test)]
     pub async fn list(&self) -> Vec<ProcessInfo> {
         let states = {
             let inner = self.inner.lock().await;
@@ -265,72 +266,65 @@ impl ProcessRegistry {
     }
 
     /// Status plus only the output produced since the previous poll.
+    #[cfg(test)]
     pub async fn poll(&self, id: &str) -> Result<ProcessOutput> {
-        let state = self.state(id).await?;
-        let mut state = state.lock().await;
-        let fresh = take_poll_output(&mut state);
-        let output = strip_ansi_escapes::strip_str(&fresh);
-        let output = if state.truncated {
-            format!("[...truncated...]\n{output}")
-        } else {
-            output
-        };
-        Ok(ProcessOutput {
-            info: state.info.clone(),
-            output,
-        })
+        poll_state(self.state(id).await?).await
+    }
+
+    /// Status plus only the output produced since the previous poll, limited
+    /// to a process owned by `session_id`.
+    pub async fn poll_for_session(&self, session_id: &str, id: &str) -> Result<ProcessOutput> {
+        poll_state(self.state_for_session(session_id, id).await?).await
     }
 
     /// Paged output: `offset` lines skipped, then `limit` lines returned.
+    #[cfg(test)]
     pub async fn log(
         &self,
         id: &str,
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<ProcessOutput> {
-        let state = self.state(id).await?;
-        let state = state.lock().await;
-        let output = stripped_output(&state);
-        let page = page_lines(
-            &output,
-            offset.unwrap_or(0),
-            limit.unwrap_or(200).clamp(1, 5000),
-        );
-        Ok(ProcessOutput {
-            info: state.info.clone(),
-            output: page,
-        })
+        log_state(self.state(id).await?, offset, limit).await
+    }
+
+    /// Paged output limited to a process owned by `session_id`.
+    pub async fn log_for_session(
+        &self,
+        session_id: &str,
+        id: &str,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<ProcessOutput> {
+        log_state(self.state_for_session(session_id, id).await?, offset, limit).await
     }
 
     /// Block until the process finishes, `timeout` elapses, or the turn is
     /// cancelled. The bool is `true` when the wait timed out.
+    #[cfg(test)]
     pub async fn wait(
         &self,
         id: &str,
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<(ProcessOutput, bool)> {
-        let shared = self.state(id).await?;
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if cancel.is_cancelled() {
-                anyhow::bail!("命令已中断");
-            }
-            {
-                let state = shared.lock().await;
-                if state.info.status != ProcessStatus::Running {
-                    return Ok((process_snapshot(&state), false));
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let state = shared.lock().await;
-                return Ok((process_snapshot(&state), true));
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => anyhow::bail!("命令已中断"),
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
-        }
+        wait_state(self.state(id).await?, timeout, cancel).await
+    }
+
+    /// Wait for a process owned by `session_id`.
+    pub async fn wait_for_session(
+        &self,
+        session_id: &str,
+        id: &str,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(ProcessOutput, bool)> {
+        wait_state(
+            self.state_for_session(session_id, id).await?,
+            timeout,
+            cancel,
+        )
+        .await
     }
 
     /// Kill every running background process owned by one session. The watcher
@@ -370,17 +364,20 @@ impl ProcessRegistry {
     }
 
     /// Write raw text to the process stdin; `submit` appends a newline.
+    #[cfg(test)]
     pub async fn write(&self, id: &str, data: &str, submit: bool) -> Result<()> {
         let state = self.state(id).await?;
         write_state(state, data, submit).await
     }
 
     /// Close the process stdin (EOF) without killing the process.
+    #[cfg(test)]
     pub async fn close(&self, id: &str) -> Result<()> {
         let state = self.state(id).await?;
         close_state(state).await
     }
 
+    #[cfg(test)]
     pub async fn kill(&self, id: &str) -> Result<ProcessInfo> {
         let state = self.state(id).await?;
         let mut state = state.lock().await;
@@ -488,6 +485,66 @@ impl ProcessRegistry {
                 break;
             }
             inner.remove(&id);
+        }
+    }
+}
+
+async fn poll_state(state: Arc<Mutex<ProcessState>>) -> Result<ProcessOutput> {
+    let mut state = state.lock().await;
+    let fresh = take_poll_output(&mut state);
+    let output = strip_ansi_escapes::strip_str(&fresh);
+    let output = if state.truncated {
+        format!("[...truncated...]\n{output}")
+    } else {
+        output
+    };
+    Ok(ProcessOutput {
+        info: state.info.clone(),
+        output,
+    })
+}
+
+async fn log_state(
+    state: Arc<Mutex<ProcessState>>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<ProcessOutput> {
+    let state = state.lock().await;
+    let output = stripped_output(&state);
+    let page = page_lines(
+        &output,
+        offset.unwrap_or(0),
+        limit.unwrap_or(200).clamp(1, 5000),
+    );
+    Ok(ProcessOutput {
+        info: state.info.clone(),
+        output: page,
+    })
+}
+
+async fn wait_state(
+    shared: Arc<Mutex<ProcessState>>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(ProcessOutput, bool)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cancel.is_cancelled() {
+            anyhow::bail!("命令已中断");
+        }
+        {
+            let state = shared.lock().await;
+            if state.info.status != ProcessStatus::Running {
+                return Ok((process_snapshot(&state), false));
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let state = shared.lock().await;
+            return Ok((process_snapshot(&state), true));
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => anyhow::bail!("命令已中断"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
     }
 }

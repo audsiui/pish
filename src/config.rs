@@ -102,6 +102,9 @@ fn default_album_debounce_ms() -> u64 {
 /// the intake alike. A longer wait only delays a picture that was never part of
 /// an album, and `config get` must agree with what the intake will do.
 pub(crate) const ALBUM_DEBOUNCE_MAX_MS: u64 = 10_000;
+/// Upper bound for repeated failure alerts (~100 years). Keeps the duration
+/// well inside `std::time::Duration` and `chrono::Duration` ranges.
+pub(crate) const MAX_FAILURE_REPEAT_ALERT_HOURS: f64 = 876_000.0;
 
 fn parse_bool_value(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -646,11 +649,14 @@ impl Config {
     /// applied only to the validation clone).
     pub(crate) fn validate_for_start(mut self, paths: &PishPaths) -> Result<Self> {
         self.workspace = Self::resolve_workspace(paths, &self.workspace);
+        // Validate the file itself too: an environment override must not mask
+        // a disk value that would fail later when the service restarts
+        // without that environment.
+        self.validate()?;
         let mut startup = self.clone();
         startup.apply_env();
         startup.workspace = Self::resolve_workspace(paths, &startup.workspace);
         startup.validate()?;
-        self.normalize();
         Ok(self)
     }
 
@@ -675,6 +681,10 @@ impl Config {
         }
         self.telegram.album_debounce_ms =
             self.telegram.album_debounce_ms.min(ALBUM_DEBOUNCE_MAX_MS);
+        self.clarify_timeout_seconds = self.clarify_timeout_seconds.clamp(30, 1800);
+        if self.cron.max_parallel_jobs == Some(0) {
+            self.cron.max_parallel_jobs = None;
+        }
     }
 
     /// Normalize derived values and reject a configuration the daemon cannot
@@ -705,8 +715,14 @@ impl Config {
         }
         if !self.cron.failure_repeat_alert_hours.is_finite()
             || self.cron.failure_repeat_alert_hours < 0.0
+            || self.cron.failure_repeat_alert_hours > MAX_FAILURE_REPEAT_ALERT_HOURS
         {
-            bail!("config.cron.failure_repeat_alert_hours 必须是有限的非负数");
+            bail!(
+                "config.cron.failure_repeat_alert_hours 必须是 0 到 {MAX_FAILURE_REPEAT_ALERT_HOURS} 之间的有限数字"
+            );
+        }
+        if self.webui.port == 0 {
+            bail!("config.webui.port 必须大于 0");
         }
         if let Some(repo) = self.update_repo.as_deref() {
             validate_repo(repo)?;
@@ -1386,8 +1402,10 @@ impl Config {
                 let parsed = value.trim().parse::<f64>().with_context(|| {
                     format!("cron.failure_repeat_alert_hours 必须是小数: {value}")
                 })?;
-                if !parsed.is_finite() || parsed < 0.0 {
-                    bail!("cron.failure_repeat_alert_hours 必须是有限的非负数: {value}");
+                if !parsed.is_finite() || parsed < 0.0 || parsed > MAX_FAILURE_REPEAT_ALERT_HOURS {
+                    bail!(
+                        "cron.failure_repeat_alert_hours 必须是 0 到 {MAX_FAILURE_REPEAT_ALERT_HOURS} 之间的有限数字: {value}"
+                    );
                 }
                 self.cron.failure_repeat_alert_hours = parsed;
             }

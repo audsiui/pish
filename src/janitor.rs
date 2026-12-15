@@ -28,6 +28,8 @@ const TRANSIENT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// A directory without a DB row must be at least this old before removal.
 const ORPHAN_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Per-channel notification inbox cap; older rows are pruned on maintenance.
+const NOTIFICATION_KEEP_PER_CHANNEL: i64 = 500;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JanitorReport {
@@ -74,6 +76,17 @@ pub(crate) async fn run_with_ages(
                 report.orphan_dirs_removed += 1;
             }
         }
+    }
+
+    match store
+        .prune_notifications(NOTIFICATION_KEEP_PER_CHANNEL)
+        .await
+    {
+        Ok(removed) if removed > 0 => {
+            log::info!("清理 {removed} 条超出保留窗口的通知");
+        }
+        Ok(_) => {}
+        Err(err) => log::warn!("清理过期通知失败: {err:#}"),
     }
 
     if let Ok(entries) = std::fs::read_dir(&paths.attachments) {

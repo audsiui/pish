@@ -322,6 +322,17 @@ pub(crate) fn merge_stored_images(first: Option<&str>, second: Option<&str>) -> 
     Some(serde_json::to_string(&stored).expect("StoredImage is serializable"))
 }
 
+/// Merge two stored-file lists without duplicating the same attachment id.
+pub(crate) fn merge_stored_files(first: Option<&str>, second: Option<&str>) -> Option<String> {
+    let mut files = parse_stored_files(first);
+    for file in parse_stored_files(second) {
+        if !files.iter().any(|existing| existing.id == file.id) {
+            files.push(file);
+        }
+    }
+    stored_files_json(&files)
+}
+
 /// How many images one stored attachment list holds. Pure JSON parsing: no disk
 /// access, so a 300-image session can budget a whole request in microseconds.
 pub fn count_images(json: Option<&str>) -> usize {
@@ -647,9 +658,8 @@ fn absolute_path(path: &Path) -> String {
         .into_owned()
 }
 
-/// Read one upload back with its metadata. The path is recomputed from the
-/// current profile home so moved profiles still work.
-pub fn load_upload(paths: &PishPaths, session_id: &str, id: &str) -> Result<(StoredFile, Vec<u8>)> {
+/// Read only one upload's metadata without loading a non-image file body.
+pub fn load_upload_meta(paths: &PishPaths, session_id: &str, id: &str) -> Result<StoredFile> {
     if !valid_session_id(session_id) {
         bail!("非法会话 ID");
     }
@@ -662,11 +672,18 @@ pub fn load_upload(paths: &PishPaths, session_id: &str, id: &str) -> Result<(Sto
     let mut stored: StoredFile =
         serde_json::from_str(&raw).with_context(|| format!("附件元数据损坏: {id}"))?;
     stored.id = id.to_string();
-    let data_path = dir.join(id);
-    let data = std::fs::read(&data_path).with_context(|| format!("读取附件失败: {id}"))?;
     if stored.kind != "image" {
-        stored.path = Some(absolute_path(&data_path));
+        stored.path = Some(absolute_path(&dir.join(id)));
     }
+    Ok(stored)
+}
+
+/// Read one upload back with its metadata. The path is recomputed from the
+/// current profile home so moved profiles still work.
+pub fn load_upload(paths: &PishPaths, session_id: &str, id: &str) -> Result<(StoredFile, Vec<u8>)> {
+    let stored = load_upload_meta(paths, session_id, id)?;
+    let data_path = uploads_dir(&paths.attachments, session_id).join(id);
+    let data = std::fs::read(&data_path).with_context(|| format!("读取附件失败: {id}"))?;
     Ok((stored, data))
 }
 
@@ -698,6 +715,42 @@ pub fn store_sent_file(paths: &PishPaths, session_id: &str, source: &Path) -> Re
 /// Read a content-addressed stored image for authenticated HTTP preview.
 pub fn load_image_by_sha(attachments_dir: &Path, session_id: &str, sha: &str) -> Result<ImageData> {
     load_by_sha_in(attachments_dir, session_id, sha)
+}
+
+/// Read either a content-addressed image or a legacy filename-scoped image.
+pub fn load_image_by_id(attachments_dir: &Path, session_id: &str, id: &str) -> Result<ImageData> {
+    if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return load_image_by_sha(attachments_dir, session_id, id);
+    }
+    if !valid_session_id(session_id) {
+        bail!("非法会话 ID");
+    }
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    {
+        bail!("非法图片附件名");
+    }
+    let dir = image_dir(attachments_dir, session_id);
+    let expected = dir
+        .canonicalize()
+        .with_context(|| format!("图片附件目录不存在: {}", dir.display()))?;
+    let path = dir.join(id);
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("图片附件不存在: {id}"))?;
+    if !canonical.starts_with(&expected) {
+        bail!("图片附件路径越界: {id}");
+    }
+    let data = std::fs::read(&canonical).with_context(|| format!("读取图片附件失败: {id}"))?;
+    let mime = mime_for_extension(id).unwrap_or("image/png");
+    Ok(ImageData {
+        mime: mime.to_string(),
+        data,
+    })
 }
 
 /// Which image slots of a history get replayed to the model.

@@ -495,7 +495,8 @@ const FIELDS: &[FieldSpec] = &[
         "cron",
         "持续失败重复告警间隔（小时）",
         "0 表示关闭重复告警。",
-        min = Some(0.0)
+        min = Some(0.0),
+        max = Some(crate::config::MAX_FAILURE_REPEAT_ALERT_HOURS)
     ),
     field!(
         Int,
@@ -1013,8 +1014,20 @@ pub(crate) fn update(
     let _guard = SETTINGS_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let raw = Config::load_raw(paths).map_err(SettingsError::Internal)?;
-    let mut root = serde_json::to_value(&raw).map_err(|err| SettingsError::Internal(err.into()))?;
+    let raw_text = std::fs::read_to_string(&paths.config)
+        .map_err(|err| SettingsError::Invalid(format!("读取配置文件失败: {err:#}")))?;
+    let mut root: Value = serde_json::from_str(&raw_text).map_err(|err| {
+        SettingsError::Invalid(format!(
+            "解析配置文件失败: {}: {err}",
+            paths.config.display()
+        ))
+    })?;
+    if !root.is_object() {
+        return Err(SettingsError::Invalid(format!(
+            "配置文件必须是 JSON 对象: {}",
+            paths.config.display()
+        )));
+    }
     for (key, value) in changes {
         let spec = FIELDS
             .iter()
@@ -1031,13 +1044,38 @@ pub(crate) fn update(
         serde_json::from_value::<Config>(root.clone())
             .map_err(|err| SettingsError::Invalid(format!("{key}: {err}")))?;
     }
-    let candidate: Config =
-        serde_json::from_value(root).map_err(|err| SettingsError::Invalid(format!("{err}")))?;
+    let candidate: Config = serde_json::from_value(root.clone())
+        .map_err(|err| SettingsError::Invalid(format!("{err}")))?;
     let candidate = candidate
         .validate_for_start(paths)
         .map_err(|err| SettingsError::Invalid(format!("{err:#}")))?;
-    candidate.save(paths).map_err(SettingsError::Internal)?;
+    let canonical =
+        serde_json::to_value(&candidate).map_err(|err| SettingsError::Internal(err.into()))?;
+    overlay_known(&mut root, canonical);
+    let rendered =
+        serde_json::to_string_pretty(&root).map_err(|err| SettingsError::Internal(err.into()))?;
+    crate::paths::write_private(&paths.config, rendered.as_bytes())
+        .with_context(|| format!("写入配置文件失败: {}", paths.config.display()))
+        .map_err(SettingsError::Internal)?;
     snapshot(paths, running).map_err(SettingsError::Internal)
+}
+
+/// Copy every known key from `source` into `target`, preserving unknown keys
+/// in nested objects so a WebUI settings save does not discard user data.
+fn overlay_known(target: &mut Value, source: Value) {
+    match (target, source) {
+        (Value::Object(target), Value::Object(source)) => {
+            for (key, value) in source {
+                match target.get_mut(&key) {
+                    Some(existing) => overlay_known(existing, value),
+                    None => {
+                        target.insert(key, value);
+                    }
+                }
+            }
+        }
+        (target, source) => *target = source,
+    }
 }
 
 const LOG_TAIL_BYTES: u64 = 256 * 1024;

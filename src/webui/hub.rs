@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use tokio::sync::broadcast;
+use tokio::sync::{RwLock, broadcast};
 
 use crate::webui::protocol::{
     AssistantMessage, AssistantPart, AssistantRole, AssistantState, ClarifyState,
@@ -52,6 +52,9 @@ struct HubInner {
 pub struct WebuiHub {
     inner: Mutex<HubInner>,
     sender: broadcast::Sender<HubBroadcast>,
+    /// Serializes conversation snapshot reads against event publication so a
+    /// snapshot and its returned cursor describe one consistent point.
+    event_gate: RwLock<()>,
 }
 
 impl WebuiHub {
@@ -60,7 +63,15 @@ impl WebuiHub {
         Self {
             inner: Mutex::new(HubInner::default()),
             sender,
+            event_gate: RwLock::new(()),
         }
+    }
+
+    /// Hold this while reading a conversation snapshot and its cursor. Event
+    /// publication waits for the guard to drop, then becomes a queued frame
+    /// with a seq above the returned cursor.
+    pub async fn begin_snapshot(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.event_gate.write().await
     }
 
     pub fn subscribe_broadcast(&self) -> broadcast::Receiver<HubBroadcast> {
@@ -87,7 +98,8 @@ impl WebuiHub {
         });
     }
 
-    pub fn publish_event(&self, conversation_id: &str, event: ConversationEvent) -> u64 {
+    pub async fn publish_event(&self, conversation_id: &str, event: ConversationEvent) -> u64 {
+        let _read = self.event_gate.read().await;
         let seq = {
             let mut inner = self.inner.lock().expect("lock poisoned");
             let stream = inner
@@ -121,10 +133,9 @@ impl WebuiHub {
         since_seq: Option<u64>,
     ) -> (u64, Vec<SequencedEvent>, bool) {
         let mut inner = self.inner.lock().expect("lock poisoned");
-        let stream = inner
-            .streams
-            .entry(conversation_id.to_string())
-            .or_default();
+        let Some(stream) = inner.streams.get_mut(conversation_id) else {
+            return (0, Vec::new(), false);
+        };
         let latest = stream.seq;
         let Some(previous) = since_seq else {
             return (latest, Vec::new(), false);

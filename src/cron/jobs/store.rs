@@ -64,10 +64,29 @@ impl Jobs {
             bail!("job id 不能为空");
         }
         let file = self.load()?;
-        if let Some(job) = file.jobs.iter().find(|job| job.id == needle) {
+        Self::resolve_in(&file.jobs, needle, None)
+    }
+
+    /// Resolve a job visible to one channel, so names and ids from another
+    /// channel are neither matched nor echoed in ambiguity errors.
+    pub fn resolve_for_channel(&self, id_or_name: &str, channel: &str) -> Result<CronJob> {
+        let needle = id_or_name.trim();
+        if needle.is_empty() {
+            bail!("job id 不能为空");
+        }
+        let file = self.load()?;
+        Self::resolve_in(&file.jobs, needle, Some(channel))
+    }
+
+    fn resolve_in(all: &[CronJob], needle: &str, channel: Option<&str>) -> Result<CronJob> {
+        let visible = || {
+            all.iter()
+                .filter(|job| channel.is_none_or(|channel| job.origin_channel == channel))
+        };
+        if let Some(job) = visible().find(|job| job.id == needle) {
             return Ok(job.clone());
         }
-        let matches: Vec<&CronJob> = file.jobs.iter().filter(|job| job.name == needle).collect();
+        let matches: Vec<&CronJob> = visible().filter(|job| job.name == needle).collect();
         match matches.len() {
             0 => bail!("未找到 cron 任务: {needle}"),
             1 => Ok(matches[0].clone()),

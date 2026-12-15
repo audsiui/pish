@@ -213,6 +213,18 @@ impl CronStore {
         Ok(())
     }
 
+    /// Clear run-session links before a cron session row is deleted.
+    pub async fn clear_execution_session(&self, session_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE cron_executions SET session_id = NULL, files_json = NULL
+             WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn set_execution_session(&self, id: &str, session_id: &str) -> Result<()> {
         sqlx::query("UPDATE cron_executions SET session_id = ? WHERE id = ?")
             .bind(session_id)

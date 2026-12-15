@@ -80,4 +80,5 @@ export type AssistantState = AssistantMessage['state'];
 export type GlobalEvent =
   | { type: 'conversation_upsert'; meta: ConversationMeta }
   | { type: 'conversation_removed'; id: string }
-  | { type: 'notification_created'; notification: NotificationInfo; unreadCount: number };
+  | { type: 'notification_created'; notification: NotificationInfo; unreadCount: number }
+  | { type: 'reconnected' };

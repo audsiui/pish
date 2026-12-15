@@ -27,6 +27,14 @@ impl ChannelKind {
     }
 }
 
+/// Whether a persisted session is a live WebUI user conversation.
+///
+/// Cron runs inherit their delivery channel, but they are not interactive
+/// conversations: no WebUI list/detail/search surface may treat them as one.
+pub fn is_webui_conversation(channel: &str, kind: &str) -> bool {
+    channel == ChannelKind::WebUi.as_str() && kind != "cron"
+}
+
 /// Where a live turn came from, including the peer id needed to answer it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelRoute {

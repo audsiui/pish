@@ -25,7 +25,7 @@ export function AttachmentGrid({
       className={`attachment-grid ${compact ? 'attachment-grid-compact' : ''}`}
     >
       {attachments.map((attachment) => {
-        if (attachment.kind === 'image') {
+        if (attachment.kind === 'image' && attachment.url) {
           return (
             <Card
               key={attachment.id}
@@ -52,6 +52,38 @@ export function AttachmentGrid({
                       {formatBytes(attachment.size)}
                     </Typography.Text>
                   )}
+                </Flex>
+              </Flex>
+            </Card>
+          );
+        }
+        if (attachment.kind === 'image') {
+          return (
+            <Card
+              key={attachment.id || attachment.name}
+              size="small"
+              className="attachment-file-card"
+              style={{ width: compact ? 220 : 280 }}
+              styles={{ body: { padding: '8px 10px' } }}
+            >
+              <Flex align="center" gap={10}>
+                <Avatar
+                  shape="square"
+                  size={34}
+                  icon={<FileImageOutlined />}
+                  style={{
+                    background: token.colorFillTertiary,
+                    color: token.colorTextSecondary,
+                    flex: 'none',
+                  }}
+                />
+                <Flex vertical gap={0} flex={1} style={{ minWidth: 0 }}>
+                  <Typography.Text ellipsis={{ tooltip: attachment.name }} style={{ fontSize: 13 }}>
+                    {attachment.name}
+                  </Typography.Text>
+                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11 }}>
+                    旧格式图片（无法预览）
+                  </Typography.Text>
                 </Flex>
               </Flex>
             </Card>

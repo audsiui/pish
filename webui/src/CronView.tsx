@@ -369,6 +369,7 @@ export function CronView({
   const [sessionViewOpen, setSessionViewOpen] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const runRequestRef = useRef(0);
+  const runsRequestRef = useRef(0);
   const onErrorRef = useRef(onError);
   const consumedRef = useRef(onOpenRunConsumed);
   const unavailableRef = useRef(onRunUnavailable);
@@ -401,8 +402,10 @@ export function CronView({
   }, [backend]);
 
   useEffect(() => {
+    const requestId = ++runsRequestRef.current;
     if (!selectedJobId) {
       setRuns([]);
+      setRunsLoading(false);
       return;
     }
     let disposed = false;
@@ -410,16 +413,16 @@ export function CronView({
     void backend
       .listCronRuns(selectedJobId, 50)
       .then((loaded) => {
-        if (!disposed) setRuns(loaded);
+        if (!disposed && requestId === runsRequestRef.current) setRuns(loaded);
       })
       .catch((error: unknown) => {
-        if (!disposed) {
+        if (!disposed && requestId === runsRequestRef.current) {
           setRuns([]);
           onErrorRef.current(errorText(error));
         }
       })
       .finally(() => {
-        if (!disposed) setRunsLoading(false);
+        if (!disposed && requestId === runsRequestRef.current) setRunsLoading(false);
       });
     return () => {
       disposed = true;
@@ -451,8 +454,10 @@ export function CronView({
         }
       })
       .finally(() => {
-        if (!disposed && requestId === runRequestRef.current) setRunLoading(false);
-        consumedRef.current?.();
+        if (!disposed && requestId === runRequestRef.current) {
+          setRunLoading(false);
+          consumedRef.current?.();
+        }
       });
     return () => {
       disposed = true;
@@ -516,13 +521,16 @@ export function CronView({
 
   const refreshRuns = async () => {
     if (!selectedJobId) return;
+    const requestId = ++runsRequestRef.current;
+    const jobId = selectedJobId;
     setRunsLoading(true);
     try {
-      setRuns(await backend.listCronRuns(selectedJobId, 50));
+      const loaded = await backend.listCronRuns(jobId, 50);
+      if (requestId === runsRequestRef.current) setRuns(loaded);
     } catch (error) {
-      onErrorRef.current(errorText(error));
+      if (requestId === runsRequestRef.current) onErrorRef.current(errorText(error));
     } finally {
-      setRunsLoading(false);
+      if (requestId === runsRequestRef.current) setRunsLoading(false);
     }
   };
 

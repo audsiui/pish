@@ -120,14 +120,6 @@ fn job_belongs_to_caller(job: &CronJob, caller: ChannelKind) -> bool {
     job.origin_channel == caller.as_str()
 }
 
-fn ensure_same_channel(job: &CronJob, caller: ChannelKind) -> Result<(), String> {
-    if job_belongs_to_caller(job, caller) {
-        Ok(())
-    } else {
-        Err(format!("未找到 cron 任务: {}", job.id))
-    }
-}
-
 fn allowed_job_ids(jobs: &jobs::Jobs, caller: ChannelKind) -> Result<Vec<String>, String> {
     jobs.all().map_err(|err| format!("{err:#}")).map(|all| {
         all.into_iter()
@@ -142,9 +134,38 @@ fn resolve_for_caller(
     runtime: &ToolRuntime,
     target: &str,
 ) -> Result<CronJob, String> {
-    let job = jobs.resolve(target).map_err(|err| format!("{err:#}"))?;
-    ensure_same_channel(&job, caller_channel(runtime))?;
-    Ok(job)
+    let caller = caller_channel(runtime);
+    jobs.resolve_for_channel(target, caller.as_str())
+        .map_err(|err| format!("{err:#}"))
+}
+
+fn ensure_context_scope(
+    jobs: &jobs::Jobs,
+    caller: ChannelKind,
+    context_from: &[String],
+    self_id: Option<&str>,
+) -> Result<(), String> {
+    let all = jobs.all().map_err(|err| format!("{err:#}"))?;
+    for source in context_from {
+        if source == "self" || self_id == Some(source.as_str()) {
+            continue;
+        }
+        let mut matches = all.iter().filter(|job| {
+            job.origin_channel == caller.as_str() && (job.id == *source || job.name == *source)
+        });
+        match (matches.next(), matches.next()) {
+            (Some(_), None) => {}
+            (Some(_), Some(_)) => {
+                return Err(format!("context_from 匹配到多个当前渠道任务: {source}"));
+            }
+            _ => {
+                return Err(format!(
+                    "context_from 引用了不存在或不属于当前渠道的 job: {source}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn caller_delivery_arg(
@@ -199,6 +220,10 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                     Ok(value) => value.filter(|value| !value.is_empty()),
                     Err(err) => return tool_error(err),
                 };
+            let context_from = args.context_from.clone().unwrap_or_default();
+            if let Err(err) = ensure_context_scope(&cron.jobs, caller, &context_from, None) {
+                return tool_error(err);
+            }
             let new = NewJob {
                 name: args.name.clone(),
                 schedule,
@@ -216,7 +241,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 script: args.script.clone(),
                 no_agent: args.no_agent.unwrap_or(false),
                 monitor: args.monitor.clone(),
-                context_from: args.context_from.clone().unwrap_or_default(),
+                context_from,
                 continuity: args.continuity.unwrap_or(false),
                 enabled_toolsets: args.enabled_toolsets.clone(),
                 workdir: args.workdir.clone(),
@@ -275,6 +300,12 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                     Ok(value) => value,
                     Err(err) => return tool_error(err),
                 };
+            if let Some(context_from) = args.context_from.as_deref()
+                && let Err(err) =
+                    ensure_context_scope(&cron.jobs, caller, context_from, Some(&job.id))
+            {
+                return tool_error(err);
+            }
             let patch = JobPatch {
                 name: args.name.clone(),
                 prompt: args.prompt.clone(),

@@ -319,17 +319,34 @@ fn attachment_info_from_image(session_id: &str, image: &StoredImage) -> Attachme
         _ => "png",
     };
     let id = if image.sha256.is_empty() {
-        image.path.clone().unwrap_or_default()
+        image
+            .path
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+            })
+            .unwrap_or_default()
+            .to_string()
     } else {
         image.sha256.clone()
     };
+    let url = if id.is_empty() {
+        String::new()
+    } else {
+        format!("/api/conversations/{session_id}/images/{id}")
+    };
     AttachmentInfo {
-        id: id.clone(),
+        id,
         name: format!("image.{extension}"),
         mime: image.mime.clone(),
         size: image.bytes,
         kind: AttachmentKind::Image,
-        url: format!("/api/conversations/{session_id}/images/{id}"),
+        url,
         width: (image.width > 0).then_some(image.width),
         height: (image.height > 0).then_some(image.height),
     }
@@ -475,7 +492,7 @@ pub async fn conversation_detail(
             question: pending.question,
             choices: clarify_choices_info(&pending.choices),
             multi_select: pending.multi_select,
-            index: pending.index as u32,
+            index: pending.index as u32 + 1,
             total: pending.total as u32,
         });
 

@@ -74,8 +74,18 @@ pub(crate) fn validate_job(
             Ok(target) => target,
             Err(_) => bail!("{label} 只能是 telegram、local 或 webui: {value}"),
         };
+        // Legacy jobs could route their failure notices to the other old
+        // channel (`telegram` vs `local`). Keep accepting those two while
+        // requiring new channel targets to stay on the owning channel.
+        let legacy_failure_split = label == "failure_deliver"
+            && matches!(
+                origin,
+                Some(DeliveryTarget::Telegram | DeliveryTarget::Local)
+            )
+            && matches!(target, DeliveryTarget::Telegram | DeliveryTarget::Local);
         if let Some(origin) = origin
             && target != origin
+            && !legacy_failure_split
         {
             bail!(
                 "{label} 必须与任务来源渠道 {} 一致: {value}",

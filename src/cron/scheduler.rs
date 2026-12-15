@@ -423,7 +423,7 @@ async fn finish_dispatch_failure(
         .finish_execution(execution_id, "failed", Some(error), None, None)
         .await;
     let _ = jobs::record_dispatch_error(&cron.jobs, &job.id, error);
-    cron.finish(&job.id);
+    cron.finish(&job.id, execution_id);
 }
 
 /// Fire a manual run. Runs never advance `next_run_at` or the repeat counter.
@@ -481,11 +481,12 @@ pub async fn dispatch_trigger(state: &Arc<AppState>, trigger: CronTrigger) -> Re
 struct InFlightGuard {
     cron: Arc<crate::cron::service::CronService>,
     job_id: String,
+    execution_id: String,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.cron.finish(&self.job_id);
+        self.cron.finish(&self.job_id, &self.execution_id);
     }
 }
 
@@ -508,6 +509,7 @@ async fn run_and_finish(
     let _guard = InFlightGuard {
         cron: cron.clone(),
         job_id: job.id.clone(),
+        execution_id: execution_id.clone(),
     };
     let _ = cron.store.mark_running(&execution_id).await;
     let context = RunContext {

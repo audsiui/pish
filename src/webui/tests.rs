@@ -84,9 +84,14 @@ fn host_and_origin_guard_checks_loopback_and_remote() {
         Some("http://127.0.0.1:8787"),
         true
     ));
-    assert!(auth::host_and_origin_allowed(
+    assert!(!auth::host_and_origin_allowed(
         Some("127.0.0.1:8787"),
         Some("http://localhost:5173"),
+        true
+    ));
+    assert!(auth::host_and_origin_allowed(
+        Some("127.0.0.1:8787"),
+        Some("http://127.0.0.1:8787"),
         true
     ));
     assert!(!auth::host_and_origin_allowed(
@@ -137,8 +142,8 @@ fn background_process_display_strips_origin_assignment() {
     assert_eq!(plain.command, "echo hello");
 }
 
-#[test]
-fn hub_tracks_replay_window_and_live_parts() {
+#[tokio::test]
+async fn hub_tracks_replay_window_and_live_parts() {
     let hub = WebuiHub::new();
     let id = "conv-1";
     hub.publish_event(
@@ -152,28 +157,32 @@ fn hub_tracks_replay_window_and_live_parts() {
                 attachments: Vec::new(),
             },
         },
-    );
+    )
+    .await;
     hub.publish_event(
         id,
         ConversationEvent::AssistantStarted {
             message_id: "a1".to_string(),
             turn_id: "t1".to_string(),
         },
-    );
+    )
+    .await;
     hub.publish_event(
         id,
         ConversationEvent::TextDelta {
             message_id: "a1".to_string(),
             delta: "hi".to_string(),
         },
-    );
+    )
+    .await;
     hub.publish_event(
         id,
         ConversationEvent::TextDelta {
             message_id: "a1".to_string(),
             delta: " there".to_string(),
         },
-    );
+    )
+    .await;
 
     let (latest, replay, gap) = hub.subscribe_cursor(id, Some(1));
     assert_eq!(latest, 4);
@@ -209,11 +218,13 @@ fn hub_tracks_replay_window_and_live_parts() {
                 height: None,
             },
         },
-    );
+    )
+    .await;
     assert_eq!(hub.live(id).unwrap().assistant.attachments.len(), 1);
 
     for _ in 0..600 {
-        hub.publish_event(id, ConversationEvent::QueueUpdated { queue: Vec::new() });
+        hub.publish_event(id, ConversationEvent::QueueUpdated { queue: Vec::new() })
+            .await;
     }
     let (latest, replay, gap) = hub.subscribe_cursor(id, Some(1));
     assert!(latest > 600);
@@ -225,7 +236,8 @@ fn hub_tracks_replay_window_and_live_parts() {
         ConversationEvent::Completed {
             message_id: "a1".to_string(),
         },
-    );
+    )
+    .await;
     assert!(hub.live(id).is_none());
 }
 
@@ -1241,12 +1253,15 @@ async fn webui_conversation_snapshot_and_events_carry_todos() {
     assert_eq!(detail.todos[1].parent.as_deref(), Some("t1"));
 
     let before = state.webui.subscribe_cursor(&session.id, None).0;
-    state.webui.publish_event(
-        &session.id,
-        ConversationEvent::TodoUpdated {
-            todos: detail.todos.clone(),
-        },
-    );
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::TodoUpdated {
+                todos: detail.todos.clone(),
+            },
+        )
+        .await;
     let (latest, replay, gap) = state.webui.subscribe_cursor(&session.id, Some(before));
     assert!(!gap);
     assert_eq!(latest, before + 1);

@@ -29,6 +29,7 @@ pub use hub::WebuiHub;
 
 #[derive(RustEmbed)]
 #[folder = "webui/dist/"]
+#[allow_missing = true]
 struct Assets;
 
 #[derive(Clone)]
@@ -120,7 +121,15 @@ async fn guard(State(state): State<ServerState>, request: Request, next: Next) -
         )
             .into_response();
     }
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -241,7 +250,9 @@ async fn ws_upgrade(
             .into_response();
     }
     let app = state.app.clone();
-    ws.on_upgrade(move |socket| gateway::handle_socket(socket, app))
+    ws.max_message_size(gateway::MAX_PAYLOAD_BYTES as usize)
+        .max_frame_size(gateway::MAX_PAYLOAD_BYTES as usize)
+        .on_upgrade(move |socket| gateway::handle_socket(socket, app))
         .into_response()
 }
 
@@ -320,16 +331,22 @@ async fn upload_attachment(
     .await;
     match result {
         Ok(Ok(file)) => Json(view::attachment_info_from_file(&id, &file)).into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid_attachment", "message": format!("{err:#}") })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "upload_failed", "message": err.to_string() })),
-        )
-            .into_response(),
+        Ok(Err(err)) => {
+            log::warn!("上传附件失败: {err:#}");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_attachment", "message": "附件无效或保存失败" })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            log::warn!("上传附件任务失败: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "upload_failed", "message": "上传失败" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -420,16 +437,18 @@ async fn download_attachment(
         Ok(Ok((stored, data))) => {
             file_response(&stored.name, &stored.mime, data, stored.is_image())
         }
-        Ok(Err(err)) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "not_found", "message": format!("{err:#}") })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "download_failed", "message": err.to_string() })),
-        )
-            .into_response(),
+        Ok(Err(err)) => {
+            log::warn!("下载附件失败: {err:#}");
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+        }
+        Err(err) => {
+            log::warn!("下载附件任务失败: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "download_failed", "message": "下载失败" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -451,7 +470,7 @@ async fn download_image(
     let attachments = state.app.paths.attachments.clone();
     let session_id = id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        crate::attachments::load_image_by_sha(&attachments, &session_id, &sha)
+        crate::attachments::load_image_by_id(&attachments, &session_id, &sha)
     })
     .await;
     match result {
@@ -464,16 +483,18 @@ async fn download_image(
             };
             file_response(name, &image.mime, image.data, true)
         }
-        Ok(Err(err)) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "not_found", "message": format!("{err:#}") })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "download_failed", "message": err.to_string() })),
-        )
-            .into_response(),
+        Ok(Err(err)) => {
+            log::warn!("下载图片附件失败: {err:#}");
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+        }
+        Err(err) => {
+            log::warn!("下载图片附件任务失败: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "download_failed", "message": "下载失败" })),
+            )
+                .into_response()
+        }
     }
 }
 

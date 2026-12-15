@@ -56,17 +56,26 @@ pub async fn session_delete(runtime: &ToolRuntime, args: Value) -> String {
     if session_id.is_empty() {
         return tool_error("session_id 不能为空");
     }
-    let caller_channel = runtime.session.info().channel;
-    if matches!(caller_channel.as_str(), "telegram" | "webui")
-        && runtime
-            .store
-            .session_channel(session_id)
-            .await
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(caller_channel.as_str())
-    {
+    if runtime.session.is_subagent() {
+        return tool_error("子代理不能删除会话");
+    }
+    if runtime.session.cron() {
+        return tool_error("定时任务会话不能删除会话");
+    }
+    let caller = runtime.session.info();
+    let caller_channel = if caller.channel.is_empty() {
+        runtime
+            .origin
+            .as_ref()
+            .map(|origin| origin.kind().as_str().to_string())
+            .unwrap_or_else(|| "local".to_string())
+    } else {
+        caller.channel
+    };
+    let Some(target) = runtime.store.get_session(session_id).await.ok().flatten() else {
+        return tool_error("会话不存在");
+    };
+    if target.kind == "cron" || target.kind == "subagent" || target.channel != caller_channel {
         return tool_error("会话不存在");
     }
     match runtime.state.delete_session(session_id).await {
@@ -90,10 +99,15 @@ async fn session_search_inner_with_channel(
     let window = args.window.unwrap_or(5).clamp(1, 20);
 
     let channel_matches = async |session_id: &str| -> Result<bool> {
-        let Some(channel) = restrict_channel else {
-            return Ok(true);
-        };
-        Ok(store.session_channel(session_id).await?.as_deref() == Some(channel))
+        if store.session_kind(session_id).await?.as_deref() == Some("cron") {
+            return Ok(false);
+        }
+        match restrict_channel {
+            Some(channel) => {
+                Ok(store.session_channel(session_id).await?.as_deref() == Some(channel))
+            }
+            None => Ok(true),
+        }
     };
 
     if let (Some(session_id), Some(anchor)) = (
