@@ -74,7 +74,7 @@ fn migrate_job(value: &Value, zone: JobZone) -> CronJob {
     let deliver = match value.get("deliver").and_then(Value::as_str) {
         Some(raw) => {
             let normalized = normalize_deliver(raw);
-            if matches!(normalized.as_str(), "telegram" | "local") {
+            if matches!(normalized.as_str(), "telegram" | "local" | "webui") {
                 normalized
             } else {
                 log::warn!("cron 任务 {name} 的投递目标 {raw} 不再支持，改为 local");
@@ -83,6 +83,12 @@ fn migrate_job(value: &Value, zone: JobZone) -> CronJob {
         }
         None => "local".to_string(),
     };
+    let origin_channel = match deliver.as_str() {
+        "telegram" => "telegram",
+        "webui" => "webui",
+        _ => "local",
+    }
+    .to_string();
     let schedule_display = schedule.display().to_string();
     let next_run_at = value
         .get("next_run")
@@ -133,6 +139,7 @@ fn migrate_job(value: &Value, zone: JobZone) -> CronJob {
         last_delivery_error: None,
         last_failure: None,
         failure_streak: 0,
+        origin_channel,
         deliver,
         failure_deliver: None,
         catch_up: None,

@@ -81,12 +81,20 @@ async fn cron_session_keeps_workspace_and_toolsets_after_resume() {
             cron_workspace.clone(),
             toolsets.clone(),
             "cron",
+            "webui",
+            "job-test",
+            "run-test",
         )
         .await
         .unwrap();
     let id = session.id.clone();
     assert_eq!(session.workspace(), cron_workspace);
     assert_eq!(session.toolsets(), toolsets);
+    let row = manager.store().get_session(&id).await.unwrap().unwrap();
+    assert_eq!(row.kind, "cron");
+    assert_eq!(row.channel, "webui");
+    assert_eq!(row.cron_job_id.as_deref(), Some("job-test"));
+    assert_eq!(row.cron_run_id.as_deref(), Some("run-test"));
     drop(session);
     assert!(
         manager.forget(&id),
@@ -283,6 +291,9 @@ async fn cron_retention_trims_rows_and_directories() {
                 workspace.clone(),
                 None,
                 &format!("cron: job-{index}"),
+                "webui",
+                &format!("job-{index}"),
+                &format!("run-{index}"),
             )
             .await
             .unwrap();
@@ -389,6 +400,7 @@ async fn create_with_preset_writes_the_opening_turns_in_order() {
     assert_eq!(messages[1].content, "开场助手");
     assert_eq!(messages[1].reasoning_content.as_deref(), Some("示例思维链"));
     assert_eq!(messages[1].reasoning_carrier.as_deref(), Some("all"));
+    assert!(messages.iter().all(|message| message.is_preset));
 
     // The opening must survive a resume: it is ordinary persisted history.
     drop(session);
@@ -401,6 +413,7 @@ async fn create_with_preset_writes_the_opening_turns_in_order() {
     let again = resumed.messages_snapshot();
     assert_eq!(again.len(), 2);
     assert_eq!(again[1].content, "开场助手");
+    assert!(again.iter().all(|message| message.is_preset));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

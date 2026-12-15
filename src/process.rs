@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::channel::ChannelRoute;
 use crate::session::{Session, SessionNotice};
 use crate::store::Store;
 
@@ -122,7 +123,7 @@ impl ProcessRegistry {
         request: ProcessRequest,
         session: Arc<Session>,
         store: Store,
-        origin: Option<String>,
+        origin: Option<ChannelRoute>,
     ) -> Result<ProcessInfo> {
         let ProcessRequest {
             command,
@@ -585,7 +586,7 @@ async fn watch_process(
     session: Arc<Session>,
     store: Store,
     notice_tx: Option<UnboundedSender<SessionNotice>>,
-    origin: Option<String>,
+    origin: Option<ChannelRoute>,
     readers_done: Arc<ReadersDone>,
     notify_on_complete: bool,
 ) {
@@ -642,7 +643,7 @@ async fn notify(
     state: Arc<Mutex<ProcessState>>,
     info: &ProcessInfo,
     notice_tx: Option<UnboundedSender<SessionNotice>>,
-    origin: Option<String>,
+    origin: Option<ChannelRoute>,
 ) {
     let (tail, truncated) = {
         let state = state.lock().await;

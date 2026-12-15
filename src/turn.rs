@@ -1,3 +1,5 @@
+use crate::attachments::StoredFile;
+use crate::channel::ChannelRoute;
 use crate::usage::TokenUsage;
 
 /// Every subscriber shares one broadcast sender so a turn can be re-attached
@@ -19,7 +21,11 @@ pub struct ImageData {
 pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageData>,
-    pub origin: Option<String>,
+    /// User-uploaded files/images shown in chat and (for files) exposed to tools.
+    pub attachments: Vec<StoredFile>,
+    /// Background notice prompt: persisted for the model but not shown as a user bubble.
+    pub background: bool,
+    pub origin: Option<ChannelRoute>,
     /// The Telegram message that triggered this turn, so media the agent sends
     /// mid-turn can answer it instead of starting its own thread.
     pub origin_message_id: Option<i32>,
@@ -35,6 +41,8 @@ impl TurnInput {
         Self {
             text: text.into(),
             images: Vec::new(),
+            attachments: Vec::new(),
+            background: false,
             origin: None,
             origin_message_id: None,
             clarify: false,
@@ -120,6 +128,11 @@ pub enum TurnEvent {
         turn_id: String,
         usage: TokenUsage,
         estimated_cost_usd: f64,
+    },
+    /// A tool (for example `send_file`) produced a downloadable attachment.
+    FileSent {
+        turn_id: String,
+        file: StoredFile,
     },
     Completed {
         turn_id: String,

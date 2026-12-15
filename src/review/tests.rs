@@ -227,7 +227,7 @@ async fn review_request_reuses_the_parent_tools() {
     let (outcome, _) = harness
         .run(
             TurnInput {
-                origin: Some("telegram:42".to_string()),
+                origin: Some(crate::channel::ChannelRoute::Telegram { chat_id: 42 }),
                 ..TurnInput::text("hello")
             },
             None,
@@ -286,7 +286,7 @@ async fn review_prompt_reads_current_memory() {
     let (outcome, _) = harness
         .run(
             TurnInput {
-                origin: Some("telegram:42".to_string()),
+                origin: Some(crate::channel::ChannelRoute::Telegram { chat_id: 42 }),
                 ..TurnInput::text("hello")
             },
             None,
@@ -513,7 +513,7 @@ async fn foreground_prompt_preempts_review_and_runs() {
         .begin_or_enqueue(prompt, QueuePlacement::Back, 32)
         .unwrap()
     {
-        StartOutcome::Started(prompt) => prompt,
+        StartOutcome::Started(prompt) => *prompt,
         StartOutcome::Queued => panic!("prompt should start immediately"),
     };
 

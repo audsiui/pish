@@ -7,15 +7,15 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 
+use crate::channel::DeliveryTarget;
 use crate::config::CronConfig;
 use crate::cron::jobs::{self, CronJob, RunStamp, job_zone};
 use crate::cron::retry;
-use crate::cron::runner::{self, RunContext, RunOutcome};
+use crate::cron::runner::{self, RunContext};
 use crate::cron::schedule::{JobZone, compute_next_run, grace_seconds, parse_instant};
 use crate::cron::service::CronTrigger;
 use crate::daemon::AppState;
 use crate::paths::{PishPaths, write_private};
-use crate::session::SessionNotice;
 
 const TICK_SECONDS: u64 = 60;
 const ONESHOT_GRACE_SECONDS: i64 = 120;
@@ -387,7 +387,6 @@ async fn dispatch_due(state: &Arc<AppState>, job: &CronJob) -> Result<bool> {
         false,
         ladder_rung,
         None,
-        None,
         cancel,
         permit,
     ));
@@ -453,7 +452,6 @@ pub async fn dispatch_trigger(state: &Arc<AppState>, trigger: CronTrigger) -> Re
         source,
         true,
         false,
-        trigger.notify_session,
         prompt,
         cancel,
         None,
@@ -484,7 +482,6 @@ async fn run_and_finish(
     source: String,
     manual: bool,
     ladder_rung: bool,
-    notify_session: Option<(String, Option<String>)>,
     extra_prompt: Option<String>,
     cancel: CancellationToken,
     permit: Option<OwnedSemaphorePermit>,
@@ -496,6 +493,7 @@ async fn run_and_finish(
     };
     let _ = cron.store.mark_running(&execution_id).await;
     let context = RunContext {
+        execution_id: &execution_id,
         source: &source,
         manual,
         ladder_rung,
@@ -553,49 +551,7 @@ async fn run_and_finish(
         log::warn!("写入 cron 执行结果失败（{}）: {err:#}", execution_id);
     }
 
-    if manual
-        && let Some((session_id, origin)) = notify_session
-        && origin.is_none()
-    {
-        let text = summarize(&job, &outcome);
-        if let Err(err) = cron.notice_tx.send(SessionNotice {
-            session_id,
-            origin,
-            text,
-            delivery_id: None,
-        }) {
-            log::warn!("发送 cron 运行摘要失败: {err}");
-        }
-    }
-
     drop(permit);
-}
-
-fn summarize(job: &CronJob, outcome: &RunOutcome) -> String {
-    if outcome.success {
-        let body = outcome
-            .final_response
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .unwrap_or("(no output)");
-        let output = outcome
-            .output_path
-            .as_deref()
-            .map(|path| format!("\n\n输出: {path}"))
-            .unwrap_or_default();
-        format!(
-            "[cron] 任务 '{}' ({}) 已完成\n\n{body}{output}",
-            job.name, job.id
-        )
-    } else {
-        format!(
-            "[cron] 任务 '{}' ({}) 失败: {}",
-            job.name,
-            job.id,
-            outcome.error.as_deref().unwrap_or("unknown error")
-        )
-    }
 }
 
 fn write_heartbeat(paths: &PishPaths, last_success: bool) -> Result<()> {
@@ -674,7 +630,7 @@ pub async fn status(state: &Arc<AppState>) -> Result<Value> {
 pub fn doctor_report(
     state_jobs: &[CronJob],
     cfg: &CronConfig,
-    telegram: jobs::TelegramChannel,
+    telegram_configured: bool,
     scripts_dir: &Path,
 ) -> Vec<String> {
     let mut issues = Vec::new();
@@ -705,10 +661,10 @@ pub fn doctor_report(
         {
             issues.push(format!("{label}: workdir 不可用 ({workdir})"));
         }
-        if job.deliver_target() == "telegram" && !telegram.is_configured() {
+        if job.delivery_target() == DeliveryTarget::Telegram && !telegram_configured {
             issues.push(format!("{label}: deliver=telegram 但 Telegram 未配置"));
         }
-        if job.failure_target() == "telegram" && !telegram.is_configured() {
+        if job.failure_target() == DeliveryTarget::Telegram && !telegram_configured {
             issues.push(format!(
                 "{label}: failure_deliver=telegram 但 Telegram 未配置"
             ));
@@ -785,6 +741,7 @@ mod tests {
             last_delivery_error: None,
             last_failure: None,
             failure_streak: 0,
+            origin_channel: "local".to_string(),
             deliver: "local".to_string(),
             failure_deliver: None,
             catch_up: None,
@@ -895,12 +852,7 @@ mod tests {
         broken.workdir = Some("relative/path".to_string());
         let root = std::env::temp_dir().join(format!("pish-doctor-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let issues = doctor_report(
-            &[broken],
-            &CronConfig::default(),
-            jobs::TelegramChannel::Unconfigured,
-            &root,
-        );
+        let issues = doctor_report(&[broken], &CronConfig::default(), false, &root);
         assert!(
             issues.iter().any(|issue| issue.contains("没有 prompt")),
             "{issues:?}"
@@ -936,12 +888,12 @@ mod tests {
         let jobs = Jobs::new(&paths(&root), zone());
         let created = jobs::create_job(
             &jobs,
-            jobs::TelegramChannel::Unconfigured,
             NewJob {
                 schedule: "every 5m".to_string(),
                 prompt: Some("hi".to_string()),
                 ..NewJob::default()
             },
+            false,
         )
         .unwrap();
         let mut all = jobs.all().unwrap();

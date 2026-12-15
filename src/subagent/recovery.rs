@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::channel::ChannelRoute;
 use crate::daemon::AppState;
 use crate::session::SessionNotice;
 
@@ -90,7 +91,10 @@ pub(crate) async fn recover(state: Arc<AppState>) {
         let text = delivery::format_result_notice(&delegation.delegation_id, &results);
         if !state.subagents.send_notice(SessionNotice {
             session_id: delegation.parent_session_id,
-            origin: delegation.origin,
+            origin: delegation
+                .origin
+                .as_deref()
+                .and_then(ChannelRoute::parse_wire),
             text,
             delivery_id: Some(delegation.delegation_id),
         }) {

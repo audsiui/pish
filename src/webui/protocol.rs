@@ -1,0 +1,948 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::reasoning::ReasoningLevel;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageInfo {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInfo {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub kind: AttachmentKind,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Running,
+    Ok,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NoticeTone {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClarifyState {
+    Pending,
+    Settled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClarifyReason {
+    Answered,
+    Skipped,
+    Cancelled,
+    TimedOut,
+}
+
+impl ClarifyReason {
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "answered" => Self::Answered,
+            "skipped" => Self::Skipped,
+            "cancelled" => Self::Cancelled,
+            _ => Self::TimedOut,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AssistantPart {
+    Reasoning {
+        text: String,
+        streaming: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
+    },
+    Text {
+        text: String,
+    },
+    Tool {
+        call_id: String,
+        name: String,
+        status: ToolStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
+        index: u32,
+        total: u32,
+    },
+    Notice {
+        tone: NoticeTone,
+        text: String,
+    },
+    Clarify {
+        clarify_id: String,
+        question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choices: Option<Vec<String>>,
+        multi_select: bool,
+        index: u32,
+        total: u32,
+        state: ClarifyState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<Vec<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<ClarifyReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AssistantState {
+    Streaming,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, Default)]
+pub enum UserRole {
+    #[serde(rename = "user")]
+    #[default]
+    User,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, Default)]
+pub enum AssistantRole {
+    #[serde(rename = "assistant")]
+    #[default]
+    Assistant,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, Default)]
+pub enum SystemRole {
+    #[serde(rename = "system")]
+    #[default]
+    System,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UserMessage {
+    pub id: String,
+    pub role: UserRole,
+    pub text: String,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantMessage {
+    pub id: String,
+    pub role: AssistantRole,
+    pub parts: Vec<AssistantPart>,
+    pub state: AssistantState,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInfo>,
+    /// Persisted row ids merged into this assistant bubble (search jump target).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMessage {
+    pub id: String,
+    pub role: SystemRole,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<NoticeTone>,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ChatMessage {
+    User(UserMessage),
+    Assistant(AssistantMessage),
+    System(SystemMessage),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationMeta {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub preview: String,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueItem {
+    pub id: String,
+    pub text: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingClarify {
+    pub clarify_id: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+    pub multi_select: bool,
+    pub index: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSettings {
+    pub reasoning: ReasoningLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationDetail {
+    pub meta: ConversationMeta,
+    pub messages: Vec<ChatMessage>,
+    pub queue: Vec<QueueItem>,
+    pub pending_clarify: Option<PendingClarify>,
+    pub settings: ConversationSettings,
+    pub usage: UsageInfo,
+    pub running: bool,
+    pub paused: bool,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ConversationEvent {
+    UserMessage {
+        message: UserMessage,
+    },
+    AssistantStarted {
+        message_id: String,
+        turn_id: String,
+    },
+    ReasoningDelta {
+        message_id: String,
+        delta: String,
+    },
+    TextDelta {
+        message_id: String,
+        delta: String,
+    },
+    ToolStarted {
+        message_id: String,
+        call_id: String,
+        name: String,
+        index: u32,
+        total: u32,
+    },
+    ToolCompleted {
+        message_id: String,
+        call_id: String,
+        name: String,
+        status: ToolStatus,
+        duration_ms: u64,
+        preview: String,
+    },
+    ClarifyRequested {
+        message_id: String,
+        clarify: PendingClarify,
+    },
+    ClarifySettled {
+        clarify_id: String,
+        reason: ClarifyReason,
+        detail: Option<String>,
+    },
+    Usage {
+        message_id: String,
+        usage: UsageInfo,
+    },
+    AttachmentAdded {
+        message_id: String,
+        attachment: AttachmentInfo,
+    },
+    SystemMessage {
+        message: SystemMessage,
+    },
+    Completed {
+        message_id: String,
+    },
+    Interrupted {
+        message_id: String,
+        reason: String,
+    },
+    Failed {
+        message_id: String,
+        error: String,
+    },
+    QueueUpdated {
+        queue: Vec<QueueItem>,
+    },
+    ConversationUpdated {
+        meta: ConversationMeta,
+    },
+    Snapshot {
+        conversation: Box<ConversationDetail>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SequencedEvent {
+    pub seq: u64,
+    pub event: ConversationEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestFrameType {
+    Req,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponseFrameType {
+    Res,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EventFrameType {
+    Event,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RequestFrame {
+    #[serde(rename = "type")]
+    pub kind: RequestFrameType,
+    pub id: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ResponseFrame {
+    #[serde(rename = "type")]
+    pub kind: ResponseFrameType,
+    pub id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<GatewayError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EventFrame {
+    #[serde(rename = "type")]
+    pub kind: EventFrameType,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayError {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientInfo {
+    pub id: String,
+    pub version: String,
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectParams {
+    pub min_protocol: u32,
+    pub max_protocol: u32,
+    pub client: ClientInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HelloOkType {
+    #[serde(rename = "hello-ok")]
+    HelloOk,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfo {
+    pub version: String,
+    pub conn_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayFeatures {
+    pub methods: Vec<String>,
+    pub events: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloSnapshot {
+    pub conversations: Vec<ConversationMeta>,
+    pub skills: Vec<SkillInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloAuth {
+    pub method: String,
+    pub role: String,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayPolicy {
+    pub max_payload: u64,
+    pub tick_interval_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloOk {
+    #[serde(rename = "type")]
+    pub kind: HelloOkType,
+    pub protocol: u32,
+    pub server: ServerInfo,
+    pub features: GatewayFeatures,
+    pub snapshot: HelloSnapshot,
+    pub auth: HelloAuth,
+    pub policy: GatewayPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationsListResult {
+    pub conversations: Vec<ConversationMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationsCreateResult {
+    pub conversation: ConversationMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationIdParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationsRenameParams {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationsRenameResult {
+    pub conversation: ConversationMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OkResult {
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationGetResult {
+    pub conversation: ConversationDetail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSubscribeParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSubscribeResult {
+    pub snapshot: ConversationDetail,
+    pub latest_seq: u64,
+    pub replay: Vec<SequencedEvent>,
+    pub replay_gap: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSendParams {
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSendResult {
+    pub queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+    pub admission_id: String,
+    pub turn_id: String,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationInterruptResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationClarifyAnswerParams {
+    pub id: String,
+    pub clarify_id: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationModelSetParams {
+    pub id: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationModelSetResult {
+    pub conversation: ConversationMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationReasoningSetParams {
+    pub id: String,
+    pub reasoning: ReasoningLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationReasoningSetResult {
+    pub settings: ConversationSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationCompactResult {
+    pub ok: bool,
+    pub turn_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueRemoveParams {
+    pub id: String,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillsListResult {
+    pub skills: Vec<SkillInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsListResult {
+    pub models: Vec<String>,
+    pub default: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationDiscardResult {
+    pub ok: bool,
+    pub resolved: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationHistoryParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationHistoryResult {
+    pub messages: Vec<ChatMessage>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationsSearchParams {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub session_id: String,
+    pub conversation_title: String,
+    pub message_id: String,
+    pub role: String,
+    pub snippet: String,
+    pub seq: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationsSearchResult {
+    pub hits: Vec<SearchHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CronJobInfo {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub schedule: String,
+    pub prompt_preview: String,
+    pub origin_channel: String,
+    pub deliver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CronListResult {
+    pub jobs: Vec<CronJobInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CronJobActionParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationInfo {
+    pub id: String,
+    pub channel: String,
+    pub target: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run_id: Option<String>,
+    pub read: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationCreatedPayload {
+    pub notification: NotificationInfo,
+    pub unread_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationsListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationsListResult {
+    pub notifications: Vec<NotificationInfo>,
+    pub unread_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationMarkReadParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CronRunInfo {
+    pub id: String,
+    pub job_id: String,
+    pub job_name: String,
+    pub status: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_instant: Option<String>,
+    pub claimed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CronRunsListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CronRunsListResult {
+    pub runs: Vec<CronRunInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CronRunGetParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CronRunDetailResult {
+    pub run: CronRunInfo,
+    pub messages: Vec<ChatMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationEventPayload {
+    pub conversation_id: String,
+    pub seq: u64,
+    pub event: ConversationEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationUpsertPayload {
+    pub conversation: ConversationMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRemovedPayload {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TickPayload {
+    pub ts: i64,
+}
+
+/// Root type used only to generate the JSON Schema / TypeScript contract.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+pub struct ProtocolExport {
+    pub request: RequestFrame,
+    pub response: ResponseFrame,
+    pub event: EventFrame,
+    pub error: GatewayError,
+    pub connect: ConnectParams,
+    pub hello: HelloOk,
+    pub conversation_meta: ConversationMeta,
+    pub conversation_detail: ConversationDetail,
+    pub conversation_event: ConversationEvent,
+    pub chat_message: ChatMessage,
+    pub assistant_part: AssistantPart,
+    pub settings: ConversationSettings,
+    pub usage: UsageInfo,
+    pub skills_list: SkillsListResult,
+    pub conversations_list: ConversationsListResult,
+    pub conversations_create: ConversationsCreateResult,
+    pub conversations_rename: ConversationsRenameParams,
+    pub conversations_rename_result: ConversationsRenameResult,
+    pub conversation_get_result: ConversationGetResult,
+    pub conversation_id: ConversationIdParams,
+    pub conversation_subscribe: ConversationSubscribeParams,
+    pub conversation_subscribe_result: ConversationSubscribeResult,
+    pub conversation_send: ConversationSendParams,
+    pub conversation_send_result: ConversationSendResult,
+    pub conversation_interrupt: ConversationInterruptResult,
+    pub clarify_answer: ConversationClarifyAnswerParams,
+    pub model_set: ConversationModelSetParams,
+    pub model_set_result: ConversationModelSetResult,
+    pub reasoning_set: ConversationReasoningSetParams,
+    pub reasoning_set_result: ConversationReasoningSetResult,
+    pub compact_result: ConversationCompactResult,
+    pub queue_remove: QueueRemoveParams,
+    pub attachment_info: AttachmentInfo,
+    pub models_list: ModelsListResult,
+    pub conversation_discard: ConversationDiscardResult,
+    pub conversation_history: ConversationHistoryParams,
+    pub conversation_history_result: ConversationHistoryResult,
+    pub conversations_search: ConversationsSearchParams,
+    pub conversations_search_result: ConversationsSearchResult,
+    pub search_hit: SearchHit,
+    pub cron_job_info: CronJobInfo,
+    pub cron_list: CronListResult,
+    pub cron_action: CronJobActionParams,
+    pub notification_info: NotificationInfo,
+    pub notification_created_payload: NotificationCreatedPayload,
+    pub notifications_list_params: NotificationsListParams,
+    pub notifications_list_result: NotificationsListResult,
+    pub notification_mark_read_params: NotificationMarkReadParams,
+    pub cron_run_info: CronRunInfo,
+    pub cron_runs_list_params: CronRunsListParams,
+    pub cron_runs_list_result: CronRunsListResult,
+    pub cron_run_get_params: CronRunGetParams,
+    pub cron_run_detail_result: CronRunDetailResult,
+    pub ok: OkResult,
+    pub sequenced_event: SequencedEvent,
+    pub event_payload: ConversationEventPayload,
+    pub upsert_payload: ConversationUpsertPayload,
+    pub removed_payload: ConversationRemovedPayload,
+    pub tick_payload: TickPayload,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "developer helper: regenerate webui/protocol.schema.json"]
+    fn export_protocol_schema() {
+        let schema = schemars::schema_for!(super::ProtocolExport);
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("webui/protocol.schema.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&schema).unwrap()).unwrap();
+        eprintln!("wrote {}", path.display());
+    }
+}

@@ -1,7 +1,8 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::cron::jobs::{self, JobPatch, NewJob};
+use crate::channel::{ChannelKind, ChannelRoute, DeliveryTarget};
+use crate::cron::jobs::{self, CronJob, JobPatch, NewJob};
 use crate::cron::service::CronTrigger;
 use crate::tools::{ToolRuntime, parse_args, tool_error, tool_ok};
 
@@ -26,10 +27,11 @@ pub struct CronJobArgs {
     /// How many runs before the job completes; 0 or negative means forever.
     #[serde(default)]
     pub repeat: Option<i64>,
-    /// `telegram` (whitelisted chat) or `local` (saved only). Omit for the default.
+    /// `webui`, `telegram`, or `local`. WebUI sessions default to `webui`, Telegram to
+    /// `telegram`; cross-channel targets are rejected.
     #[serde(default)]
     pub deliver: Option<String>,
-    /// Where failure notices go: `telegram` or `local`. Omit to follow `deliver`.
+    /// Where failure notices go: `webui`, `telegram`, or `local`. Omit to follow `deliver`.
     #[serde(default)]
     pub failure_deliver: Option<String>,
     /// Skills injected into the prompt, in order.
@@ -106,13 +108,69 @@ pub struct CronJobArgs {
     pub value: Option<String>,
 }
 
+fn caller_channel(runtime: &ToolRuntime) -> ChannelKind {
+    runtime
+        .origin
+        .as_ref()
+        .map(ChannelRoute::kind)
+        .unwrap_or(ChannelKind::Local)
+}
+
+fn ensure_same_channel(job: &CronJob, caller: ChannelKind) -> Result<(), String> {
+    let allowed = match caller {
+        ChannelKind::WebUi => job.origin_channel == "webui",
+        ChannelKind::Telegram => job.origin_channel == "telegram",
+        ChannelKind::Local => true,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!("未找到 cron 任务: {}", job.id))
+    }
+}
+
+fn resolve_for_caller(
+    jobs: &jobs::Jobs,
+    runtime: &ToolRuntime,
+    target: &str,
+) -> Result<CronJob, String> {
+    let job = jobs.resolve(target).map_err(|err| format!("{err:#}"))?;
+    ensure_same_channel(&job, caller_channel(runtime))?;
+    Ok(job)
+}
+
+fn caller_delivery_arg(
+    runtime: &ToolRuntime,
+    value: Option<String>,
+    field: &str,
+) -> Result<Option<String>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let normalized = jobs::normalize_deliver(&raw);
+    if normalized.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    let target = DeliveryTarget::parse(&normalized)
+        .map_err(|_| format!("{field} 只能是 webui、telegram 或 local: {raw}"))?;
+    let caller = caller_channel(runtime);
+    if target.channel_kind() != caller {
+        let expected = caller.as_str();
+        return Err(format!(
+            "{field} 与当前渠道不匹配：当前会话属于 {expected}，只能投递到 {expected}（收到 {raw}）"
+        ));
+    }
+    Ok(Some(normalized))
+}
+
 pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
     let args = match parse_args::<CronJobArgs>(args) {
         Ok(args) => args,
         Err(err) => return tool_error(err),
     };
     let cron = runtime.cron.clone();
-    let telegram = jobs::TelegramChannel::from_enabled(cron.telegram.enabled());
+    let caller = caller_channel(runtime);
+    let telegram_configured = runtime.state.config.telegram.enabled();
     match args.action.as_str() {
         "create" => {
             let Some(schedule) = args
@@ -122,13 +180,25 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             else {
                 return tool_error("create 需要 schedule");
             };
+            let deliver = match caller_delivery_arg(runtime, args.deliver.clone(), "deliver") {
+                Ok(Some(value)) if !value.is_empty() => value,
+                Ok(_) => caller.as_str().to_string(),
+                Err(err) => return tool_error(err),
+            };
+            let failure_deliver =
+                match caller_delivery_arg(runtime, args.failure_deliver.clone(), "failure_deliver")
+                {
+                    Ok(value) => value.filter(|value| !value.is_empty()),
+                    Err(err) => return tool_error(err),
+                };
             let new = NewJob {
                 name: args.name.clone(),
                 schedule,
                 prompt: args.prompt.clone(),
                 skills: args.skills.clone().unwrap_or_default(),
-                deliver: args.deliver.clone(),
-                failure_deliver: args.failure_deliver.clone(),
+                origin_channel: Some(caller.as_str().to_string()),
+                deliver: Some(deliver),
+                failure_deliver,
                 repeat: args.repeat,
                 catch_up: args.catch_up,
                 wrap_response: match parse_wrap(args.wrap_response.as_deref()) {
@@ -148,7 +218,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 paused_reason: args.paused_reason.clone().or_else(|| args.reason.clone()),
                 interpreter: None,
             };
-            match jobs::create_job(&cron.jobs, telegram, new) {
+            match jobs::create_job(&cron.jobs, new, telegram_configured) {
                 Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
                 Err(err) => tool_error(format!("{err:#}")),
             }
@@ -159,8 +229,17 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 let rows: Vec<Value> = all
                     .iter()
                     .filter(|job| {
-                        include_disabled
-                            || matches!(job.effective_state(), "scheduled" | "paused" | "error")
+                        let same_channel = match caller {
+                            ChannelKind::WebUi => job.origin_channel == "webui",
+                            ChannelKind::Telegram => job.origin_channel == "telegram",
+                            ChannelKind::Local => true,
+                        };
+                        same_channel
+                            && (include_disabled
+                                || matches!(
+                                    job.effective_state(),
+                                    "scheduled" | "paused" | "error"
+                                ))
                     })
                     .map(jobs::public_job)
                     .collect();
@@ -172,6 +251,10 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let Some(target) = args.job_id.clone() else {
                 return tool_error("update 需要 job_id");
             };
+            let job = match resolve_for_caller(&cron.jobs, runtime, &target) {
+                Ok(job) => job,
+                Err(err) => return tool_error(err),
+            };
             let wrap_response = match args.wrap_response.as_deref() {
                 Some(value) => match parse_wrap(Some(value)) {
                     Ok(wrap) => wrap,
@@ -179,13 +262,23 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 },
                 None => None,
             };
+            let deliver = match caller_delivery_arg(runtime, args.deliver.clone(), "deliver") {
+                Ok(value) => value,
+                Err(err) => return tool_error(err),
+            };
+            let failure_deliver =
+                match caller_delivery_arg(runtime, args.failure_deliver.clone(), "failure_deliver")
+                {
+                    Ok(value) => value,
+                    Err(err) => return tool_error(err),
+                };
             let patch = JobPatch {
                 name: args.name.clone(),
                 prompt: args.prompt.clone(),
                 schedule: args.schedule.clone(),
                 skills: args.skills.clone(),
-                deliver: args.deliver.clone(),
-                failure_deliver: args.failure_deliver.clone(),
+                deliver,
+                failure_deliver,
                 repeat: args.repeat,
                 catch_up: args.catch_up,
                 wrap_response,
@@ -203,7 +296,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 paused_reason: args.paused_reason.clone().or_else(|| args.reason.clone()),
                 run_at: args.run_at.clone(),
             };
-            match jobs::update_job(&cron.jobs, telegram, &target, patch) {
+            match jobs::update_job(&cron.jobs, telegram_configured, &job.id, patch) {
                 Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
                 Err(err) => tool_error(format!("{err:#}")),
             }
@@ -212,8 +305,12 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let Some(target) = args.job_id.clone() else {
                 return tool_error("pause 需要 job_id");
             };
+            let job = match resolve_for_caller(&cron.jobs, runtime, &target) {
+                Ok(job) => job,
+                Err(err) => return tool_error(err),
+            };
             let reason = args.reason.clone().or_else(|| args.paused_reason.clone());
-            match jobs::pause_job(&cron.jobs, &target, reason) {
+            match jobs::pause_job(&cron.jobs, &job.id, reason) {
                 Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
                 Err(err) => tool_error(format!("{err:#}")),
             }
@@ -222,18 +319,22 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let Some(target) = args.job_id.clone() else {
                 return tool_error("resume 需要 job_id");
             };
+            let job = match resolve_for_caller(&cron.jobs, runtime, &target) {
+                Ok(job) => job,
+                Err(err) => return tool_error(err),
+            };
             let resumed = if let Some(run_at) = args.run_at.clone() {
                 jobs::update_job(
                     &cron.jobs,
-                    telegram,
-                    &target,
+                    telegram_configured,
+                    &job.id,
                     JobPatch {
                         run_at: Some(run_at),
                         ..JobPatch::default()
                     },
                 )
             } else {
-                jobs::resume_job(&cron.jobs, &target)
+                jobs::resume_job(&cron.jobs, &job.id)
             };
             match resumed {
                 Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
@@ -244,9 +345,9 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let Some(target) = args.job_id.clone() else {
                 return tool_error("remove 需要 job_id");
             };
-            let removed = match cron.jobs.resolve(&target) {
+            let removed = match resolve_for_caller(&cron.jobs, runtime, &target) {
                 Ok(job) => job,
-                Err(err) => return tool_error(format!("{err:#}")),
+                Err(err) => return tool_error(err),
             };
             if cron.is_running(&removed.id) {
                 cron.cancel_and_wait(&removed.id, std::time::Duration::from_secs(5))
@@ -264,9 +365,9 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let Some(target) = args.job_id.clone() else {
                 return tool_error("run 需要 job_id");
             };
-            let job = match cron.jobs.resolve(&target) {
+            let job = match resolve_for_caller(&cron.jobs, runtime, &target) {
                 Ok(job) => job,
-                Err(err) => return tool_error(format!("{err:#}")),
+                Err(err) => return tool_error(err),
             };
             if job.is_completed() {
                 return tool_error("job is completed; create a new job");
@@ -278,7 +379,6 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 job_id: job.id.clone(),
                 prompt: args.prompt.clone(),
                 source: "tool".to_string(),
-                notify_session: Some((runtime.session.id.clone(), runtime.origin.clone())),
             };
             match cron.trigger_tx.send(trigger) {
                 Ok(()) => tool_ok(json!({"status": "started", "job_id": job.id})),
@@ -289,9 +389,9 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let Some(target) = args.job_id.clone() else {
                 return tool_error("cancel 需要 job_id");
             };
-            let job = match cron.jobs.resolve(&target) {
+            let job = match resolve_for_caller(&cron.jobs, runtime, &target) {
                 Ok(job) => job,
-                Err(err) => return tool_error(format!("{err:#}")),
+                Err(err) => return tool_error(err),
             };
             let cancelled = cron.cancel(&job.id);
             tool_ok(json!({"ok": cancelled, "job_id": job.id}))
@@ -302,9 +402,9 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
         },
         "runs" => {
             let job_id = match args.job_id.clone() {
-                Some(target) => match cron.jobs.resolve(&target) {
+                Some(target) => match resolve_for_caller(&cron.jobs, runtime, &target) {
                     Ok(job) => Some(job.id),
-                    Err(err) => return tool_error(format!("{err:#}")),
+                    Err(err) => return tool_error(err),
                 },
                 None => None,
             };
@@ -338,9 +438,9 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let Some(target) = args.job_id.clone() else {
                 return tool_error("notepad 需要 job_id");
             };
-            let job = match cron.jobs.resolve(&target) {
+            let job = match resolve_for_caller(&cron.jobs, runtime, &target) {
                 Ok(job) => job,
-                Err(err) => return tool_error(format!("{err:#}")),
+                Err(err) => return tool_error(err),
             };
             match args.notepad_action.as_deref().unwrap_or("list") {
                 "list" => match cron.store.notepad_list(&job.id).await {
@@ -384,7 +484,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 let issues = crate::cron::scheduler::doctor_report(
                     &all,
                     &cron.cfg,
-                    telegram,
+                    telegram_configured,
                     cron.jobs.scripts_dir(),
                 );
                 tool_ok(json!({"issues": issues, "jobs": all.len()}))

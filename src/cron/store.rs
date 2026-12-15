@@ -49,6 +49,8 @@ pub struct ExecutionRow {
     pub error: Option<String>,
     pub detail: Option<String>,
     pub delivery_outcome: Option<String>,
+    pub session_id: Option<String>,
+    pub files_json: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -147,6 +149,21 @@ impl CronStore {
         ] {
             sqlx::query(statement).execute(&self.pool).await?;
         }
+        let columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
+            sqlx::query_as("PRAGMA table_info(cron_executions)")
+                .fetch_all(&self.pool)
+                .await?;
+        let has_column = |name: &str| columns.iter().any(|(_, column, ..)| column == name);
+        if !has_column("session_id") {
+            sqlx::query("ALTER TABLE cron_executions ADD COLUMN session_id TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
+        if !has_column("files_json") {
+            sqlx::query("ALTER TABLE cron_executions ADD COLUMN files_json TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 
@@ -179,6 +196,36 @@ impl CronStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn set_execution_session(&self, id: &str, session_id: &str) -> Result<()> {
+        sqlx::query("UPDATE cron_executions SET session_id = ? WHERE id = ?")
+            .bind(session_id)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_execution_files(&self, id: &str, files_json: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE cron_executions SET files_json = ? WHERE id = ?")
+            .bind(files_json)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_execution(&self, id: &str) -> Result<Option<ExecutionRow>> {
+        Ok(sqlx::query_as::<_, ExecutionRow>(
+            "SELECT id, job_id, source, status, scheduled_instant, claimed_at,
+                    started_at, finished_at, error, detail, delivery_outcome,
+                    session_id, files_json
+             FROM cron_executions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     pub async fn finish_execution(
@@ -264,7 +311,8 @@ impl CronStore {
             Some(job_id) => {
                 sqlx::query_as::<_, ExecutionRow>(
                     "SELECT id, job_id, source, status, scheduled_instant, claimed_at,
-                            started_at, finished_at, error, detail, delivery_outcome
+                            started_at, finished_at, error, detail, delivery_outcome,
+                            session_id, files_json
                      FROM cron_executions WHERE job_id = ?
                      ORDER BY claimed_at DESC LIMIT ?",
                 )
@@ -276,7 +324,8 @@ impl CronStore {
             None => {
                 sqlx::query_as::<_, ExecutionRow>(
                     "SELECT id, job_id, source, status, scheduled_instant, claimed_at,
-                            started_at, finished_at, error, detail, delivery_outcome
+                            started_at, finished_at, error, detail, delivery_outcome,
+                            session_id, files_json
                      FROM cron_executions
                      ORDER BY claimed_at DESC LIMIT ?",
                 )
@@ -751,6 +800,35 @@ mod tests {
         assert_eq!(
             job_rows[0].scheduled_instant.as_deref(),
             Some("2026-01-01T00:00:00+00:00")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn execution_session_and_files_roundtrip() {
+        let (store, root) = store().await;
+        let id = store.create_execution("job-1", "tick", None).await.unwrap();
+        store.set_execution_session(&id, "sess-1").await.unwrap();
+        store
+            .set_execution_files(&id, Some(r#"[{"id":"f1"}]"#))
+            .await
+            .unwrap();
+        let row = store.get_execution(&id).await.unwrap().unwrap();
+        assert_eq!(row.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(row.files_json.as_deref(), Some(r#"[{"id":"f1"}]"#));
+        let rows = store.list_executions(Some("job-1"), 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id.as_deref(), Some("sess-1"));
+        assert_eq!(rows[0].files_json.as_deref(), Some(r#"[{"id":"f1"}]"#));
+        store.set_execution_files(&id, None).await.unwrap();
+        assert!(
+            store
+                .get_execution(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .files_json
+                .is_none()
         );
         let _ = std::fs::remove_dir_all(root);
     }

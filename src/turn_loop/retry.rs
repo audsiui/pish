@@ -309,7 +309,7 @@ where
                 let history = ctx.session.messages_snapshot();
                 let system_prompt = crate::prompt::request_system_prompt(
                     ctx.session.system_prompt(),
-                    ctx.input.origin.as_deref(),
+                    ctx.input.origin.as_ref(),
                     ctx.session.cron(),
                 );
                 let tokens = state.budget(&history, &system_prompt, tool_tokens);
@@ -345,7 +345,7 @@ where
                         // prompt; the rebuilt request also carries the
                         // request-only platform note.
                         let note_tokens = crate::prompt::platform_note(
-                            ctx.input.origin.as_deref(),
+                            ctx.input.origin.as_ref(),
                             ctx.session.cron(),
                         )
                         .map_or(0, crate::compress::estimate_tokens_rough);

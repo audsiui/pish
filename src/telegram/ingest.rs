@@ -4,6 +4,7 @@ use anyhow::Result;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, MessageId};
 
+use crate::channel::ChannelRoute;
 use crate::config::TelegramConfig;
 use crate::daemon::AppState;
 use crate::turn::{ImageData, TurnInput};
@@ -245,7 +246,9 @@ pub(crate) async fn handle_message(
         TurnInput {
             text: input_text,
             images,
-            origin: Some(format!("telegram:{}", chat_id.0)),
+            attachments: Vec::new(),
+            background: false,
+            origin: Some(ChannelRoute::Telegram { chat_id: chat_id.0 }),
             origin_message_id: Some(msg.id.0),
             clarify: true,
         },

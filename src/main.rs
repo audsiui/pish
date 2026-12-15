@@ -1,4 +1,5 @@
 mod attachments;
+mod channel;
 mod clarify_text;
 mod cli;
 mod compress;
@@ -13,6 +14,7 @@ mod ipc;
 mod janitor;
 mod logging;
 mod memory;
+mod notifications;
 mod paths;
 #[cfg(test)]
 mod perf;
@@ -40,6 +42,7 @@ mod turn;
 mod turn_loop;
 mod update;
 mod usage;
+mod webui;
 
 use clap::Parser;
 

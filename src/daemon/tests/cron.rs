@@ -1,10 +1,11 @@
 use super::*;
 use crate::config::CronConfig;
-use crate::cron::delivery::RecordingDelivery;
 use crate::cron::jobs::{self, NewJob};
 use crate::cron::scheduler;
 use crate::cron::service::{CronService, CronTrigger};
 use crate::tools::{self, ToolRuntime};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -24,17 +25,13 @@ fn test_paths(dir: &std::path::Path) -> PishPaths {
     }
 }
 
-/// AppState with a recording delivery so tests can assert what was sent.
+/// AppState wired with an in-memory cron service and trigger channel.
 async fn test_state(
     dir: &std::path::Path,
     api_port: u16,
     cron: CronConfig,
     telegram: TelegramConfig,
-) -> (
-    Arc<AppState>,
-    Arc<RecordingDelivery>,
-    mpsc::UnboundedReceiver<CronTrigger>,
-) {
+) -> (Arc<AppState>, mpsc::UnboundedReceiver<CronTrigger>) {
     let paths = test_paths(dir);
     paths.ensure().unwrap();
     let workspace = dir.join("ws");
@@ -50,12 +47,7 @@ async fn test_state(
         ..Config::default()
     };
     let store = Store::open(&paths).await.unwrap();
-    let (notice_tx, _notice_rx) = mpsc::unbounded_channel();
-    let delivery = Arc::new(RecordingDelivery::default());
-    let (service, trigger_rx) =
-        CronService::new_with_delivery(&paths, &config, notice_tx, delivery.clone())
-            .await
-            .unwrap();
+    let (service, trigger_rx) = CronService::new(&paths, &config).await.unwrap();
     let state = Arc::new(AppState {
         sessions: SessionManager::new(store, workspace, dir.join("shell"), dir.join("attachments")),
         cron: service,
@@ -71,10 +63,11 @@ async fn test_state(
         telegram_client: std::sync::OnceLock::new(),
         telegram_albums: crate::telegram::album::Albums::default(),
         telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
+        webui: Arc::new(crate::webui::WebuiHub::new()),
         ipc_token: None,
         handoff_requested: AtomicBool::new(false),
     });
-    (state, delivery, trigger_rx)
+    (state, trigger_rx)
 }
 
 fn temp_dir(label: &str) -> std::path::PathBuf {
@@ -200,7 +193,7 @@ fn write_script(dir: &std::path::Path, stem: &str, unix: &str, windows: &str) ->
 async fn prune_cron_sessions_removes_tree_and_dirs() {
     let dir = temp_dir("cron-prune");
     let (api_port, _requests) = fake_reply_stream("ok").await;
-    let (state, _delivery, _trigger_rx) = test_state(
+    let (state, _trigger_rx) = test_state(
         &dir,
         api_port,
         CronConfig::default(),
@@ -212,7 +205,16 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
 
     let old = state
         .sessions
-        .create_cron("m", "system".to_string(), workspace.clone(), None, "old")
+        .create_cron(
+            "m",
+            "system".to_string(),
+            workspace.clone(),
+            None,
+            "old",
+            "webui",
+            "job-old",
+            "run-old",
+        )
         .await
         .unwrap();
     // Distinct `updated_at` values: retention orders by recency.
@@ -232,7 +234,16 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     let newest = state
         .sessions
-        .create_cron("m", "system".to_string(), workspace, None, "newest")
+        .create_cron(
+            "m",
+            "system".to_string(),
+            workspace,
+            None,
+            "newest",
+            "webui",
+            "job-new",
+            "run-new",
+        )
         .await
         .unwrap();
     store
@@ -271,16 +282,16 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
 async fn cron_tick_runs_agent_job() {
     let dir = temp_dir("cron-agent");
     let (port, requests) = fake_reply_stream("cron-reply").await;
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, port, CronConfig::default(), TelegramConfig::default()).await;
     let job = jobs::create_job(
         &state.cron.jobs,
-        jobs::TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("say hi".to_string()),
             ..NewJob::default()
         },
+        false,
     )
     .unwrap();
     force_due(&state, &job.id);
@@ -353,8 +364,7 @@ async fn cron_no_agent_script_delivers_stdout() {
         allowed_user_id: Some(42),
         ..TelegramConfig::default()
     };
-    let (state, delivery, _trigger_rx) =
-        test_state(&dir, port, CronConfig::default(), telegram).await;
+    let (state, _trigger_rx) = test_state(&dir, port, CronConfig::default(), telegram).await;
 
     let script = write_script(
         &dir,
@@ -364,28 +374,37 @@ async fn cron_no_agent_script_delivers_stdout() {
     );
     let job = jobs::create_job(
         &state.cron.jobs,
-        jobs::TelegramChannel::Configured,
         NewJob {
             schedule: "every 5m".to_string(),
+            origin_channel: Some("webui".to_string()),
             script: Some(script),
             no_agent: true,
-            deliver: Some("telegram".to_string()),
+            deliver: Some("webui".to_string()),
             ..NewJob::default()
         },
+        true,
     )
     .unwrap();
     force_due(&state, &job.id);
     assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
     wait_idle(&state, &job.id).await;
 
-    let messages = delivery.messages();
-    assert_eq!(messages.len(), 1, "{messages:?}");
-    assert_eq!(messages[0].0, 42);
-    assert!(messages[0].1.contains("watchdog-ok"), "{}", messages[0].1);
+    let notifications = state
+        .sessions
+        .store()
+        .list_notifications("webui", 10, 0, false)
+        .await
+        .unwrap();
+    assert_eq!(notifications.len(), 1, "{notifications:?}");
     assert!(
-        messages[0].1.contains("Cronjob Response"),
+        notifications[0].body.contains("watchdog-ok"),
         "{}",
-        messages[0].1
+        notifications[0].body
+    );
+    assert!(
+        notifications[0].body.contains("Cronjob Response"),
+        "{}",
+        notifications[0].body
     );
     let stored = state.cron.jobs.get(&job.id).unwrap().unwrap();
     assert_eq!(stored.last_status.as_deref(), Some("ok"));
@@ -394,20 +413,31 @@ async fn cron_no_agent_script_delivers_stdout() {
     let quiet = write_script(&dir, "quiet", "#!/usr/bin/env bash\nexit 0\n", "exit 0\n");
     let quiet_job = jobs::create_job(
         &state.cron.jobs,
-        jobs::TelegramChannel::Configured,
         NewJob {
             schedule: "every 5m".to_string(),
+            origin_channel: Some("webui".to_string()),
             script: Some(quiet),
             no_agent: true,
-            deliver: Some("telegram".to_string()),
+            deliver: Some("webui".to_string()),
             ..NewJob::default()
         },
+        true,
     )
     .unwrap();
     force_due(&state, &quiet_job.id);
     assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
     wait_idle(&state, &quiet_job.id).await;
-    assert_eq!(delivery.messages().len(), 1, "quiet script must not send");
+    assert_eq!(
+        state
+            .sessions
+            .store()
+            .list_notifications("webui", 10, 0, false)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "quiet script must not send"
+    );
     let quiet_rows = state
         .cron
         .store
@@ -429,26 +459,25 @@ async fn due_scan_skips_inflight_and_respects_parallel() {
         max_parallel_jobs: Some(1),
         ..CronConfig::default()
     };
-    let (state, _delivery, _trigger_rx) =
-        test_state(&dir, port, cron, TelegramConfig::default()).await;
+    let (state, _trigger_rx) = test_state(&dir, port, cron, TelegramConfig::default()).await;
     let first = jobs::create_job(
         &state.cron.jobs,
-        jobs::TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("first".to_string()),
             ..NewJob::default()
         },
+        false,
     )
     .unwrap();
     let second = jobs::create_job(
         &state.cron.jobs,
-        jobs::TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("second".to_string()),
             ..NewJob::default()
         },
+        false,
     )
     .unwrap();
     force_due(&state, &first.id);
@@ -487,7 +516,7 @@ async fn due_scan_skips_inflight_and_respects_parallel() {
 async fn cron_monitor_unchanged_suppresses_second_run() {
     let dir = temp_dir("cron-monitor");
     let (port, requests) = fake_reply_stream("report body").await;
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, port, CronConfig::default(), TelegramConfig::default()).await;
     let state_file = dir.join("monitor-state.txt");
     std::fs::write(&state_file, "a\n").unwrap();
@@ -508,13 +537,13 @@ async fn cron_monitor_unchanged_suppresses_second_run() {
     };
     let job = jobs::create_job(
         &state.cron.jobs,
-        jobs::TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("report".to_string()),
             monitor: Some(script),
             ..NewJob::default()
         },
+        false,
     )
     .unwrap();
 
@@ -581,9 +610,121 @@ async fn cron_monitor_unchanged_suppresses_second_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cronjob_tool_enforces_channel_isolation() {
+    let dir = temp_dir("cron-tool-channel");
+    let telegram = TelegramConfig {
+        bot_token: "token".to_string(),
+        allowed_user_id: Some(42),
+        ..TelegramConfig::default()
+    };
+    let (state, _trigger_rx) = test_state(&dir, 0, CronConfig::default(), telegram).await;
+    let session = state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let runtime = |origin: Option<crate::channel::ChannelRoute>| ToolRuntime {
+        paths: state.paths.clone(),
+        workspace: state.config.workspace.clone(),
+        store: state.sessions.store().clone(),
+        session: session.clone(),
+        state: state.clone(),
+        excluded_tools: Vec::new(),
+        origin,
+        cancel: CancellationToken::new(),
+        processes: state.processes.clone(),
+        file_sender: None,
+        cron: state.cron.clone(),
+        vision: None,
+        pending_images: std::sync::Mutex::new(Vec::new()),
+        pending_files: std::sync::Mutex::new(Vec::new()),
+        memory_failures: std::sync::Mutex::new(0),
+        activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+        events: crate::turn::turn_events().0,
+        clarify_timeout: std::time::Duration::from_secs(300),
+        clarify_available: true,
+    };
+    let webui_origin = Some(crate::channel::ChannelRoute::WebUi {
+        session_id: session.id.clone(),
+    });
+    let webui = runtime(webui_origin);
+    let created = tools::execute(
+        &webui,
+        "cronjob_manage",
+        json!({"action": "create", "schedule": "every 5m", "prompt": "webui job"}),
+    )
+    .await;
+    let created: Value = serde_json::from_str(&created).unwrap();
+    assert_eq!(created["job"]["origin_channel"], "webui", "{created}");
+    assert_eq!(created["job"]["deliver"], "webui", "{created}");
+    let webui_job_id = created["job"]["id"].as_str().unwrap().to_string();
+
+    let rejected = tools::execute(
+        &webui,
+        "cronjob_manage",
+        json!({
+            "action": "create",
+            "schedule": "every 5m",
+            "prompt": "cross channel",
+            "deliver": "telegram"
+        }),
+    )
+    .await;
+    assert!(rejected.contains("不匹配"), "{rejected}");
+
+    let telegram_runtime = runtime(Some(crate::channel::ChannelRoute::Telegram { chat_id: 42 }));
+    let listed = tools::execute(
+        &telegram_runtime,
+        "cronjob_manage",
+        json!({"action": "list"}),
+    )
+    .await;
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert!(
+        !listed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|job| job["id"] == webui_job_id.as_str()),
+        "{listed}"
+    );
+    let removed = tools::execute(
+        &telegram_runtime,
+        "cronjob_manage",
+        json!({"action": "remove", "job_id": webui_job_id}),
+    )
+    .await;
+    assert!(removed.contains("未找到"), "{removed}");
+
+    let telegram_created = tools::execute(
+        &telegram_runtime,
+        "cronjob_manage",
+        json!({"action": "create", "schedule": "every 5m", "prompt": "telegram job"}),
+    )
+    .await;
+    let telegram_created: Value = serde_json::from_str(&telegram_created).unwrap();
+    assert_eq!(
+        telegram_created["job"]["origin_channel"], "telegram",
+        "{telegram_created}"
+    );
+    assert_eq!(
+        telegram_created["job"]["deliver"], "telegram",
+        "{telegram_created}"
+    );
+    let listed = tools::execute(&webui, "cronjob_manage", json!({"action": "list"})).await;
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed["jobs"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["jobs"][0]["id"], webui_job_id.as_str(), "{listed}");
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cronjob_tool_create_list_pause_run_cancel() {
     let dir = temp_dir("cron-tool");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -604,6 +745,7 @@ async fn cronjob_tool_create_list_pause_run_cancel() {
         cron: state.cron.clone(),
         vision: None,
         pending_images: std::sync::Mutex::new(Vec::new()),
+        pending_files: std::sync::Mutex::new(Vec::new()),
         memory_failures: std::sync::Mutex::new(0),
         activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
         events: crate::turn::turn_events().0,
@@ -705,7 +847,7 @@ async fn cronjob_tool_create_list_pause_run_cancel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cronjob_tool_status_runs_incidents_notepad_doctor() {
     let dir = temp_dir("cron-tool-ops");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -726,6 +868,7 @@ async fn cronjob_tool_status_runs_incidents_notepad_doctor() {
         cron: state.cron.clone(),
         vision: None,
         pending_images: std::sync::Mutex::new(Vec::new()),
+        pending_files: std::sync::Mutex::new(Vec::new()),
         memory_failures: std::sync::Mutex::new(0),
         activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
         events: crate::turn::turn_events().0,
@@ -856,7 +999,7 @@ async fn cronjob_tool_status_runs_incidents_notepad_doctor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skill_manage_tool_writes_the_library_and_reads_it_back() {
     let dir = temp_dir("skill-tool");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -877,6 +1020,7 @@ async fn skill_manage_tool_writes_the_library_and_reads_it_back() {
         cron: state.cron.clone(),
         vision: None,
         pending_images: std::sync::Mutex::new(Vec::new()),
+        pending_files: std::sync::Mutex::new(Vec::new()),
         memory_failures: std::sync::Mutex::new(0),
         activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
         events: crate::turn::turn_events().0,
@@ -938,7 +1082,7 @@ async fn skill_manage_tool_writes_the_library_and_reads_it_back() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clarify_slot_answers_once_and_rejects_stale_ids() {
     let dir = temp_dir("clarify-slot");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -1009,7 +1153,7 @@ async fn clarify_slot_answers_once_and_rejects_stale_ids() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clarify_tool_round_trips_one_answer() {
     let dir = temp_dir("clarify-tool");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -1054,7 +1198,7 @@ async fn clarify_tool_round_trips_one_answer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clarify_times_out_and_reports_the_remaining_questions() {
     let dir = temp_dir("clarify-timeout");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -1091,7 +1235,7 @@ async fn clarify_times_out_and_reports_the_remaining_questions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clarify_without_a_subscriber_is_unavailable_at_once() {
     let dir = temp_dir("clarify-unavailable");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -1117,7 +1261,7 @@ async fn clarify_without_a_subscriber_is_unavailable_at_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clarify_cancellation_settles_the_card() {
     let dir = temp_dir("clarify-cancel");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -1157,7 +1301,7 @@ async fn clarify_cancellation_settles_the_card() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clarify_is_unavailable_without_an_interactive_surface() {
     let dir = temp_dir("clarify-no-surface");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -1193,7 +1337,7 @@ async fn clarify_is_unavailable_without_an_interactive_surface() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clarify_answers_and_skips_keep_question_order() {
     let dir = temp_dir("clarify-mixed");
-    let (state, _delivery, _trigger_rx) =
+    let (state, _trigger_rx) =
         test_state(&dir, 0, CronConfig::default(), TelegramConfig::default()).await;
     let session = state
         .sessions
@@ -1245,6 +1389,331 @@ async fn clarify_answers_and_skips_keep_question_order() {
     assert!(
         result["responses"][1]["user_response"].is_null(),
         "{result}"
+    );
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[derive(Default)]
+struct RecordingTelegramSender {
+    sent: std::sync::Mutex<Vec<(i64, String)>>,
+}
+
+impl RecordingTelegramSender {
+    fn messages(&self) -> Vec<(i64, String)> {
+        self.sent.lock().expect("lock poisoned").clone()
+    }
+}
+
+impl crate::telegram::outbox::TelegramSender for RecordingTelegramSender {
+    fn send<'a>(
+        &'a self,
+        chat_id: i64,
+        text: &'a str,
+        _reply_to: Option<teloxide::types::MessageId>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<i32>>> + Send + 'a>> {
+        self.sent
+            .lock()
+            .expect("lock poisoned")
+            .push((chat_id, text.to_string()));
+        Box::pin(async { Ok(Some(1)) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notifications_route_channels_without_crossing() {
+    use crate::notifications::{self, DeliveryOutcome};
+    use crate::webui::hub::HubBroadcast;
+
+    let dir = temp_dir("notif-channel");
+    let telegram = TelegramConfig {
+        bot_token: "token".to_string(),
+        allowed_user_id: Some(42),
+        ..TelegramConfig::default()
+    };
+    let (state, _trigger_rx) = test_state(&dir, 0, CronConfig::default(), telegram).await;
+    let mut hub = state.webui.subscribe_broadcast();
+
+    let webui_job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("webui".to_string()),
+            origin_channel: Some("webui".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    let webui_exec = state
+        .cron
+        .store
+        .create_execution(&webui_job.id, "test", None)
+        .await
+        .unwrap();
+    let outcome =
+        notifications::deliver_cron(&state, &webui_job, &webui_exec, "webui body", &[], false)
+            .await;
+    assert_eq!(outcome, DeliveryOutcome::Delivered);
+    let event = tokio::time::timeout(Duration::from_secs(2), hub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let HubBroadcast::Notification {
+        notification,
+        unread_count,
+    } = event
+    else {
+        panic!("expected notification broadcast");
+    };
+    assert_eq!(unread_count, 1);
+    assert_eq!(notification.channel, "webui");
+    assert_eq!(notification.target, "inbox");
+    assert_eq!(notification.body, "webui body");
+    assert_eq!(
+        notification.source_run_id.as_deref(),
+        Some(webui_exec.as_str())
+    );
+    assert_eq!(
+        state
+            .sessions
+            .store()
+            .unread_notification_count("webui")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        state
+            .sessions
+            .store()
+            .list_notifications("telegram", 10, 0, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let local_job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("local".to_string()),
+            origin_channel: Some("local".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    let local_exec = state
+        .cron
+        .store
+        .create_execution(&local_job.id, "test", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        notifications::deliver_cron(&state, &local_job, &local_exec, "local body", &[], false)
+            .await,
+        DeliveryOutcome::Local
+    );
+    assert_eq!(
+        state
+            .sessions
+            .store()
+            .unread_notification_count("webui")
+            .await
+            .unwrap(),
+        1
+    );
+    let local_rows = state
+        .sessions
+        .store()
+        .list_notifications("local", 10, 0, false)
+        .await
+        .unwrap();
+    assert_eq!(local_rows.len(), 1);
+    assert_eq!(local_rows[0].target, "local");
+    assert!(hub.try_recv().is_err(), "local delivery must not broadcast");
+
+    let sender = RecordingTelegramSender::default();
+    let telegram_job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("telegram".to_string()),
+            origin_channel: Some("telegram".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    let telegram_exec = state
+        .cron
+        .store
+        .create_execution(&telegram_job.id, "test", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        notifications::deliver_cron_with_sender(
+            &state,
+            &telegram_job,
+            &telegram_exec,
+            "telegram body",
+            &[],
+            false,
+            &sender,
+        )
+        .await,
+        DeliveryOutcome::Delivered
+    );
+    assert_eq!(sender.messages(), vec![(42, "telegram body".to_string())]);
+    assert_eq!(
+        state
+            .sessions
+            .store()
+            .unread_notification_count("webui")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        state
+            .sessions
+            .store()
+            .list_notifications("telegram", 10, 0, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        hub.try_recv().is_err(),
+        "telegram delivery must not broadcast to WebUI"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_cron_run_records_session_files_and_notification() {
+    use crate::webui::hub::HubBroadcast;
+
+    let dir = temp_dir("cron-webui-file");
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("report.txt"), "测试文件报告内容").unwrap();
+    let first = crate::turn_loop::test_support::stop_stream(
+        &crate::turn_loop::test_support::tool_call_stream("send_file", r#"{"path":"report.txt"}"#),
+    );
+    let second = crate::turn_loop::test_support::stop_stream(
+        &crate::turn_loop::test_support::text_stream("report delivered"),
+    );
+    let server = crate::turn_loop::test_support::spawn(vec![first, second]).await;
+    let (state, _trigger_rx) = test_state(
+        &dir,
+        server.port,
+        CronConfig::default(),
+        TelegramConfig::default(),
+    )
+    .await;
+    let mut hub = state.webui.subscribe_broadcast();
+    let job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("send report".to_string()),
+            origin_channel: Some("webui".to_string()),
+            ..NewJob::default()
+        },
+        false,
+    )
+    .unwrap();
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 5)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.status, "completed", "{row:?}");
+    assert_eq!(row.delivery_outcome.as_deref(), Some("delivered"));
+    let session_id = row.session_id.as_deref().expect("execution session id");
+    let stored_files = crate::attachments::parse_stored_files(row.files_json.as_deref());
+    assert_eq!(stored_files.len(), 1, "{row:?}");
+    assert_eq!(stored_files[0].name, "report.txt");
+
+    let session_row = state
+        .sessions
+        .store()
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .expect("cron session row");
+    assert_eq!(session_row.kind, "cron");
+    assert_eq!(session_row.channel, "webui");
+    assert_eq!(session_row.cron_job_id.as_deref(), Some(job.id.as_str()));
+    assert_eq!(session_row.cron_run_id.as_deref(), Some(row.id.as_str()));
+
+    let session = state.sessions.resume(session_id).await.unwrap();
+    let messages = session.messages_snapshot();
+    let assistant = messages
+        .iter()
+        .find(|message| {
+            message.role == "assistant"
+                && message
+                    .files_json
+                    .as_deref()
+                    .is_some_and(|json| json.contains("report.txt"))
+        })
+        .expect("assistant message carries the sent file");
+    let assistant_files = crate::attachments::parse_stored_files(assistant.files_json.as_deref());
+    assert_eq!(assistant_files.len(), 1);
+    let (_, data) =
+        crate::attachments::load_upload(&state.paths, session_id, &assistant_files[0].id).unwrap();
+    assert_eq!(data, "测试文件报告内容".as_bytes());
+
+    let notifications = state
+        .sessions
+        .store()
+        .list_notifications("webui", 10, 0, false)
+        .await
+        .unwrap();
+    assert_eq!(notifications.len(), 1, "{notifications:?}");
+    let notification = &notifications[0];
+    assert_eq!(notification.source_session_id.as_deref(), Some(session_id));
+    assert_eq!(notification.source_job_id.as_deref(), Some(job.id.as_str()));
+    assert_eq!(notification.source_run_id.as_deref(), Some(row.id.as_str()));
+    assert_eq!(
+        crate::attachments::parse_stored_files(notification.files_json.as_deref()).len(),
+        1
+    );
+
+    let event = tokio::time::timeout(Duration::from_secs(2), hub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let HubBroadcast::Notification {
+        notification,
+        unread_count,
+    } = event
+    else {
+        panic!("expected notification broadcast");
+    };
+    assert_eq!(unread_count, 1);
+    assert_eq!(notification.source_session_id.as_deref(), Some(session_id));
+    assert_eq!(notification.attachments.len(), 1);
+    assert_eq!(
+        notification.attachments[0].url,
+        format!(
+            "/api/conversations/{session_id}/attachments/{}",
+            stored_files[0].id
+        )
     );
 
     drop(session);

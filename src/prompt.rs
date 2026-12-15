@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::channel::ChannelRoute;
 use crate::config::Config;
 use crate::memory::{self, MemoryTarget};
 use crate::paths::PishPaths;
@@ -117,17 +118,21 @@ pub fn build_subagent_system_prompt(
 }
 
 /// Per-turn surface note. Cron has its own prompt hint, so it gets none.
-pub fn platform_note(origin: Option<&str>, cron: bool) -> Option<&'static str> {
+pub fn platform_note(origin: Option<&ChannelRoute>, cron: bool) -> Option<&'static str> {
     if cron {
         return None;
     }
     match origin {
-        Some(origin) if origin.starts_with("telegram:") => Some(text::TELEGRAM_PLATFORM_HINT),
+        Some(ChannelRoute::Telegram { .. }) => Some(text::TELEGRAM_PLATFORM_HINT),
         _ => None,
     }
 }
 
-pub(crate) fn request_system_prompt(base: Arc<str>, origin: Option<&str>, cron: bool) -> Arc<str> {
+pub(crate) fn request_system_prompt(
+    base: Arc<str>,
+    origin: Option<&ChannelRoute>,
+    cron: bool,
+) -> Arc<str> {
     match platform_note(origin, cron) {
         Some(note) => Arc::from(format!("{base}\n\n{note}")),
         None => base,
@@ -671,32 +676,43 @@ mod tests {
 
     #[test]
     fn platform_note_selects_telegram_and_cron() {
+        let telegram = ChannelRoute::Telegram { chat_id: 42 };
         assert_eq!(platform_note(None, false), None);
         assert_eq!(
-            platform_note(Some("telegram:42"), false),
+            platform_note(Some(&telegram), false),
             Some(text::TELEGRAM_PLATFORM_HINT)
         );
-        assert_eq!(platform_note(Some("telegram:42"), true), None);
+        assert_eq!(platform_note(Some(&telegram), true), None);
         assert_eq!(platform_note(None, true), None);
-        assert_eq!(platform_note(Some("cron"), false), None);
+        assert_eq!(platform_note(Some(&ChannelRoute::Local), false), None);
+        assert_eq!(
+            platform_note(
+                Some(&ChannelRoute::WebUi {
+                    session_id: "s1".to_string()
+                }),
+                false
+            ),
+            None
+        );
     }
 
     #[test]
     fn request_system_prompt_appends_the_telegram_note_only() {
         let base: Arc<str> = Arc::from("sys");
+        let telegram = ChannelRoute::Telegram { chat_id: 42 };
         assert!(Arc::ptr_eq(
             &request_system_prompt(Arc::clone(&base), None, false),
             &base
         ));
         assert!(Arc::ptr_eq(
-            &request_system_prompt(Arc::clone(&base), Some("cli"), false),
+            &request_system_prompt(Arc::clone(&base), Some(&ChannelRoute::Local), false),
             &base
         ));
-        let noted = request_system_prompt(Arc::clone(&base), Some("telegram:42"), false);
+        let noted = request_system_prompt(Arc::clone(&base), Some(&telegram), false);
         assert!(noted.starts_with("sys\n\n"), "{noted}");
         assert!(noted.contains(text::TELEGRAM_PLATFORM_HINT), "{noted}");
         assert!(Arc::ptr_eq(
-            &request_system_prompt(Arc::clone(&base), Some("telegram:42"), true),
+            &request_system_prompt(Arc::clone(&base), Some(&telegram), true),
             &base
         ));
     }

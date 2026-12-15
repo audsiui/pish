@@ -97,7 +97,7 @@ pub(super) async fn run_review_task(input: ReviewInput) {
         // Display-only: never hold the review slot (or `/delete`) on a network
         // send. Only Telegram has a push channel; other origins are logged.
         tokio::spawn(async move {
-            crate::daemon::deliver_review_summary(&state, origin.as_deref(), &summary).await;
+            crate::daemon::deliver_review_summary(&state, origin.as_ref(), &summary).await;
         });
     }
 }
@@ -130,7 +130,7 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
             input.session.toolsets().as_deref(),
             Some(input.session.info().created_at.as_str()),
         )),
-        input.origin.as_deref(),
+        input.origin.as_ref(),
         input.session.cron(),
     );
     let mut messages = {
@@ -260,6 +260,7 @@ fn review_runtime(input: &ReviewInput) -> ToolRuntime {
         cron: input.state.cron.clone(),
         vision: None,
         pending_images: Mutex::new(Vec::new()),
+        pending_files: Mutex::new(Vec::new()),
         memory_failures: Mutex::new(0),
         activity: Arc::new(Mutex::new(Instant::now())),
         events: crate::turn::turn_events().0,

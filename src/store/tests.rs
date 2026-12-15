@@ -293,6 +293,7 @@ async fn clear_interrupted_clears_the_marker() {
             origin: None,
             kind: "user",
             images_json: "[]",
+            files_json: None,
         })
         .await
         .unwrap();
@@ -376,6 +377,7 @@ async fn fts_usage_and_recovery() {
             origin: None,
             kind: "user",
             images_json: "[]",
+            files_json: None,
         })
         .await
         .unwrap();
@@ -421,6 +423,7 @@ async fn admission_queue_is_idempotent_and_survives_recovery() {
         origin: None,
         kind: "user",
         images_json: "[]",
+        files_json: None,
     };
 
     let (first, created) = store
@@ -816,6 +819,7 @@ async fn concurrent_admissions_and_leases_do_not_surface_busy_snapshot() {
                     origin: None,
                     kind: "user",
                     images_json: "[]",
+                    files_json: None,
                 })
                 .await
         },
@@ -829,6 +833,7 @@ async fn concurrent_admissions_and_leases_do_not_surface_busy_snapshot() {
                     origin: None,
                     kind: "user",
                     images_json: "[]",
+                    files_json: None,
                 })
                 .await
         },

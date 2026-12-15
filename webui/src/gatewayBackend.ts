@@ -1,0 +1,763 @@
+import type {
+  AttachmentInfo,
+  ConnectParams,
+  ConversationClarifyAnswerParams,
+  ConversationCompactResult,
+  ConversationDiscardResult,
+  ConversationEvent,
+  ConversationEventPayload,
+  ConversationHistoryParams,
+  ConversationHistoryResult,
+  ConversationIdParams,
+  ConversationInterruptResult,
+  ConversationModelSetParams,
+  ConversationModelSetResult,
+  ConversationReasoningSetParams,
+  ConversationReasoningSetResult,
+  ConversationSendParams,
+  ConversationSendResult,
+  ConversationSubscribeParams,
+  ConversationSubscribeResult,
+  ConversationsCreateResult,
+  ConversationsListResult,
+  ConversationsRenameParams,
+  ConversationsRenameResult,
+  ConversationsSearchParams,
+  ConversationsSearchResult,
+  CronJobActionParams,
+  CronJobInfo,
+  CronListResult,
+  CronRunDetailResult,
+  CronRunGetParams,
+  CronRunInfo,
+  CronRunsListParams,
+  CronRunsListResult,
+  EventFrame,
+  GatewayError,
+  HelloOk,
+  ModelsListResult,
+  NotificationCreatedPayload,
+  NotificationMarkReadParams,
+  NotificationsListParams,
+  NotificationsListResult,
+  OkResult,
+  QueueRemoveParams,
+  RequestFrame,
+  ResponseFrame,
+  SearchHit,
+  SkillInfo,
+  SkillsListResult,
+} from './protocol.generated';
+import type {
+  ConversationDetail,
+  ConversationMeta,
+  ConversationSettings,
+  GlobalEvent,
+  ReasoningLevel,
+} from './types';
+
+const PROTOCOL_VERSION = 1;
+const REQUEST_TIMEOUT_MS = 60_000;
+const CONNECT_TIMEOUT_MS = 15_000;
+
+export class AuthRequiredError extends Error {
+  constructor(message = '需要登录') {
+    super(message);
+    this.name = 'AuthRequiredError';
+  }
+}
+
+export class GatewayRequestError extends Error {
+  readonly code: string;
+  readonly retryable?: boolean;
+
+  constructor(code: string, message: string, retryable?: boolean) {
+    super(message);
+    this.name = 'GatewayRequestError';
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: number;
+}
+
+function randomId(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function parseErrorCode(error: unknown): string {
+  return error instanceof GatewayRequestError ? error.code : '';
+}
+
+/**
+ * Browser client for the pish WebUI WebSocket gateway.
+ * Keeps the same method surface the UI used with the mock backend.
+ */
+export class GatewayBackend {
+  private ws: WebSocket | null = null;
+  private ready = false;
+  private connecting: Promise<void> | null = null;
+  private nextRequestId = 1;
+  private readonly pending = new Map<string, PendingRequest>();
+  private readonly globalListeners = new Set<(event: GlobalEvent) => void>();
+  private readonly conversationListeners = new Map<
+    string,
+    Set<(event: ConversationEvent) => void>
+  >();
+  private readonly bufferedEvents = new Map<string, ConversationEvent[]>();
+  /** Active server-side conversation subscriptions, id -> last delivered seq. */
+  private readonly subscriptions = new Map<string, number>();
+  private readonly resyncing = new Set<string>();
+  private reconnectAttempts = 0;
+  private reconnectTimer: number | null = null;
+  private manualClose = false;
+  private authLostHandler: (() => void) | null = null;
+
+  setAuthLostHandler(handler: (() => void) | null): void {
+    this.authLostHandler = handler;
+  }
+
+  private notifyAuthLost(): void {
+    this.authLostHandler?.();
+  }
+
+  async isAuthenticated(): Promise<boolean> {
+    try {
+      const response = await fetch('/api/auth/me', { credentials: 'same-origin' });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async login(token: string): Promise<void> {
+    const response = await fetch('/api/auth/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    if (response.status === 401) {
+      throw new AuthRequiredError('token 不正确');
+    }
+    if (!response.ok) {
+      throw new Error(`登录失败 (${response.status})`);
+    }
+  }
+
+  async logout(): Promise<void> {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(
+      () => undefined,
+    );
+    this.manualClose = true;
+    this.ready = false;
+    this.ws?.close(1000, 'logout');
+    this.ws = null;
+    this.rejectPending(new AuthRequiredError('已退出登录'));
+  }
+
+  async connect(): Promise<void> {
+    if (this.ws && this.ready && this.ws.readyState === WebSocket.OPEN) return;
+    if (this.connecting) return this.connecting;
+    this.connecting = this.connectInner().finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  private async connectInner(): Promise<void> {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.manualClose = false;
+    const ticket = await this.fetchTicket();
+    const url = new URL('/api/ws', window.location.origin);
+    url.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.searchParams.set('ticket', ticket);
+    const ws = new WebSocket(url.toString());
+    this.ws = ws;
+    this.ready = false;
+
+    await new Promise<void>((resolve, reject) => {
+      let opened = false;
+      let settled = false;
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        reject(error);
+      };
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        resolve();
+      };
+      const timeout = window.setTimeout(() => {
+        finishReject(new Error('WebSocket 连接超时'));
+        ws.close();
+      }, CONNECT_TIMEOUT_MS);
+
+      ws.onopen = () => {
+        opened = true;
+        const client: ConnectParams = {
+          minProtocol: PROTOCOL_VERSION,
+          maxProtocol: PROTOCOL_VERSION,
+          client: {
+            id: 'pish-webui',
+            version: '0.1.0',
+            platform: navigator.platform || 'web',
+            mode: 'operator',
+          },
+          locale: navigator.language,
+          caps: [],
+        };
+        void this.sendFrame<HelloOk>('connect', client, CONNECT_TIMEOUT_MS).then(
+          (hello) => {
+            this.ready = true;
+            this.reconnectAttempts = 0;
+            for (const meta of hello.snapshot?.conversations ?? []) {
+              this.emitGlobal({ type: 'conversation_upsert', meta });
+            }
+            finishResolve();
+            void this.resubscribeAll();
+          },
+          (error: unknown) => {
+            finishReject(error instanceof Error ? error : new Error(String(error)));
+            ws.close();
+          },
+        );
+      };
+      ws.onmessage = (event: MessageEvent) => {
+        if (typeof event.data === 'string') {
+          this.handleMessage(event.data);
+        }
+      };
+      ws.onerror = () => {
+        if (!opened) finishReject(new Error('WebSocket 连接失败'));
+      };
+      ws.onclose = (event: CloseEvent) => {
+        if (this.ws === ws) {
+          this.ws = null;
+          this.ready = false;
+        }
+        window.clearTimeout(timeout);
+        this.rejectPending(new Error(`连接已断开 (${event.code})`));
+        if (!opened) {
+          finishReject(new Error(`WebSocket 连接失败 (${event.code})`));
+        }
+        if (this.manualClose) return;
+        if (event.code === 1000) return;
+        this.scheduleReconnect();
+      };
+    });
+  }
+
+  private async fetchTicket(): Promise<string> {
+    const response = await fetch('/api/auth/ws-ticket', {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+    if (response.status === 401) {
+      this.notifyAuthLost();
+      throw new AuthRequiredError('登录已过期，请重新登录');
+    }
+    if (!response.ok) {
+      throw new Error(`获取 WebSocket ticket 失败 (${response.status})`);
+    }
+    const payload = (await response.json()) as { ticket?: string };
+    if (!payload.ticket) throw new Error('ticket 响应缺少 ticket');
+    return payload.ticket;
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null) return;
+    const delay = Math.min(10_000, 800 * 2 ** Math.min(this.reconnectAttempts, 4));
+    this.reconnectAttempts += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect().catch((error: unknown) => {
+        if (error instanceof AuthRequiredError) {
+          this.notifyAuthLost();
+        } else {
+          this.scheduleReconnect();
+        }
+      });
+    }, delay);
+  }
+
+  private rejectPending(error: Error): void {
+    for (const [id, pending] of this.pending) {
+      window.clearTimeout(pending.timer);
+      pending.reject(error);
+      this.pending.delete(id);
+    }
+  }
+
+  private sendFrame<T>(method: string, params?: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('WebSocket 未连接'));
+    }
+    const id = String(this.nextRequestId++);
+    const frame: RequestFrame = {
+      type: 'req',
+      id,
+      method,
+      ...(params === undefined ? {} : { params }),
+    };
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new GatewayRequestError('timeout', `请求超时: ${method}`, true));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (error) {
+        window.clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  private async request<T>(method: string, params?: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+    await this.connect();
+    return this.sendFrame<T>(method, params, timeoutMs);
+  }
+
+  private handleMessage(raw: string): void {
+    let frame: ResponseFrame | EventFrame;
+    try {
+      frame = JSON.parse(raw) as ResponseFrame | EventFrame;
+    } catch {
+      return;
+    }
+    if (frame.type === 'res') {
+      const pending = this.pending.get(frame.id);
+      if (!pending) return;
+      this.pending.delete(frame.id);
+      window.clearTimeout(pending.timer);
+      if (frame.ok) {
+        pending.resolve(frame.payload);
+      } else {
+        const error: GatewayError = frame.error ?? {
+          code: 'error',
+          message: '请求失败',
+        };
+        pending.reject(
+          new GatewayRequestError(error.code, error.message, error.retryable ?? undefined),
+        );
+      }
+      return;
+    }
+    if (frame.type === 'event') {
+      this.handleEvent(frame);
+    }
+  }
+
+  private handleEvent(frame: EventFrame): void {
+    if (frame.event === 'conversation.upsert') {
+      const payload = frame.payload as { conversation?: ConversationMeta } | undefined;
+      if (payload?.conversation) {
+        this.emitGlobal({ type: 'conversation_upsert', meta: payload.conversation });
+      }
+      return;
+    }
+    if (frame.event === 'conversation.removed') {
+      const payload = frame.payload as { id?: string } | undefined;
+      if (payload?.id) {
+        this.subscriptions.delete(payload.id);
+        this.bufferedEvents.delete(payload.id);
+        this.emitGlobal({ type: 'conversation_removed', id: payload.id });
+      }
+      return;
+    }
+    if (frame.event === 'notification.created') {
+      const payload = frame.payload as NotificationCreatedPayload | undefined;
+      if (payload?.notification) {
+        this.emitGlobal({
+          type: 'notification_created',
+          notification: payload.notification,
+          unreadCount: payload.unreadCount,
+        });
+      }
+      return;
+    }
+    if (frame.event === 'conversation.event') {
+      const payload = frame.payload as ConversationEventPayload | undefined;
+      if (!payload?.conversationId) return;
+      const { conversationId, seq, event } = payload;
+      const last = this.subscriptions.get(conversationId);
+      if (last !== undefined) {
+        if (seq <= last) return;
+        if (seq > last + 1) {
+          void this.resyncConversation(conversationId);
+          return;
+        }
+        this.subscriptions.set(conversationId, seq);
+      }
+      this.deliverConversationEvent(conversationId, event);
+    }
+  }
+
+  private emitGlobal(event: GlobalEvent): void {
+    for (const listener of [...this.globalListeners]) {
+      try {
+        listener(event);
+      } catch (error) {
+        console.error('global listener failed', error);
+      }
+    }
+  }
+
+  private deliverConversationEvent(conversationId: string, event: ConversationEvent): void {
+    const listeners = this.conversationListeners.get(conversationId);
+    if (listeners && listeners.size > 0) {
+      for (const listener of [...listeners]) {
+        try {
+          listener(event);
+        } catch (error) {
+          console.error('conversation listener failed', error);
+        }
+      }
+      return;
+    }
+    let buffer = this.bufferedEvents.get(conversationId);
+    if (!buffer) {
+      buffer = [];
+      this.bufferedEvents.set(conversationId, buffer);
+    }
+    buffer.push(event);
+    if (buffer.length > 512) buffer.shift();
+  }
+
+  private async resyncConversation(conversationId: string): Promise<void> {
+    if (this.resyncing.has(conversationId) || !this.ready) return;
+    this.resyncing.add(conversationId);
+    try {
+      const sinceSeq = this.subscriptions.get(conversationId);
+      const params: ConversationSubscribeParams = {
+        id: conversationId,
+        sinceSeq: sinceSeq ?? null,
+      };
+      const result = await this.sendFrame<ConversationSubscribeResult>(
+        'conversation.subscribe',
+        params,
+      );
+      this.subscriptions.set(conversationId, result.latestSeq);
+      this.deliverConversationEvent(conversationId, {
+        type: 'snapshot',
+        conversation: result.snapshot,
+      });
+    } catch (error) {
+      if (parseErrorCode(error) === 'not_found') {
+        this.emitGlobal({ type: 'conversation_removed', id: conversationId });
+      }
+    } finally {
+      this.resyncing.delete(conversationId);
+    }
+  }
+
+  private async resubscribeAll(): Promise<void> {
+    for (const conversationId of [...this.subscriptions.keys()]) {
+      try {
+        const sinceSeq = this.subscriptions.get(conversationId);
+        const result = await this.sendFrame<ConversationSubscribeResult>(
+          'conversation.subscribe',
+          { id: conversationId, sinceSeq: sinceSeq ?? null } satisfies ConversationSubscribeParams,
+        );
+        this.subscriptions.set(conversationId, result.latestSeq);
+        this.deliverConversationEvent(conversationId, {
+          type: 'snapshot',
+          conversation: result.snapshot,
+        });
+      } catch (error) {
+        if (parseErrorCode(error) === 'not_found') {
+          this.subscriptions.delete(conversationId);
+          this.emitGlobal({ type: 'conversation_removed', id: conversationId });
+        }
+      }
+    }
+  }
+
+  subscribeGlobal(listener: (event: GlobalEvent) => void): () => void {
+    this.globalListeners.add(listener);
+    return () => {
+      this.globalListeners.delete(listener);
+    };
+  }
+
+  subscribe(conversationId: string, listener: (event: ConversationEvent) => void): () => void {
+    let listeners = this.conversationListeners.get(conversationId);
+    if (!listeners) {
+      listeners = new Set();
+      this.conversationListeners.set(conversationId, listeners);
+    }
+    listeners.add(listener);
+    const buffered = this.bufferedEvents.get(conversationId);
+    if (buffered && buffered.length > 0) {
+      this.bufferedEvents.delete(conversationId);
+      for (const event of buffered) {
+        try {
+          listener(event);
+        } catch (error) {
+          console.error('conversation listener failed', error);
+        }
+      }
+    }
+    return () => {
+      const current = this.conversationListeners.get(conversationId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size > 0) return;
+      this.conversationListeners.delete(conversationId);
+      this.subscriptions.delete(conversationId);
+      this.bufferedEvents.delete(conversationId);
+      if (this.ready) {
+        void this.sendFrame<OkResult>('conversation.unsubscribe', {
+          id: conversationId,
+        } satisfies ConversationIdParams).catch(() => undefined);
+      }
+    };
+  }
+
+  async listConversations(): Promise<ConversationMeta[]> {
+    const result = await this.request<ConversationsListResult>('conversations.list');
+    return result.conversations;
+  }
+
+  async createConversation(): Promise<ConversationMeta> {
+    const result = await this.request<ConversationsCreateResult>('conversations.create');
+    return result.conversation;
+  }
+
+  async deleteConversation(id: string): Promise<void> {
+    await this.request<OkResult>('conversations.delete', { id } satisfies ConversationIdParams);
+  }
+
+  async renameConversation(id: string, title: string): Promise<ConversationMeta> {
+    const result = await this.request<ConversationsRenameResult>('conversations.rename', {
+      id,
+      title,
+    } satisfies ConversationsRenameParams);
+    return result.conversation;
+  }
+
+  async getConversation(id: string): Promise<ConversationDetail> {
+    await this.connect();
+    this.bufferedEvents.delete(id);
+    const result = await this.sendFrame<ConversationSubscribeResult>(
+      'conversation.subscribe',
+      { id, sinceSeq: null } satisfies ConversationSubscribeParams,
+    );
+    this.subscriptions.set(id, result.latestSeq);
+    return result.snapshot;
+  }
+
+  async listSkills(): Promise<SkillInfo[]> {
+    const result = await this.request<SkillsListResult>('skills.list');
+    return result.skills;
+  }
+
+  async setModel(id: string, model: string): Promise<ConversationMeta> {
+    const result = await this.request<ConversationModelSetResult>('conversation.model.set', {
+      id,
+      model,
+    } satisfies ConversationModelSetParams);
+    return result.conversation;
+  }
+
+  async setReasoning(id: string, reasoning: ReasoningLevel): Promise<ConversationSettings> {
+    const result = await this.request<ConversationReasoningSetResult>(
+      'conversation.reasoning.set',
+      { id, reasoning } satisfies ConversationReasoningSetParams,
+    );
+    return result.settings;
+  }
+
+  async compact(id: string): Promise<void> {
+    await this.request<ConversationCompactResult>(
+      'conversation.compact',
+      { id } satisfies ConversationIdParams,
+    );
+  }
+
+  async sendMessage(
+    id: string,
+    text: string,
+    attachmentIds: string[] = [],
+  ): Promise<{ queued: boolean; position?: number; paused: boolean }> {
+    const result = await this.request<ConversationSendResult>('conversation.send', {
+      id,
+      text,
+      submissionId: randomId(),
+      ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+    } satisfies ConversationSendParams);
+    return {
+      queued: result.queued,
+      position: result.position ?? undefined,
+      paused: result.paused,
+    };
+  }
+
+  async interrupt(id: string): Promise<{ ok: boolean; message?: string }> {
+    const result = await this.request<ConversationInterruptResult>(
+      'conversation.interrupt',
+      { id } satisfies ConversationIdParams,
+    );
+    return {
+      ok: result.ok,
+      message: result.message ?? undefined,
+    };
+  }
+
+  async answerClarify(id: string, clarifyId: string, values: string[]): Promise<void> {
+    await this.request<OkResult>('conversation.clarify.answer', {
+      id,
+      clarifyId,
+      values,
+    } satisfies ConversationClarifyAnswerParams);
+  }
+
+  async removeQueueItem(id: string, itemId: string): Promise<void> {
+    await this.request<OkResult>('queue.remove', {
+      id,
+      itemId,
+    } satisfies QueueRemoveParams);
+  }
+
+  async clearQueue(id: string): Promise<void> {
+    await this.request<OkResult>('queue.clear', { id } satisfies ConversationIdParams);
+  }
+
+  async discardConversation(id: string): Promise<ConversationDiscardResult> {
+    return this.request<ConversationDiscardResult>('conversation.discard', {
+      id,
+    } satisfies ConversationIdParams);
+  }
+
+  async loadHistory(
+    id: string,
+    beforeSeq?: number | null,
+    limit = 40,
+  ): Promise<ConversationHistoryResult> {
+    return this.request<ConversationHistoryResult>(
+      'conversation.history',
+      {
+        id,
+        limit,
+        ...(beforeSeq != null ? { beforeSeq } : {}),
+      } satisfies ConversationHistoryParams,
+    );
+  }
+
+  async listModels(): Promise<ModelsListResult> {
+    return this.request<ModelsListResult>('models.list');
+  }
+
+  async search(query: string, limit = 20): Promise<SearchHit[]> {
+    const result = await this.request<ConversationsSearchResult>('conversations.search', {
+      query,
+      limit,
+    } satisfies ConversationsSearchParams);
+    return result.hits;
+  }
+
+  async listCron(): Promise<CronJobInfo[]> {
+    const result = await this.request<CronListResult>('cron.list');
+    return result.jobs;
+  }
+
+  async listCronRuns(jobId?: string, limit = 50): Promise<CronRunInfo[]> {
+    const params: CronRunsListParams = { limit };
+    if (jobId) params.jobId = jobId;
+    const result = await this.request<CronRunsListResult>('cron.runs.list', params);
+    return result.runs;
+  }
+
+  async getCronRun(id: string): Promise<CronRunDetailResult> {
+    return this.request<CronRunDetailResult>('cron.run.get', {
+      id,
+    } satisfies CronRunGetParams);
+  }
+
+  async listNotifications(params?: {
+    limit?: number;
+    offset?: number;
+    unreadOnly?: boolean;
+  }): Promise<NotificationsListResult> {
+    const payload: NotificationsListParams = {};
+    if (params?.limit != null) payload.limit = params.limit;
+    if (params?.offset != null) payload.offset = params.offset;
+    if (params?.unreadOnly != null) payload.unreadOnly = params.unreadOnly;
+    return this.request<NotificationsListResult>('notifications.list', payload);
+  }
+
+  async markNotificationRead(id: string): Promise<void> {
+    await this.request<OkResult>(
+      'notifications.mark_read',
+      { id } satisfies NotificationMarkReadParams,
+    );
+  }
+
+  async markAllNotificationsRead(): Promise<void> {
+    await this.request<OkResult>('notifications.mark_all_read', {});
+  }
+
+  async cronPause(id: string): Promise<void> {
+    await this.request<OkResult>(
+      'cron.pause',
+      { id } satisfies CronJobActionParams,
+    );
+  }
+
+  async cronResume(id: string): Promise<void> {
+    await this.request<OkResult>(
+      'cron.resume',
+      { id } satisfies CronJobActionParams,
+    );
+  }
+
+  async cronRemove(id: string): Promise<void> {
+    await this.request<OkResult>(
+      'cron.remove',
+      { id } satisfies CronJobActionParams,
+    );
+  }
+
+  async uploadAttachment(conversationId: string, file: File): Promise<AttachmentInfo> {
+    const url = `/api/conversations/${encodeURIComponent(conversationId)}/attachments?name=${encodeURIComponent(file.name || 'attachment')}`;
+    const response = await fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    });
+    if (response.status === 401) {
+      this.notifyAuthLost();
+      throw new AuthRequiredError('登录已过期，请重新登录');
+    }
+    const payload = (await response.json().catch(() => null)) as
+      | (AttachmentInfo & { message?: string; error?: string })
+      | null;
+    if (!response.ok) {
+      throw new Error(payload?.message || payload?.error || `附件上传失败 (${response.status})`);
+    }
+    if (!payload?.id) throw new Error('附件上传响应无效');
+    return payload;
+  }
+}

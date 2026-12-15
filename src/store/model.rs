@@ -25,6 +25,8 @@ pub struct SessionRow {
     pub system_prompt: String,
     /// `user`, `cron` or `ephemeral`; see `migrations/0017_session_kind.sql`.
     pub kind: String,
+    /// Owning surface for user conversations: `telegram` or `webui`.
+    pub channel: String,
     pub created_at: String,
     pub updated_at: String,
     pub prompt_tokens: i64,
@@ -49,6 +51,24 @@ pub struct SessionRow {
     /// Newest active message sequence, so a caller can record a replay baseline
     /// without fetching the last page of the transcript.
     pub last_seq: i64,
+    pub cron_job_id: Option<String>,
+    pub cron_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow, serde::Serialize)]
+pub struct NotificationRow {
+    pub id: String,
+    pub channel: String,
+    pub target: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub source_session_id: Option<String>,
+    pub source_job_id: Option<String>,
+    pub source_run_id: Option<String>,
+    pub files_json: Option<String>,
+    pub read_at: Option<String>,
+    pub created_at: String,
 }
 
 /// Per-session runtime that must survive an eviction: the workspace it was
@@ -92,6 +112,10 @@ pub struct MessageRow {
     /// Number of images in `attachments_json`, cached so token accounting never
     /// parses the JSON on the hot path.
     pub image_count: i64,
+    /// True for synthetic preset history: sent to the model, hidden from chat UIs.
+    pub is_preset: bool,
+    /// Display/download metadata for user or assistant files (JSON array).
+    pub files_json: Option<String>,
 }
 
 /// Borrow a stored message whether the caller holds rows outright (tests,
@@ -139,6 +163,8 @@ pub enum SearchSort {
 pub struct SearchOptions<'a> {
     /// Restrict hits to one session before the limit is applied.
     pub session_id: Option<&'a str>,
+    /// Restrict hits to sessions owned by one channel before the limit is applied.
+    pub channel: Option<&'a str>,
     pub sort: SearchSort,
     /// Hits to skip; a negative offset is zero.
     pub offset: i64,
@@ -218,8 +244,10 @@ pub struct MessageMeta {
     pub tool_status: Option<String>,
     pub tool_duration_ms: Option<i64>,
     pub attachments_json: Option<String>,
+    pub files_json: Option<String>,
     pub reasoning_content: Option<String>,
     pub reasoning_carrier: Option<crate::reasoning::ReasoningCarrier>,
+    pub is_preset: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +286,7 @@ pub struct AdmissionRow {
     pub origin: Option<String>,
     pub kind: String,
     pub images_json: String,
+    pub files_json: Option<String>,
     pub turn_id: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
@@ -279,6 +308,7 @@ pub struct SubmitAdmission<'a> {
     pub origin: Option<&'a str>,
     pub kind: &'a str,
     pub images_json: &'a str,
+    pub files_json: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]

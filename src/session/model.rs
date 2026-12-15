@@ -1,4 +1,5 @@
 use super::cache::ImageCache;
+use crate::channel::ChannelRoute;
 use crate::shell::ShellSession;
 use crate::store::MessageRow;
 use crate::store::SessionRow;
@@ -94,6 +95,8 @@ pub struct SessionInfo {
     pub reasoning_effort: Option<String>,
     /// `user`, `cron` or `ephemeral`.
     pub kind: String,
+    /// Owning surface for user conversations: `telegram` or `webui`.
+    pub channel: String,
     /// Newest active message sequence at the moment this snapshot was read.
     pub last_seq: i64,
 }
@@ -124,6 +127,7 @@ impl From<&SessionRow> for SessionInfo {
             active_turn: row.active_turn.clone(),
             reasoning_effort: row.reasoning_effort.clone(),
             kind: row.kind.clone(),
+            channel: row.channel.clone(),
             last_seq: row.last_seq.max(0),
         }
     }
@@ -177,7 +181,7 @@ pub enum CompressionVerdict {
 #[derive(Debug, Clone)]
 pub struct SessionNotice {
     pub session_id: String,
-    pub origin: Option<String>,
+    pub origin: Option<ChannelRoute>,
     pub text: String,
     /// Set when the notice carries a durable result (a subagent delegation):
     /// the daemon marks the row delivered only after the notice turn starts, so
@@ -291,7 +295,7 @@ pub struct PendingClarifyInfo {
 
 #[derive(Debug)]
 pub enum StartOutcome {
-    Started(QueuedPrompt),
+    Started(Box<QueuedPrompt>),
     Queued,
 }
 

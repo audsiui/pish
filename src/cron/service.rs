@@ -5,13 +5,11 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, CronConfig, TelegramConfig};
-use crate::cron::delivery::{self, CronDelivery, DeliveryOutcome};
-use crate::cron::jobs::{CronJob, Jobs};
+use crate::config::{Config, CronConfig};
+use crate::cron::jobs::Jobs;
 use crate::cron::schedule::JobZone;
 use crate::cron::store::CronStore;
 use crate::paths::PishPaths;
-use crate::session::SessionNotice;
 
 /// A manual run request, handed to the scheduler task.
 #[derive(Debug, Clone)]
@@ -19,8 +17,6 @@ pub struct CronTrigger {
     pub job_id: String,
     pub prompt: Option<String>,
     pub source: String,
-    /// Where to post the result summary when the run was triggered by a tool.
-    pub notify_session: Option<(String, Option<String>)>,
 }
 
 #[derive(Debug)]
@@ -34,11 +30,8 @@ pub struct CronService {
     pub jobs: Jobs,
     pub store: CronStore,
     pub cfg: CronConfig,
-    pub telegram: TelegramConfig,
-    pub notice_tx: UnboundedSender<SessionNotice>,
     pub trigger_tx: UnboundedSender<CronTrigger>,
     pub in_flight: Mutex<HashMap<String, InFlight>>,
-    pub delivery: Arc<dyn CronDelivery>,
     pub parallel: Option<Arc<Semaphore>>,
     cancel_root: CancellationToken,
     shutting_down: std::sync::atomic::AtomicBool,
@@ -48,28 +41,6 @@ impl CronService {
     pub async fn new(
         paths: &PishPaths,
         config: &Config,
-        notice_tx: UnboundedSender<SessionNotice>,
-        telegram_client: Option<&Arc<crate::telegram::TelegramClient>>,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CronTrigger>)> {
-        let delivery = delivery::delivery(telegram_client, &config.telegram);
-        Self::build(paths, config, notice_tx, delivery).await
-    }
-
-    #[cfg(test)]
-    pub async fn new_with_delivery(
-        paths: &PishPaths,
-        config: &Config,
-        notice_tx: UnboundedSender<SessionNotice>,
-        delivery: Arc<dyn CronDelivery>,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CronTrigger>)> {
-        Self::build(paths, config, notice_tx, delivery).await
-    }
-
-    async fn build(
-        paths: &PishPaths,
-        config: &Config,
-        notice_tx: UnboundedSender<SessionNotice>,
-        delivery: Arc<dyn CronDelivery>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CronTrigger>)> {
         let zone = JobZone::from_config(config.cron.timezone.as_deref())
             .context("cron.timezone 配置非法")?;
@@ -84,11 +55,8 @@ impl CronService {
             jobs,
             store,
             cfg: config.cron.clone(),
-            telegram: config.telegram.clone(),
-            notice_tx,
             trigger_tx,
             in_flight: Mutex::new(HashMap::new()),
-            delivery,
             parallel,
             cancel_root: CancellationToken::new(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -98,10 +66,6 @@ impl CronService {
 
     pub fn zone(&self) -> JobZone {
         self.jobs.default_zone()
-    }
-
-    pub fn chat_id(&self) -> Option<i64> {
-        delivery::chat_id(&self.telegram)
     }
 
     /// Register a run and hand back its cancellation token.
@@ -195,44 +159,6 @@ impl CronService {
         self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Deliver a run's final response according to the job's channel settings.
-    pub async fn deliver_text(&self, job: &CronJob, content: &str) -> DeliveryOutcome {
-        let body = if job.wraps_response(&self.cfg) {
-            delivery::wrap_response(job, content)
-        } else {
-            content.trim().to_string()
-        };
-        self.deliver_to(job.deliver_target(), &body).await
-    }
-
-    /// Deliver a failure notice to the job's failure channel.
-    pub async fn deliver_failure(&self, job: &CronJob, text: &str) -> DeliveryOutcome {
-        let body = if job.wraps_response(&self.cfg) {
-            delivery::wrap_response(job, text)
-        } else {
-            text.to_string()
-        };
-        self.deliver_to(job.failure_target(), &body).await
-    }
-
-    async fn deliver_to(&self, target: &str, text: &str) -> DeliveryOutcome {
-        match target {
-            "local" => DeliveryOutcome::Local,
-            "telegram" => {
-                let Some(chat_id) = self.chat_id() else {
-                    return DeliveryOutcome::Failed(
-                        "Telegram 白名单用户未配置（telegram.allowed_user_id）".to_string(),
-                    );
-                };
-                match self.delivery.send(chat_id, text).await {
-                    Ok(()) => DeliveryOutcome::Delivered,
-                    Err(err) => DeliveryOutcome::Failed(format!("{err:#}")),
-                }
-            }
-            other => DeliveryOutcome::Failed(format!("未知投递目标: {other}")),
-        }
-    }
-
     /// Incident de-duplication window for repeated failure alerts.
     pub fn repeat_alert_after(&self) -> Option<std::time::Duration> {
         let hours = self.cfg.failure_repeat_alert_hours;
@@ -267,12 +193,7 @@ mod tests {
             workspace: root.join("ws"),
             ..Config::default()
         };
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let delivery = Arc::new(delivery::RecordingDelivery::default());
-        let (cron, _trigger_rx) =
-            CronService::new_with_delivery(&paths, &config, tx, delivery.clone())
-                .await
-                .unwrap();
+        let (cron, _trigger_rx) = CronService::new(&paths, &config).await.unwrap();
 
         let token = cron.begin("job-1", "exec-1").unwrap();
         assert!(cron.is_running("job-1"));
@@ -283,54 +204,6 @@ mod tests {
         assert!(!cron.cancel("missing"));
         cron.finish("job-1");
         assert!(!cron.is_running("job-1"));
-
-        let job = crate::cron::jobs::create_job(
-            &cron.jobs,
-            crate::cron::jobs::TelegramChannel::Unconfigured,
-            crate::cron::jobs::NewJob {
-                schedule: "every 5m".to_string(),
-                prompt: Some("hi".to_string()),
-                ..crate::cron::jobs::NewJob::default()
-            },
-        )
-        .unwrap();
-        let outcome = cron.deliver_text(&job, "hello").await;
-        assert_eq!(outcome, DeliveryOutcome::Local);
-        assert!(delivery.messages().is_empty());
-
-        let mut telegram = config.clone();
-        telegram.telegram = TelegramConfig {
-            bot_token: "t".to_string(),
-            allowed_user_id: Some(7),
-            ..TelegramConfig::default()
-        };
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let delivery = Arc::new(delivery::RecordingDelivery::default());
-        let (cron, _trigger_rx) =
-            CronService::new_with_delivery(&paths, &telegram, tx, delivery.clone())
-                .await
-                .unwrap();
-        let job = crate::cron::jobs::create_job(
-            &cron.jobs,
-            crate::cron::jobs::TelegramChannel::Configured,
-            crate::cron::jobs::NewJob {
-                schedule: "every 5m".to_string(),
-                prompt: Some("hi".to_string()),
-                deliver: Some("telegram".to_string()),
-                ..crate::cron::jobs::NewJob::default()
-            },
-        )
-        .unwrap();
-        let outcome = cron.deliver_text(&job, "hello").await;
-        assert_eq!(outcome, DeliveryOutcome::Delivered);
-        let messages = delivery.messages();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].0, 7);
-        assert!(
-            messages[0].1.contains("Cronjob Response"),
-            "{}",
-            messages[0].1
-        );
 
         let _ = std::fs::remove_dir_all(root);
     }

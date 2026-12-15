@@ -17,6 +17,20 @@ use super::{
 };
 use super::{empty, normalize, output, tool_batch, truncation, validation};
 
+fn take_pending_files(ctx: &TurnContext, runtime: &ToolRuntime) -> Option<String> {
+    let files = runtime.take_pending_files();
+    if files.is_empty() {
+        return None;
+    }
+    for file in &files {
+        let _ = ctx.events.send(crate::turn::TurnEvent::FileSent {
+            turn_id: ctx.turn_id.clone(),
+            file: file.clone(),
+        });
+    }
+    crate::attachments::stored_files_json(&files)
+}
+
 pub(crate) async fn handle_assistant_turn(
     ctx: &TurnContext,
     session: &Arc<Session>,
@@ -110,6 +124,7 @@ pub(crate) async fn handle_assistant_turn(
         let content = combine_text(&mut state.truncated_text, &turn.text);
         let calls_json =
             serde_json::to_string(&turn.tool_calls).unwrap_or_else(|_| "[]".to_string());
+        let files_json = take_pending_files(ctx, runtime);
         if let Err(err) = session
             .push_message_meta(
                 store,
@@ -122,6 +137,7 @@ pub(crate) async fn handle_assistant_turn(
                     finish_reason: Some("tool_calls".to_string()),
                     reasoning_content: turn.reasoning_content.clone(),
                     reasoning_carrier: turn.reasoning_carrier,
+                    files_json,
                     ..Default::default()
                 },
             )
@@ -298,6 +314,7 @@ pub(crate) async fn handle_assistant_turn(
             finish_reason: Some("repetition".to_string()),
             reasoning_content: turn.reasoning_content.clone(),
             reasoning_carrier: turn.reasoning_carrier,
+            files_json: take_pending_files(ctx, runtime),
             ..Default::default()
         };
         match session
@@ -336,6 +353,7 @@ pub(crate) async fn handle_assistant_turn(
         finish_reason: Some(turn.finish_reason.as_str().to_string()),
         reasoning_content: turn.reasoning_content.clone(),
         reasoning_carrier: turn.reasoning_carrier,
+        files_json: take_pending_files(ctx, runtime),
         ..Default::default()
     };
     match session

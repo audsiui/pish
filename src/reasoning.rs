@@ -3,7 +3,9 @@ use openai_dive::v1::resources::shared::ReasoningEffort;
 /// Thinking budget a model request may ask for. `Auto` means "inherit":
 /// neither the session nor the config forces a level, and the request omits
 /// `reasoning_effort` entirely.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningLevel {
     Auto,

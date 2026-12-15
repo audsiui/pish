@@ -1,0 +1,1208 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  App as AntdApp,
+  Badge,
+  Button,
+  Drawer,
+  Input,
+  Modal,
+  Spin,
+  theme as antdTheme,
+} from 'antd';
+import type { ThemeConfig } from 'antd';
+import { Bubble, Sender, XProvider } from '@ant-design/x';
+import type { BubbleItemType, BubbleListProps } from '@ant-design/x';
+import {
+  BellOutlined,
+  ClockCircleOutlined,
+  CloseOutlined,
+  FileOutlined,
+  MenuOutlined,
+  PaperClipOutlined,
+  SendOutlined,
+  SettingOutlined,
+  StopOutlined,
+  WarningOutlined,
+} from '@ant-design/icons';
+import zhCN from 'antd/locale/zh_CN';
+import zhCNX from '@ant-design/x/locale/zh_CN';
+import { AttachmentGrid } from './AttachmentGrid';
+import { BrandMark } from './BrandMark';
+import { AssistantTurn } from './AssistantTurn';
+import { ConversationSidebar } from './ConversationSidebar';
+import { CronView } from './CronView';
+import { EmptyState, NoConversation } from './EmptyState';
+import { Markdown } from './Markdown';
+import { NotificationsDrawer } from './NotificationsDrawer';
+import { SettingsDrawer } from './SettingsDrawer';
+import { applyConversationEvent } from './conversationState';
+import { GatewayBackend } from './gatewayBackend';
+import { LoginView } from './LoginView';
+import type {
+  AttachmentInfo,
+  ConversationDetail,
+  ConversationMeta,
+  NotificationInfo,
+  ReasoningLevel,
+  SearchHit,
+  SkillInfo,
+} from './types';
+
+const backend = new GatewayBackend();
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+const FONT_FAMILY =
+  '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+
+function readInitialDark(): boolean {
+  try {
+    const saved = window.localStorage.getItem('pish-theme');
+    if (saved === 'dark' || saved === 'light') return saved === 'dark';
+  } catch {
+    // localStorage can be unavailable in privacy modes; fall back to system.
+  }
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export default function App() {
+  const [dark, setDark] = useState(readInitialDark);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+    try {
+      window.localStorage.setItem('pish-theme', dark ? 'dark' : 'light');
+    } catch {
+      // ignore storage failures
+    }
+  }, [dark]);
+
+  const themeConfig = useMemo<ThemeConfig>(
+    () => ({
+      algorithm: dark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
+      token: {
+        colorPrimary: '#2563eb',
+        colorInfo: '#2563eb',
+        borderRadius: 14,
+        fontFamily: FONT_FAMILY,
+        fontSize: 15,
+        colorBgLayout: dark ? '#0b0e13' : '#f3f5f9',
+      },
+      components: {
+        Button: { controlHeight: 40 },
+      },
+    }),
+    [dark],
+  );
+
+  return (
+    <XProvider locale={{ ...zhCN, ...zhCNX }} theme={themeConfig}>
+      <AntdApp>
+        <PishApp dark={dark} onToggleDark={() => setDark((value) => !value)} />
+      </AntdApp>
+    </XProvider>
+  );
+}
+
+interface PendingFocus {
+  sessionId: string;
+  messageId: string;
+  snippet: string;
+  tries: number;
+}
+
+function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => void }) {
+  const { message, modal, notification: toast } = AntdApp.useApp();
+  const [authState, setAuthState] = useState<'checking' | 'login' | 'ready'>('checking');
+  const [booted, setBooted] = useState(false);
+  const [conversations, setConversations] = useState<ConversationMeta[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [view, setView] = useState<'chat' | 'cron'>('chat');
+  const [detail, setDetail] = useState<ConversationDetail | null>(null);
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const [models, setModels] = useState<string[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<NotificationInfo[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [pendingCronRunId, setPendingCronRunId] = useState<string | null>(null);
+  const [input, setInput] = useState('');
+  const [stagedAttachments, setStagedAttachments] = useState<AttachmentInfo[]>([]);
+  const [uploading, setUploading] = useState(0);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
+  const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<ConversationMeta | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeIdRef = useRef<string | null>(null);
+  const focusLoadingRef = useRef(false);
+  const openNotificationRef = useRef<(item: NotificationInfo) => Promise<void>>(
+    async () => undefined,
+  );
+
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
+  const refreshModels = async () => {
+    setModelsLoading(true);
+    try {
+      const result = await backend.listModels();
+      setModels(result.models);
+      setModelsError(result.error ?? null);
+    } catch (error) {
+      setModelsError(errorText(error));
+    } finally {
+      setModelsLoading(false);
+    }
+  };
+
+  const refreshNotifications = async () => {
+    try {
+      const result = await backend.listNotifications();
+      setNotifications(result.notifications);
+      setUnreadCount(result.unreadCount);
+    } catch (error) {
+      message.error(`加载通知失败：${errorText(error)}`);
+    }
+  };
+
+  const handleMarkRead = async (item: NotificationInfo) => {
+    if (item.read) return;
+    try {
+      await backend.markNotificationRead(item.id);
+      setNotifications((prev) =>
+        prev.map((entry) => (entry.id === item.id ? { ...entry, read: true } : entry)),
+      );
+      setUnreadCount((prev) => Math.max(0, prev - 1));
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    try {
+      await backend.markAllNotificationsRead();
+      setNotifications((prev) => prev.map((entry) => ({ ...entry, read: true })));
+      setUnreadCount(0);
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleNotificationOpen = async (item: NotificationInfo) => {
+    if (!item.read) {
+      try {
+        await backend.markNotificationRead(item.id);
+        setNotifications((prev) =>
+          prev.map((entry) => (entry.id === item.id ? { ...entry, read: true } : entry)),
+        );
+        setUnreadCount((prev) => Math.max(0, prev - 1));
+      } catch (error) {
+        message.error(errorText(error));
+      }
+    }
+    setNotificationsOpen(false);
+    if (item.kind.startsWith('cron_') && item.sourceRunId) {
+      setView('cron');
+      setPendingCronRunId(item.sourceRunId);
+      setSidebarOpen(false);
+      return;
+    }
+    if (item.sourceSessionId) {
+      const sessionId = item.sourceSessionId;
+      setView('chat');
+      setSidebarOpen(false);
+      setSettingsOpen(false);
+      if (activeIdRef.current !== sessionId) {
+        setInput('');
+        setStagedAttachments([]);
+        setUploading(0);
+        setPendingFocus(null);
+        setDetail(null);
+        setActiveId(sessionId);
+      }
+    }
+  };
+
+  useEffect(() => {
+    openNotificationRef.current = handleNotificationOpen;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [handleNotificationOpen]);
+
+  useEffect(() => {
+    let disposed = false;
+    backend.setAuthLostHandler(() => {
+      if (!disposed) {
+        setBooted(false);
+        setAuthState('login');
+      }
+    });
+    void (async () => {
+      try {
+        const authenticated = await backend.isAuthenticated();
+        if (disposed) return;
+        if (!authenticated) {
+          setAuthState('login');
+          return;
+        }
+        await backend.connect();
+        if (!disposed) setAuthState('ready');
+      } catch {
+        if (!disposed) setAuthState('login');
+      }
+    })();
+    return () => {
+      disposed = true;
+      backend.setAuthLostHandler(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    let disposed = false;
+    const unsubscribe = backend.subscribeGlobal((event) => {
+      if (event.type === 'conversation_upsert') {
+        setConversations((prev) => {
+          const others = prev.filter((item) => item.id !== event.meta.id);
+          return [...others, event.meta].sort((a, b) =>
+            b.updatedAt.localeCompare(a.updatedAt),
+          );
+        });
+        setDetail((prev) =>
+          prev && prev.meta.id === event.meta.id ? { ...prev, meta: event.meta } : prev,
+        );
+        return;
+      }
+      if (event.type === 'conversation_removed') {
+        setConversations((prev) => prev.filter((item) => item.id !== event.id));
+        return;
+      }
+      if (event.type === 'notification_created') {
+        const item = event.notification;
+        setNotifications((prev) =>
+          prev.some((entry) => entry.id === item.id) ? prev : [item, ...prev].slice(0, 200),
+        );
+        setUnreadCount(event.unreadCount);
+        if (
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted' &&
+          document.visibilityState !== 'visible'
+        ) {
+          try {
+            new Notification(item.title || '计划任务通知', { body: item.body });
+          } catch {
+            // Some platforms reject constructor options; the in-page toast still shows.
+          }
+        }
+        const preview =
+          item.body.length > 180 ? `${item.body.slice(0, 180)}…` : item.body;
+        toast.open({
+          key: item.id,
+          message: item.title || '计划任务通知',
+          description: (
+            <div className="notification-toast">
+              <div className="notification-toast-body">{preview}</div>
+              {item.sourceRunId && (
+                <Button
+                  size="small"
+                  type="primary"
+                  onClick={() => void openNotificationRef.current(item)}
+                >
+                  查看运行
+                </Button>
+              )}
+            </div>
+          ),
+          placement: 'topRight',
+        });
+      }
+    });
+
+    void (async () => {
+      try {
+        const result = await backend.listNotifications();
+        if (disposed) return;
+        setNotifications(result.notifications);
+        setUnreadCount(result.unreadCount);
+      } catch (error) {
+        if (!disposed) message.error(`加载通知失败：${errorText(error)}`);
+      }
+    })();
+
+    void (async () => {
+      try {
+        const list = await backend.listConversations();
+        const loadedSkills = await backend.listSkills();
+        if (disposed) return;
+        setConversations(list);
+        setSkills(loadedSkills);
+        setActiveId((current) => current ?? list[0]?.id ?? null);
+      } catch (error) {
+        if (!disposed) message.error(errorText(error));
+      } finally {
+        if (!disposed) setBooted(true);
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [authState, message, toast]);
+
+  useEffect(() => {
+    if (authState === 'ready') {
+      void refreshModels();
+    }
+    // refreshModels is intentionally only triggered on auth transition.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authState]);
+
+  useEffect(() => {
+    if (authState !== 'ready' || !activeId) return;
+    let disposed = false;
+    let unsubscribe: () => void = () => undefined;
+    void (async () => {
+      try {
+        const loaded = await backend.getConversation(activeId);
+        if (disposed) return;
+        setDetail(loaded);
+        unsubscribe = backend.subscribe(activeId, (event) => {
+          if (disposed) return;
+          setDetail((prev) =>
+            prev && prev.meta.id === activeId ? applyConversationEvent(prev, event) : prev,
+          );
+        });
+      } catch (error) {
+        if (!disposed) {
+          setDetail(null);
+          message.error(errorText(error));
+        }
+      }
+    })();
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [authState, activeId, message]);
+
+  useEffect(() => {
+    if (
+      authState !== 'ready' ||
+      !pendingFocus ||
+      !detail ||
+      detail.meta.id !== pendingFocus.sessionId
+    ) {
+      return;
+    }
+    const { sessionId, messageId, snippet, tries } = pendingFocus;
+    const targetMessage = detail.messages.find(
+      (item) =>
+        item.id === messageId ||
+        (item.role === 'assistant' && (item.sourceIds ?? []).includes(messageId)),
+    );
+    if (targetMessage) {
+      setPendingFocus(null);
+      const targetId = targetMessage.id;
+      window.setTimeout(() => {
+        const element = document.querySelector(
+          `[data-message-id="${CSS.escape(targetId)}"]`,
+        ) as HTMLElement | null;
+        if (!element) return;
+        element.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        element.classList.add('search-hit-flash');
+        window.setTimeout(() => element.classList.remove('search-hit-flash'), 2200);
+      }, 80);
+      return;
+    }
+    if (
+      tries < 5 &&
+      detail.hasMore &&
+      detail.nextBeforeSeq != null &&
+      !focusLoadingRef.current
+    ) {
+      const beforeSeq = detail.nextBeforeSeq;
+      focusLoadingRef.current = true;
+      void (async () => {
+        try {
+          const page = await backend.loadHistory(sessionId, beforeSeq, 40);
+          setDetail((prev) => {
+            if (!prev || prev.meta.id !== sessionId) return prev;
+            const existing = new Set(prev.messages.map((item) => item.id));
+            const older = page.messages.filter((item) => !existing.has(item.id));
+            return {
+              ...prev,
+              messages: [...older, ...prev.messages],
+              hasMore: page.hasMore,
+              nextBeforeSeq: page.nextBeforeSeq ?? undefined,
+            };
+          });
+          setPendingFocus((prev) =>
+            prev && prev.sessionId === sessionId && prev.messageId === messageId
+              ? { ...prev, tries: tries + 1 }
+              : prev,
+          );
+        } catch (error) {
+          message.error(errorText(error));
+          setPendingFocus(null);
+        } finally {
+          focusLoadingRef.current = false;
+        }
+      })();
+      return;
+    }
+    if (!detail.hasMore || tries >= 5) {
+      message.info(`命中消息位于更早或已归档历史：${snippet}`);
+      setPendingFocus(null);
+    }
+  }, [authState, detail, pendingFocus, message]);
+
+  const bubbleRole = useMemo<NonNullable<BubbleListProps['role']>>(
+    () => ({
+      ai: {
+        placement: 'start',
+        variant: 'borderless',
+        shape: 'default',
+        avatar: <BrandMark size={28} />,
+        classNames: { root: 'pish-bubble-ai', content: 'pish-ai-content' },
+      },
+      user: {
+        placement: 'end',
+        variant: 'filled',
+        shape: 'corner',
+        classNames: { root: 'pish-bubble-user', content: 'pish-user-content' },
+      },
+    }),
+    [],
+  );
+
+  const handleLogin = async (token: string) => {
+    await backend.login(token);
+    await backend.connect();
+    setBooted(false);
+    setActiveId(null);
+    setView('chat');
+    setDetail(null);
+    setNotifications([]);
+    setUnreadCount(0);
+    setAuthState('ready');
+  };
+
+  if (authState === 'checking') {
+    return (
+      <div className="login-screen">
+        <div className="center-state">
+          <Spin size="large" />
+          <span>正在连接 pish daemon…</span>
+        </div>
+      </div>
+    );
+  }
+  if (authState === 'login') {
+    return <LoginView onLogin={handleLogin} />;
+  }
+
+  const selectConversation = (id: string) => {
+    setSidebarOpen(false);
+    setView('chat');
+    if (id === activeId) return;
+    setInput('');
+    setStagedAttachments([]);
+    setUploading(0);
+    setPendingFocus(null);
+    setSettingsOpen(false);
+    setDetail(null);
+    setActiveId(id);
+  };
+
+  const handleNewConversation = async () => {
+    try {
+      const meta = await backend.createConversation();
+      setView('chat');
+      setInput('');
+      setStagedAttachments([]);
+      setUploading(0);
+      setPendingFocus(null);
+      setSettingsOpen(false);
+      setSidebarOpen(false);
+      setDetail(null);
+      setActiveId(meta.id);
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleSearchHit = (hit: SearchHit) => {
+    setPendingFocus({
+      sessionId: hit.sessionId,
+      messageId: hit.messageId,
+      snippet: hit.snippet,
+      tries: 0,
+    });
+    setSidebarOpen(false);
+    setView('chat');
+    if (activeId !== hit.sessionId) {
+      setInput('');
+      setStagedAttachments([]);
+      setUploading(0);
+      setSettingsOpen(false);
+      setDetail(null);
+      setActiveId(hit.sessionId);
+    }
+  };
+
+  const confirmDelete = (conversation: ConversationMeta) => {
+    modal.confirm({
+      title: '删除会话',
+      content: `确定删除「${conversation.title || '新会话'}」吗？消息历史、附件与排队消息会一并清除。`,
+      okText: '删除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      centered: true,
+      onOk: async () => {
+        const next = conversations.find((item) => item.id !== conversation.id);
+        try {
+          await backend.deleteConversation(conversation.id);
+          if (activeId === conversation.id) {
+            setSettingsOpen(false);
+            setInput('');
+            setStagedAttachments([]);
+            setUploading(0);
+            setPendingFocus(null);
+            setDetail(null);
+            setActiveId(next?.id ?? null);
+          }
+          message.success('会话已删除');
+        } catch (error) {
+          message.error(errorText(error));
+        }
+      },
+    });
+  };
+
+  const handleMenu = (action: 'rename' | 'delete', conversation: ConversationMeta) => {
+    setSidebarOpen(false);
+    if (action === 'rename') {
+      setRenameTarget(conversation);
+      setRenameValue(conversation.title || '新会话');
+    } else {
+      confirmDelete(conversation);
+    }
+  };
+
+  const submitRename = async () => {
+    if (!renameTarget) return;
+    const title = renameValue.trim();
+    if (!title) {
+      message.warning('标题不能为空');
+      return;
+    }
+    try {
+      await backend.renameConversation(renameTarget.id, title);
+      setRenameTarget(null);
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleFiles = async (files: FileList | File[]) => {
+    const conversationId = activeId;
+    if (!conversationId) {
+      message.warning('请先选择或新建会话');
+      return;
+    }
+    const list = Array.from(files);
+    for (const file of list) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        message.error(`${file.name || '附件'} 超过 25 MiB 上限`);
+        continue;
+      }
+      setUploading((value) => value + 1);
+      try {
+        const attachment = await backend.uploadAttachment(conversationId, file);
+        if (activeIdRef.current === conversationId) {
+          setStagedAttachments((prev) => [...prev, attachment]);
+        }
+      } catch (error) {
+        message.error(`${file.name || '附件'}: ${errorText(error)}`);
+      } finally {
+        setUploading((value) => Math.max(0, value - 1));
+      }
+    }
+  };
+
+  const sendText = async (raw: string, clearAfter = false) => {
+    if (!activeId) return;
+    const text = raw.trim();
+    const pending = stagedAttachments;
+    if (!text && pending.length === 0) return;
+    if (uploading > 0) {
+      message.info('附件仍在上传，请稍候');
+      return;
+    }
+    try {
+      const result = await backend.sendMessage(
+        activeId,
+        text,
+        pending.map((item) => item.id),
+      );
+      if (clearAfter) {
+        setInput('');
+        setStagedAttachments([]);
+      }
+      if (result.paused) {
+        message.warning('会话队列已暂停：请先点击上方“丢弃未知回合”恢复');
+      } else if (result.queued) {
+        message.info(`已排队（第 ${result.position ?? 1} 位）`);
+      }
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleStop = async () => {
+    if (!activeId) return;
+    try {
+      const result = await backend.interrupt(activeId);
+      if (!result.ok) message.info(result.message ?? '当前没有运行中的回合');
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleDiscard = async () => {
+    if (!activeId || discarding) return;
+    setDiscarding(true);
+    try {
+      const result = await backend.discardConversation(activeId);
+      const loaded = await backend.getConversation(activeId);
+      if (activeIdRef.current === activeId) setDetail(loaded);
+      message.success(`已丢弃 ${result.resolved} 个未知回合`);
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setDiscarding(false);
+    }
+  };
+
+  const handleLoadOlder = async () => {
+    if (!activeId || !detail?.hasMore || detail.nextBeforeSeq == null || loadingHistory) return;
+    setLoadingHistory(true);
+    const conversationId = activeId;
+    try {
+      const page = await backend.loadHistory(conversationId, detail.nextBeforeSeq, 40);
+      setDetail((prev) => {
+        if (!prev || prev.meta.id !== conversationId) return prev;
+        const existing = new Set(prev.messages.map((item) => item.id));
+        const older = page.messages.filter((item) => !existing.has(item.id));
+        return {
+          ...prev,
+          messages: [...older, ...prev.messages],
+          hasMore: page.hasMore,
+          nextBeforeSeq: page.nextBeforeSeq ?? undefined,
+        };
+      });
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
+  const handleClarifyAnswer = async (clarifyId: string, values: string[]) => {
+    if (!activeId) return;
+    try {
+      await backend.answerClarify(activeId, clarifyId, values);
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleModelChange = async (model: string) => {
+    if (!activeId) return;
+    try {
+      const meta = await backend.setModel(activeId, model);
+      setModels((prev) => (prev.includes(meta.model) ? prev : [meta.model, ...prev]));
+      setDetail((prev) => (prev ? { ...prev, meta } : prev));
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleReasoningChange = async (reasoning: ReasoningLevel) => {
+    if (!activeId) return;
+    try {
+      const settings = await backend.setReasoning(activeId, reasoning);
+      setDetail((prev) => (prev ? { ...prev, settings } : prev));
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleCompact = async () => {
+    if (!activeId) return;
+    try {
+      await backend.compact(activeId);
+      setSettingsOpen(false);
+      message.success('已压缩上下文');
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleClearQueue = async () => {
+    if (!activeId) return;
+    try {
+      await backend.clearQueue(activeId);
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleRemoveQueueItem = async (itemId: string) => {
+    if (!activeId) return;
+    try {
+      await backend.removeQueueItem(activeId, itemId);
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleSelectView = (nextView: 'chat' | 'cron') => {
+    setView(nextView);
+    setSidebarOpen(false);
+    if (nextView === 'cron') setSettingsOpen(false);
+  };
+
+  const bubbleItems: BubbleItemType[] = detail
+    ? detail.messages.map((item) => {
+        if (item.role === 'user') {
+          return {
+            key: item.id,
+            role: 'user',
+            content: (
+              <div className="user-message-content" data-message-id={item.id}>
+                <div className="user-message-text">{item.text}</div>
+                <AttachmentGrid attachments={item.attachments} compact />
+              </div>
+            ),
+          };
+        }
+        if (item.role === 'system') {
+          return {
+            key: item.id,
+            role: 'system',
+            content: (
+              <div className="system-message-content" data-message-id={item.id}>
+                <Markdown text={item.text} />
+              </div>
+            ),
+          };
+        }
+        return {
+          key: item.id,
+          role: 'ai',
+          content: (
+            <div data-message-id={item.id}>
+              <AssistantTurn message={item} onClarifyAnswer={handleClarifyAnswer} />
+            </div>
+          ),
+        };
+      })
+    : [];
+
+  return (
+    <div className="pish-app">
+      <aside className="desktop-sidebar">
+        <ConversationSidebar
+          conversations={conversations}
+          activeId={activeId}
+          view={view}
+          onSelectView={handleSelectView}
+          onSelect={selectConversation}
+          onNew={() => void handleNewConversation()}
+          onMenu={handleMenu}
+          dark={dark}
+          onToggleDark={onToggleDark}
+          onSearch={(query) => backend.search(query)}
+          onSelectSearchHit={handleSearchHit}
+        />
+      </aside>
+
+      <Drawer
+        placement="left"
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        closable={false}
+        size="min(86vw, 320px)"
+        rootClassName="mobile-sidebar-drawer"
+        styles={{
+          body: { padding: 0, display: 'flex' },
+          header: { display: 'none' },
+        }}
+      >
+        <ConversationSidebar
+          conversations={conversations}
+          activeId={activeId}
+          view={view}
+          onSelectView={handleSelectView}
+          onSelect={selectConversation}
+          onNew={() => void handleNewConversation()}
+          onMenu={handleMenu}
+          dark={dark}
+          onToggleDark={onToggleDark}
+          onClose={() => setSidebarOpen(false)}
+          onSearch={(query) => backend.search(query)}
+          onSelectSearchHit={handleSearchHit}
+        />
+      </Drawer>
+
+      <main className="pish-main">
+        <header className="chat-header">
+          <Button
+            className="menu-btn icon-btn"
+            type="text"
+            shape="circle"
+            icon={<MenuOutlined />}
+            aria-label="打开会话列表"
+            onClick={() => setSidebarOpen(true)}
+          />
+          {view === 'cron' ? (
+            <div className="chat-title-block">
+              <h1 className="chat-title">计划任务</h1>
+              <div className="chat-subtitle">WebUI 独立调度 · 仅 WebUI 任务</div>
+            </div>
+          ) : detail ? (
+            <div className="chat-title-block">
+              <h1 className="chat-title">{detail.meta.title || '新会话'}</h1>
+              <div className="chat-subtitle">
+                <span className="model-label">{detail.meta.model}</span>
+                <span className="dot-sep">·</span>
+                <span>
+                  {detail.paused
+                    ? '队列已暂停'
+                    : detail.running
+                      ? '运行中'
+                      : 'WebUI 独立会话'}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div className="chat-title-block">
+              <h1 className="chat-title">pish</h1>
+              <div className="chat-subtitle">WebUI</div>
+            </div>
+          )}
+          <div className="chat-header-actions">
+            {view === 'chat' && detail?.running && (
+              <Button
+                className="stop-btn"
+                danger
+                size="small"
+                icon={<StopOutlined />}
+                onClick={() => void handleStop()}
+              >
+                停止
+              </Button>
+            )}
+            <Badge count={unreadCount} size="small" overflowCount={99}>
+              <Button
+                className="icon-btn"
+                type="text"
+                shape="circle"
+                icon={<BellOutlined />}
+                aria-label="通知"
+                onClick={() => setNotificationsOpen(true)}
+              />
+            </Badge>
+            {view === 'chat' && detail && (
+              <Button
+                className="icon-btn"
+                type="text"
+                shape="circle"
+                icon={<SettingOutlined />}
+                aria-label="会话设置"
+                onClick={() => setSettingsOpen(true)}
+              />
+            )}
+          </div>
+        </header>
+
+        <section className={view === 'cron' ? 'cron-body' : 'chat-body'}>
+          {view === 'cron' ? (
+            <CronView
+              backend={backend}
+              openRunId={pendingCronRunId}
+              onOpenRunConsumed={() => setPendingCronRunId(null)}
+              onOpenConversation={(id) => selectConversation(id)}
+              onError={(msg) => message.error(msg)}
+            />
+          ) : !detail ? (
+            activeId || !booted ? (
+              <div className="center-state">
+                <Spin size="large" />
+                <span>正在加载会话…</span>
+              </div>
+            ) : (
+              <NoConversation onNew={() => void handleNewConversation()} />
+            )
+          ) : detail.messages.length === 0 ? (
+            <div className="empty-wrap">
+              <EmptyState onPrompt={(prompt) => void sendText(prompt)} />
+            </div>
+          ) : (
+            <div className="chat-inner">
+              {detail.hasMore && (
+                <div className="history-more">
+                  <Button
+                    size="small"
+                    loading={loadingHistory}
+                    onClick={() => void handleLoadOlder()}
+                  >
+                    加载更早消息
+                  </Button>
+                </div>
+              )}
+              <Bubble.List
+                className="pish-bubble-list"
+                autoScroll
+                items={bubbleItems}
+                role={bubbleRole}
+              />
+            </div>
+          )}
+        </section>
+
+        {view === 'chat' && detail && (
+          <footer
+            className="composer-area"
+            onDragOver={(event) => {
+              if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+            }}
+            onDrop={(event) => {
+              if (event.dataTransfer.files.length > 0) {
+                event.preventDefault();
+                void handleFiles(event.dataTransfer.files);
+              }
+            }}
+          >
+            {detail.paused && (
+              <div className="paused-banner" role="alert">
+                <WarningOutlined />
+                <span>上一回合未正常结束，队列已暂停。</span>
+                <Button
+                  size="small"
+                  danger
+                  loading={discarding}
+                  onClick={() => void handleDiscard()}
+                >
+                  丢弃未知回合
+                </Button>
+              </div>
+            )}
+            {detail.queue.length > 0 && (
+              <div className="queue-strip">
+                <div className="queue-head">
+                  <span className="queue-title">
+                    <ClockCircleOutlined /> 排队中（{detail.queue.length}）
+                  </span>
+                  <Button
+                    type="link"
+                    size="small"
+                    onClick={() => void handleClearQueue()}
+                  >
+                    清空
+                  </Button>
+                </div>
+                <div className="queue-list">
+                  {detail.queue.map((item, index) => (
+                    <div className="queue-item" key={item.id}>
+                      <span className="queue-index">{index + 1}</span>
+                      <span className="queue-text">{item.text}</span>
+                      <Button
+                        type="text"
+                        size="small"
+                        className="queue-remove"
+                        icon={<CloseOutlined />}
+                        aria-label="取消排队"
+                        onClick={() => void handleRemoveQueueItem(item.id)}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {(stagedAttachments.length > 0 || uploading > 0) && (
+              <div className="composer-attachments">
+                {stagedAttachments.map((attachment) => (
+                  <div
+                    className={`attachment-chip ${
+                      attachment.kind === 'image' ? 'is-image' : ''
+                    }`}
+                    key={attachment.id}
+                  >
+                    {attachment.kind === 'image' ? (
+                      <img src={attachment.url} alt={attachment.name} />
+                    ) : (
+                      <FileOutlined />
+                    )}
+                    <span className="attachment-chip-name">{attachment.name}</span>
+                    <button
+                      type="button"
+                      className="attachment-chip-remove"
+                      aria-label={`移除 ${attachment.name}`}
+                      onClick={() =>
+                        setStagedAttachments((prev) =>
+                          prev.filter((item) => item.id !== attachment.id),
+                        )
+                      }
+                    >
+                      <CloseOutlined />
+                    </button>
+                  </div>
+                ))}
+                {uploading > 0 && (
+                  <div className="attachment-chip is-uploading">
+                    <Spin size="small" /> 上传中（{uploading}）
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="composer-inner">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                hidden
+                onChange={(event) => {
+                  if (event.target.files && event.target.files.length > 0) {
+                    void handleFiles(event.target.files);
+                  }
+                  event.target.value = '';
+                }}
+              />
+              <Sender
+                className="pish-sender"
+                value={input}
+                onChange={(value) => setInput(value)}
+                onSubmit={(value) => void sendText(value, true)}
+                onPasteFile={(files) => void handleFiles(files)}
+                submitType="enter"
+                autoSize={{ minRows: 1, maxRows: 5 }}
+                placeholder={
+                  detail.pendingClarify
+                    ? '请先回答上方的问题…'
+                    : detail.running
+                      ? '回合运行中，输入消息将进入队列…'
+                      : stagedAttachments.length > 0
+                        ? '添加说明，或直接发送附件…'
+                        : '给 pish 发消息…'
+                }
+                disabled={Boolean(detail.pendingClarify)}
+                prefix={
+                  <Button
+                    className="attach-btn"
+                    type="text"
+                    shape="circle"
+                    icon={<PaperClipOutlined />}
+                    aria-label="添加附件"
+                    disabled={Boolean(detail.pendingClarify)}
+                    onClick={() => fileInputRef.current?.click()}
+                  />
+                }
+                suffix={(actionNode) => (
+                  <>
+                    {actionNode}
+                    {stagedAttachments.length > 0 && !input.trim() ? (
+                      <Button
+                        className="send-attachments-btn"
+                        type="primary"
+                        shape="circle"
+                        icon={<SendOutlined />}
+                        aria-label="发送附件"
+                        loading={uploading > 0}
+                        disabled={uploading > 0 || Boolean(detail.pendingClarify)}
+                        onClick={() => void sendText('', true)}
+                      />
+                    ) : null}
+                  </>
+                )}
+              />
+              <div className="composer-hint">
+                {detail.pendingClarify
+                  ? '请先在上方卡片中回答或跳过'
+                  : uploading > 0
+                    ? '附件上传中…'
+                    : detail.paused
+                      ? '队列已暂停 · 请先丢弃未知回合'
+                      : detail.running
+                        ? '回合运行中 · 新消息会进入排队'
+                        : 'Enter 发送 · Shift+Enter 换行 · 支持拖拽/粘贴图片和文件'}
+              </div>
+            </div>
+          </footer>
+        )}
+
+        <SettingsDrawer
+          open={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          detail={detail}
+          skills={skills}
+          models={models}
+          modelsLoading={modelsLoading}
+          modelsError={modelsError}
+          onRefreshModels={refreshModels}
+          onModelChange={handleModelChange}
+          onReasoningChange={handleReasoningChange}
+          onCompact={handleCompact}
+          onDelete={() => {
+            if (detail) {
+              setSettingsOpen(false);
+              confirmDelete(detail.meta);
+            }
+          }}
+        />
+      </main>
+
+      <NotificationsDrawer
+        open={notificationsOpen}
+        onClose={() => setNotificationsOpen(false)}
+        notifications={notifications}
+        unreadCount={unreadCount}
+        onRefresh={refreshNotifications}
+        onMarkRead={handleMarkRead}
+        onMarkAll={handleMarkAllRead}
+        onOpenNotification={handleNotificationOpen}
+      />
+
+      <Modal
+        open={renameTarget !== null}
+        title="重命名会话"
+        okText="保存"
+        cancelText="取消"
+        centered
+        destroyOnHidden
+        onOk={() => void submitRename()}
+        onCancel={() => setRenameTarget(null)}
+      >
+        <Input
+          value={renameValue}
+          onChange={(event) => setRenameValue(event.target.value)}
+          maxLength={60}
+          placeholder="输入会话标题"
+          onPressEnter={() => void submitRename()}
+          autoFocus
+        />
+      </Modal>
+    </div>
+  );
+}

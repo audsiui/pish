@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::channel::ChannelRoute;
 use crate::daemon::AppState;
 use crate::reasoning::ReasoningLevel;
 use crate::session::{ReviewRun, Session};
@@ -50,7 +51,7 @@ pub(crate) const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) struct ReviewInput {
     pub(super) state: Arc<AppState>,
     pub(super) session: Arc<Session>,
-    pub(super) origin: Option<String>,
+    pub(super) origin: Option<ChannelRoute>,
     pub(super) kind: ReviewKind,
     pub(super) history: Vec<Arc<MessageRow>>,
     pub(super) model: String,

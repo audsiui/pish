@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::cron::schedule::JobZone;
 
 use super::*;
+use crate::channel::DeliveryTarget;
 use crate::cron::schedule::parse_schedule;
 use crate::paths::PishPaths;
 
@@ -83,6 +84,110 @@ fn legacy_jobs_file_is_migrated() {
 }
 
 #[test]
+fn origin_channel_controls_default_delivery() {
+    let root = temp_root("origin-cron");
+    let paths = test_paths(&root);
+    let jobs = Jobs::new(&paths, zone());
+
+    let webui = create_job(
+        &jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("hello".to_string()),
+            origin_channel: Some("webui".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(webui.origin_channel, "webui");
+    assert_eq!(webui.deliver, "webui");
+    assert_eq!(webui.delivery_target(), DeliveryTarget::WebUi);
+    assert_eq!(webui.failure_target(), DeliveryTarget::WebUi);
+
+    let telegram = create_job(
+        &jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("hello".to_string()),
+            origin_channel: Some("telegram".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(telegram.origin_channel, "telegram");
+    assert_eq!(telegram.deliver, "telegram");
+    assert_eq!(telegram.delivery_target(), DeliveryTarget::Telegram);
+
+    let local = create_job(
+        &jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("hello".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(local.origin_channel, "local");
+    assert_eq!(local.deliver, "local");
+    assert_eq!(local.delivery_target(), DeliveryTarget::Local);
+
+    let failure_override = create_job(
+        &jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("hello".to_string()),
+            origin_channel: Some("webui".to_string()),
+            failure_deliver: Some("webui:old-session".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(failure_override.failure_deliver.as_deref(), Some("webui"));
+    assert_eq!(failure_override.failure_target(), DeliveryTarget::WebUi);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn legacy_webui_delivery_normalizes_to_channel_and_origin() {
+    let root = temp_root("legacy-webui-deliver");
+    let paths = test_paths(&root);
+    let jobs = Jobs::new(&paths, zone());
+    let created = create_job(
+        &jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("hello".to_string()),
+            origin_channel: Some("webui".to_string()),
+            ..NewJob::default()
+        },
+        false,
+    )
+    .unwrap();
+
+    let path = root.join("cron").join("jobs.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let job = value["jobs"][0].as_object_mut().unwrap();
+    job.insert(
+        "deliver".to_string(),
+        serde_json::Value::String("webui:old-session".to_string()),
+    );
+    job.remove("origin_channel");
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+    let loaded = jobs.get(&created.id).unwrap().unwrap();
+    assert_eq!(loaded.origin_channel, "webui");
+    assert_eq!(loaded.deliver, "webui");
+    assert_eq!(loaded.delivery_target(), DeliveryTarget::WebUi);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn repeat_beyond_u32_is_rejected() {
     let root = temp_root("repeat-bounds");
     let paths = test_paths(&root);
@@ -90,20 +195,13 @@ fn repeat_beyond_u32_is_rejected() {
 
     let mut new = new_prompt_job("every 10m", "check");
     new.repeat = Some(i64::from(u32::MAX) + 1);
-    let err = create_job(&jobs, TelegramChannel::Unconfigured, new)
-        .unwrap_err()
-        .to_string();
+    let err = create_job(&jobs, new, false).unwrap_err().to_string();
     assert!(err.contains("repeat"), "{err}");
 
-    let job = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("every 10m", "check"),
-    )
-    .unwrap();
+    let job = create_job(&jobs, new_prompt_job("every 10m", "check"), false).unwrap();
     let err = update_job(
         &jobs,
-        TelegramChannel::Unconfigured,
+        false,
         &job.id,
         JobPatch {
             repeat: Some(i64::from(u32::MAX) + 1),
@@ -122,12 +220,7 @@ fn pause_resume_update_and_repeat() {
     let paths = test_paths(&root);
     let jobs = Jobs::new(&paths, zone());
 
-    let job = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("every 10m", "check"),
-    )
-    .unwrap();
+    let job = create_job(&jobs, new_prompt_job("every 10m", "check"), false).unwrap();
     assert_eq!(job.state, "scheduled");
     assert!(job.next_run_at.is_some());
     assert_eq!(job.repeat.times, None);
@@ -144,16 +237,11 @@ fn pause_resume_update_and_repeat() {
     assert!(resumed.next_run_at.is_some());
 
     // once -> recurring clears a times=1 limit.
-    let once = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("in 1h", "once"),
-    )
-    .unwrap();
+    let once = create_job(&jobs, new_prompt_job("in 1h", "once"), false).unwrap();
     assert_eq!(once.repeat.times, Some(1));
     let updated = update_job(
         &jobs,
-        TelegramChannel::Unconfigured,
+        false,
         &once.id,
         JobPatch {
             schedule: Some("every 5m".to_string()),
@@ -165,12 +253,7 @@ fn pause_resume_update_and_repeat() {
     assert_eq!(updated.schedule.kind(), "interval");
 
     // one-shot claim is spent after the first dispatch.
-    let one_shot = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("in 1h", "once"),
-    )
-    .unwrap();
+    let one_shot = create_job(&jobs, new_prompt_job("in 1h", "once"), false).unwrap();
     assert!(claim_dispatch(&jobs, &one_shot.id).unwrap());
     assert!(!claim_dispatch(&jobs, &one_shot.id).unwrap());
     let stored = jobs.get(&one_shot.id).unwrap().unwrap();
@@ -186,12 +269,7 @@ fn updating_after_a_manual_run_keeps_the_one_shot_scheduled() {
     let paths = test_paths(&root);
     let jobs = Jobs::new(&paths, zone());
 
-    let job = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("in 1h", "once"),
-    )
-    .unwrap();
+    let job = create_job(&jobs, new_prompt_job("in 1h", "once"), false).unwrap();
     let original_next = job.next_run_at.clone();
     let stamp = RunStamp {
         success: true,
@@ -207,7 +285,7 @@ fn updating_after_a_manual_run_keeps_the_one_shot_scheduled() {
     // leave the original scheduled run in place.
     let updated = update_job(
         &jobs,
-        TelegramChannel::Unconfigured,
+        false,
         &job.id,
         JobPatch {
             prompt: Some("updated".to_string()),
@@ -229,12 +307,7 @@ fn pausing_and_resuming_after_a_manual_run_keeps_the_one_shot_scheduled() {
     let paths = test_paths(&root);
     let jobs = Jobs::new(&paths, zone());
 
-    let job = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("in 1h", "once"),
-    )
-    .unwrap();
+    let job = create_job(&jobs, new_prompt_job("in 1h", "once"), false).unwrap();
     let original_next = job.next_run_at.clone();
     mark_job_run(
         &jobs,
@@ -265,12 +338,7 @@ fn normalize_reports_a_schedule_error_instead_of_completing() {
     let paths = test_paths(&root);
     let jobs = Jobs::new(&paths, zone());
 
-    let mut job = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("every 5m", "check"),
-    )
-    .unwrap();
+    let mut job = create_job(&jobs, new_prompt_job("every 5m", "check"), false).unwrap();
     job.schedule = crate::cron::schedule::Schedule::Interval {
         seconds: u64::MAX,
         display: "every huge".to_string(),
@@ -298,12 +366,7 @@ fn normalize_restores_a_manual_run_one_shot() {
     let paths = test_paths(&root);
     let jobs = Jobs::new(&paths, zone());
 
-    let mut job = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("in 1h", "once"),
-    )
-    .unwrap();
+    let mut job = create_job(&jobs, new_prompt_job("in 1h", "once"), false).unwrap();
     job.next_run_at = None;
     job.last_run_at = Some(chrono::Utc::now().to_rfc3339());
     job.state = "scheduled".to_string();
@@ -322,41 +385,36 @@ fn create_rejects_past_one_shot_and_bad_config() {
     let root = temp_root("validate-cron");
     let paths = test_paths(&root);
     let jobs = Jobs::new(&paths, zone());
-    let err = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("2020-01-01T00:00:00", "past"),
-    )
-    .unwrap_err();
+    let err = create_job(&jobs, new_prompt_job("2020-01-01T00:00:00", "past"), false).unwrap_err();
     assert!(err.to_string().contains("一次性时间"), "{err}");
 
     let mut missing_script = new_prompt_job("every 5m", "run");
     missing_script.no_agent = true;
-    let err = create_job(&jobs, TelegramChannel::Unconfigured, missing_script).unwrap_err();
+    let err = create_job(&jobs, missing_script, false).unwrap_err();
     assert!(err.to_string().contains("script"), "{err}");
 
     let err = create_job(
         &jobs,
-        TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("hi".to_string()),
             deliver: Some("telegram".to_string()),
             ..NewJob::default()
         },
+        false,
     )
     .unwrap_err();
     assert!(err.to_string().contains("Telegram"), "{err}");
 
     let err = create_job(
         &jobs,
-        TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("hi".to_string()),
             timezone: Some("Mars/Olympus".to_string()),
             ..NewJob::default()
         },
+        false,
     )
     .unwrap_err();
     assert!(err.to_string().contains("未知时区"), "{err}");
@@ -368,12 +426,7 @@ fn mark_job_run_tracks_streaks_and_completion() {
     let root = temp_root("mark-cron");
     let paths = test_paths(&root);
     let jobs = Jobs::new(&paths, zone());
-    let job = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("every 5m", "check"),
-    )
-    .unwrap();
+    let job = create_job(&jobs, new_prompt_job("every 5m", "check"), false).unwrap();
 
     let failed = mark_job_run(
         &jobs,
@@ -478,12 +531,7 @@ fn advance_skips_jobs_edited_after_scan() {
     let root = temp_root("advance-cron");
     let paths = test_paths(&root);
     let jobs = Jobs::new(&paths, zone());
-    let job = create_job(
-        &jobs,
-        TelegramChannel::Unconfigured,
-        new_prompt_job("every 5m", "check"),
-    )
-    .unwrap();
+    let job = create_job(&jobs, new_prompt_job("every 5m", "check"), false).unwrap();
     let next = job.next_run_at.clone().unwrap();
     let fingerprint = job.schedule.fingerprint();
 
@@ -529,6 +577,7 @@ fn legacy_schedule_parse_is_kept_for_doctor() {
         last_delivery_error: None,
         last_failure: None,
         failure_streak: 0,
+        origin_channel: "local".to_string(),
         deliver: "local".to_string(),
         failure_deliver: None,
         catch_up: None,

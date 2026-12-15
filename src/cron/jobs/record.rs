@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::channel::DeliveryTarget;
 use crate::cron::schedule::{JobZone, Schedule, compute_next_run, parse_schedule};
+
+use super::lifecycle::{canonical_origin, normalize_deliver, origin_from_deliver};
 
 pub fn default_true() -> bool {
     true
@@ -88,6 +91,8 @@ pub struct CronJob {
     #[serde(default)]
     pub failure_streak: u32,
     #[serde(default)]
+    pub origin_channel: String,
+    #[serde(default)]
     pub deliver: String,
     #[serde(default)]
     pub failure_deliver: Option<String>,
@@ -130,19 +135,36 @@ pub struct CronJob {
 }
 
 impl CronJob {
-    pub fn deliver_target(&self) -> &str {
-        if self.deliver.is_empty() {
-            "local"
-        } else {
-            &self.deliver
+    fn parse_delivery_target(&self, field: &str, raw: &str) -> DeliveryTarget {
+        match DeliveryTarget::parse(raw) {
+            Ok(target) => target,
+            Err(err) => {
+                log::warn!(
+                    "cron job {} 的 {field} 无效 ({raw:?}): {err:#}，按 local 处理",
+                    self.id
+                );
+                DeliveryTarget::Local
+            }
         }
     }
 
-    pub fn failure_target(&self) -> &str {
-        self.failure_deliver
+    pub fn delivery_target(&self) -> DeliveryTarget {
+        if self.deliver.trim().is_empty() {
+            return DeliveryTarget::Local;
+        }
+        self.parse_delivery_target("deliver", &self.deliver)
+    }
+
+    pub fn failure_target(&self) -> DeliveryTarget {
+        match self
+            .failure_deliver
             .as_deref()
+            .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| self.deliver_target())
+        {
+            Some(raw) => self.parse_delivery_target("failure_deliver", raw),
+            None => self.delivery_target(),
+        }
     }
 
     pub fn wraps_response(&self, cfg: &crate::config::CronConfig) -> bool {
@@ -233,6 +255,23 @@ pub fn normalize_record(job: &mut CronJob, zone: JobZone) {
     }
     if job.skill.is_none() {
         job.skill = job.skills.first().cloned();
+    }
+    let deliver = normalize_deliver(&job.deliver);
+    job.deliver = if deliver.is_empty() {
+        "local".to_string()
+    } else {
+        deliver
+    };
+    if let Some(failure) = job.failure_deliver.as_deref() {
+        let normalized = normalize_deliver(failure);
+        job.failure_deliver = (!normalized.is_empty()).then_some(normalized);
+    }
+    if job.origin_channel.trim().is_empty() {
+        job.origin_channel = origin_from_deliver(&job.deliver).to_string();
+    } else {
+        job.origin_channel = canonical_origin(&job.origin_channel)
+            .map(str::to_string)
+            .unwrap_or_else(|| origin_from_deliver(&job.deliver).to_string());
     }
     if job.schedule.is_once() && job.repeat.times.is_none() {
         job.repeat.times = Some(1);
@@ -329,6 +368,7 @@ pub struct NewJob {
     pub schedule: String,
     pub prompt: Option<String>,
     pub skills: Vec<String>,
+    pub origin_channel: Option<String>,
     pub deliver: Option<String>,
     pub failure_deliver: Option<String>,
     pub repeat: Option<i64>,

@@ -265,6 +265,8 @@ mod tests {
                 reasoning_carrier: None,
                 rough_text_tokens: None,
                 image_count: 0,
+                is_preset: false,
+                files_json: None,
             })
         };
         let history = vec![

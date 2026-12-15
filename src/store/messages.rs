@@ -35,10 +35,11 @@ impl Store {
             "INSERT INTO messages
              (id, session_id, role, content, tool_calls, tool_call_id, name, seq, created_at,
               finish_reason, tool_status, tool_duration_ms, attachments_json,
-              reasoning_content, reasoning_carrier, rough_text_tokens, image_count)
+              reasoning_content, reasoning_carrier, rough_text_tokens, image_count, is_preset,
+              files_json)
              VALUES (?, ?, ?, ?, ?, ?, ?,
                      (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?),
-                     ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              RETURNING seq",
         )
         .bind(id)
@@ -58,6 +59,8 @@ impl Store {
         .bind(meta.reasoning_carrier.map(|carrier| carrier.as_str()))
         .bind(rough_text_tokens)
         .bind(image_count)
+        .bind(meta.is_preset)
+        .bind(meta.files_json.as_deref())
         .fetch_one(&self.pool)
         .await?;
 
@@ -81,6 +84,8 @@ impl Store {
                 .map(|carrier| carrier.as_str().to_string()),
             rough_text_tokens: Some(rough_text_tokens),
             image_count,
+            is_preset: meta.is_preset,
+            files_json: meta.files_json,
         })
     }
 
@@ -88,7 +93,8 @@ impl Store {
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
                     created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
-                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count
+                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count,
+                    is_preset, files_json
              FROM messages WHERE session_id = ? AND archived = 0
              ORDER BY seq ASC, id ASC",
         )
@@ -138,7 +144,8 @@ impl Store {
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
                     created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
-                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count
+                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count,
+                    is_preset, files_json
              FROM messages
              WHERE session_id = ? AND seq BETWEEN ? AND ? AND archived IN (0, 1)
              ORDER BY seq ASC, archived ASC, id ASC",
@@ -165,7 +172,8 @@ impl Store {
         let mut rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
                     created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
-                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count
+                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count,
+                    is_preset, files_json
              FROM messages
              WHERE session_id = ? AND archived = 0 AND seq < ?
              ORDER BY seq DESC LIMIT ?",

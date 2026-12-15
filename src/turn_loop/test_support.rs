@@ -9,7 +9,6 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::cron::delivery::RecordingDelivery;
 use crate::cron::service::CronService;
 use crate::daemon::{AdapterHealth, AppState};
 use crate::paths::PishPaths;
@@ -77,11 +76,7 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
     tweak(&mut config);
     let store = Store::open(&paths).await.unwrap();
     let (notice_tx, notice_rx) = mpsc::unbounded_channel();
-    let delivery = Arc::new(RecordingDelivery::default());
-    let (cron, _trigger_rx) =
-        CronService::new_with_delivery(&paths, &config, notice_tx.clone(), delivery)
-            .await
-            .unwrap();
+    let (cron, _trigger_rx) = CronService::new(&paths, &config).await.unwrap();
     let state = Arc::new(AppState {
         sessions: SessionManager::new(store, workspace, dir.join("shell"), dir.join("attachments")),
         cron,
@@ -97,6 +92,7 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
         telegram_client: std::sync::OnceLock::new(),
         telegram_albums: crate::telegram::album::Albums::default(),
         telegram_health: Mutex::new(AdapterHealth::disabled()),
+        webui: Arc::new(crate::webui::WebuiHub::new()),
         ipc_token: None,
         handoff_requested: AtomicBool::new(false),
     });
@@ -129,6 +125,7 @@ impl Harness {
             cron: self.state.cron.clone(),
             vision: None,
             pending_images: Mutex::new(Vec::new()),
+            pending_files: Mutex::new(Vec::new()),
             memory_failures: Mutex::new(0),
             activity: Arc::new(Mutex::new(std::time::Instant::now())),
             events: crate::turn::turn_events().0,
@@ -211,6 +208,7 @@ impl Harness {
                 origin: None,
                 kind: "user",
                 images_json: "[]",
+                files_json: None,
             })
             .await
             .unwrap();

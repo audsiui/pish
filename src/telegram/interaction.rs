@@ -643,6 +643,7 @@ mod tests {
             active_turn: None,
             reasoning_effort: None,
             kind: "user".to_string(),
+            channel: "telegram".to_string(),
             last_seq: 0,
         }
     }

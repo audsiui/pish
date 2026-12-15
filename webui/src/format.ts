@@ -1,0 +1,31 @@
+const numberFormatter = new Intl.NumberFormat('en-US');
+
+export function formatTokens(value: number): string {
+  return numberFormatter.format(value);
+}
+
+export function formatCost(usd: number): string {
+  return `$${usd.toFixed(4)}`;
+}
+
+export function formatDurationMs(ms: number): string {
+  return `${Math.max(0.1, ms / 1000).toFixed(1)} 秒`;
+}
+
+export function formatRelativeTime(iso: string): string {
+  const date = new Date(iso);
+  const now = new Date();
+  const diff = now.getTime() - date.getTime();
+  if (Number.isNaN(diff)) return '';
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  }
+  if (diff < 48 * 3_600_000) return '昨天';
+  return date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+}

@@ -13,7 +13,7 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing = sqlx::query_as::<_, AdmissionRow>(
             "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
-                    turn_id, created_at, started_at, finished_at, error, exit_reason,
+                    files_json, turn_id, created_at, started_at, finished_at, error, exit_reason,
                     prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
                     estimated_cost_usd
              FROM turn_admissions WHERE session_id = ? AND submission_id = ?",
@@ -37,8 +37,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO turn_admissions
              (id, session_id, submission_id, seq, status, text, origin, kind, images_json,
-              created_at)
-             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+              files_json, created_at)
+             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
         )
         .bind(submit.id)
         .bind(submit.session_id)
@@ -48,12 +48,13 @@ impl Store {
         .bind(submit.origin)
         .bind(submit.kind)
         .bind(submit.images_json)
+        .bind(submit.files_json)
         .bind(&timestamp)
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query_as::<_, AdmissionRow>(
             "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
-                    turn_id, created_at, started_at, finished_at, error, exit_reason,
+                    files_json, turn_id, created_at, started_at, finished_at, error, exit_reason,
                     prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
                     estimated_cost_usd
              FROM turn_admissions WHERE id = ?",
@@ -129,7 +130,7 @@ impl Store {
     pub async fn get_admission(&self, id: &str) -> Result<Option<AdmissionRow>> {
         let row = sqlx::query_as::<_, AdmissionRow>(
             "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
-                    turn_id, created_at, started_at, finished_at, error, exit_reason,
+                    files_json, turn_id, created_at, started_at, finished_at, error, exit_reason,
                     prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
                     estimated_cost_usd
              FROM turn_admissions WHERE id = ?",
@@ -144,7 +145,7 @@ impl Store {
     pub async fn queued_admissions(&self, session_id: &str) -> Result<Vec<AdmissionRow>> {
         let rows = sqlx::query_as::<_, AdmissionRow>(
             "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
-                    turn_id, created_at, started_at, finished_at, error, exit_reason,
+                    files_json, turn_id, created_at, started_at, finished_at, error, exit_reason,
                     prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
                     estimated_cost_usd
              FROM turn_admissions

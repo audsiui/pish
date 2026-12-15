@@ -1,7 +1,6 @@
 //! Built-in cron scheduler: jobs live in `cron/jobs.json`, executions and
 //! incidents in `cron/cron.db`, and every run is a normal pish session.
 
-pub mod delivery;
 pub mod jobs;
 pub mod legacy;
 pub mod monitor;

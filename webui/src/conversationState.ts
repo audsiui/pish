@@ -1,0 +1,267 @@
+import type {
+  AssistantMessage,
+  AssistantPart,
+  ConversationDetail,
+  ConversationEvent,
+  ReasoningPart,
+} from './types';
+
+function updateAssistant(
+  detail: ConversationDetail,
+  messageId: string,
+  updater: (message: AssistantMessage) => AssistantMessage,
+): ConversationDetail {
+  return {
+    ...detail,
+    messages: detail.messages.map((message) =>
+      message.role === 'assistant' && message.id === messageId
+        ? updater(message)
+        : message,
+    ),
+  };
+}
+
+function finalizeReasoning(parts: AssistantPart[]): AssistantPart[] {
+  let changed = false;
+  const next = parts.map((part) => {
+    if (part.kind === 'reasoning' && part.streaming) {
+      changed = true;
+      const finished: ReasoningPart = {
+        ...part,
+        streaming: false,
+        durationMs: Math.max(200, Date.now() - (part.startedAt ?? Date.now())),
+      };
+      return finished;
+    }
+    return part;
+  });
+  return changed ? next : parts;
+}
+
+/**
+ * Applies one mock turn event to the active conversation snapshot.
+ * Mirrors how the future WebSocket event stream will patch the UI state.
+ */
+export function applyConversationEvent(
+  detail: ConversationDetail,
+  event: ConversationEvent,
+): ConversationDetail {
+  switch (event.type) {
+    case 'user_message':
+      return { ...detail, messages: [...detail.messages, event.message] };
+
+    case 'assistant_started': {
+      const exists = detail.messages.some(
+        (message) => message.role === 'assistant' && message.id === event.messageId,
+      );
+      if (exists) return detail;
+      return {
+        ...detail,
+        running: true,
+        pendingClarify: null,
+        meta: { ...detail.meta, running: true },
+        messages: [
+          ...detail.messages,
+          {
+            id: event.messageId,
+            role: 'assistant',
+            parts: [],
+            state: 'streaming',
+            at: new Date().toISOString(),
+          },
+        ],
+      };
+    }
+
+    case 'reasoning_delta':
+      return updateAssistant(detail, event.messageId, (message) => {
+        const parts = message.parts.slice();
+        const last = parts[parts.length - 1];
+        if (last && last.kind === 'reasoning' && last.streaming) {
+          parts[parts.length - 1] = { ...last, text: last.text + event.delta };
+          return { ...message, parts };
+        }
+        const finalized = finalizeReasoning(parts);
+        finalized.push({
+          kind: 'reasoning',
+          text: event.delta,
+          streaming: true,
+          startedAt: Date.now(),
+        });
+        return { ...message, parts: finalized };
+      });
+
+    case 'text_delta':
+      return updateAssistant(detail, event.messageId, (message) => {
+        const parts = finalizeReasoning(message.parts).slice();
+        const last = parts[parts.length - 1];
+        if (last && last.kind === 'text') {
+          parts[parts.length - 1] = { ...last, text: last.text + event.delta };
+        } else {
+          parts.push({ kind: 'text', text: event.delta });
+        }
+        return { ...message, parts };
+      });
+
+    case 'tool_started':
+      return updateAssistant(detail, event.messageId, (message) => {
+        const parts = finalizeReasoning(message.parts).slice();
+        parts.push({
+          kind: 'tool',
+          callId: event.callId,
+          name: event.name,
+          status: 'running',
+          index: event.index,
+          total: event.total,
+        });
+        return { ...message, parts };
+      });
+
+    case 'tool_completed':
+      return updateAssistant(detail, event.messageId, (message) => ({
+        ...message,
+        parts: message.parts.map((part) =>
+          part.kind === 'tool' && part.callId === event.callId
+            ? {
+                ...part,
+                name: event.name,
+                status: event.status,
+                durationMs: event.durationMs,
+                preview: event.preview,
+              }
+            : part,
+        ),
+      }));
+
+    case 'clarify_requested': {
+      const updated = updateAssistant(detail, event.messageId, (message) => {
+        const parts = finalizeReasoning(message.parts).slice();
+        const exists = parts.some(
+          (part) => part.kind === 'clarify' && part.clarifyId === event.clarify.clarifyId,
+        );
+        if (!exists) {
+          parts.push({
+            kind: 'clarify',
+            ...event.clarify,
+            state: 'pending',
+            selected: [],
+          });
+        }
+        return { ...message, parts };
+      });
+      return { ...updated, pendingClarify: event.clarify };
+    }
+
+    case 'clarify_settled': {
+      let matched = false;
+      const messages = detail.messages.map((message) => {
+        if (message.role !== 'assistant') return message;
+        let changed = false;
+        const parts = message.parts.map((part) => {
+          if (part.kind === 'clarify' && part.clarifyId === event.clarifyId) {
+            changed = true;
+            matched = true;
+            return {
+              ...part,
+              state: 'settled' as const,
+              reason: event.reason,
+              detail: event.detail,
+              selected: [],
+            };
+          }
+          return part;
+        });
+        return changed ? { ...message, parts } : message;
+      });
+      if (!matched && !detail.pendingClarify) return detail;
+      return {
+        ...detail,
+        messages,
+        pendingClarify:
+          detail.pendingClarify?.clarifyId === event.clarifyId
+            ? null
+            : detail.pendingClarify,
+      };
+    }
+
+    case 'attachment_added':
+      return updateAssistant(detail, event.messageId, (message) => {
+        const attachments = message.attachments ?? [];
+        if (attachments.some((item) => item.id === event.attachment.id)) return message;
+        return { ...message, attachments: [...attachments, event.attachment] };
+      });
+
+    case 'usage': {
+      const updated = updateAssistant(detail, event.messageId, (message) => ({
+        ...message,
+        usage: event.usage,
+      }));
+      return {
+        ...updated,
+        usage: {
+          promptTokens: detail.usage.promptTokens + event.usage.promptTokens,
+          completionTokens: detail.usage.completionTokens + event.usage.completionTokens,
+          totalTokens: detail.usage.totalTokens + event.usage.totalTokens,
+          costUsd: Number((detail.usage.costUsd + event.usage.costUsd).toFixed(5)),
+        },
+      };
+    }
+
+    case 'system_message':
+      return { ...detail, messages: [...detail.messages, event.message] };
+
+    case 'completed': {
+      const updated = updateAssistant(detail, event.messageId, (message) => ({
+        ...message,
+        state: 'completed',
+        parts: finalizeReasoning(message.parts),
+      }));
+      return {
+        ...updated,
+        running: false,
+        pendingClarify: null,
+        meta: { ...updated.meta, running: false },
+      };
+    }
+
+    case 'interrupted': {
+      const updated = updateAssistant(detail, event.messageId, (message) => {
+        const parts = finalizeReasoning(message.parts).slice();
+        parts.push({ kind: 'notice', tone: 'warn', text: `已中断（${event.reason}）` });
+        return { ...message, state: 'interrupted', parts };
+      });
+      return {
+        ...updated,
+        running: false,
+        pendingClarify: null,
+        meta: { ...updated.meta, running: false },
+      };
+    }
+
+    case 'failed': {
+      const updated = updateAssistant(detail, event.messageId, (message) => {
+        const parts = finalizeReasoning(message.parts).slice();
+        parts.push({ kind: 'notice', tone: 'error', text: `失败：${event.error}` });
+        return { ...message, state: 'failed', parts };
+      });
+      return {
+        ...updated,
+        running: false,
+        pendingClarify: null,
+        meta: { ...updated.meta, running: false },
+      };
+    }
+
+    case 'queue_updated':
+      return { ...detail, queue: event.queue };
+
+    case 'conversation_updated':
+      return { ...detail, meta: event.meta };
+
+    case 'snapshot':
+      return event.conversation;
+
+    default:
+      return detail;
+  }
+}

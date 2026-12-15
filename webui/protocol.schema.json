@@ -1,0 +1,2534 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProtocolExport",
+  "description": "Root type used only to generate the JSON Schema / TypeScript contract.",
+  "type": "object",
+  "properties": {
+    "assistant_part": {
+      "$ref": "#/$defs/AssistantPart"
+    },
+    "attachment_info": {
+      "$ref": "#/$defs/AttachmentInfo"
+    },
+    "chat_message": {
+      "$ref": "#/$defs/ChatMessage"
+    },
+    "clarify_answer": {
+      "$ref": "#/$defs/ConversationClarifyAnswerParams"
+    },
+    "compact_result": {
+      "$ref": "#/$defs/ConversationCompactResult"
+    },
+    "connect": {
+      "$ref": "#/$defs/ConnectParams"
+    },
+    "conversation_detail": {
+      "$ref": "#/$defs/ConversationDetail"
+    },
+    "conversation_discard": {
+      "$ref": "#/$defs/ConversationDiscardResult"
+    },
+    "conversation_event": {
+      "$ref": "#/$defs/ConversationEvent"
+    },
+    "conversation_get_result": {
+      "$ref": "#/$defs/ConversationGetResult"
+    },
+    "conversation_history": {
+      "$ref": "#/$defs/ConversationHistoryParams"
+    },
+    "conversation_history_result": {
+      "$ref": "#/$defs/ConversationHistoryResult"
+    },
+    "conversation_id": {
+      "$ref": "#/$defs/ConversationIdParams"
+    },
+    "conversation_interrupt": {
+      "$ref": "#/$defs/ConversationInterruptResult"
+    },
+    "conversation_meta": {
+      "$ref": "#/$defs/ConversationMeta"
+    },
+    "conversation_send": {
+      "$ref": "#/$defs/ConversationSendParams"
+    },
+    "conversation_send_result": {
+      "$ref": "#/$defs/ConversationSendResult"
+    },
+    "conversation_subscribe": {
+      "$ref": "#/$defs/ConversationSubscribeParams"
+    },
+    "conversation_subscribe_result": {
+      "$ref": "#/$defs/ConversationSubscribeResult"
+    },
+    "conversations_create": {
+      "$ref": "#/$defs/ConversationsCreateResult"
+    },
+    "conversations_list": {
+      "$ref": "#/$defs/ConversationsListResult"
+    },
+    "conversations_rename": {
+      "$ref": "#/$defs/ConversationsRenameParams"
+    },
+    "conversations_rename_result": {
+      "$ref": "#/$defs/ConversationsRenameResult"
+    },
+    "conversations_search": {
+      "$ref": "#/$defs/ConversationsSearchParams"
+    },
+    "conversations_search_result": {
+      "$ref": "#/$defs/ConversationsSearchResult"
+    },
+    "cron_action": {
+      "$ref": "#/$defs/CronJobActionParams"
+    },
+    "cron_job_info": {
+      "$ref": "#/$defs/CronJobInfo"
+    },
+    "cron_list": {
+      "$ref": "#/$defs/CronListResult"
+    },
+    "cron_run_detail_result": {
+      "$ref": "#/$defs/CronRunDetailResult"
+    },
+    "cron_run_get_params": {
+      "$ref": "#/$defs/CronRunGetParams"
+    },
+    "cron_run_info": {
+      "$ref": "#/$defs/CronRunInfo"
+    },
+    "cron_runs_list_params": {
+      "$ref": "#/$defs/CronRunsListParams"
+    },
+    "cron_runs_list_result": {
+      "$ref": "#/$defs/CronRunsListResult"
+    },
+    "error": {
+      "$ref": "#/$defs/GatewayError"
+    },
+    "event": {
+      "$ref": "#/$defs/EventFrame"
+    },
+    "event_payload": {
+      "$ref": "#/$defs/ConversationEventPayload"
+    },
+    "hello": {
+      "$ref": "#/$defs/HelloOk"
+    },
+    "model_set": {
+      "$ref": "#/$defs/ConversationModelSetParams"
+    },
+    "model_set_result": {
+      "$ref": "#/$defs/ConversationModelSetResult"
+    },
+    "models_list": {
+      "$ref": "#/$defs/ModelsListResult"
+    },
+    "notification_created_payload": {
+      "$ref": "#/$defs/NotificationCreatedPayload"
+    },
+    "notification_info": {
+      "$ref": "#/$defs/NotificationInfo"
+    },
+    "notification_mark_read_params": {
+      "$ref": "#/$defs/NotificationMarkReadParams"
+    },
+    "notifications_list_params": {
+      "$ref": "#/$defs/NotificationsListParams"
+    },
+    "notifications_list_result": {
+      "$ref": "#/$defs/NotificationsListResult"
+    },
+    "ok": {
+      "$ref": "#/$defs/OkResult"
+    },
+    "queue_remove": {
+      "$ref": "#/$defs/QueueRemoveParams"
+    },
+    "reasoning_set": {
+      "$ref": "#/$defs/ConversationReasoningSetParams"
+    },
+    "reasoning_set_result": {
+      "$ref": "#/$defs/ConversationReasoningSetResult"
+    },
+    "removed_payload": {
+      "$ref": "#/$defs/ConversationRemovedPayload"
+    },
+    "request": {
+      "$ref": "#/$defs/RequestFrame"
+    },
+    "response": {
+      "$ref": "#/$defs/ResponseFrame"
+    },
+    "search_hit": {
+      "$ref": "#/$defs/SearchHit"
+    },
+    "sequenced_event": {
+      "$ref": "#/$defs/SequencedEvent"
+    },
+    "settings": {
+      "$ref": "#/$defs/ConversationSettings"
+    },
+    "skills_list": {
+      "$ref": "#/$defs/SkillsListResult"
+    },
+    "tick_payload": {
+      "$ref": "#/$defs/TickPayload"
+    },
+    "upsert_payload": {
+      "$ref": "#/$defs/ConversationUpsertPayload"
+    },
+    "usage": {
+      "$ref": "#/$defs/UsageInfo"
+    }
+  },
+  "required": [
+    "request",
+    "response",
+    "event",
+    "error",
+    "connect",
+    "hello",
+    "conversation_meta",
+    "conversation_detail",
+    "conversation_event",
+    "chat_message",
+    "assistant_part",
+    "settings",
+    "usage",
+    "skills_list",
+    "conversations_list",
+    "conversations_create",
+    "conversations_rename",
+    "conversations_rename_result",
+    "conversation_get_result",
+    "conversation_id",
+    "conversation_subscribe",
+    "conversation_subscribe_result",
+    "conversation_send",
+    "conversation_send_result",
+    "conversation_interrupt",
+    "clarify_answer",
+    "model_set",
+    "model_set_result",
+    "reasoning_set",
+    "reasoning_set_result",
+    "compact_result",
+    "queue_remove",
+    "attachment_info",
+    "models_list",
+    "conversation_discard",
+    "conversation_history",
+    "conversation_history_result",
+    "conversations_search",
+    "conversations_search_result",
+    "search_hit",
+    "cron_job_info",
+    "cron_list",
+    "cron_action",
+    "notification_info",
+    "notification_created_payload",
+    "notifications_list_params",
+    "notifications_list_result",
+    "notification_mark_read_params",
+    "cron_run_info",
+    "cron_runs_list_params",
+    "cron_runs_list_result",
+    "cron_run_get_params",
+    "cron_run_detail_result",
+    "ok",
+    "sequenced_event",
+    "event_payload",
+    "upsert_payload",
+    "removed_payload",
+    "tick_payload"
+  ],
+  "$defs": {
+    "AssistantMessage": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AttachmentInfo"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "parts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AssistantPart"
+          }
+        },
+        "role": {
+          "$ref": "#/$defs/AssistantRole"
+        },
+        "sourceIds": {
+          "description": "Persisted row ids merged into this assistant bubble (search jump target).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "state": {
+          "$ref": "#/$defs/AssistantState"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "parts",
+        "state",
+        "at"
+      ]
+    },
+    "AssistantPart": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "durationMs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "reasoning"
+            },
+            "startedAt": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "streaming": {
+              "type": "boolean"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text",
+            "streaming"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "text"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "callId": {
+              "type": "string"
+            },
+            "durationMs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "index": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "tool"
+            },
+            "name": {
+              "type": "string"
+            },
+            "preview": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/ToolStatus"
+            },
+            "total": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "callId",
+            "name",
+            "status",
+            "index",
+            "total"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "notice"
+            },
+            "text": {
+              "type": "string"
+            },
+            "tone": {
+              "$ref": "#/$defs/NoticeTone"
+            }
+          },
+          "required": [
+            "kind",
+            "tone",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "choices": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "clarifyId": {
+              "type": "string"
+            },
+            "detail": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "index": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "clarify"
+            },
+            "multiSelect": {
+              "type": "boolean"
+            },
+            "question": {
+              "type": "string"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ClarifyReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "selected": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "state": {
+              "$ref": "#/$defs/ClarifyState"
+            },
+            "total": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "clarifyId",
+            "question",
+            "multiSelect",
+            "index",
+            "total",
+            "state"
+          ]
+        }
+      ]
+    },
+    "AssistantRole": {
+      "type": "string",
+      "enum": [
+        "assistant"
+      ]
+    },
+    "AssistantState": {
+      "type": "string",
+      "enum": [
+        "streaming",
+        "completed",
+        "interrupted",
+        "failed"
+      ]
+    },
+    "AttachmentInfo": {
+      "type": "object",
+      "properties": {
+        "height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttachmentKind"
+        },
+        "mime": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "url": {
+          "type": "string"
+        },
+        "width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "mime",
+        "size",
+        "kind",
+        "url"
+      ]
+    },
+    "AttachmentKind": {
+      "type": "string",
+      "enum": [
+        "image",
+        "file"
+      ]
+    },
+    "ChatMessage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UserMessage"
+        },
+        {
+          "$ref": "#/$defs/AssistantMessage"
+        },
+        {
+          "$ref": "#/$defs/SystemMessage"
+        }
+      ]
+    },
+    "ClarifyReason": {
+      "type": "string",
+      "enum": [
+        "answered",
+        "skipped",
+        "cancelled",
+        "timed_out"
+      ]
+    },
+    "ClarifyState": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "settled"
+      ]
+    },
+    "ClientInfo": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platform": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "platform"
+      ]
+    },
+    "ConnectParams": {
+      "type": "object",
+      "properties": {
+        "caps": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "client": {
+          "$ref": "#/$defs/ClientInfo"
+        },
+        "locale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "maxProtocol": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "minProtocol": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "minProtocol",
+        "maxProtocol",
+        "client"
+      ]
+    },
+    "ConversationClarifyAnswerParams": {
+      "type": "object",
+      "properties": {
+        "clarifyId": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "clarifyId",
+        "values"
+      ]
+    },
+    "ConversationCompactResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "turnId"
+      ]
+    },
+    "ConversationDetail": {
+      "type": "object",
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          }
+        },
+        "meta": {
+          "$ref": "#/$defs/ConversationMeta"
+        },
+        "nextBeforeSeq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "pendingClarify": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PendingClarify"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "queue": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QueueItem"
+          }
+        },
+        "running": {
+          "type": "boolean"
+        },
+        "settings": {
+          "$ref": "#/$defs/ConversationSettings"
+        },
+        "usage": {
+          "$ref": "#/$defs/UsageInfo"
+        }
+      },
+      "required": [
+        "meta",
+        "messages",
+        "queue",
+        "settings",
+        "usage",
+        "running",
+        "paused",
+        "hasMore"
+      ]
+    },
+    "ConversationDiscardResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "resolved": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ok",
+        "resolved"
+      ]
+    },
+    "ConversationEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/UserMessage"
+            },
+            "type": {
+              "type": "string",
+              "const": "user_message"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "messageId": {
+              "type": "string"
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "assistant_started"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "turnId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "reasoning_delta"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "delta"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "text_delta"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "delta"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "callId": {
+              "type": "string"
+            },
+            "index": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "total": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_started"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "callId",
+            "name",
+            "index",
+            "total"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "callId": {
+              "type": "string"
+            },
+            "durationMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "preview": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/ToolStatus"
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_completed"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "callId",
+            "name",
+            "status",
+            "durationMs",
+            "preview"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "clarify": {
+              "$ref": "#/$defs/PendingClarify"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "clarify_requested"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "clarify"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "clarifyId": {
+              "type": "string"
+            },
+            "detail": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "$ref": "#/$defs/ClarifyReason"
+            },
+            "type": {
+              "type": "string",
+              "const": "clarify_settled"
+            }
+          },
+          "required": [
+            "type",
+            "clarifyId",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "messageId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "usage"
+            },
+            "usage": {
+              "$ref": "#/$defs/UsageInfo"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "usage"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "attachment": {
+              "$ref": "#/$defs/AttachmentInfo"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "attachment_added"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "attachment"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/SystemMessage"
+            },
+            "type": {
+              "type": "string",
+              "const": "system_message"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "messageId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "completed"
+            }
+          },
+          "required": [
+            "type",
+            "messageId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "messageId": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "interrupted"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "failed"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "error"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "queue": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/QueueItem"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "queue_updated"
+            }
+          },
+          "required": [
+            "type",
+            "queue"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "meta": {
+              "$ref": "#/$defs/ConversationMeta"
+            },
+            "type": {
+              "type": "string",
+              "const": "conversation_updated"
+            }
+          },
+          "required": [
+            "type",
+            "meta"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "$ref": "#/$defs/ConversationDetail"
+            },
+            "type": {
+              "type": "string",
+              "const": "snapshot"
+            }
+          },
+          "required": [
+            "type",
+            "conversation"
+          ]
+        }
+      ]
+    },
+    "ConversationEventPayload": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "event": {
+          "$ref": "#/$defs/ConversationEvent"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "conversationId",
+        "seq",
+        "event"
+      ]
+    },
+    "ConversationGetResult": {
+      "type": "object",
+      "properties": {
+        "conversation": {
+          "$ref": "#/$defs/ConversationDetail"
+        }
+      },
+      "required": [
+        "conversation"
+      ]
+    },
+    "ConversationHistoryParams": {
+      "type": "object",
+      "properties": {
+        "beforeSeq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "id": {
+          "type": "string"
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "ConversationHistoryResult": {
+      "type": "object",
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          }
+        },
+        "nextBeforeSeq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "required": [
+        "messages",
+        "hasMore"
+      ]
+    },
+    "ConversationIdParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "ConversationInterruptResult": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok"
+      ]
+    },
+    "ConversationMeta": {
+      "type": "object",
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "preview": {
+          "type": "string"
+        },
+        "running": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "model",
+        "createdAt",
+        "updatedAt",
+        "preview",
+        "running"
+      ]
+    },
+    "ConversationModelSetParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "model"
+      ]
+    },
+    "ConversationModelSetResult": {
+      "type": "object",
+      "properties": {
+        "conversation": {
+          "$ref": "#/$defs/ConversationMeta"
+        }
+      },
+      "required": [
+        "conversation"
+      ]
+    },
+    "ConversationReasoningSetParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "reasoning": {
+          "$ref": "#/$defs/ReasoningLevel"
+        }
+      },
+      "required": [
+        "id",
+        "reasoning"
+      ]
+    },
+    "ConversationReasoningSetResult": {
+      "type": "object",
+      "properties": {
+        "settings": {
+          "$ref": "#/$defs/ConversationSettings"
+        }
+      },
+      "required": [
+        "settings"
+      ]
+    },
+    "ConversationRemovedPayload": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "ConversationSendParams": {
+      "type": "object",
+      "properties": {
+        "attachmentIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "submissionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ]
+    },
+    "ConversationSendResult": {
+      "type": "object",
+      "properties": {
+        "admissionId": {
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "position": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "queued": {
+          "type": "boolean"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "queued",
+        "admissionId",
+        "turnId",
+        "paused"
+      ]
+    },
+    "ConversationSettings": {
+      "type": "object",
+      "properties": {
+        "reasoning": {
+          "$ref": "#/$defs/ReasoningLevel"
+        }
+      },
+      "required": [
+        "reasoning"
+      ]
+    },
+    "ConversationSubscribeParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sinceSeq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "ConversationSubscribeResult": {
+      "type": "object",
+      "properties": {
+        "latestSeq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "replay": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SequencedEvent"
+          }
+        },
+        "replayGap": {
+          "type": "boolean"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/ConversationDetail"
+        }
+      },
+      "required": [
+        "snapshot",
+        "latestSeq",
+        "replay",
+        "replayGap"
+      ]
+    },
+    "ConversationUpsertPayload": {
+      "type": "object",
+      "properties": {
+        "conversation": {
+          "$ref": "#/$defs/ConversationMeta"
+        }
+      },
+      "required": [
+        "conversation"
+      ]
+    },
+    "ConversationsCreateResult": {
+      "type": "object",
+      "properties": {
+        "conversation": {
+          "$ref": "#/$defs/ConversationMeta"
+        }
+      },
+      "required": [
+        "conversation"
+      ]
+    },
+    "ConversationsListResult": {
+      "type": "object",
+      "properties": {
+        "conversations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConversationMeta"
+          }
+        }
+      },
+      "required": [
+        "conversations"
+      ]
+    },
+    "ConversationsRenameParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title"
+      ]
+    },
+    "ConversationsRenameResult": {
+      "type": "object",
+      "properties": {
+        "conversation": {
+          "$ref": "#/$defs/ConversationMeta"
+        }
+      },
+      "required": [
+        "conversation"
+      ]
+    },
+    "ConversationsSearchParams": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "query": {
+          "type": "string"
+        },
+        "sort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "query"
+      ]
+    },
+    "ConversationsSearchResult": {
+      "type": "object",
+      "properties": {
+        "hits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SearchHit"
+          }
+        }
+      },
+      "required": [
+        "hits"
+      ]
+    },
+    "CronJobActionParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "CronJobInfo": {
+      "type": "object",
+      "properties": {
+        "deliver": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "lastError": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastRunAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastStatus": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "nextRunAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "originChannel": {
+          "type": "string"
+        },
+        "promptPreview": {
+          "type": "string"
+        },
+        "schedule": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "state",
+        "schedule",
+        "promptPreview",
+        "originChannel",
+        "deliver"
+      ]
+    },
+    "CronListResult": {
+      "type": "object",
+      "properties": {
+        "jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CronJobInfo"
+          }
+        }
+      },
+      "required": [
+        "jobs"
+      ]
+    },
+    "CronRunDetailResult": {
+      "type": "object",
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          }
+        },
+        "run": {
+          "$ref": "#/$defs/CronRunInfo"
+        }
+      },
+      "required": [
+        "run",
+        "messages"
+      ]
+    },
+    "CronRunGetParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "CronRunInfo": {
+      "type": "object",
+      "properties": {
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AttachmentInfo"
+          }
+        },
+        "claimedAt": {
+          "type": "string"
+        },
+        "deliveryOutcome": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "finishedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "jobId": {
+          "type": "string"
+        },
+        "jobName": {
+          "type": "string"
+        },
+        "scheduledInstant": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "jobId",
+        "jobName",
+        "status",
+        "source",
+        "claimedAt"
+      ]
+    },
+    "CronRunsListParams": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      }
+    },
+    "CronRunsListResult": {
+      "type": "object",
+      "properties": {
+        "runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CronRunInfo"
+          }
+        }
+      },
+      "required": [
+        "runs"
+      ]
+    },
+    "EventFrame": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "payload": true,
+        "seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "type": {
+          "$ref": "#/$defs/EventFrameType"
+        }
+      },
+      "required": [
+        "type",
+        "event"
+      ]
+    },
+    "EventFrameType": {
+      "type": "string",
+      "enum": [
+        "event"
+      ]
+    },
+    "GatewayError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "details": true,
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "GatewayFeatures": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "methods": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "methods",
+        "events"
+      ]
+    },
+    "GatewayPolicy": {
+      "type": "object",
+      "properties": {
+        "maxPayload": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tickIntervalMs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "maxPayload",
+        "tickIntervalMs"
+      ]
+    },
+    "HelloAuth": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "method",
+        "role",
+        "scopes"
+      ]
+    },
+    "HelloOk": {
+      "type": "object",
+      "properties": {
+        "auth": {
+          "$ref": "#/$defs/HelloAuth"
+        },
+        "features": {
+          "$ref": "#/$defs/GatewayFeatures"
+        },
+        "policy": {
+          "$ref": "#/$defs/GatewayPolicy"
+        },
+        "protocol": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "server": {
+          "$ref": "#/$defs/ServerInfo"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/HelloSnapshot"
+        },
+        "type": {
+          "$ref": "#/$defs/HelloOkType"
+        }
+      },
+      "required": [
+        "type",
+        "protocol",
+        "server",
+        "features",
+        "snapshot",
+        "auth",
+        "policy"
+      ]
+    },
+    "HelloOkType": {
+      "type": "string",
+      "enum": [
+        "hello-ok"
+      ]
+    },
+    "HelloSnapshot": {
+      "type": "object",
+      "properties": {
+        "conversations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConversationMeta"
+          }
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SkillInfo"
+          }
+        }
+      },
+      "required": [
+        "conversations",
+        "skills"
+      ]
+    },
+    "ModelsListResult": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "models",
+        "default"
+      ]
+    },
+    "NoticeTone": {
+      "type": "string",
+      "enum": [
+        "info",
+        "warn",
+        "error"
+      ]
+    },
+    "NotificationCreatedPayload": {
+      "type": "object",
+      "properties": {
+        "notification": {
+          "$ref": "#/$defs/NotificationInfo"
+        },
+        "unreadCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "notification",
+        "unreadCount"
+      ]
+    },
+    "NotificationInfo": {
+      "type": "object",
+      "properties": {
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AttachmentInfo"
+          }
+        },
+        "body": {
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "sourceJobId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourceRunId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourceSessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "channel",
+        "target",
+        "kind",
+        "title",
+        "body",
+        "read",
+        "createdAt"
+      ]
+    },
+    "NotificationMarkReadParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "NotificationsListParams": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "unreadOnly": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "NotificationsListResult": {
+      "type": "object",
+      "properties": {
+        "notifications": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NotificationInfo"
+          }
+        },
+        "unreadCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "notifications",
+        "unreadCount"
+      ]
+    },
+    "OkResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok"
+      ]
+    },
+    "PendingClarify": {
+      "type": "object",
+      "properties": {
+        "choices": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "clarifyId": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "multiSelect": {
+          "type": "boolean"
+        },
+        "question": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "clarifyId",
+        "question",
+        "multiSelect",
+        "index",
+        "total"
+      ]
+    },
+    "QueueItem": {
+      "type": "object",
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "createdAt"
+      ]
+    },
+    "QueueRemoveParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "itemId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "itemId"
+      ]
+    },
+    "ReasoningLevel": {
+      "description": "Thinking budget a model request may ask for. `Auto` means \"inherit\":\nneither the session nor the config forces a level, and the request omits\n`reasoning_effort` entirely.",
+      "type": "string",
+      "enum": [
+        "auto",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "RequestFrame": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": true,
+        "type": {
+          "$ref": "#/$defs/RequestFrameType"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "method"
+      ]
+    },
+    "RequestFrameType": {
+      "type": "string",
+      "enum": [
+        "req"
+      ]
+    },
+    "ResponseFrame": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "payload": true,
+        "type": {
+          "$ref": "#/$defs/ResponseFrameType"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "ok"
+      ]
+    },
+    "ResponseFrameType": {
+      "type": "string",
+      "enum": [
+        "res"
+      ]
+    },
+    "SearchHit": {
+      "type": "object",
+      "properties": {
+        "conversationTitle": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "conversationTitle",
+        "messageId",
+        "role",
+        "snippet",
+        "seq",
+        "createdAt"
+      ]
+    },
+    "SequencedEvent": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/ConversationEvent"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seq",
+        "event"
+      ]
+    },
+    "ServerInfo": {
+      "type": "object",
+      "properties": {
+        "connId": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "connId"
+      ]
+    },
+    "SkillInfo": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description"
+      ]
+    },
+    "SkillsListResult": {
+      "type": "object",
+      "properties": {
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SkillInfo"
+          }
+        }
+      },
+      "required": [
+        "skills"
+      ]
+    },
+    "SystemMessage": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/SystemRole"
+        },
+        "text": {
+          "type": "string"
+        },
+        "tone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NoticeTone"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "text",
+        "at"
+      ]
+    },
+    "SystemRole": {
+      "type": "string",
+      "enum": [
+        "system"
+      ]
+    },
+    "TickPayload": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "ts"
+      ]
+    },
+    "ToolStatus": {
+      "type": "string",
+      "enum": [
+        "running",
+        "ok",
+        "error"
+      ]
+    },
+    "UsageInfo": {
+      "type": "object",
+      "properties": {
+        "completionTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "costUsd": {
+          "type": "number",
+          "format": "double"
+        },
+        "promptTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "totalTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "promptTokens",
+        "completionTokens",
+        "totalTokens",
+        "costUsd"
+      ]
+    },
+    "UserMessage": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AttachmentInfo"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/UserRole"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "text",
+        "at"
+      ]
+    },
+    "UserRole": {
+      "type": "string",
+      "enum": [
+        "user"
+      ]
+    }
+  }
+}

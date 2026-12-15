@@ -84,7 +84,11 @@ impl Session {
                     admission_id: queued.admission_id.clone(),
                     position: index + 1,
                     text_preview: preview,
-                    origin: queued.input.origin.clone(),
+                    origin: queued
+                        .input
+                        .origin
+                        .as_ref()
+                        .map(crate::channel::ChannelRoute::as_wire),
                     kind: queued.kind.as_str().to_string(),
                     created_at: queued.created_at.clone(),
                 }
@@ -125,7 +129,7 @@ impl Session {
                 *self.current_turn.lock().expect("lock poisoned") =
                     Some(CurrentTurn::from_prompt(&prompt));
                 state.activity = SessionActivity::Running;
-                Ok(StartOutcome::Started(prompt))
+                Ok(StartOutcome::Started(Box::new(prompt)))
             }
             SessionActivity::Running | SessionActivity::Compacting | SessionActivity::Idle => {
                 if prompt.kind == PromptKind::User && state.queue.len() >= max_queue {

@@ -85,6 +85,10 @@ impl PishPaths {
         self.home.join("ipc.token")
     }
 
+    pub fn webui_token(&self) -> PathBuf {
+        self.home.join("webui.token")
+    }
+
     pub fn pid_file(&self) -> PathBuf {
         self.home.join("daemon.pid")
     }

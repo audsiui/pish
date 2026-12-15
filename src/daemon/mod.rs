@@ -101,6 +101,8 @@ pub(crate) struct AppState {
     pub(crate) telegram_health: std::sync::Mutex<AdapterHealth>,
     /// Media groups buffered per chat while their items arrive.
     pub(crate) telegram_albums: crate::telegram::album::Albums,
+    /// WebUI per-conversation stream state and replay buffers.
+    pub(crate) webui: Arc<crate::webui::WebuiHub>,
     #[cfg_attr(unix, allow(dead_code))]
     pub(crate) ipc_token: Option<String>,
     pub(crate) handoff_requested: AtomicBool,
@@ -322,8 +324,7 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     } else {
         None
     };
-    let (cron, trigger_rx) =
-        CronService::new(&paths, &config, notice_tx.clone(), telegram_client.as_ref()).await?;
+    let (cron, trigger_rx) = CronService::new(&paths, &config).await?;
     let telegram_health = std::sync::Mutex::new(if config.telegram.enabled() {
         AdapterHealth::new("starting", None)
     } else {
@@ -350,6 +351,7 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         tool_payloads: std::sync::Mutex::new(HashMap::new()),
         telegram_client: std::sync::OnceLock::new(),
         telegram_albums: crate::telegram::album::Albums::default(),
+        webui: Arc::new(crate::webui::WebuiHub::new()),
         telegram_health,
         ipc_token,
         handoff_requested: AtomicBool::new(false),
@@ -419,6 +421,15 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
                     log::error!("telegram adapter stopped: {err:#}");
                     telegram_state.set_telegram_health("error", Some(format!("{err:#}")));
                 }
+            }
+        });
+    }
+
+    if state.config.webui.enabled() {
+        let webui_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(err) = crate::webui::serve(webui_state).await {
+                log::error!("webui server stopped: {err:#}");
             }
         });
     }

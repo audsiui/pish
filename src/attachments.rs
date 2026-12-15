@@ -421,6 +421,265 @@ pub fn load_images(
     Ok(images)
 }
 
+/// Hard cap for one browser upload or agent-sent file.
+pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+
+/// User- or agent-visible file attachment metadata.
+///
+/// `path` is an absolute local path for generic files so the model transcript
+/// can tell the agent what it received. The WebUI protocol never serializes it;
+/// browser clients only receive a session-scoped download URL.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct StoredFile {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl StoredFile {
+    pub fn is_image(&self) -> bool {
+        self.kind == "image"
+    }
+}
+
+pub fn parse_stored_files(json: Option<&str>) -> Vec<StoredFile> {
+    let Some(raw) = json.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<StoredFile>>(raw).unwrap_or_default()
+}
+
+pub fn stored_files_json(files: &[StoredFile]) -> Option<String> {
+    (!files.is_empty())
+        .then(|| serde_json::to_string(files).expect("StoredFile is always serializable"))
+}
+
+fn uploads_dir(attachments_dir: &Path, session_id: &str) -> PathBuf {
+    attachments_dir.join(session_id).join("uploads")
+}
+
+fn valid_upload_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+fn sanitize_upload_name(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("attachment")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|ch| if ch.is_control() { '_' } else { ch })
+        .take(200)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "attachment".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn upload_mime(name: &str) -> String {
+    let extension = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn normalize_mime(raw: Option<&str>) -> Option<String> {
+    let mime = raw?.split(';').next()?.trim().to_ascii_lowercase();
+    if mime.is_empty() || mime.len() > 100 {
+        return None;
+    }
+    let valid = mime
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '+' | '-' | '_'));
+    valid.then_some(mime)
+}
+
+fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
+    match image::guess_format(data).ok()? {
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        image::ImageFormat::WebP => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    mime.starts_with("image/")
+}
+
+/// Persist one browser upload under the session's attachment directory.
+///
+/// Images are validated and normalized through [`prepare_image`] so the model
+/// gets a bounded payload; all other files are kept byte-for-byte and exposed
+/// to the agent via `path`.
+pub fn store_upload(
+    paths: &PishPaths,
+    session_id: &str,
+    name: &str,
+    mime_hint: Option<&str>,
+    data: &[u8],
+) -> Result<StoredFile> {
+    if data.len() > MAX_UPLOAD_BYTES {
+        bail!(
+            "附件过大（{} 字节），上限 {} MiB",
+            data.len(),
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        );
+    }
+    let name = sanitize_upload_name(name);
+    let hint = normalize_mime(mime_hint);
+    let inferred = upload_mime(&name);
+    let image_candidate = hint.as_deref().is_some_and(is_image_mime) || is_image_mime(&inferred);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let dir = uploads_dir(&paths.attachments, session_id);
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("创建上传附件目录失败: {}", dir.display()))?;
+    crate::paths::restrict_dir(&dir);
+    let data_path = dir.join(&id);
+    let stored = if image_candidate {
+        if let Some(mime) = sniff_image_mime(data) {
+            let prepared = prepare_image(ImageData {
+                mime: mime.to_string(),
+                data: data.to_vec(),
+            })?;
+            let (width, height) = probe_dimensions(&prepared.data).unwrap_or((0, 0));
+            write_file_private(&data_path, &prepared.data)?;
+            StoredFile {
+                id: id.clone(),
+                name,
+                mime: prepared.mime,
+                size: prepared.data.len() as u64,
+                kind: "image".to_string(),
+                width: (width > 0).then_some(width),
+                height: (height > 0).then_some(height),
+                path: None,
+            }
+        } else if hint.as_deref().is_some_and(is_image_mime) || is_image_mime(&inferred) {
+            bail!("图片格式不支持或文件已损坏: {name}");
+        } else {
+            write_file_private(&data_path, data)?;
+            StoredFile {
+                id: id.clone(),
+                name,
+                mime: hint.unwrap_or(inferred),
+                size: data.len() as u64,
+                kind: "file".to_string(),
+                width: None,
+                height: None,
+                path: Some(absolute_path(&data_path)),
+            }
+        }
+    } else {
+        write_file_private(&data_path, data)?;
+        StoredFile {
+            id: id.clone(),
+            name,
+            mime: hint.unwrap_or(inferred),
+            size: data.len() as u64,
+            kind: "file".to_string(),
+            width: None,
+            height: None,
+            path: Some(absolute_path(&data_path)),
+        }
+    };
+    let sidecar = dir.join(format!("{id}.json"));
+    crate::paths::write_private(&sidecar, serde_json::to_vec(&stored)?.as_slice())
+        .with_context(|| format!("写入附件元数据失败: {}", sidecar.display()))?;
+    Ok(stored)
+}
+
+fn write_file_private(path: &Path, data: &[u8]) -> Result<()> {
+    crate::paths::write_private(path, data)
+        .with_context(|| format!("写入附件失败: {}", path.display()))
+}
+
+fn absolute_path(path: &Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Read one upload back with its metadata. The path is recomputed from the
+/// current profile home so moved profiles still work.
+pub fn load_upload(paths: &PishPaths, session_id: &str, id: &str) -> Result<(StoredFile, Vec<u8>)> {
+    if !valid_upload_id(id) {
+        bail!("非法附件 ID");
+    }
+    let dir = uploads_dir(&paths.attachments, session_id);
+    let sidecar = dir.join(format!("{id}.json"));
+    let raw = std::fs::read_to_string(&sidecar).with_context(|| format!("附件不存在: {id}"))?;
+    let mut stored: StoredFile =
+        serde_json::from_str(&raw).with_context(|| format!("附件元数据损坏: {id}"))?;
+    stored.id = id.to_string();
+    let data_path = dir.join(id);
+    let data = std::fs::read(&data_path).with_context(|| format!("读取附件失败: {id}"))?;
+    if stored.kind != "image" {
+        stored.path = Some(absolute_path(&data_path));
+    }
+    Ok((stored, data))
+}
+
+/// Copy an agent-selected file into the session attachment store so the WebUI
+/// can serve it without exposing the workspace path.
+pub fn store_sent_file(paths: &PishPaths, session_id: &str, source: &Path) -> Result<StoredFile> {
+    let metadata = std::fs::metadata(source)
+        .with_context(|| format!("读取待发送文件失败: {}", source.display()))?;
+    if !metadata.is_file() {
+        bail!("不是普通文件: {}", source.display());
+    }
+    if metadata.len() > MAX_UPLOAD_BYTES as u64 {
+        bail!(
+            "文件过大（{} 字节），上限 {} MiB",
+            metadata.len(),
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        );
+    }
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let data = std::fs::read(source)
+        .with_context(|| format!("读取待发送文件失败: {}", source.display()))?;
+    let mime = upload_mime(name);
+    store_upload(paths, session_id, name, Some(&mime), &data)
+}
+
+/// Read a content-addressed stored image for authenticated HTTP preview.
+pub fn load_image_by_sha(attachments_dir: &Path, session_id: &str, sha: &str) -> Result<ImageData> {
+    load_by_sha_in(attachments_dir, session_id, sha)
+}
+
 /// Which image slots of a history get replayed to the model.
 ///
 /// Every image stays in the transcript as a text marker; only a rolling window
@@ -712,6 +971,48 @@ mod tests {
         assert_eq!(count_images(Some(r#"[{"mime":"image/png"}]"#)), 1);
         assert_eq!(count_images(Some(r#"[{"mime":"a"},{"mime":"b"}]"#)), 2);
         assert_eq!(count_images(Some("not-json")), 1);
+    }
+
+    #[test]
+    fn uploads_roundtrip_sanitize_names_and_validate_images() {
+        let dir = std::env::temp_dir().join(format!("pish-upload-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+
+        let file = store_upload(
+            &paths,
+            "s",
+            "../../etc/passwd",
+            Some("text/plain"),
+            b"hello",
+        )
+        .unwrap();
+        assert_eq!(file.name, "passwd");
+        assert_eq!(file.kind, "file");
+        assert!(file.path.is_some());
+        let (loaded_meta, loaded_data) = load_upload(&paths, "s", &file.id).unwrap();
+        assert_eq!(loaded_meta.name, "passwd");
+        assert_eq!(loaded_data, b"hello");
+
+        let png = sample_png(4, 4);
+        let image = store_upload(&paths, "s", "shot.png", Some("image/png"), &png).unwrap();
+        assert_eq!(image.kind, "image");
+        assert!(image.path.is_none());
+        let (image_meta, image_data) = load_upload(&paths, "s", &image.id).unwrap();
+        assert_eq!(image_meta.kind, "image");
+        assert_eq!(image_data, png);
+
+        assert!(store_upload(&paths, "s", "bad.png", Some("image/png"), b"not-an-image").is_err());
+
+        let source = dir.join("report.pdf");
+        std::fs::write(&source, b"%PDF-test").unwrap();
+        let sent = store_sent_file(&paths, "s", &source).unwrap();
+        assert_eq!(sent.name, "report.pdf");
+        let (_, sent_data) = load_upload(&paths, "s", &sent.id).unwrap();
+        assert_eq!(sent_data, b"%PDF-test");
+
+        assert!(load_upload(&paths, "s", "../escape").is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

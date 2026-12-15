@@ -210,6 +210,7 @@ mod tests {
             last_delivery_error: None,
             last_failure: None,
             failure_streak: 0,
+            origin_channel: "local".to_string(),
             deliver: "local".to_string(),
             failure_deliver: None,
             catch_up: None,

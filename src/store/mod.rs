@@ -2,6 +2,7 @@ mod admission;
 mod lease;
 mod messages;
 mod model;
+mod notifications;
 mod open;
 mod outbox;
 mod recovery;
@@ -22,9 +23,9 @@ mod tests;
 
 pub use model::{
     AdmissionRow, AdmissionStatus, MessageMeta, MessagePreview, MessageRef, MessageRow, NewMessage,
-    NewTodo, RecoveryReport, SearchNeighbors, SearchOptions, SearchRow, SearchSort, SessionLease,
-    SessionListScope, SessionRow, SessionRuntimeRow, Store, SubmitAdmission, TelegramOutboxRow,
-    TodoRow, UsageTotals,
+    NewTodo, NotificationRow, RecoveryReport, SearchNeighbors, SearchOptions, SearchRow,
+    SearchSort, SessionLease, SessionListScope, SessionRow, SessionRuntimeRow, Store,
+    SubmitAdmission, TelegramOutboxRow, TodoRow, UsageTotals,
 };
 pub use subagent::{SubagentDelegationRow, SubagentRunRow};
 

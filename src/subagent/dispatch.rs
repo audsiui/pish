@@ -4,6 +4,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::channel::ChannelRoute;
 use crate::prompt::build_subagent_system_prompt;
 use crate::session::Session;
 use crate::tools::{ToolRuntime, tool_error};
@@ -269,6 +270,7 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
     };
     let delegation_id = format!("deleg_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let parent_origin = runtime.origin.clone();
+    let parent_origin_wire = parent_origin.as_ref().map(ChannelRoute::as_wire);
     // Both the parent shell state and the workspace come from the live parent
     // session, so a child starts exactly where the parent is.
     let (shell_cwd, shell_env) = {
@@ -278,7 +280,7 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
     if let Err(err) = state
         .sessions
         .store()
-        .create_subagent_delegation(&delegation_id, &parent.id, parent_origin.as_deref())
+        .create_subagent_delegation(&delegation_id, &parent.id, parent_origin_wire.as_deref())
         .await
     {
         return tool_error(format!("创建子代理批次失败: {err:#}"));
@@ -448,7 +450,7 @@ fn spawn_supervisor(
     state: Arc<crate::daemon::AppState>,
     delegation_id: String,
     parent: Arc<Session>,
-    parent_origin: Option<String>,
+    parent_origin: Option<ChannelRoute>,
     seeds: Vec<RunSeed>,
     options: TurnOptions,
     permit: tokio::sync::OwnedSemaphorePermit,

@@ -1,0 +1,1461 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::ws::{Message, WebSocket};
+use futures::stream::SplitSink;
+use futures::{SinkExt, StreamExt};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::broadcast::Receiver;
+use tokio::sync::broadcast::error::RecvError;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::attachments::StoredFile;
+use crate::channel::{ChannelKind, ChannelRoute};
+use crate::daemon::{self, AppState};
+use crate::session::{InterruptOutcome, PromptKind, QueuePlacement, Session};
+use crate::store::{SearchOptions, SearchSort, SessionListScope};
+use crate::turn::{TurnEvent, TurnInput};
+use crate::webui::hub::HubBroadcast;
+use crate::webui::protocol::{
+    ClarifyReason, ConnectParams, ConversationClarifyAnswerParams, ConversationCompactResult,
+    ConversationDiscardResult, ConversationEvent, ConversationEventPayload, ConversationGetResult,
+    ConversationHistoryParams, ConversationHistoryResult, ConversationIdParams,
+    ConversationInterruptResult, ConversationModelSetParams, ConversationModelSetResult,
+    ConversationReasoningSetParams, ConversationReasoningSetResult, ConversationSendParams,
+    ConversationSendResult, ConversationSubscribeParams, ConversationSubscribeResult,
+    ConversationsCreateResult, ConversationsListResult, ConversationsRenameParams,
+    ConversationsRenameResult, ConversationsSearchParams, ConversationsSearchResult,
+    CronJobActionParams, CronListResult, CronRunDetailResult, CronRunGetParams, CronRunsListParams,
+    CronRunsListResult, EventFrame, EventFrameType, GatewayError, GatewayFeatures, GatewayPolicy,
+    HelloAuth, HelloOk, HelloOkType, HelloSnapshot, ModelsListResult, NoticeTone,
+    NotificationMarkReadParams, NotificationsListParams, NotificationsListResult, OkResult,
+    PROTOCOL_VERSION, PendingClarify, QueueRemoveParams, RequestFrame, ResponseFrame,
+    ResponseFrameType, SearchHit, ServerInfo, SkillsListResult, SystemMessage, ToolStatus,
+    UsageInfo,
+};
+use crate::webui::view;
+
+const MAX_PAYLOAD_BYTES: u64 = 8 * 1024 * 1024;
+const TICK_INTERVAL_MS: u64 = 15_000;
+
+const METHODS: &[&str] = &[
+    "ping",
+    "conversations.list",
+    "conversations.create",
+    "conversations.delete",
+    "conversations.rename",
+    "conversation.get",
+    "conversation.subscribe",
+    "conversation.unsubscribe",
+    "conversation.send",
+    "conversation.interrupt",
+    "conversation.clarify.answer",
+    "conversation.model.set",
+    "conversation.reasoning.set",
+    "conversation.compact",
+    "queue.remove",
+    "queue.clear",
+    "skills.list",
+    "models.list",
+    "conversation.discard",
+    "conversation.history",
+    "conversations.search",
+    "cron.list",
+    "cron.pause",
+    "cron.resume",
+    "cron.remove",
+    "cron.runs.list",
+    "cron.run.get",
+    "notifications.list",
+    "notifications.mark_read",
+    "notifications.mark_all_read",
+];
+
+const EVENTS: &[&str] = &[
+    "tick",
+    "conversation.event",
+    "conversation.upsert",
+    "conversation.removed",
+    "notification.created",
+];
+
+#[derive(Default)]
+pub(crate) struct ConnState {
+    /// conversation id -> highest event seq already delivered.
+    subscriptions: HashMap<String, u64>,
+}
+
+pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
+    let (mut sink, mut incoming) = socket.split();
+    let mut hub_rx = app.webui.subscribe_broadcast();
+    let mut connected = false;
+    let mut conn = ConnState::default();
+    let mut tick = tokio::time::interval(Duration::from_millis(TICK_INTERVAL_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => break,
+            frame = incoming.next() => {
+                let Some(Ok(message)) = frame else {
+                    break;
+                };
+                match message {
+                    Message::Text(text) => {
+                        let parsed = serde_json::from_str::<RequestFrame>(text.as_str());
+                        let response = match parsed {
+                            Ok(frame) => {
+                                let RequestFrame { id, method, params, .. } = frame;
+                                let params = params.unwrap_or(Value::Null);
+                                let result = if method == "connect" {
+                                    if connected {
+                                        Err(gateway_error("already_connected", "连接已完成握手"))
+                                    } else {
+                                        match handle_connect(&app, params).await {
+                                            Ok(payload) => {
+                                                connected = true;
+                                                Ok(payload)
+                                            }
+                                            Err(error) => Err(error),
+                                        }
+                                    }
+                                } else if !connected {
+                                    Err(gateway_error("not_connected", "请先发送 connect 握手"))
+                                } else {
+                                    handle_request(&app, &mut conn, &method, params).await
+                                };
+                                match result {
+                                    Ok(payload) => ResponseFrame {
+                                        kind: ResponseFrameType::Res,
+                                        id,
+                                        ok: true,
+                                        payload: Some(payload),
+                                        error: None,
+                                    },
+                                    Err(error) => ResponseFrame {
+                                        kind: ResponseFrameType::Res,
+                                        id,
+                                        ok: false,
+                                        payload: None,
+                                        error: Some(error),
+                                    },
+                                }
+                            }
+                            Err(err) => ResponseFrame {
+                                kind: ResponseFrameType::Res,
+                                id: String::new(),
+                                ok: false,
+                                payload: None,
+                                error: Some(gateway_error(
+                                    "invalid_frame",
+                                    format!("无效的请求帧: {err}"),
+                                )),
+                            },
+                        };
+                        if !send_frame(&mut sink, &response).await {
+                            break;
+                        }
+                    }
+                    Message::Ping(data) => {
+                        if sink.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            event = hub_rx.recv() => {
+                if !connected {
+                    continue;
+                }
+                match event {
+                    Ok(HubBroadcast::Upsert { conversation }) => {
+                        let frame = EventFrame {
+                            kind: EventFrameType::Event,
+                            event: "conversation.upsert".to_string(),
+                            payload: Some(json!({ "conversation": conversation })),
+                            seq: None,
+                        };
+                        if !send_frame(&mut sink, &frame).await {
+                            break;
+                        }
+                    }
+                    Ok(HubBroadcast::Notification {
+                        notification,
+                        unread_count,
+                    }) => {
+                        let frame = EventFrame {
+                            kind: EventFrameType::Event,
+                            event: "notification.created".to_string(),
+                            payload: Some(json!({
+                                "notification": notification,
+                                "unreadCount": unread_count
+                            })),
+                            seq: None,
+                        };
+                        if !send_frame(&mut sink, &frame).await {
+                            break;
+                        }
+                    }
+                    Ok(HubBroadcast::Removed { id }) => {
+                        let frame = EventFrame {
+                            kind: EventFrameType::Event,
+                            event: "conversation.removed".to_string(),
+                            payload: Some(json!({ "id": id })),
+                            seq: None,
+                        };
+                        if !send_frame(&mut sink, &frame).await {
+                            break;
+                        }
+                    }
+                    Ok(HubBroadcast::Conversation {
+                        conversation_id,
+                        seq,
+                        event,
+                    }) => {
+                        let Some(last_seq) = conn.subscriptions.get_mut(&conversation_id) else {
+                            continue;
+                        };
+                        if seq <= *last_seq {
+                            continue;
+                        }
+                        *last_seq = seq;
+                        let payload = ConversationEventPayload {
+                            conversation_id,
+                            seq,
+                            event,
+                        };
+                        let frame = EventFrame {
+                            kind: EventFrameType::Event,
+                            event: "conversation.event".to_string(),
+                            payload: serde_json::to_value(payload).ok(),
+                            seq: Some(seq),
+                        };
+                        if !send_frame(&mut sink, &frame).await {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(missed)) => {
+                        log::warn!("webui 事件广播落后，丢弃 {missed} 条；客户端将按序号缺口重新同步");
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            _ = tick.tick() => {
+                if connected {
+                    let frame = EventFrame {
+                        kind: EventFrameType::Event,
+                        event: "tick".to_string(),
+                        payload: Some(json!({ "ts": now_millis() })),
+                        seq: None,
+                    };
+                    if !send_frame(&mut sink, &frame).await {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn send_frame<T: Serialize>(sink: &mut SplitSink<WebSocket, Message>, frame: &T) -> bool {
+    let Ok(text) = serde_json::to_string(frame) else {
+        return true;
+    };
+    sink.send(Message::Text(text.into())).await.is_ok()
+}
+
+fn gateway_error(code: &str, message: impl Into<String>) -> GatewayError {
+    GatewayError {
+        code: code.to_string(),
+        message: message.into(),
+        details: None,
+        retryable: None,
+    }
+}
+
+fn internal_error(err: impl std::fmt::Display) -> GatewayError {
+    GatewayError {
+        code: "internal".to_string(),
+        message: err.to_string(),
+        details: None,
+        retryable: Some(true),
+    }
+}
+
+fn not_found(id: &str) -> GatewayError {
+    GatewayError {
+        code: "not_found".to_string(),
+        message: format!("会话不存在: {id}"),
+        details: None,
+        retryable: None,
+    }
+}
+
+fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, GatewayError> {
+    serde_json::from_value(params).map_err(|err| GatewayError {
+        code: "invalid_params".to_string(),
+        message: err.to_string(),
+        details: None,
+        retryable: None,
+    })
+}
+
+fn to_json<T: Serialize>(value: T) -> Result<Value, GatewayError> {
+    serde_json::to_value(value).map_err(internal_error)
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn now_iso() -> String {
+    chrono::Local::now().to_rfc3339()
+}
+
+async fn require_conversation(state: &AppState, id: &str) -> Result<Arc<Session>, GatewayError> {
+    let session = state.sessions.resume(id).await.map_err(|_| not_found(id))?;
+    if session.info().channel != "webui" {
+        return Err(not_found(id));
+    }
+    Ok(session)
+}
+
+async fn handle_connect(state: &AppState, params: Value) -> Result<Value, GatewayError> {
+    let params: ConnectParams = parse_params(params)?;
+    if params.min_protocol > PROTOCOL_VERSION || params.max_protocol < PROTOCOL_VERSION {
+        return Err(GatewayError {
+            code: "protocol_unsupported".to_string(),
+            message: format!(
+                "不支持的协议版本范围 {}..={}，服务端为 {}",
+                params.min_protocol, params.max_protocol, PROTOCOL_VERSION
+            ),
+            details: Some(json!({ "protocol": PROTOCOL_VERSION })),
+            retryable: None,
+        });
+    }
+    let conversations = view::list_conversations(state)
+        .await
+        .map_err(internal_error)?;
+    let skills = view::skills_list(state);
+    let hello = HelloOk {
+        kind: HelloOkType::HelloOk,
+        protocol: PROTOCOL_VERSION,
+        server: ServerInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            conn_id: Uuid::new_v4().to_string(),
+        },
+        features: GatewayFeatures {
+            methods: METHODS.iter().map(|method| (*method).to_string()).collect(),
+            events: EVENTS.iter().map(|event| (*event).to_string()).collect(),
+        },
+        snapshot: HelloSnapshot {
+            conversations,
+            skills,
+        },
+        auth: HelloAuth {
+            method: "cookie".to_string(),
+            role: "operator".to_string(),
+            scopes: vec!["pish.webui".to_string()],
+        },
+        policy: GatewayPolicy {
+            max_payload: MAX_PAYLOAD_BYTES,
+            tick_interval_ms: TICK_INTERVAL_MS,
+        },
+    };
+    to_json(hello)
+}
+
+pub(crate) async fn handle_request(
+    state: &Arc<AppState>,
+    conn: &mut ConnState,
+    method: &str,
+    params: Value,
+) -> Result<Value, GatewayError> {
+    match method {
+        "ping" => Ok(json!({ "pong": true })),
+        "conversations.list" => {
+            let conversations = view::list_conversations(state)
+                .await
+                .map_err(internal_error)?;
+            to_json(ConversationsListResult { conversations })
+        }
+        "conversations.create" => create_conversation(state).await,
+        "conversations.delete" => delete_conversation(state, params).await,
+        "conversations.rename" => rename_conversation(state, params).await,
+        "conversation.get" => {
+            let params: ConversationIdParams = parse_params(params)?;
+            let session = require_conversation(state, &params.id).await?;
+            let conversation = view::conversation_detail(state, &session)
+                .await
+                .map_err(internal_error)?;
+            to_json(ConversationGetResult { conversation })
+        }
+        "conversation.subscribe" => subscribe_conversation(state, conn, params).await,
+        "conversation.unsubscribe" => {
+            let params: ConversationIdParams = parse_params(params)?;
+            conn.subscriptions.remove(&params.id);
+            to_json(OkResult { ok: true })
+        }
+        "conversation.send" => send_message(state, params).await,
+        "conversation.interrupt" => interrupt_conversation(state, params).await,
+        "conversation.clarify.answer" => clarify_answer(state, params).await,
+        "conversation.model.set" => set_model(state, params).await,
+        "conversation.reasoning.set" => set_reasoning(state, params).await,
+        "conversation.compact" => compact_conversation(state, params).await,
+        "queue.remove" => remove_queue_item(state, params).await,
+        "queue.clear" => clear_queue(state, params).await,
+        "skills.list" => to_json(SkillsListResult {
+            skills: view::skills_list(state),
+        }),
+        "models.list" => list_models(state).await,
+        "conversation.discard" => discard_conversation(state, params).await,
+        "conversation.history" => history_conversation(state, params).await,
+        "conversations.search" => search_conversations(state, params).await,
+        "cron.list" => list_cron_jobs(state).await,
+        "cron.pause" => cron_job_action(state, params, CronAction::Pause).await,
+        "cron.resume" => cron_job_action(state, params, CronAction::Resume).await,
+        "cron.remove" => cron_job_action(state, params, CronAction::Remove).await,
+        "cron.runs.list" => list_cron_runs(state, params).await,
+        "cron.run.get" => get_cron_run(state, params).await,
+        "notifications.list" => list_notifications(state, params).await,
+        "notifications.mark_read" => mark_notification_read(state, params).await,
+        "notifications.mark_all_read" => mark_all_notifications_read(state).await,
+        other => Err(GatewayError {
+            code: "method_not_found".to_string(),
+            message: format!("未知方法: {other}"),
+            details: None,
+            retryable: None,
+        }),
+    }
+}
+
+async fn publish_upsert(state: &AppState, session: &Arc<Session>) {
+    if let Ok(meta) = view::conversation_meta(state, session).await {
+        state.webui.publish_upsert(meta);
+    }
+}
+
+async fn create_conversation(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    let model = state.config.model.clone();
+    let preset = crate::preset::load_active(&state.paths, &state.config);
+    let prompt = crate::prompt::build_system_prompt(
+        &state.paths,
+        &state.config,
+        &state.config.workspace,
+        &model,
+        None,
+        None,
+    );
+    let session = state
+        .sessions
+        .create_with_preset_channel(&model, prompt, preset.as_ref(), "webui")
+        .await
+        .map_err(internal_error)?;
+    let conversation = view::conversation_meta(state, &session)
+        .await
+        .map_err(internal_error)?;
+    state.webui.publish_upsert(conversation.clone());
+    to_json(ConversationsCreateResult { conversation })
+}
+
+async fn delete_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationIdParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    state
+        .delete_session(&session.id)
+        .await
+        .map_err(internal_error)?;
+    state.webui.publish_removed(session.id.clone());
+    to_json(OkResult { ok: true })
+}
+
+async fn rename_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationsRenameParams = parse_params(params)?;
+    let title = params.title.trim();
+    if title.is_empty() {
+        return Err(gateway_error("invalid_params", "标题不能为空"));
+    }
+    let title = title.chars().take(120).collect::<String>();
+    let session = require_conversation(state, &params.id).await?;
+    session
+        .set_title(state.sessions.store(), &title)
+        .await
+        .map_err(internal_error)?;
+    let conversation = view::conversation_meta(state, &session)
+        .await
+        .map_err(internal_error)?;
+    state.webui.publish_upsert(conversation.clone());
+    to_json(ConversationsRenameResult { conversation })
+}
+
+async fn subscribe_conversation(
+    state: &Arc<AppState>,
+    conn: &mut ConnState,
+    params: Value,
+) -> Result<Value, GatewayError> {
+    let params: ConversationSubscribeParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    let (latest_seq, replay, replay_gap) =
+        state.webui.subscribe_cursor(&session.id, params.since_seq);
+    let snapshot = view::conversation_detail(state, &session)
+        .await
+        .map_err(internal_error)?;
+    conn.subscriptions.insert(session.id.clone(), latest_seq);
+    to_json(ConversationSubscribeResult {
+        snapshot,
+        latest_seq,
+        replay,
+        replay_gap,
+    })
+}
+
+fn parse_model_ids(body: &str) -> std::result::Result<Vec<String>, String> {
+    let value: Value = serde_json::from_str(body).map_err(|err| err.to_string())?;
+    let mut models: Vec<String> = value
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.get("id")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                        .map(str::to_string)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    models.retain(|model| !model.trim().is_empty());
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        return Err("/models 返回空列表".to_string());
+    }
+    Ok(models)
+}
+
+async fn list_models(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    let default = state.config.model.clone();
+    let url = format!("{}/models", state.config.api_base.trim_end_matches('/'));
+    let mut error: Option<String> = None;
+    let mut models = Vec::new();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(internal_error)?;
+    match client
+        .get(&url)
+        .bearer_auth(&state.config.api_key)
+        .send()
+        .await
+    {
+        Ok(response) => {
+            let status = response.status();
+            if status.is_success() {
+                match response.text().await {
+                    Ok(body) => match parse_model_ids(&body) {
+                        Ok(list) => models = list,
+                        Err(err) => error = Some(err),
+                    },
+                    Err(err) => error = Some(err.to_string()),
+                }
+            } else {
+                error = Some(format!("HTTP {status}"));
+            }
+        }
+        Err(err) => error = Some(err.to_string()),
+    }
+    if !default.is_empty() && !models.iter().any(|model| model == &default) {
+        models.insert(0, default.clone());
+    }
+    if let Ok(rows) = state
+        .sessions
+        .store()
+        .list_sessions_for_channel(100, SessionListScope::HideCron, "webui")
+        .await
+    {
+        for row in rows {
+            if !row.model.is_empty() && !models.iter().any(|model| model == &row.model) {
+                models.push(row.model);
+            }
+        }
+    }
+    to_json(ModelsListResult {
+        models,
+        default,
+        error,
+    })
+}
+
+async fn discard_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationIdParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    let resolved = state
+        .sessions
+        .resolve_unknown(&session.id)
+        .await
+        .map_err(internal_error)?;
+    let session = state
+        .sessions
+        .resume(&session.id)
+        .await
+        .map_err(internal_error)?;
+    daemon::start_next_queued(state, &session);
+    if let Ok(detail) = view::conversation_detail(state, &session).await {
+        state.webui.publish_event(
+            &session.id,
+            ConversationEvent::Snapshot {
+                conversation: Box::new(detail),
+            },
+        );
+    }
+    publish_upsert(state, &session).await;
+    to_json(ConversationDiscardResult { ok: true, resolved })
+}
+
+async fn history_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationHistoryParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    let page = view::conversation_history(&session, params.before_seq, params.limit);
+    to_json(ConversationHistoryResult {
+        messages: page.messages,
+        has_more: page.has_more,
+        next_before_seq: page.next_before_seq,
+    })
+}
+
+async fn search_conversations(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationsSearchParams = parse_params(params)?;
+    let query = params.query.trim();
+    if query.is_empty() {
+        return to_json(ConversationsSearchResult { hits: Vec::new() });
+    }
+    let limit = params.limit.unwrap_or(20).clamp(1, 50) as i64;
+    let offset = params.offset.unwrap_or(0).min(1000) as i64;
+    let sort = match params.sort.as_deref() {
+        Some("newest") => SearchSort::Newest,
+        Some("oldest") => SearchSort::Oldest,
+        _ => SearchSort::Relevance,
+    };
+    let rows = state
+        .sessions
+        .store()
+        .search_messages(
+            query,
+            limit,
+            SearchOptions {
+                session_id: None,
+                channel: Some("webui"),
+                sort,
+                offset,
+            },
+        )
+        .await
+        .map_err(internal_error)?;
+    let hits = rows
+        .into_iter()
+        .map(|row| SearchHit {
+            session_id: row.session_id,
+            conversation_title: row.title,
+            message_id: row.message_id,
+            role: row.role,
+            snippet: row.snippet,
+            seq: row.seq,
+            created_at: row.created_at,
+        })
+        .collect();
+    to_json(ConversationsSearchResult { hits })
+}
+
+enum CronAction {
+    Pause,
+    Resume,
+    Remove,
+}
+
+async fn list_cron_jobs(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    let jobs = view::list_cron_jobs(state, ChannelKind::WebUi)
+        .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
+    to_json(CronListResult { jobs })
+}
+
+async fn cron_job_action(
+    state: &Arc<AppState>,
+    params: Value,
+    action: CronAction,
+) -> Result<Value, GatewayError> {
+    let params: CronJobActionParams = parse_params(params)?;
+    let jobs = &state.cron.jobs;
+    let job = jobs
+        .resolve(&params.id)
+        .map_err(|_| gateway_error("not_found", "计划任务不存在"))?;
+    if job.origin_channel != "webui" {
+        return Err(gateway_error("not_found", "计划任务不存在"));
+    }
+    match action {
+        CronAction::Pause => {
+            crate::cron::jobs::pause_job(jobs, &job.id, Some("通过 WebUI 暂停".to_string()))
+                .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
+        }
+        CronAction::Resume => {
+            crate::cron::jobs::resume_job(jobs, &job.id)
+                .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
+        }
+        CronAction::Remove => {
+            if state.cron.is_running(&job.id) {
+                state
+                    .cron
+                    .cancel_and_wait(&job.id, Duration::from_secs(5))
+                    .await;
+            }
+            crate::cron::jobs::remove_job(jobs, &job.id)
+                .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
+            if let Err(err) = state.cron.store.delete_notepad(&job.id).await {
+                log::warn!("删除 cron notepad 失败（{}）: {err:#}", job.id);
+            }
+        }
+    }
+    to_json(OkResult { ok: true })
+}
+
+fn webui_cron_jobs(state: &AppState) -> Result<HashMap<String, String>, GatewayError> {
+    let all = state
+        .cron
+        .jobs
+        .all()
+        .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
+    Ok(all
+        .into_iter()
+        .filter(|job| job.origin_channel == "webui")
+        .map(|job| (job.id, job.name))
+        .collect())
+}
+
+async fn list_cron_runs(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: CronRunsListParams = parse_params(params)?;
+    let jobs = webui_cron_jobs(state)?;
+    if let Some(job_id) = params.job_id.as_deref()
+        && !jobs.contains_key(job_id)
+    {
+        return Err(gateway_error("not_found", "计划任务不存在"));
+    }
+    let limit = params.limit.unwrap_or(50).clamp(1, 100) as usize;
+    let rows = state
+        .cron
+        .store
+        .list_executions(params.job_id.as_deref(), limit)
+        .await
+        .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
+    let runs = rows
+        .into_iter()
+        .filter(|row| jobs.contains_key(&row.job_id))
+        .map(|row| {
+            let job_name = jobs.get(&row.job_id).map(String::as_str).unwrap_or("");
+            view::cron_run_info(&row, job_name)
+        })
+        .collect();
+    to_json(CronRunsListResult { runs })
+}
+
+async fn get_cron_run(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: CronRunGetParams = parse_params(params)?;
+    let row = state
+        .cron
+        .store
+        .get_execution(&params.id)
+        .await
+        .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?
+        .ok_or_else(|| gateway_error("not_found", "运行记录不存在"))?;
+    let job = state
+        .cron
+        .jobs
+        .get(&row.job_id)
+        .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?
+        .filter(|job| job.origin_channel == "webui")
+        .ok_or_else(|| gateway_error("not_found", "计划任务不存在"))?;
+    let run = view::cron_run_info(&row, &job.name);
+    let mut messages = Vec::new();
+    if let Some(session_id) = row.session_id.as_deref() {
+        match state.sessions.resume(session_id).await {
+            Ok(session) => messages = view::history_messages(&session.messages_snapshot()),
+            Err(err) => {
+                log::warn!("加载 cron 运行会话 {session_id} 失败: {err:#}");
+            }
+        }
+    }
+    to_json(CronRunDetailResult { run, messages })
+}
+
+async fn list_notifications(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: NotificationsListParams = parse_params(params)?;
+    let limit = params.limit.unwrap_or(50).clamp(1, 200) as i64;
+    let offset = params.offset.unwrap_or(0).min(10_000) as i64;
+    let store = state.sessions.store();
+    let rows = store
+        .list_notifications(
+            ChannelKind::WebUi.as_str(),
+            limit,
+            offset,
+            params.unread_only.unwrap_or(false),
+        )
+        .await
+        .map_err(internal_error)?;
+    let notifications = rows.iter().map(view::notification_info).collect();
+    let unread_count = store
+        .unread_notification_count(ChannelKind::WebUi.as_str())
+        .await
+        .map_err(internal_error)?
+        .max(0) as u64;
+    to_json(NotificationsListResult {
+        notifications,
+        unread_count,
+    })
+}
+
+async fn mark_notification_read(
+    state: &Arc<AppState>,
+    params: Value,
+) -> Result<Value, GatewayError> {
+    let params: NotificationMarkReadParams = parse_params(params)?;
+    let updated = state
+        .sessions
+        .store()
+        .mark_notification_read(ChannelKind::WebUi.as_str(), &params.id)
+        .await
+        .map_err(internal_error)?;
+    if !updated {
+        return Err(gateway_error("not_found", "通知不存在"));
+    }
+    to_json(OkResult { ok: true })
+}
+
+async fn mark_all_notifications_read(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    state
+        .sessions
+        .store()
+        .mark_all_notifications_read(ChannelKind::WebUi.as_str())
+        .await
+        .map_err(internal_error)?;
+    to_json(OkResult { ok: true })
+}
+
+async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationSendParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    if session.pending_clarify_info().is_some() {
+        return Err(gateway_error(
+            "clarify_pending",
+            "请先回答当前 Clarify 问题",
+        ));
+    }
+    if params.attachment_ids.len() > 20 {
+        return Err(gateway_error("invalid_params", "附件数量不能超过 20 个"));
+    }
+    let mut attachments: Vec<StoredFile> = Vec::new();
+    let mut images = Vec::new();
+    for attachment_id in params.attachment_ids {
+        if attachments.iter().any(|item| item.id == attachment_id) {
+            continue;
+        }
+        let paths = state.paths.clone();
+        let session_id = session.id.clone();
+        let id = attachment_id.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            crate::attachments::load_upload(&paths, &session_id, &id)
+        })
+        .await
+        .map_err(|err| gateway_error("attachment_failed", err.to_string()))?
+        .map_err(|err| gateway_error("invalid_attachment", format!("{err:#}")))?;
+        let (stored, data) = loaded;
+        if stored.is_image() {
+            images.push(crate::turn::ImageData {
+                mime: stored.mime.clone(),
+                data,
+            });
+        }
+        attachments.push(stored);
+    }
+    let text = params.text.trim().to_string();
+    if text.is_empty() && attachments.is_empty() {
+        return Err(gateway_error("invalid_params", "消息不能为空"));
+    }
+    let text = if text.is_empty() {
+        "请查看附件".to_string()
+    } else {
+        text
+    };
+    session.set_clarify_available(true);
+    let input = TurnInput {
+        text: text.clone(),
+        images,
+        attachments: attachments.clone(),
+        background: false,
+        origin: Some(ChannelRoute::WebUi {
+            session_id: session.id.clone(),
+        }),
+        origin_message_id: None,
+        clarify: true,
+    };
+    let (events, rx) = crate::turn::turn_events();
+    let cancel = CancellationToken::new();
+    let outcome = daemon::submit_turn(
+        state.clone(),
+        session.clone(),
+        input,
+        cancel,
+        events,
+        PromptKind::User,
+        QueuePlacement::Back,
+        params.submission_id,
+    )
+    .await
+    .map_err(|error| GatewayError {
+        code: "submit_failed".to_string(),
+        message: error,
+        details: None,
+        retryable: Some(true),
+    })?;
+    spawn_turn_bridge(state.clone(), session.clone(), text, attachments, false, rx);
+    if outcome.queued {
+        state.webui.publish_event(
+            &session.id,
+            ConversationEvent::QueueUpdated {
+                queue: view::queue_items(&session),
+            },
+        );
+        publish_upsert(state, &session).await;
+    }
+    to_json(ConversationSendResult {
+        queued: outcome.queued,
+        position: outcome.queued.then_some(outcome.position),
+        admission_id: outcome.admission_id,
+        turn_id: outcome.turn_id,
+        paused: outcome.paused,
+    })
+}
+
+async fn interrupt_conversation(
+    state: &Arc<AppState>,
+    params: Value,
+) -> Result<Value, GatewayError> {
+    let params: ConversationIdParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    let outcome = session.interrupt(None);
+    let (ok, message) = match outcome {
+        InterruptOutcome::Interrupted { .. } => {
+            let killed = state.processes.kill_session(&session.id).await;
+            let subagents = state.subagents.cancel_session(&session.id).await;
+            let message = if killed + subagents > 0 {
+                Some(format!(
+                    "已停止回合（终止 {killed} 个进程，取消 {subagents} 个子代理）"
+                ))
+            } else {
+                None
+            };
+            (true, message)
+        }
+        InterruptOutcome::ReviewCancelled { .. } => (true, Some("已取消后台自审".to_string())),
+        InterruptOutcome::Starting => (false, Some("回合正在启动，请稍后重试".to_string())),
+        InterruptOutcome::Stale { .. } | InterruptOutcome::NotRunning => {
+            (false, Some("当前没有运行中的回合".to_string()))
+        }
+    };
+    if ok {
+        publish_upsert(state, &session).await;
+    }
+    to_json(ConversationInterruptResult { ok, message })
+}
+
+async fn clarify_answer(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationClarifyAnswerParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    session
+        .answer_clarify(&params.clarify_id, params.values)
+        .map_err(|message| GatewayError {
+            code: "invalid_state".to_string(),
+            message,
+            details: None,
+            retryable: None,
+        })?;
+    to_json(OkResult { ok: true })
+}
+
+async fn set_model(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationModelSetParams = parse_params(params)?;
+    let model = params.model.trim();
+    if model.is_empty() {
+        return Err(gateway_error("invalid_params", "模型名不能为空"));
+    }
+    let session = require_conversation(state, &params.id).await?;
+    session
+        .set_model(state.sessions.store(), model)
+        .await
+        .map_err(internal_error)?;
+    daemon::refresh_system_prompt(state, &session)
+        .await
+        .map_err(internal_error)?;
+    let conversation = view::conversation_meta(state, &session)
+        .await
+        .map_err(internal_error)?;
+    state.webui.publish_upsert(conversation.clone());
+    to_json(ConversationModelSetResult { conversation })
+}
+
+async fn set_reasoning(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationReasoningSetParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    session
+        .set_reasoning_effort(state.sessions.store(), Some(params.reasoning))
+        .await
+        .map_err(internal_error)?;
+    publish_upsert(state, &session).await;
+    to_json(ConversationReasoningSetResult {
+        settings: crate::webui::protocol::ConversationSettings {
+            reasoning: params.reasoning,
+        },
+    })
+}
+
+async fn compact_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationIdParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    let (events, rx) = crate::turn::turn_events();
+    let turn_id = crate::compression::start_compaction(state.clone(), session.clone(), events)
+        .await
+        .map_err(|error| GatewayError {
+            code: "compact_failed".to_string(),
+            message: format!("{error:#}"),
+            details: None,
+            retryable: None,
+        })?;
+    spawn_compaction_bridge(state.clone(), session.clone(), rx);
+    publish_upsert(state, &session).await;
+    to_json(ConversationCompactResult { ok: true, turn_id })
+}
+
+async fn remove_queue_item(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: QueueRemoveParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    let ok = match session.remove_queued(&params.item_id) {
+        Some((index, prompt)) => {
+            let cancelled = state
+                .sessions
+                .store()
+                .cancel_admission(&prompt.admission_id, "user cancelled")
+                .await
+                .map_err(internal_error)?;
+            if cancelled {
+                daemon::start_next_queued(state, &session);
+                true
+            } else {
+                session.restore_queued_at(index, prompt);
+                false
+            }
+        }
+        None => false,
+    };
+    state.webui.publish_event(
+        &session.id,
+        ConversationEvent::QueueUpdated {
+            queue: view::queue_items(&session),
+        },
+    );
+    publish_upsert(state, &session).await;
+    to_json(OkResult { ok })
+}
+
+async fn clear_queue(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationIdParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    let prompts = session.clear_queue();
+    for (index, prompt) in prompts.into_iter().enumerate() {
+        let cancelled = state
+            .sessions
+            .store()
+            .cancel_admission(&prompt.admission_id, "queue cleared")
+            .await
+            .map_err(internal_error)?;
+        if !cancelled {
+            session.restore_queued_at(index, prompt);
+        }
+    }
+    state.webui.publish_event(
+        &session.id,
+        ConversationEvent::QueueUpdated {
+            queue: view::queue_items(&session),
+        },
+    );
+    publish_upsert(state, &session).await;
+    to_json(OkResult { ok: true })
+}
+
+pub(crate) fn spawn_turn_bridge(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    user_text: String,
+    attachments: Vec<StoredFile>,
+    notice: bool,
+    rx: Receiver<TurnEvent>,
+) {
+    tokio::spawn(async move {
+        run_turn_bridge(state, session, user_text, attachments, notice, rx).await;
+    });
+}
+
+async fn run_turn_bridge(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    user_text: String,
+    attachments: Vec<StoredFile>,
+    notice: bool,
+    mut rx: Receiver<TurnEvent>,
+) {
+    let mut assistant_message_id: Option<String> = None;
+    let mut started = false;
+
+    loop {
+        let event = match rx.recv().await {
+            Ok(event) => event,
+            Err(RecvError::Lagged(missed)) => {
+                log::warn!(
+                    "webui 回合事件流落后 {}（会话 {}），丢失 {missed} 条事件",
+                    "turn",
+                    session.id
+                );
+                continue;
+            }
+            Err(RecvError::Closed) => break,
+        };
+
+        match event {
+            TurnEvent::Started {
+                turn_id,
+                admission_id,
+            } => {
+                let message_id = format!("turn-{turn_id}");
+                assistant_message_id = Some(message_id.clone());
+                started = true;
+                state.webui.publish_event(
+                    &session.id,
+                    ConversationEvent::QueueUpdated {
+                        queue: view::queue_items(&session),
+                    },
+                );
+                if notice {
+                    let message = view::system_message(
+                        format!("后台任务通知\n\n{user_text}"),
+                        NoticeTone::Info,
+                    );
+                    state
+                        .webui
+                        .publish_event(&session.id, ConversationEvent::SystemMessage { message });
+                } else {
+                    let user_message_id = format!(
+                        "user-{}",
+                        admission_id.clone().unwrap_or_else(|| turn_id.clone())
+                    );
+                    let attachments = attachments
+                        .iter()
+                        .map(|file| view::attachment_info_from_file(&session.id, file))
+                        .collect();
+                    state.webui.publish_event(
+                        &session.id,
+                        ConversationEvent::UserMessage {
+                            message: crate::webui::protocol::UserMessage {
+                                id: user_message_id,
+                                role: crate::webui::protocol::UserRole::User,
+                                text: user_text.clone(),
+                                at: now_iso(),
+                                attachments,
+                            },
+                        },
+                    );
+                }
+                state.webui.publish_event(
+                    &session.id,
+                    ConversationEvent::AssistantStarted {
+                        message_id: message_id.clone(),
+                        turn_id: turn_id.clone(),
+                    },
+                );
+                publish_upsert(&state, &session).await;
+            }
+            TurnEvent::Text { text, .. } if started => {
+                if let Some(message_id) = &assistant_message_id {
+                    state.webui.publish_event(
+                        &session.id,
+                        ConversationEvent::TextDelta {
+                            message_id: message_id.clone(),
+                            delta: text,
+                        },
+                    );
+                }
+            }
+            TurnEvent::Reasoning { text, .. } if started => {
+                if let Some(message_id) = &assistant_message_id {
+                    state.webui.publish_event(
+                        &session.id,
+                        ConversationEvent::ReasoningDelta {
+                            message_id: message_id.clone(),
+                            delta: text,
+                        },
+                    );
+                }
+            }
+            TurnEvent::ToolStarted {
+                turn_id,
+                call_id,
+                name,
+                index,
+                total,
+            } if started && name != "clarify" => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                state.webui.publish_event(
+                    &session.id,
+                    ConversationEvent::ToolStarted {
+                        message_id,
+                        call_id,
+                        name,
+                        index: index as u32,
+                        total: total as u32,
+                    },
+                );
+            }
+            TurnEvent::ToolCompleted {
+                turn_id,
+                call_id,
+                name,
+                status,
+                duration_ms,
+                preview,
+            } if started && name != "clarify" => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                let status = if status == "ok" {
+                    ToolStatus::Ok
+                } else {
+                    ToolStatus::Error
+                };
+                state.webui.publish_event(
+                    &session.id,
+                    ConversationEvent::ToolCompleted {
+                        message_id,
+                        call_id,
+                        name,
+                        status,
+                        duration_ms,
+                        preview,
+                    },
+                );
+            }
+            TurnEvent::ClarifyRequested {
+                clarify_id,
+                question,
+                choices,
+                multi_select,
+                index,
+                total,
+                ..
+            } if started => {
+                if let Some(message_id) = &assistant_message_id {
+                    state.webui.publish_event(
+                        &session.id,
+                        ConversationEvent::ClarifyRequested {
+                            message_id: message_id.clone(),
+                            clarify: PendingClarify {
+                                clarify_id,
+                                question,
+                                choices,
+                                multi_select,
+                                index: index as u32,
+                                total: total as u32,
+                            },
+                        },
+                    );
+                }
+            }
+            TurnEvent::ClarifySettled {
+                clarify_id,
+                reason,
+                detail,
+            } if started => {
+                state.webui.publish_event(
+                    &session.id,
+                    ConversationEvent::ClarifySettled {
+                        clarify_id,
+                        reason: ClarifyReason::parse(&reason),
+                        detail,
+                    },
+                );
+            }
+            TurnEvent::FileSent { turn_id, file } if started => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                state.webui.publish_event(
+                    &session.id,
+                    ConversationEvent::AttachmentAdded {
+                        message_id,
+                        attachment: view::attachment_info_from_file(&session.id, &file),
+                    },
+                );
+            }
+            TurnEvent::Usage {
+                turn_id,
+                usage,
+                estimated_cost_usd,
+            } if started => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                state.webui.publish_event(
+                    &session.id,
+                    ConversationEvent::Usage {
+                        message_id,
+                        usage: UsageInfo {
+                            prompt_tokens: usage.prompt_tokens,
+                            completion_tokens: usage.completion_tokens,
+                            total_tokens: usage.total_tokens,
+                            cost_usd: estimated_cost_usd,
+                        },
+                    },
+                );
+            }
+            TurnEvent::Completed { turn_id, .. } if started => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                state
+                    .webui
+                    .publish_event(&session.id, ConversationEvent::Completed { message_id });
+                publish_upsert(&state, &session).await;
+                break;
+            }
+            TurnEvent::Interrupted { turn_id, reason } if started => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                let reason = match reason.as_str() {
+                    "user_stop" => "用户停止".to_string(),
+                    "inactivity_timeout" => "长时间无响应".to_string(),
+                    "lease_lost" => "回合租约丢失".to_string(),
+                    other => other.to_string(),
+                };
+                state.webui.publish_event(
+                    &session.id,
+                    ConversationEvent::Interrupted { message_id, reason },
+                );
+                publish_upsert(&state, &session).await;
+                break;
+            }
+            TurnEvent::Failed { turn_id, error, .. } if started => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                state
+                    .webui
+                    .publish_event(&session.id, ConversationEvent::Failed { message_id, error });
+                publish_upsert(&state, &session).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn spawn_compaction_bridge(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    rx: Receiver<TurnEvent>,
+) {
+    tokio::spawn(async move {
+        let mut rx = rx;
+        let mut notice: Option<SystemMessage> = None;
+        loop {
+            match rx.recv().await {
+                Ok(TurnEvent::Compaction {
+                    status,
+                    before_tokens,
+                    after_tokens,
+                    error,
+                    ..
+                }) => {
+                    let (tone, text) = match status.as_str() {
+                        "completed" => (
+                            NoticeTone::Info,
+                            format!(
+                                "上下文已压缩：{} → {} tokens",
+                                format_thousands(before_tokens),
+                                format_thousands(after_tokens)
+                            ),
+                        ),
+                        "noop" => (NoticeTone::Info, "上下文无需压缩".to_string()),
+                        "timeout" => (
+                            NoticeTone::Error,
+                            format!(
+                                "上下文压缩超时：{}",
+                                error.unwrap_or_else(|| "请稍后重试".to_string())
+                            ),
+                        ),
+                        "failed" => (
+                            NoticeTone::Error,
+                            format!(
+                                "上下文压缩失败：{}",
+                                error.unwrap_or_else(|| "未知错误".to_string())
+                            ),
+                        ),
+                        "blocked" | "limit" | "cooldown" | "floor" | "cancelled" => (
+                            NoticeTone::Warn,
+                            error.unwrap_or_else(|| "当前无法压缩上下文".to_string()),
+                        ),
+                        _ => continue,
+                    };
+                    notice = Some(view::system_message(text, tone));
+                }
+                Ok(TurnEvent::Completed { .. }) => break,
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
+        }
+        if let Ok(detail) = view::conversation_detail(&state, &session).await {
+            state.webui.publish_event(
+                &session.id,
+                ConversationEvent::Snapshot {
+                    conversation: Box::new(detail),
+                },
+            );
+        }
+        if let Some(message) = notice {
+            state
+                .webui
+                .publish_event(&session.id, ConversationEvent::SystemMessage { message });
+        }
+        publish_upsert(&state, &session).await;
+    });
+}
+
+fn format_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}

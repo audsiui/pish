@@ -130,11 +130,7 @@ async fn fake_text_stream() -> u16 {
 }
 
 async fn test_cron(paths: &PishPaths, config: &Config) -> Arc<CronService> {
-    let (notice_tx, _notice_rx) = mpsc::unbounded_channel();
-    let delivery = Arc::new(crate::cron::delivery::RecordingDelivery::default());
-    let (cron, _trigger_rx) = CronService::new_with_delivery(paths, config, notice_tx, delivery)
-        .await
-        .unwrap();
+    let (cron, _trigger_rx) = CronService::new(paths, config).await.unwrap();
     cron
 }
 
@@ -167,6 +163,7 @@ pub(crate) fn test_runtime(state: &Arc<AppState>, session: &Arc<Session>) -> Too
         cron: state.cron.clone(),
         vision: None,
         pending_images: std::sync::Mutex::new(Vec::new()),
+        pending_files: std::sync::Mutex::new(Vec::new()),
         memory_failures: std::sync::Mutex::new(0),
         activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
         events: crate::turn::turn_events().0,
@@ -212,6 +209,7 @@ async fn test_app_with(api_port: u16, telegram: TelegramConfig) -> (Arc<AppState
         telegram_client: std::sync::OnceLock::new(),
         telegram_albums: crate::telegram::album::Albums::default(),
         telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
+        webui: Arc::new(crate::webui::WebuiHub::new()),
         ipc_token: None,
         handoff_requested: AtomicBool::new(false),
     });
@@ -257,6 +255,7 @@ async fn stop_interrupts_running_turn() {
         telegram_client: std::sync::OnceLock::new(),
         telegram_albums: crate::telegram::album::Albums::default(),
         telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
+        webui: Arc::new(crate::webui::WebuiHub::new()),
         ipc_token: None,
         handoff_requested: AtomicBool::new(false),
     });
@@ -438,6 +437,7 @@ async fn notice_turn_is_admitted() {
         telegram_client: std::sync::OnceLock::new(),
         telegram_albums: crate::telegram::album::Albums::default(),
         telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
+        webui: Arc::new(crate::webui::WebuiHub::new()),
         ipc_token: None,
         handoff_requested: AtomicBool::new(false),
     });
@@ -538,7 +538,7 @@ async fn background_process_publishes_notice() {
             },
             session.clone(),
             store.clone(),
-            Some("telegram:42".to_string()),
+            Some(crate::channel::ChannelRoute::Telegram { chat_id: 42 }),
         )
         .await
         .unwrap();
@@ -548,7 +548,10 @@ async fn background_process_publishes_notice() {
         .unwrap()
         .expect("后台进程应发出完成通知");
     assert_eq!(notice.session_id, session.id);
-    assert_eq!(notice.origin.as_deref(), Some("telegram:42"));
+    assert_eq!(
+        notice.origin,
+        Some(crate::channel::ChannelRoute::Telegram { chat_id: 42 })
+    );
     assert!(notice.text.contains(&info.id), "{}", notice.text);
     assert!(notice.text.contains("pish-notice"), "{}", notice.text);
     assert!(notice.text.contains("ok"), "{}", notice.text);
@@ -1139,6 +1142,7 @@ async fn restored_queue_restore_wiring_sends_final_answer() {
             origin: Some("telegram:42"),
             kind: "user",
             images_json: "[]",
+            files_json: None,
         })
         .await
         .unwrap();

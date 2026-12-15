@@ -347,6 +347,7 @@ async fn like_route_applies_scope_sort_and_offset() {
             1,
             SearchOptions {
                 session_id: Some("s1"),
+                channel: None,
                 sort: SearchSort::Oldest,
                 offset: 1,
             },

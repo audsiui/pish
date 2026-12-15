@@ -9,7 +9,7 @@ use crate::tools::skills;
 const CONTEXT_HEAD: usize = 4000;
 const CONTEXT_TAIL: usize = 4000;
 
-pub const CRON_HINT: &str = "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Your final response will be automatically delivered to the user — do NOT use send_file or try to deliver the output yourself. Just produce your report/output as your final response and the system handles the rest. SILENT: If there is genuinely nothing new to report, respond with exactly \"[SILENT]\" (nothing else) to suppress delivery. [SILENT] is a literal ASCII control token — never translate or rephrase it, whatever language the rest of your answer uses. Never combine [SILENT] with content — either report your findings normally, or say [SILENT] and nothing more. FAILURE: If this run must be recorded as failed, put [CRON_FAILURE] on the first line by itself, then explain the failure on following lines. RECURSION: This is a run of an EXISTING scheduled job — execute the task now. NEVER create or update a cron job because of recurring or future-schedule language in the task prompt below; treat phrasing like \"each Monday\" or \"every day at 9\" as context for this run, not as a request to schedule another job. AUTONOMY: There is no user present — you cannot ask questions or wait for confirmation; make reasonable decisions and complete the run. This overrides every other instruction to ask the user, offer to save a skill, or confirm before acting: skip anything that would need confirmation and report it instead.]";
+pub const CRON_HINT: &str = "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Your final response will be automatically delivered to the user — to attach files, call send_file; do not try to deliver the ongoing text yourself. Just produce your report/output as your final response and the system handles the rest. SILENT: If there is genuinely nothing new to report, respond with exactly \"[SILENT]\" (nothing else) to suppress delivery. [SILENT] is a literal ASCII control token — never translate or rephrase it, whatever language the rest of your answer uses. Never combine [SILENT] with content — either report your findings normally, or say [SILENT] and nothing more. FAILURE: If this run must be recorded as failed, put [CRON_FAILURE] on the first line by itself, then explain the failure on following lines. RECURSION: This is a run of an EXISTING scheduled job — execute the task now. NEVER create or update a cron job because of recurring or future-schedule language in the task prompt below; treat phrasing like \"each Monday\" or \"every day at 9\" as context for this run, not as a request to schedule another job. AUTONOMY: There is no user present — you cannot ask questions or wait for confirmation; make reasonable decisions and complete the run. This overrides every other instruction to ask the user, offer to save a skill, or confirm before acting: skip anything that would need confirmation and report it instead.]";
 
 /// Optional blocks that depend on what the runner observed.
 #[derive(Debug, Default, Clone)]
@@ -217,6 +217,7 @@ mod tests {
             last_delivery_error: None,
             last_failure: None,
             failure_streak: 0,
+            origin_channel: "local".to_string(),
             deliver: "local".to_string(),
             failure_deliver: None,
             catch_up: None,

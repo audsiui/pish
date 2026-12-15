@@ -198,18 +198,6 @@ pub(crate) async fn send_formatted_or_plain(
     }
 }
 
-/// Cron and other pushes with no triggering message: always a plain send.
-pub async fn send_text(
-    client: &TelegramClient,
-    config: &TelegramConfig,
-    chat_id: i64,
-    text: &str,
-) -> Result<()> {
-    send_text_with_id(client, config, chat_id, text, None)
-        .await
-        .map(|_| ())
-}
-
 /// Send one message and return its Telegram id, so the outbox can record the
 /// delivery. Large replies become a document; both paths return the id.
 pub async fn send_text_with_id(

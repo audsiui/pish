@@ -36,7 +36,9 @@ pub struct SessionSearchArgs {
 }
 
 pub async fn session_search(runtime: &ToolRuntime, args: Value) -> String {
-    result_json(session_search_inner(&runtime.store, args).await)
+    let channel = runtime.session.info().channel;
+    let restrict = matches!(channel.as_str(), "telegram" | "webui").then_some(channel);
+    result_json(session_search_inner_with_channel(&runtime.store, restrict.as_deref(), args).await)
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -54,21 +56,53 @@ pub async fn session_delete(runtime: &ToolRuntime, args: Value) -> String {
     if session_id.is_empty() {
         return tool_error("session_id 不能为空");
     }
+    let caller_channel = runtime.session.info().channel;
+    if matches!(caller_channel.as_str(), "telegram" | "webui")
+        && runtime
+            .store
+            .session_channel(session_id)
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(caller_channel.as_str())
+    {
+        return tool_error("会话不存在");
+    }
     match runtime.state.delete_session(session_id).await {
         Ok(()) => tool_ok(json!({"deleted": true, "session_id": session_id})),
         Err(err) => tool_error(format!("删除失败: {err:#}")),
     }
 }
 
+#[cfg(test)]
 async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {
+    session_search_inner_with_channel(store, None, args).await
+}
+
+async fn session_search_inner_with_channel(
+    store: &Store,
+    restrict_channel: Option<&str>,
+    args: Value,
+) -> Result<Value> {
     let args: SessionSearchArgs = parse_args(args).map_err(anyhow::Error::msg)?;
     let limit = args.limit.unwrap_or(20).clamp(1, 100);
     let window = args.window.unwrap_or(5).clamp(1, 20);
+
+    let channel_matches = async |session_id: &str| -> Result<bool> {
+        let Some(channel) = restrict_channel else {
+            return Ok(true);
+        };
+        Ok(store.session_channel(session_id).await?.as_deref() == Some(channel))
+    };
 
     if let (Some(session_id), Some(anchor)) = (
         args.session_id.as_deref(),
         args.around_message_id.as_deref(),
     ) {
+        if !channel_matches(session_id).await? {
+            bail!("会话不存在: {session_id}");
+        }
         let messages = store
             .load_messages_around(session_id, anchor, window)
             .await?;
@@ -86,19 +120,44 @@ async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {
 
     match (args.query, args.session_id) {
         (Some(query), session_id) => {
+            if let Some(session_id) = session_id.as_deref()
+                && !channel_matches(session_id).await?
+            {
+                bail!("会话不存在: {session_id}");
+            }
             let sort = parse_sort(args.sort.as_deref())?;
             let offset = args.offset.unwrap_or(0).min(1_000) as i64;
-            let rows = store
+            let mut rows = store
                 .search_messages(
                     &query,
                     limit as i64,
                     SearchOptions {
                         session_id: session_id.as_deref(),
+                        channel: restrict_channel,
                         sort,
                         offset,
                     },
                 )
                 .await?;
+            if let Some(channel) = restrict_channel {
+                let mut seen = std::collections::HashMap::new();
+                let mut filtered = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let allowed = match seen.get(&row.session_id) {
+                        Some(allowed) => *allowed,
+                        None => {
+                            let allowed = store.session_channel(&row.session_id).await?.as_deref()
+                                == Some(channel);
+                            seen.insert(row.session_id.clone(), allowed);
+                            allowed
+                        }
+                    };
+                    if allowed {
+                        filtered.push(row);
+                    }
+                }
+                rows = filtered;
+            }
             let anchors = rows
                 .iter()
                 .map(|row| row.message_id.clone())
@@ -147,6 +206,9 @@ async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {
             if store.get_session(&session_id).await?.is_none() {
                 bail!("会话不存在: {session_id}");
             }
+            if !channel_matches(&session_id).await? {
+                bail!("会话不存在: {session_id}");
+            }
             if let Some(before_seq) = args.before_seq {
                 let messages = store
                     .load_messages_before(&session_id, before_seq, limit)
@@ -178,6 +240,7 @@ async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {
                 .list_sessions(limit as i64, SessionListScope::HideCron)
                 .await?
                 .into_iter()
+                .filter(|row| restrict_channel.is_none_or(|channel| row.channel == channel))
                 .map(|row| {
                     json!({
                         "id": row.id,

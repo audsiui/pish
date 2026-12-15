@@ -14,6 +14,7 @@ impl Store {
             .await
     }
 
+    #[cfg(test)]
     pub async fn create_session_with_kind(
         &self,
         id: &str,
@@ -22,17 +23,31 @@ impl Store {
         system_prompt: &str,
         kind: &str,
     ) -> Result<()> {
+        self.create_session_with_kind_channel(id, title, model, system_prompt, kind, "")
+            .await
+    }
+
+    pub async fn create_session_with_kind_channel(
+        &self,
+        id: &str,
+        title: &str,
+        model: &str,
+        system_prompt: &str,
+        kind: &str,
+        channel: &str,
+    ) -> Result<()> {
         let now = now();
         sqlx::query(
             "INSERT INTO sessions
-             (id, title, model, system_prompt, kind, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (id, title, model, system_prompt, kind, channel, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(title)
         .bind(model)
         .bind(system_prompt)
         .bind(kind)
+        .bind(channel)
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -70,14 +85,15 @@ impl Store {
 
     pub async fn get_session(&self, id: &str) -> Result<Option<SessionRow>> {
         let row = sqlx::query_as::<_, SessionRow>(
-            "SELECT id, title, model, system_prompt, kind, created_at, updated_at,
+            "SELECT id, title, model, system_prompt, kind, channel, created_at, updated_at,
                     prompt_tokens, completion_tokens, total_tokens, active_turn, interrupted_at,
                     cached_tokens, reasoning_tokens, estimated_cost_usd, last_exit_reason,
                     last_error, queue_paused, compression_failures, compression_cooldown_until,
                     compression_ineffective, compression_verdict_pending, compression_last_error,
                     reasoning_effort, usage_anchor_json,
                     COALESCE((SELECT MAX(seq) FROM messages
-                              WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq
+                              WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq,
+                    cron_job_id, cron_run_id
              FROM sessions WHERE id = ?",
         )
         .bind(id)
@@ -95,14 +111,15 @@ impl Store {
         scope: SessionListScope,
     ) -> Result<Vec<SessionRow>> {
         let rows = sqlx::query_as::<_, SessionRow>(
-            "SELECT id, title, model, '' AS system_prompt, kind, created_at, updated_at,
+            "SELECT id, title, model, '' AS system_prompt, kind, channel, created_at, updated_at,
                     prompt_tokens, completion_tokens, total_tokens, active_turn, interrupted_at,
                     cached_tokens, reasoning_tokens, estimated_cost_usd, last_exit_reason,
                     last_error, queue_paused, compression_failures, compression_cooldown_until,
                     compression_ineffective, compression_verdict_pending, compression_last_error,
                     reasoning_effort, usage_anchor_json,
                     COALESCE((SELECT MAX(seq) FROM messages
-                              WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq
+                              WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq,
+                    cron_job_id, cron_run_id
              FROM sessions
              WHERE kind <> 'subagent' AND (? = 1 OR kind <> 'cron')
              ORDER BY updated_at DESC LIMIT ?",
@@ -115,6 +132,82 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    pub async fn list_sessions_for_channel(
+        &self,
+        limit: i64,
+        scope: SessionListScope,
+        channel: &str,
+    ) -> Result<Vec<SessionRow>> {
+        let rows = sqlx::query_as::<_, SessionRow>(
+            "SELECT id, title, model, '' AS system_prompt, kind, channel, created_at, updated_at,
+                    prompt_tokens, completion_tokens, total_tokens, active_turn, interrupted_at,
+                    cached_tokens, reasoning_tokens, estimated_cost_usd, last_exit_reason,
+                    last_error, queue_paused, compression_failures, compression_cooldown_until,
+                    compression_ineffective, compression_verdict_pending, compression_last_error,
+                    reasoning_effort, usage_anchor_json,
+                    COALESCE((SELECT MAX(seq) FROM messages
+                              WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq,
+                    cron_job_id, cron_run_id
+             FROM sessions
+             WHERE kind <> 'subagent' AND (? = 1 OR kind <> 'cron') AND channel = ?
+             ORDER BY updated_at DESC LIMIT ?",
+        )
+        .bind(match scope {
+            SessionListScope::HideCron => 0i64,
+            SessionListScope::IncludeCron => 1i64,
+        })
+        .bind(channel)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn set_session_cron_meta(
+        &self,
+        id: &str,
+        cron_job_id: &str,
+        cron_run_id: &str,
+    ) -> Result<()> {
+        sqlx::query("UPDATE sessions SET cron_job_id = ?, cron_run_id = ? WHERE id = ?")
+            .bind(cron_job_id)
+            .bind(cron_run_id)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn session_channel(&self, id: &str) -> Result<Option<String>> {
+        let channel: Option<String> =
+            sqlx::query_scalar("SELECT channel FROM sessions WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(channel)
+    }
+
+    pub async fn session_kind(&self, id: &str) -> Result<Option<String>> {
+        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM sessions WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(kind)
+    }
+
+    pub async fn last_message_preview(&self, session_id: &str) -> Result<String> {
+        let content: Option<String> = sqlx::query_scalar(
+            "SELECT content FROM messages
+             WHERE session_id = ? AND archived = 0 AND is_preset = 0
+               AND role IN ('user', 'assistant')
+             ORDER BY seq DESC, id DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(content.unwrap_or_default())
     }
 
     /// Cron session ids beyond the retention window, oldest first.

@@ -6,6 +6,7 @@ use anyhow::Result;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, MessageId};
 
+use crate::channel::ChannelRoute;
 use crate::daemon::AppState;
 use crate::turn::{ImageData, TurnInput};
 
@@ -136,7 +137,9 @@ pub(crate) async fn flush_album(
         TurnInput {
             text,
             images,
-            origin: Some(route),
+            attachments: Vec::new(),
+            background: false,
+            origin: Some(ChannelRoute::Telegram { chat_id: chat_id.0 }),
             origin_message_id: Some(first.message_id.0),
             clarify: true,
         },

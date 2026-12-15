@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::cron::delivery;
+use crate::attachments::StoredFile;
+use crate::channel::{ChannelRoute, DeliveryTarget};
 use crate::cron::jobs::{self, CronJob, MonitorState, RunStamp, job_zone, resolve_script_path};
 use crate::cron::monitor::{self, MonitorOutcome};
 use crate::cron::prompt::{PromptParts, build_job_prompt, read_response_section};
@@ -11,12 +12,14 @@ use crate::cron::retry;
 use crate::cron::script;
 use crate::cron::store::IncidentAction;
 use crate::daemon::AppState;
+use crate::notifications::{self, DeliveryOutcome};
 use crate::prompt::build_system_prompt;
 use crate::session::Session;
 use crate::tools::toolsets;
 use crate::turn::{TurnEvent, TurnInput};
 
 pub struct RunContext<'a> {
+    pub execution_id: &'a str,
     pub source: &'a str,
     pub manual: bool,
     pub ladder_rung: bool,
@@ -26,12 +29,11 @@ pub struct RunContext<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct RunOutcome {
     pub success: bool,
-    pub final_response: Option<String>,
-    pub output_path: Option<String>,
     pub error: Option<String>,
     pub detail: Option<String>,
     pub delivery_outcome: Option<String>,
     pub cancelled: bool,
+    pub files: Vec<StoredFile>,
 }
 
 pub fn output_root(paths: &crate::paths::PishPaths) -> PathBuf {
@@ -61,6 +63,7 @@ pub async fn execute(
             "preflight failed",
             ctx,
             None,
+            &[],
         )
         .await;
     }
@@ -87,7 +90,8 @@ pub async fn execute(
                 "monitor source failed: {}",
                 outcome.error.unwrap_or_else(|| "unknown error".to_string())
             );
-            return fail_with_notice(state, job, error, "monitor source failed", ctx, None).await;
+            return fail_with_notice(state, job, error, "monitor source failed", ctx, None, &[])
+                .await;
         }
         if !outcome.changed {
             return no_change_success(state, job, ctx).await;
@@ -140,7 +144,7 @@ pub async fn execute(
     }
 
     if cancel.is_cancelled() {
-        return cancelled_outcome(state, job, ctx, None).await;
+        return cancelled_outcome(state, job, ctx, None, &[]).await;
     }
 
     let notepad = cron.store.notepad_render(&job.id).await.ok().flatten();
@@ -163,6 +167,7 @@ pub async fn execute(
                 "prompt assembly failed",
                 ctx,
                 None,
+                &[],
             )
             .await;
         }
@@ -183,10 +188,8 @@ pub async fn execute(
         job_toolsets.as_deref(),
         None,
     );
-    let origin = cron
-        .chat_id()
-        .filter(|_| cron.telegram.enabled())
-        .map(|id| format!("telegram:{id}"));
+    let target = job.delivery_target();
+    let session_channel = target.channel_kind().as_str();
     let session = match state
         .sessions
         .create_cron(
@@ -195,6 +198,9 @@ pub async fn execute(
             workspace.clone(),
             job_toolsets,
             &format!("cron: {}", job.name),
+            session_channel,
+            &job.id,
+            ctx.execution_id,
         )
         .await
     {
@@ -207,12 +213,32 @@ pub async fn execute(
                 "session create failed",
                 ctx,
                 None,
+                &[],
             )
             .await;
         }
     };
     session.seed_shell(workspace, None).await;
     let session_id = session.id.clone();
+    if let Err(err) = state
+        .cron
+        .store
+        .set_execution_session(ctx.execution_id, &session_id)
+        .await
+    {
+        log::warn!("写入 cron 执行会话 ID 失败（{}）: {err:#}", job.id);
+    }
+    let origin = match target {
+        DeliveryTarget::WebUi => Some(ChannelRoute::WebUi {
+            session_id: session_id.clone(),
+        }),
+        DeliveryTarget::Telegram => state
+            .config
+            .telegram
+            .allowed_user_id
+            .map(|id| ChannelRoute::Telegram { chat_id: id as i64 }),
+        DeliveryTarget::Local => None,
+    };
     let outcome = run_agent_turn(
         state, job, ctx, &session, prompt, origin, inactivity, &cancel,
     )
@@ -247,7 +273,7 @@ async fn run_agent_turn(
     ctx: &RunContext<'_>,
     session: &Arc<Session>,
     prompt: String,
-    origin: Option<String>,
+    origin: Option<ChannelRoute>,
     inactivity: Option<std::time::Duration>,
     cancel: &CancellationToken,
 ) -> RunOutcome {
@@ -259,6 +285,8 @@ async fn run_agent_turn(
         TurnInput {
             text: prompt.clone(),
             images: Vec::new(),
+            attachments: Vec::new(),
+            background: false,
             origin,
             origin_message_id: None,
             // Nobody reads a cron turn's stream, so it must never ask.
@@ -281,6 +309,7 @@ async fn run_agent_turn(
                 "submit failed",
                 ctx,
                 None,
+                &[],
             )
             .await;
         }
@@ -293,31 +322,62 @@ async fn run_agent_turn(
             "session_paused",
             ctx,
             None,
+            &[],
         )
         .await;
     }
 
-    let end = drive_turn(session, &mut rx, inactivity, &turn_cancel, cancel).await;
+    let drive = drive_turn(session, &mut rx, inactivity, &turn_cancel, cancel).await;
+    let files = drive.files;
     let session_ref = Some(session);
-    match end {
+    let mut outcome = match drive.end {
         TurnEnd::Completed(text) => {
-            handle_agent_response(state, job, ctx, &prompt, &text, session_ref).await
+            handle_agent_response(state, job, ctx, &prompt, &text, session_ref, &files).await
         }
         TurnEnd::Interrupted(partial) => {
             let partial = partial.or_else(|| last_assistant_text(session));
-            cancelled_outcome(state, job, ctx, partial).await
+            cancelled_outcome(state, job, ctx, partial, &files).await
         }
         TurnEnd::Failed(error) => {
-            fail_with_notice(state, job, error, "agent run failed", ctx, session_ref).await
+            fail_with_notice(
+                state,
+                job,
+                error,
+                "agent run failed",
+                ctx,
+                session_ref,
+                &files,
+            )
+            .await
         }
         TurnEnd::TimedOut(seconds) => {
             let error = format!(
                 "cron job '{}' timed out after {seconds}s of inactivity",
                 job.name
             );
-            fail_with_notice(state, job, error, "agent run timed out", ctx, session_ref).await
+            fail_with_notice(
+                state,
+                job,
+                error,
+                "agent run timed out",
+                ctx,
+                session_ref,
+                &files,
+            )
+            .await
         }
+    };
+    outcome.files = files;
+    let files_json = crate::attachments::stored_files_json(&outcome.files);
+    if let Err(err) = state
+        .cron
+        .store
+        .set_execution_files(ctx.execution_id, files_json.as_deref())
+        .await
+    {
+        log::warn!("记录 cron 产出文件失败（{}）: {err:#}", job.id);
     }
+    outcome
 }
 
 fn script_timeout(cfg: &crate::config::CronConfig) -> Option<std::time::Duration> {
@@ -331,7 +391,7 @@ async fn preflight(state: &Arc<AppState>, job: &CronJob) -> Result<()> {
     jobs::validate_job(
         job,
         &all,
-        jobs::TelegramChannel::from_enabled(cron.telegram.enabled()),
+        state.config.telegram.enabled(),
         cron.jobs.scripts_dir(),
     )?;
     match &job.schedule {
@@ -386,6 +446,7 @@ async fn run_no_agent(
             "no_agent without script",
             ctx,
             None,
+            &[],
         )
         .await;
     };
@@ -401,26 +462,32 @@ async fn run_no_agent(
     {
         Ok(output) => output,
         Err(err) => {
-            return fail_with_notice(state, job, format!("{err:#}"), "script failed", ctx, None)
-                .await;
+            return fail_with_notice(
+                state,
+                job,
+                format!("{err:#}"),
+                "script failed",
+                ctx,
+                None,
+                &[],
+            )
+            .await;
         }
     };
     if !output.success {
         let error = format!("script failed: {}", output.combined.trim());
-        return fail_with_notice(state, job, error, "no_agent script failed", ctx, None).await;
+        return fail_with_notice(state, job, error, "no_agent script failed", ctx, None, &[]).await;
     }
     let stdout = output.stdout.trim();
     if stdout.is_empty() || script::suppress_agent(&output.stdout) {
         return suppressed_success(state, job, ctx, "script produced no output").await;
     }
-    let document = match save_output(state, job, "no_agent", "", stdout) {
-        Ok(path) => Some(path),
-        Err(err) => {
-            log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
-            None
-        }
-    };
-    let delivery = state.cron.deliver_text(job, stdout).await;
+    if let Err(err) = save_output(state, job, "no_agent", "", stdout) {
+        log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
+    }
+    let body = response_body(state, job, stdout);
+    let delivery =
+        notifications::deliver_cron(state, job, ctx.execution_id, &body, &[], false).await;
     let stamp = RunStamp {
         success: true,
         manual: ctx.manual,
@@ -429,11 +496,9 @@ async fn run_no_agent(
         error: None,
         delivery_error: delivery.error(),
     };
-    finish_run(state, job, stamp).await;
+    finish_run(state, job, ctx.execution_id, stamp).await;
     RunOutcome {
         success: true,
-        final_response: Some(stdout.to_string()),
-        output_path: document.map(|path| path.display().to_string()),
         delivery_outcome: Some(delivery.label().to_string()),
         detail: Some(format!("no_agent (source: {})", ctx.source)),
         ..RunOutcome::default()
@@ -447,15 +512,15 @@ async fn suppressed_success(
     ctx: &RunContext<'_>,
     detail: &str,
 ) -> RunOutcome {
-    let document = save_output(
+    if let Err(err) = save_output(
         state,
         job,
         "no_change",
         "",
         "no_change (agent run suppressed)",
-    )
-    .ok()
-    .map(|path| path.display().to_string());
+    ) {
+        log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
+    }
     let stamp = RunStamp {
         success: true,
         manual: ctx.manual,
@@ -464,11 +529,10 @@ async fn suppressed_success(
         error: None,
         delivery_error: None,
     };
-    finish_run(state, job, stamp).await;
+    finish_run(state, job, ctx.execution_id, stamp).await;
     RunOutcome {
         success: true,
-        output_path: document,
-        delivery_outcome: Some(delivery::DeliveryOutcome::Skipped.label().to_string()),
+        delivery_outcome: Some(DeliveryOutcome::Skipped.label().to_string()),
         detail: Some(detail.to_string()),
         ..RunOutcome::default()
     }
@@ -487,27 +551,31 @@ async fn cancelled_outcome(
     job: &CronJob,
     ctx: &RunContext<'_>,
     partial: Option<String>,
+    files: &[StoredFile],
 ) -> RunOutcome {
     let cron = state.cron.clone();
     let partial = partial
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty());
     let delivery = match partial.as_deref() {
-        Some(text) => Some(
-            cron.deliver_text(job, &format!("{text}\n\n[cancelled]"))
-                .await,
-        ),
+        Some(text) => {
+            let body = response_body(state, job, &format!("{text}\n\n[cancelled]"));
+            Some(
+                notifications::deliver_cron(state, job, ctx.execution_id, &body, files, false)
+                    .await,
+            )
+        }
         None => None,
     };
-    let document = save_output(
+    if let Err(err) = save_output(
         state,
         job,
         "agent",
         "",
         partial.as_deref().unwrap_or("[cancelled]"),
-    )
-    .ok()
-    .map(|path| path.display().to_string());
+    ) {
+        log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
+    }
     let stamp = RunStamp {
         success: false,
         manual: ctx.manual,
@@ -519,12 +587,11 @@ async fn cancelled_outcome(
     let _ = jobs::mark_job_run(&cron.jobs, &job.id, stamp);
     RunOutcome {
         success: false,
-        final_response: partial,
-        output_path: document,
         error: Some("cancelled".to_string()),
         detail: Some("run cancelled".to_string()),
         delivery_outcome: delivery.map(|outcome| outcome.label().to_string()),
         cancelled: true,
+        files: files.to_vec(),
     }
 }
 
@@ -535,15 +602,25 @@ async fn handle_agent_response(
     prompt: &str,
     text: &str,
     session: Option<&Arc<Session>>,
+    files: &[StoredFile],
 ) -> RunOutcome {
     match classify_response(text) {
         ResponseKind::Failure(evidence) => {
-            fail_with_notice(state, job, evidence, "agent reported failure", ctx, session).await
+            fail_with_notice(
+                state,
+                job,
+                evidence,
+                "agent reported failure",
+                ctx,
+                session,
+                files,
+            )
+            .await
         }
         ResponseKind::Silent => {
-            let document = save_output(state, job, "agent", prompt, "[SILENT]")
-                .ok()
-                .map(|path| path.display().to_string());
+            if let Err(err) = save_output(state, job, "agent", prompt, "[SILENT]") {
+                log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
+            }
             let stamp = RunStamp {
                 success: true,
                 manual: ctx.manual,
@@ -552,21 +629,22 @@ async fn handle_agent_response(
                 error: None,
                 delivery_error: None,
             };
-            finish_run(state, job, stamp).await;
+            finish_run(state, job, ctx.execution_id, stamp).await;
             RunOutcome {
                 success: true,
-                final_response: None,
-                output_path: document,
-                delivery_outcome: Some(delivery::DeliveryOutcome::Skipped.label().to_string()),
+                delivery_outcome: Some(DeliveryOutcome::Skipped.label().to_string()),
                 detail: Some("agent answered with a silence token".to_string()),
                 ..RunOutcome::default()
             }
         }
         ResponseKind::Report(content) => {
-            let document = save_output(state, job, "agent", prompt, &content)
-                .ok()
-                .map(|path| path.display().to_string());
-            let delivery = state.cron.deliver_text(job, &content).await;
+            if let Err(err) = save_output(state, job, "agent", prompt, &content) {
+                log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
+            }
+            let body = response_body(state, job, &content);
+            let delivery =
+                notifications::deliver_cron(state, job, ctx.execution_id, &body, files, false)
+                    .await;
             let stamp = RunStamp {
                 success: true,
                 manual: ctx.manual,
@@ -575,11 +653,9 @@ async fn handle_agent_response(
                 error: None,
                 delivery_error: delivery.error(),
             };
-            finish_run(state, job, stamp).await;
+            finish_run(state, job, ctx.execution_id, stamp).await;
             RunOutcome {
                 success: true,
-                final_response: Some(content),
-                output_path: document,
                 delivery_outcome: Some(delivery.label().to_string()),
                 detail: Some(format!("agent run ({})", ctx.source)),
                 ..RunOutcome::default()
@@ -595,6 +671,7 @@ async fn fail_with_notice(
     detail: &str,
     ctx: &RunContext<'_>,
     session: Option<&Arc<Session>>,
+    files: &[StoredFile],
 ) -> RunOutcome {
     let cron = state.cron.clone();
     let error = error.into();
@@ -653,14 +730,17 @@ async fn fail_with_notice(
         .unwrap_or(1);
     let mut delivery = None;
     if action == IncidentAction::Alert && !retry_parked {
-        let text = delivery::failure_text(
+        let text = notifications::failure_text(
             job,
             &error,
             streak,
             cron.cfg.failure_nudge_threshold,
             quota_note.as_deref(),
         );
-        delivery = Some(cron.deliver_failure(job, &text).await);
+        let body = response_body(state, job, &text);
+        delivery = Some(
+            notifications::deliver_cron(state, job, ctx.execution_id, &body, files, true).await,
+        );
     }
 
     let stamp = RunStamp {
@@ -685,21 +765,20 @@ async fn fail_with_notice(
         );
     }
 
-    let document = save_output(state, job, "agent", "", &format!("[failed] {error}"))
-        .ok()
-        .map(|path| path.display().to_string());
+    if let Err(err) = save_output(state, job, "agent", "", &format!("[failed] {error}")) {
+        log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
+    }
     RunOutcome {
         success: false,
-        final_response: None,
-        output_path: document,
         error: Some(error),
         detail: Some(detail.to_string()),
         delivery_outcome: delivery.map(|outcome| outcome.label().to_string()),
         cancelled: false,
+        files: files.to_vec(),
     }
 }
 
-async fn finish_run(state: &Arc<AppState>, job: &CronJob, stamp: RunStamp<'_>) {
+async fn finish_run(state: &Arc<AppState>, job: &CronJob, execution_id: &str, stamp: RunStamp<'_>) {
     let cron = state.cron.clone();
     if let Err(err) = jobs::mark_job_run(&cron.jobs, &job.id, stamp) {
         log::warn!("记录 cron 运行结果失败（{}）: {err:#}", job.id);
@@ -732,7 +811,9 @@ async fn finish_run(state: &Arc<AppState>, job: &CronJob, stamp: RunStamp<'_>) {
                 if let Err(err) = save_output(state, job, "delivery_failure", "", &text) {
                     log::warn!("保存 cron 投递失败记录失败（{}）: {err:#}", job.id);
                 }
-                let outcome = cron.deliver_failure(job, &text).await;
+                let body = response_body(state, job, &text);
+                let outcome =
+                    notifications::deliver_cron(state, job, execution_id, &body, &[], true).await;
                 if let Some(error) = outcome.error() {
                     log::warn!("cron 投递失败告警也失败（{}）: {error}", job.id);
                 }
@@ -815,7 +896,7 @@ fn latest_own_output(output_root: &Path, job_id: &str) -> Option<PathBuf> {
     files.pop()
 }
 
-/// Tool subset for a cron session: job selection, minus messaging/clarify.
+/// Tool subset for a cron session: job selection, minus clarify.
 pub fn resolve_job_toolsets(job: &CronJob) -> Option<Vec<String>> {
     let base: Vec<String> = match job.enabled_toolsets.as_deref() {
         Some(names) => names.to_vec(),
@@ -827,7 +908,7 @@ pub fn resolve_job_toolsets(job: &CronJob) -> Option<Vec<String>> {
     let filtered = base
         .into_iter()
         .filter(|name| {
-            if name == "messaging" || name == "clarify" {
+            if name == "clarify" {
                 // Cron turns have no surface that can answer a question.
                 return false;
             }
@@ -844,18 +925,27 @@ enum TurnEnd {
     TimedOut(u64),
 }
 
+struct DriveOutcome {
+    end: TurnEnd,
+    files: Vec<StoredFile>,
+}
+
 async fn drive_turn(
     session: &Arc<Session>,
     rx: &mut tokio::sync::broadcast::Receiver<TurnEvent>,
     inactivity: Option<std::time::Duration>,
     turn_cancel: &CancellationToken,
     cancel: &CancellationToken,
-) -> TurnEnd {
+) -> DriveOutcome {
     let mut streamed = String::new();
+    let mut files: Vec<StoredFile> = Vec::new();
     let message_id = loop {
         if cancel.is_cancelled() {
             turn_cancel.cancel();
-            return TurnEnd::Interrupted(partial_text(&streamed));
+            return DriveOutcome {
+                end: TurnEnd::Interrupted(partial_text(&streamed)),
+                files,
+            };
         }
         let received = match inactivity {
             Some(limit) => {
@@ -864,7 +954,10 @@ async fn drive_turn(
                     Ok(event) => event,
                     Err(_) => {
                         turn_cancel.cancel();
-                        return TurnEnd::TimedOut(limit_secs);
+                        return DriveOutcome {
+                            end: TurnEnd::TimedOut(limit_secs),
+                            files,
+                        };
                     }
                 }
             }
@@ -879,16 +972,32 @@ async fn drive_turn(
                 continue;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                return TurnEnd::Failed("cron 回合事件通道关闭".to_string());
+                return DriveOutcome {
+                    end: TurnEnd::Failed("cron 回合事件通道关闭".to_string()),
+                    files,
+                };
             }
         };
         match event {
             TurnEvent::Text { text, .. } => streamed.push_str(&text),
+            TurnEvent::FileSent { file, .. } => {
+                if !files.iter().any(|existing| existing.id == file.id) {
+                    files.push(file);
+                }
+            }
             TurnEvent::Completed { message_id, .. } => break message_id,
             TurnEvent::Interrupted { reason, .. } => {
-                return TurnEnd::Interrupted(partial_text(&streamed).or(Some(reason)));
+                return DriveOutcome {
+                    end: TurnEnd::Interrupted(partial_text(&streamed).or(Some(reason))),
+                    files,
+                };
             }
-            TurnEvent::Failed { error, .. } => return TurnEnd::Failed(error),
+            TurnEvent::Failed { error, .. } => {
+                return DriveOutcome {
+                    end: TurnEnd::Failed(error),
+                    files,
+                };
+            }
             _ => {}
         }
     };
@@ -906,7 +1015,18 @@ async fn drive_turn(
                 .map(|message| message.content.clone())
         })
         .unwrap_or(streamed);
-    TurnEnd::Completed(text)
+    DriveOutcome {
+        end: TurnEnd::Completed(text),
+        files,
+    }
+}
+
+fn response_body(state: &Arc<AppState>, job: &CronJob, content: &str) -> String {
+    if job.wraps_response(&state.cron.cfg) {
+        notifications::wrap_response(job, content)
+    } else {
+        content.trim().to_string()
+    }
 }
 
 fn partial_text(streamed: &str) -> Option<String> {
@@ -1033,7 +1153,7 @@ mod tests {
 
         let tools = resolve_job_toolsets(&job).unwrap();
         assert!(tools.iter().any(|name| name == "cronjob"), "{tools:?}");
-        assert!(!tools.iter().any(|name| name == "messaging"), "{tools:?}");
+        assert!(tools.iter().any(|name| name == "messaging"), "{tools:?}");
         assert!(!tools.iter().any(|name| name == "clarify"), "{tools:?}");
         assert!(tools.iter().any(|name| name == "file"), "{tools:?}");
 
@@ -1073,6 +1193,7 @@ mod tests {
             last_delivery_error: None,
             last_failure: None,
             failure_streak: 0,
+            origin_channel: "local".to_string(),
             deliver: "local".to_string(),
             failure_deliver: None,
             catch_up: None,

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::attachments::StoredImage;
+use crate::channel::ChannelRoute;
 use crate::cron::service::CronService;
 use crate::paths::PishPaths;
 use crate::process::{ProcessRegistry, ProcessRequest};
@@ -35,7 +36,7 @@ pub mod todo;
 pub mod toolsets;
 
 pub type FileFuture = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
-pub type FileSender = Arc<dyn Fn(String, PathBuf) -> FileFuture + Send + Sync>;
+pub type FileSender = Arc<dyn Fn(i64, PathBuf) -> FileFuture + Send + Sync>;
 
 /// Runtime dependencies and per-turn state a tool call may use.
 pub struct ToolRuntime {
@@ -47,7 +48,7 @@ pub struct ToolRuntime {
     pub state: Arc<crate::daemon::AppState>,
     /// Tool names this turn's surface excludes; a spawned child inherits them.
     pub excluded_tools: Vec<&'static str>,
-    pub origin: Option<String>,
+    pub origin: Option<ChannelRoute>,
     pub cancel: CancellationToken,
     pub processes: ProcessRegistry,
     pub file_sender: Option<FileSender>,
@@ -56,6 +57,8 @@ pub struct ToolRuntime {
     /// conversation instead.
     pub vision: Option<Arc<Provider>>,
     pub pending_images: Mutex<Vec<StoredImage>>,
+    /// Files the agent sent this turn; persisted on the next assistant row.
+    pub pending_files: Mutex<Vec<crate::attachments::StoredFile>>,
     /// 当前 turn 内连续失败的 memory 操作数；成功一次归零。
     pub memory_failures: Mutex<u32>,
     /// Last moment the turn provably made progress; long tools keep the
@@ -80,6 +83,14 @@ impl ToolRuntime {
 
     pub fn take_pending_images(&self) -> Vec<StoredImage> {
         std::mem::take(&mut *self.pending_images.lock().expect("lock poisoned"))
+    }
+
+    pub fn queue_sent_file(&self, file: crate::attachments::StoredFile) {
+        self.pending_files.lock().expect("lock poisoned").push(file);
+    }
+
+    pub fn take_pending_files(&self) -> Vec<crate::attachments::StoredFile> {
+        std::mem::take(&mut *self.pending_files.lock().expect("lock poisoned"))
     }
 }
 
@@ -232,7 +243,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "send_file",
-            "Send a file to the current Telegram chat. Only available when the turn came from Telegram.",
+            "Send a file to the current chat as a downloadable attachment (Telegram or WebUI).",
             schema::<SendFileArgs>(),
         ),
         tool(
@@ -438,9 +449,9 @@ async fn terminal(runtime: &ToolRuntime, args: Value) -> String {
         Ok(args) => args,
         Err(err) => return tool_error(err),
     };
-    let command = match runtime.origin.as_deref() {
-        Some(origin) if !origin.is_empty() => shell_origin_prefix(origin) + &args.command,
-        _ => args.command,
+    let command = match runtime.origin.as_ref().map(ChannelRoute::shell_origin) {
+        Some(origin) => shell_origin_prefix(&origin) + &args.command,
+        None => args.command,
     };
     let timeout = Duration::from_secs(args.timeout.unwrap_or(180).clamp(1, 3600));
     let workdir = args
@@ -599,12 +610,6 @@ async fn send_file(runtime: &ToolRuntime, args: Value) -> String {
         Ok(args) => args,
         Err(err) => return tool_error(err),
     };
-    let Some(sender) = runtime.file_sender.as_ref() else {
-        return tool_error("当前入口不支持发送文件（仅 Telegram）");
-    };
-    let Some(origin) = runtime.origin.clone() else {
-        return tool_error("当前入口不支持发送文件（仅 Telegram）");
-    };
     let path = PathBuf::from(&args.path);
     let path = if path.is_absolute() {
         path
@@ -612,12 +617,44 @@ async fn send_file(runtime: &ToolRuntime, args: Value) -> String {
         runtime.workspace.join(path)
     };
     let path = std::fs::canonicalize(&path).unwrap_or(path);
-    tokio::select! {
-        _ = runtime.cancel.cancelled() => tool_error("已中断"),
-        result = sender(origin, path) => match result {
-            Ok(message) => message,
-            Err(err) => tool_error(format!("{err:#}")),
-        },
+    match runtime.origin.as_ref() {
+        Some(ChannelRoute::WebUi { .. }) => {
+            let paths = runtime.paths.clone();
+            let session_id = runtime.session.id.clone();
+            let file_path = path.clone();
+            let stored = tokio::select! {
+                _ = runtime.cancel.cancelled() => return tool_error("已中断"),
+                result = tokio::task::spawn_blocking(move || {
+                    crate::attachments::store_sent_file(&paths, &session_id, &file_path)
+                }) => match result {
+                    Ok(Ok(file)) => file,
+                    Ok(Err(err)) => return tool_error(format!("{err:#}")),
+                    Err(err) => return tool_error(format!("保存发送文件失败: {err}")),
+                },
+            };
+            runtime.queue_sent_file(stored.clone());
+            tool_ok(json!({
+                "ok": true,
+                "sent": true,
+                "name": stored.name,
+                "size": stored.size,
+                "mime": stored.mime,
+            }))
+        }
+        Some(ChannelRoute::Telegram { chat_id }) => {
+            let Some(sender) = runtime.file_sender.as_ref() else {
+                return tool_error("当前入口不支持发送文件");
+            };
+            let chat_id = *chat_id;
+            tokio::select! {
+                _ = runtime.cancel.cancelled() => tool_error("已中断"),
+                result = sender(chat_id, path) => match result {
+                    Ok(message) => message,
+                    Err(err) => tool_error(format!("{err:#}")),
+                },
+            }
+        }
+        Some(ChannelRoute::Local) | None => tool_error("当前入口不支持发送文件"),
     }
 }
 
@@ -833,6 +870,65 @@ mod tests {
             timeout_budget("clarify", &json!({}), Duration::from_secs(300)),
             Duration::from_secs(330)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_file_routes_by_typed_origin() {
+        use crate::channel::ChannelRoute;
+
+        let server = crate::turn_loop::test_support::spawn(Vec::new()).await;
+        let harness = crate::turn_loop::test_support::harness(server.port, |_| {}).await;
+        let source = harness.dir.join("ws").join("report.txt");
+        std::fs::write(&source, "测试文件报告内容").unwrap();
+
+        let mut runtime = harness.runtime();
+        runtime.origin = Some(ChannelRoute::WebUi {
+            session_id: runtime.session.id.clone(),
+        });
+        let response = send_file(&runtime, json!({"path": "report.txt"})).await;
+        let value: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["ok"], true, "{response}");
+        let pending = runtime.take_pending_files();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].name, "report.txt");
+        let (stored, data) = crate::attachments::load_upload(
+            &harness.state.paths,
+            &runtime.session.id,
+            &pending[0].id,
+        )
+        .unwrap();
+        assert_eq!(stored.name, "report.txt");
+        assert_eq!(data, "测试文件报告内容".as_bytes());
+
+        let sent = Arc::new(Mutex::new(Vec::<(i64, PathBuf)>::new()));
+        let sent_by_sender = sent.clone();
+        runtime.origin = Some(ChannelRoute::Telegram { chat_id: 42 });
+        runtime.file_sender = Some(Arc::new(move |chat_id, path| {
+            sent_by_sender
+                .lock()
+                .expect("lock poisoned")
+                .push((chat_id, path));
+            Box::pin(async { Ok("已发送".to_string()) })
+        }));
+        let response = send_file(&runtime, json!({"path": "report.txt"})).await;
+        assert_eq!(response, "已发送");
+        let recorded = sent.lock().expect("lock poisoned").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, 42);
+        assert_eq!(recorded[0].1, std::fs::canonicalize(&source).unwrap());
+        assert!(runtime.take_pending_files().is_empty());
+
+        // Telegram without a sender and non-WebUI/Telegram routes fail explicitly.
+        runtime.file_sender = None;
+        let response = send_file(&runtime, json!({"path": "report.txt"})).await;
+        assert!(response.contains("当前入口不支持发送文件"), "{response}");
+        runtime.origin = Some(ChannelRoute::Local);
+        let response = send_file(&runtime, json!({"path": "report.txt"})).await;
+        assert!(response.contains("当前入口不支持发送文件"), "{response}");
+        runtime.origin = None;
+        let response = send_file(&runtime, json!({"path": "report.txt"})).await;
+        assert!(response.contains("当前入口不支持发送文件"), "{response}");
+        harness.cleanup();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

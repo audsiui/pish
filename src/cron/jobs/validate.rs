@@ -1,15 +1,15 @@
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
+use crate::channel::DeliveryTarget;
 use crate::tools::toolsets;
 
-use super::lifecycle::TelegramChannel;
 use super::record::CronJob;
 
 pub(crate) fn validate_job(
     job: &CronJob,
     all: &[CronJob],
-    telegram: TelegramChannel,
+    telegram_configured: bool,
     scripts_dir: &Path,
 ) -> Result<()> {
     if job.payload_is_empty() {
@@ -59,14 +59,21 @@ pub(crate) fn validate_job(
             .parse::<chrono_tz::Tz>()
             .map_err(|_| anyhow::anyhow!("未知时区 {timezone}（需要 IANA 名称）"))?;
     }
-    for (label, value) in [
-        ("deliver", job.deliver_target()),
-        ("failure_deliver", job.failure_target()),
-    ] {
-        if !matches!(value, "telegram" | "local") {
-            bail!("{label} 只能是 telegram 或 local: {value}");
-        }
-        if value == "telegram" && !telegram.is_configured() {
+    let mut targets = vec![("deliver", job.deliver.trim())];
+    if let Some(value) = job
+        .failure_deliver
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        targets.push(("failure_deliver", value));
+    }
+    for (label, value) in targets {
+        let target = match DeliveryTarget::parse(value) {
+            Ok(target) => target,
+            Err(_) => bail!("{label} 只能是 telegram、local 或 webui: {value}"),
+        };
+        if target == DeliveryTarget::Telegram && !telegram_configured {
             bail!("{label}=telegram 需要先配置 Telegram bot token 与白名单用户");
         }
     }

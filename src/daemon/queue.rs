@@ -1,4 +1,5 @@
 use super::*;
+use crate::channel::ChannelRoute;
 
 pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first: QueuedPrompt) {
     let mut next = Some(first);
@@ -108,6 +109,8 @@ pub(crate) async fn submit_turn(
         }
     };
     let paused = session.is_queue_paused();
+    let files_json = crate::attachments::stored_files_json(&input.attachments);
+    let origin_wire = input.origin.as_ref().map(ChannelRoute::as_wire);
     let (row, created) = state
         .sessions
         .store()
@@ -116,9 +119,10 @@ pub(crate) async fn submit_turn(
             session_id: &session.id,
             submission_id: &submission_id,
             text: &input.text,
-            origin: input.origin.as_deref(),
+            origin: origin_wire.as_deref(),
             kind: kind.as_str(),
             images_json: &images_json,
+            files_json: files_json.as_deref(),
         })
         .await
         .map_err(|err| {
@@ -164,7 +168,7 @@ pub(crate) async fn submit_turn(
     };
     match session.begin_or_enqueue(prompt, placement, state.config.max_queued_prompts) {
         Ok(StartOutcome::Started(prompt)) => {
-            spawn_run_queue(state, session.clone(), prompt);
+            spawn_run_queue(state, session.clone(), *prompt);
             Ok(SubmitOutcome {
                 admission_id: row.id,
                 turn_id,
@@ -267,33 +271,51 @@ pub(crate) async fn restore_queued_admissions_with(
             }
         };
         let (events, rx) = turn_events();
-        if let Some(chat_id) = admission
+        let mut deferred_rx = Some(rx);
+        let origin = admission
             .origin
             .as_deref()
-            .and_then(|origin| origin.strip_prefix("telegram:"))
-            .and_then(|chat| chat.parse::<i64>().ok())
+            .and_then(ChannelRoute::parse_wire);
+        if let Some(ChannelRoute::Telegram { chat_id }) = origin.as_ref()
             && state.config.telegram.enabled()
+            && let Some(rx) = deferred_rx.take()
         {
             tokio::spawn(telegram_queue_delivery_owned(
                 state.clone(),
                 session.clone(),
-                chat_id,
+                *chat_id,
                 rx,
                 sender.clone(),
             ));
+        }
+        if matches!(origin.as_ref(), Some(ChannelRoute::WebUi { .. }))
+            && state.config.webui.enabled()
+            && let Some(rx) = deferred_rx.take()
+        {
+            let attachments =
+                crate::attachments::parse_stored_files(admission.files_json.as_deref());
+            let notice = matches!(admission.kind.as_str(), "notice" | "subagent_notice");
+            crate::webui::spawn_turn_bridge(
+                state.clone(),
+                session.clone(),
+                admission.text.clone(),
+                attachments,
+                notice,
+                rx,
+            );
         }
         let kind = PromptKind::parse(&admission.kind);
         let placement = match kind {
             PromptKind::Notice | PromptKind::SubagentNotice => QueuePlacement::FrontNotice,
             PromptKind::User => QueuePlacement::Back,
         };
-        // Restored turns come from a durable queue: only a Telegram origin has a
-        // live surface (the bot), and only while it is enabled.
-        let restored_interactive = admission
-            .origin
-            .as_deref()
-            .is_some_and(|origin| origin.starts_with("telegram:"))
-            && state.config.telegram.enabled();
+        // Restored turns come from a durable queue: a live surface exists only
+        // while its channel adapter is enabled.
+        let restored_interactive = match origin.as_ref() {
+            Some(ChannelRoute::Telegram { .. }) => state.config.telegram.enabled(),
+            Some(ChannelRoute::WebUi { .. }) => state.config.webui.enabled(),
+            Some(ChannelRoute::Local) | None => false,
+        };
         if restored_interactive {
             session.set_clarify_available(true);
         }
@@ -303,7 +325,11 @@ pub(crate) async fn restore_queued_admissions_with(
             input: TurnInput {
                 text: admission.text.clone(),
                 images,
-                origin: admission.origin.clone(),
+                attachments: crate::attachments::parse_stored_files(
+                    admission.files_json.as_deref(),
+                ),
+                background: matches!(kind, PromptKind::Notice | PromptKind::SubagentNotice),
+                origin: origin.clone(),
                 origin_message_id: None,
                 clarify: restored_interactive,
             },
@@ -314,7 +340,7 @@ pub(crate) async fn restore_queued_admissions_with(
         };
         match session.begin_or_enqueue(prompt, placement, state.config.max_queued_prompts) {
             Ok(StartOutcome::Started(prompt)) => {
-                spawn_run_queue(state.clone(), session.clone(), prompt);
+                spawn_run_queue(state.clone(), session.clone(), *prompt);
             }
             Ok(StartOutcome::Queued) => {}
             Err(err) => {

@@ -1,9 +1,10 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
 use teloxide::types::MessageId;
 
+use crate::channel::ChannelRoute;
 use crate::compress;
 use crate::compression;
 use crate::compression::CompactionPhase;
@@ -187,6 +188,8 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             None,
             MessageMeta {
                 attachments_json,
+                files_json: crate::attachments::stored_files_json(&ctx.input.attachments),
+                finish_reason: ctx.input.background.then(|| "notice".to_string()),
                 ..Default::default()
             },
         )
@@ -206,7 +209,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     }
     // A session may already carry synthetic preset turns; the title is still
     // derived from the first real user message because the title starts empty.
-    if !session.is_subagent() && session.info().title.trim().is_empty() {
+    if !session.is_subagent() && !ctx.input.background && session.info().title.trim().is_empty() {
         let title = derive_title(&stored_text);
         if let Err(err) = session.set_title(&store, &title).await {
             log::warn!("设置会话标题失败: {err:#}");
@@ -292,11 +295,11 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         // One snapshot per round: prune, compress, and the request itself all
         // budget against the same view of the history. The platform note is
         // request-only; the session keeps its bare prompt.
-        let note_tokens = crate::prompt::platform_note(ctx.input.origin.as_deref(), session.cron())
+        let note_tokens = crate::prompt::platform_note(ctx.input.origin.as_ref(), session.cron())
             .map_or(0, compress::estimate_tokens_rough);
         let mut system_prompt = crate::prompt::request_system_prompt(
             session.system_prompt(),
-            ctx.input.origin.as_deref(),
+            ctx.input.origin.as_ref(),
             session.cron(),
         );
         let mut history = session.messages_snapshot();
@@ -318,7 +321,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         if state.compression_attempts != attempts_before {
             system_prompt = crate::prompt::request_system_prompt(
                 session.system_prompt(),
-                ctx.input.origin.as_deref(),
+                ctx.input.origin.as_ref(),
                 session.cron(),
             );
             tokens = tokens.saturating_add(note_tokens);
@@ -470,7 +473,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                     .await;
                 let system_prompt = crate::prompt::request_system_prompt(
                     session.system_prompt(),
-                    origin.as_deref(),
+                    origin.as_ref(),
                     session.cron(),
                 );
                 let calls = session.tool_call_cache();
@@ -600,22 +603,23 @@ pub(crate) fn build_runtime(
     let telegram_config = ctx.state.config.telegram.clone();
     let file_client = ctx.state.telegram_client.get().cloned();
     let origin_message_id = ctx.input.origin_message_id;
-    let file_sender: tools::FileSender = Arc::new(move |origin, path| {
-        let config = telegram_config.clone();
-        let client = file_client.clone();
-        Box::pin(async move {
-            let client = client.ok_or_else(|| {
-                anyhow::anyhow!("Telegram 客户端未初始化（daemon 启动时 telegram 未启用）")
-            })?;
-            let chat = origin
-                .strip_prefix("telegram:")
-                .ok_or_else(|| anyhow::anyhow!("只有 Telegram 入口支持发送文件"))?;
-            let chat_id = chat.parse::<i64>().context("无效的 Telegram chat id")?;
-            let reply_to = origin_message_id.map(MessageId);
-            crate::telegram::send_file(&client, &config, chat_id, &path, reply_to).await?;
-            Ok(format!("已发送文件: {}", path.display()))
-        })
-    });
+    let file_sender: Option<tools::FileSender> =
+        if matches!(ctx.input.origin, Some(ChannelRoute::Telegram { .. })) {
+            Some(Arc::new(move |chat_id: i64, path: PathBuf| {
+                let config = telegram_config.clone();
+                let client = file_client.clone();
+                Box::pin(async move {
+                    let client = client.ok_or_else(|| {
+                        anyhow::anyhow!("Telegram 客户端未初始化（daemon 启动时 telegram 未启用）")
+                    })?;
+                    let reply_to = origin_message_id.map(MessageId);
+                    crate::telegram::send_file(&client, &config, chat_id, &path, reply_to).await?;
+                    Ok(format!("已发送文件: {}", path.display()))
+                })
+            }))
+        } else {
+            None
+        };
     let vision = ctx
         .state
         .config
@@ -632,10 +636,11 @@ pub(crate) fn build_runtime(
         origin: ctx.input.origin.clone(),
         cancel: ctx.cancel.clone(),
         processes: ctx.state.processes.clone(),
-        file_sender: Some(file_sender),
+        file_sender,
         cron: ctx.state.cron.clone(),
         vision,
         pending_images: std::sync::Mutex::new(Vec::new()),
+        pending_files: std::sync::Mutex::new(Vec::new()),
         memory_failures: std::sync::Mutex::new(0),
         activity,
         events: ctx.events.clone(),

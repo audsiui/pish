@@ -10,50 +10,50 @@ use super::record::{
 use super::store::Jobs;
 use super::validate::validate_job;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TelegramChannel {
-    Configured,
-    Unconfigured,
-}
-
-impl TelegramChannel {
-    pub fn from_enabled(enabled: bool) -> Self {
-        if enabled {
-            Self::Configured
-        } else {
-            Self::Unconfigured
-        }
-    }
-
-    pub fn is_configured(self) -> bool {
-        self == Self::Configured
-    }
-}
-
-pub fn default_deliver(telegram: TelegramChannel) -> String {
-    if telegram.is_configured() {
-        "telegram".to_string()
-    } else {
-        "local".to_string()
-    }
-}
-
-/// Accept `telegram:<id>` from old clients, normalize to the single channel name.
+/// Accept legacy channel prefixes and normalize to a canonical target name.
 pub fn normalize_deliver(value: &str) -> String {
     let value = value.trim();
     if value.is_empty() {
         return String::new();
     }
-    if value.starts_with("telegram:") || value.eq_ignore_ascii_case("telegram") {
+    let lower = value.to_ascii_lowercase();
+    if lower == "telegram" || lower.starts_with("telegram:") {
         return "telegram".to_string();
     }
-    if value.eq_ignore_ascii_case("local") {
+    if lower == "local" {
         return "local".to_string();
+    }
+    if lower == "webui" || lower.starts_with("webui:") {
+        return "webui".to_string();
     }
     value.to_string()
 }
 
-pub fn create_job(jobs: &Jobs, telegram: TelegramChannel, new: NewJob) -> Result<CronJob> {
+pub(super) fn canonical_origin(value: &str) -> Option<&'static str> {
+    match normalize_deliver(value).as_str() {
+        "webui" => Some("webui"),
+        "telegram" => Some("telegram"),
+        "local" => Some("local"),
+        _ => None,
+    }
+}
+
+pub(super) fn origin_from_deliver(deliver: &str) -> &'static str {
+    match deliver {
+        "webui" => "webui",
+        "telegram" => "telegram",
+        _ => "local",
+    }
+}
+
+pub(super) fn default_deliver_for_origin(origin: &str) -> String {
+    match origin {
+        "webui" | "telegram" | "local" => origin.to_string(),
+        _ => "local".to_string(),
+    }
+}
+
+pub fn create_job(jobs: &Jobs, new: NewJob, telegram_configured: bool) -> Result<CronJob> {
     let zone = match new
         .timezone
         .as_deref()
@@ -98,10 +98,18 @@ pub fn create_job(jobs: &Jobs, telegram: TelegramChannel, new: NewJob) -> Result
             _ => None,
         }
     };
-    let deliver = match new.deliver.as_deref() {
-        Some(value) if !value.trim().is_empty() => normalize_deliver(value),
-        _ => default_deliver(telegram),
-    };
+    let requested_deliver = new
+        .deliver
+        .as_deref()
+        .map(normalize_deliver)
+        .filter(|value| !value.is_empty());
+    let origin_channel = new
+        .origin_channel
+        .as_deref()
+        .and_then(canonical_origin)
+        .unwrap_or_else(|| origin_from_deliver(requested_deliver.as_deref().unwrap_or("")))
+        .to_string();
+    let deliver = requested_deliver.unwrap_or_else(|| default_deliver_for_origin(&origin_channel));
     let failure_deliver = new
         .failure_deliver
         .as_deref()
@@ -139,6 +147,7 @@ pub fn create_job(jobs: &Jobs, telegram: TelegramChannel, new: NewJob) -> Result
         last_delivery_error: None,
         last_failure: None,
         failure_streak: 0,
+        origin_channel,
         deliver,
         failure_deliver,
         catch_up: new.catch_up,
@@ -165,7 +174,7 @@ pub fn create_job(jobs: &Jobs, telegram: TelegramChannel, new: NewJob) -> Result
     }
 
     jobs.update(|all| {
-        validate_job(&job, all, telegram, jobs.scripts_dir())?;
+        validate_job(&job, all, telegram_configured, jobs.scripts_dir())?;
         if all.iter().any(|other| other.id == job.id) {
             bail!("cron job id 冲突: {}", job.id);
         }
@@ -177,7 +186,7 @@ pub fn create_job(jobs: &Jobs, telegram: TelegramChannel, new: NewJob) -> Result
 
 pub fn update_job(
     jobs: &Jobs,
-    telegram: TelegramChannel,
+    telegram_configured: bool,
     id_or_name: &str,
     patch: JobPatch,
 ) -> Result<CronJob> {
@@ -222,10 +231,11 @@ pub fn update_job(
             job.skills = skills;
         }
         if let Some(deliver) = patch.deliver.as_deref() {
-            job.deliver = if deliver.trim().is_empty() {
-                default_deliver(telegram)
+            let normalized = normalize_deliver(deliver);
+            job.deliver = if normalized.is_empty() {
+                default_deliver_for_origin(&job.origin_channel)
             } else {
-                normalize_deliver(deliver)
+                normalized
             };
         }
         if let Some(failure) = patch.failure_deliver.as_deref() {
@@ -321,7 +331,7 @@ pub fn update_job(
             }
         }
 
-        validate_job(&job, all, telegram, jobs.scripts_dir())?;
+        validate_job(&job, all, telegram_configured, jobs.scripts_dir())?;
         normalize_record(&mut job, jobs.default_zone());
         all[index] = job.clone();
         Ok(job)

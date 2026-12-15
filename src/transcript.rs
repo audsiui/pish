@@ -93,6 +93,16 @@ pub(crate) fn build_api_messages(
         match row.role.as_str() {
             "user" => {
                 let mut content = row.content.clone();
+                for file in crate::attachments::parse_stored_files(row.files_json.as_deref()) {
+                    if file.is_image() {
+                        continue;
+                    }
+                    let path = file.path.as_deref().unwrap_or(&file.id);
+                    content.push_str(&format!(
+                        "\n\n[Attached file: {} (path: {})]",
+                        file.name, path
+                    ));
+                }
                 let mut attached: Vec<&ImageData> = Vec::new();
                 let stored =
                     crate::attachments::parse_stored_images(row.attachments_json.as_deref());
@@ -421,6 +431,8 @@ fn flush_missing_tool_results(
                 None,
             ) as i64),
             image_count: 0,
+            is_preset: false,
+            files_json: None,
         }));
     }
 }

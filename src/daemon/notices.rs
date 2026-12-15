@@ -1,4 +1,5 @@
 use super::*;
+use crate::channel::ChannelRoute;
 
 pub(crate) async fn notice_consumer(
     state: Arc<AppState>,
@@ -100,6 +101,8 @@ pub(crate) async fn start_notice_turn(
     let input = TurnInput {
         text: text.clone(),
         images: Vec::new(),
+        attachments: Vec::new(),
+        background: true,
         origin: origin.clone(),
         origin_message_id: None,
         // A notice turn has no viewer that could answer (see PromptKind::Notice).
@@ -108,7 +111,7 @@ pub(crate) async fn start_notice_turn(
     // A paused session has an unresolved turn: queue the notice durably and
     // skip delivery, because no live frontend is waiting for it.
     if session.is_queue_paused() {
-        let (events, _rx) = turn_events();
+        let (events, rx) = turn_events();
         if let Err(err) = submit_turn(
             state.clone(),
             session.clone(),
@@ -125,6 +128,18 @@ pub(crate) async fn start_notice_turn(
                 session.push_notice(notice);
             }
             return Err(err);
+        }
+        if matches!(origin.as_ref(), Some(ChannelRoute::WebUi { .. }))
+            && state.config.webui.enabled()
+        {
+            crate::webui::spawn_turn_bridge(
+                state.clone(),
+                session.clone(),
+                text,
+                Vec::new(),
+                true,
+                rx,
+            );
         }
         return Ok(delivery_ids);
     }
@@ -148,13 +163,17 @@ pub(crate) async fn start_notice_turn(
     }
     // Start the wire consumer only after the admission is durable; otherwise a
     // cancelled or failed enqueue still sends the fallback to the user.
-    tokio::spawn(deliver_notice_events(
-        state.clone(),
-        session,
-        origin,
-        text,
-        rx,
-    ));
+    if matches!(origin.as_ref(), Some(ChannelRoute::WebUi { .. })) && state.config.webui.enabled() {
+        crate::webui::spawn_turn_bridge(state.clone(), session.clone(), text, Vec::new(), true, rx);
+    } else {
+        tokio::spawn(deliver_notice_events(
+            state.clone(),
+            session,
+            origin,
+            text,
+            rx,
+        ));
+    }
     Ok(delivery_ids)
 }
 
@@ -306,15 +325,11 @@ pub(crate) async fn telegram_queue_delivery_with(
 pub(crate) async fn deliver_notice_events(
     state: Arc<AppState>,
     session: Arc<Session>,
-    origin: Option<String>,
+    origin: Option<ChannelRoute>,
     fallback: String,
     mut rx: tokio::sync::broadcast::Receiver<TurnEvent>,
 ) {
-    let Some(chat_id) = origin
-        .as_deref()
-        .and_then(|origin| origin.strip_prefix("telegram:"))
-        .and_then(|chat| chat.parse::<i64>().ok())
-    else {
+    let Some(chat_id) = origin.as_ref().and_then(ChannelRoute::telegram_chat_id) else {
         while let Ok(_) | Err(RecvError::Lagged(_)) = rx.recv().await {}
         log::info!("后台进程通知（无 Telegram 投递）: {fallback}");
         return;
@@ -401,11 +416,12 @@ pub(crate) async fn deliver_notice(state: &AppState, chat_id: i64, text: &str) {
 /// Review summaries are display-only: they use the outbox directly instead of
 /// becoming a notice turn (which would spend another model call). Only a
 /// Telegram origin has a display channel; other origins go to the log.
-pub(crate) async fn deliver_review_summary(state: &AppState, origin: Option<&str>, text: &str) {
-    if let Some(chat_id) = origin
-        .and_then(|origin| origin.strip_prefix("telegram:"))
-        .and_then(|chat| chat.parse::<i64>().ok())
-    {
+pub(crate) async fn deliver_review_summary(
+    state: &AppState,
+    origin: Option<&ChannelRoute>,
+    text: &str,
+) {
+    if let Some(chat_id) = origin.and_then(ChannelRoute::telegram_chat_id) {
         deliver_notice(state, chat_id, text).await;
     } else {
         log::info!("自审摘要（无投递通道）: {text}");

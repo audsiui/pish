@@ -7,6 +7,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::channel::ChannelRoute;
 use crate::daemon::AppState;
 use crate::session::{
     PromptKind, QueuePlacement, QueuedPrompt, Session, SessionInfo, SessionNotice, StartOutcome,
@@ -25,7 +26,7 @@ pub(crate) struct RunSeed {
     pub task_index: usize,
     pub goal: String,
     pub context: Option<String>,
-    pub origin: Option<String>,
+    pub origin: Option<ChannelRoute>,
     pub cancel: CancellationToken,
 }
 
@@ -36,7 +37,7 @@ pub(crate) async fn supervise(
     state: Arc<AppState>,
     delegation_id: String,
     parent: Arc<Session>,
-    parent_origin: Option<String>,
+    parent_origin: Option<ChannelRoute>,
     seeds: Vec<RunSeed>,
     options: TurnOptions,
     _permit: OwnedSemaphorePermit,
@@ -201,6 +202,8 @@ async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) ->
     let input = TurnInput {
         text: task_message(&seed.goal, seed.context.as_deref()),
         images: Vec::new(),
+        attachments: Vec::new(),
+        background: false,
         origin: seed.origin.clone(),
         origin_message_id: None,
         clarify: false,
@@ -216,6 +219,7 @@ async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) ->
     };
     let outcome = match seed.child.begin_or_enqueue(prompt, QueuePlacement::Back, 1) {
         Ok(StartOutcome::Started(prompt)) => {
+            let prompt = *prompt;
             crate::daemon::run_turn_once(
                 state.clone(),
                 seed.child.clone(),

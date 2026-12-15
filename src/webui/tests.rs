@@ -1,0 +1,1350 @@
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Config, CronConfig, TelegramConfig};
+use crate::cron::jobs::{self, NewJob};
+use crate::cron::service::{CronService, CronTrigger};
+use crate::daemon::{AdapterHealth, AppState};
+use crate::notifications::NewNotification;
+use crate::paths::PishPaths;
+use crate::process::ProcessRegistry;
+use crate::session::SessionManager;
+use crate::store::{MessageMeta, MessageRow, Store};
+use crate::update::UpdateInfo;
+use crate::webui::auth::{self, AuthState};
+use crate::webui::gateway;
+use crate::webui::hub::WebuiHub;
+use crate::webui::protocol::{
+    AssistantPart, AssistantState, AttachmentInfo, AttachmentKind, ChatMessage, ClarifyReason,
+    ClarifyState, ConversationEvent, ConversationMeta, NoticeTone, ToolStatus, UserMessage,
+    UserRole,
+};
+use crate::webui::view;
+
+#[test]
+fn auth_sessions_and_single_use_tickets() {
+    let auth = AuthState::new("secret-token".to_string());
+    assert!(auth.token_matches(" secret-token "));
+    assert!(!auth.token_matches("wrong"));
+    assert!(!auth.token_matches(""));
+
+    let session = auth.create_session();
+    assert!(auth.verify_session(&session));
+    auth.remove_session(&session);
+    assert!(!auth.verify_session(&session));
+
+    let (ticket, ttl) = auth.mint_ticket();
+    assert_eq!(ttl, 30);
+    assert!(auth.consume_ticket(&ticket));
+    assert!(!auth.consume_ticket(&ticket));
+    assert!(!auth.consume_ticket("missing"));
+}
+
+#[test]
+fn host_and_origin_guard_checks_loopback_and_remote() {
+    assert!(auth::host_and_origin_allowed(
+        Some("127.0.0.1:8787"),
+        Some("http://127.0.0.1:8787"),
+        true
+    ));
+    assert!(auth::host_and_origin_allowed(
+        Some("127.0.0.1:8787"),
+        Some("http://localhost:5173"),
+        true
+    ));
+    assert!(!auth::host_and_origin_allowed(
+        Some("127.0.0.1:8787"),
+        Some("https://evil.example"),
+        true
+    ));
+    assert!(!auth::host_and_origin_allowed(
+        Some("evil.example"),
+        Some("http://evil.example"),
+        true
+    ));
+    assert!(auth::host_and_origin_allowed(
+        Some("pish.example:8787"),
+        Some("https://pish.example:8787"),
+        false
+    ));
+    assert!(!auth::host_and_origin_allowed(
+        Some("pish.example:8787"),
+        Some("https://evil.example:8787"),
+        false
+    ));
+    assert!(auth::host_and_origin_allowed(
+        Some("pish.example:8787"),
+        None,
+        false
+    ));
+}
+
+#[test]
+fn hub_tracks_replay_window_and_live_parts() {
+    let hub = WebuiHub::new();
+    let id = "conv-1";
+    hub.publish_event(
+        id,
+        ConversationEvent::UserMessage {
+            message: UserMessage {
+                id: "u1".to_string(),
+                role: UserRole::User,
+                text: "hello".to_string(),
+                at: "2026-01-01T00:00:00Z".to_string(),
+                attachments: Vec::new(),
+            },
+        },
+    );
+    hub.publish_event(
+        id,
+        ConversationEvent::AssistantStarted {
+            message_id: "a1".to_string(),
+            turn_id: "t1".to_string(),
+        },
+    );
+    hub.publish_event(
+        id,
+        ConversationEvent::TextDelta {
+            message_id: "a1".to_string(),
+            delta: "hi".to_string(),
+        },
+    );
+    hub.publish_event(
+        id,
+        ConversationEvent::TextDelta {
+            message_id: "a1".to_string(),
+            delta: " there".to_string(),
+        },
+    );
+
+    let (latest, replay, gap) = hub.subscribe_cursor(id, Some(1));
+    assert_eq!(latest, 4);
+    assert!(!gap);
+    assert_eq!(
+        replay.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+
+    let (_, replay, gap) = hub.subscribe_cursor(id, Some(0));
+    assert!(!gap);
+    assert_eq!(replay.len(), 4);
+
+    let live = hub.live(id).expect("live conversation");
+    assert_eq!(live.assistant.id, "a1");
+    match &live.assistant.parts[0] {
+        AssistantPart::Text { text } => assert_eq!(text, "hi there"),
+        other => panic!("unexpected part: {other:?}"),
+    }
+
+    hub.publish_event(
+        id,
+        ConversationEvent::AttachmentAdded {
+            message_id: "a1".to_string(),
+            attachment: AttachmentInfo {
+                id: "f1".to_string(),
+                name: "report.txt".to_string(),
+                mime: "text/plain".to_string(),
+                size: 5,
+                kind: AttachmentKind::File,
+                url: "/api/conversations/conv-1/attachments/f1".to_string(),
+                width: None,
+                height: None,
+            },
+        },
+    );
+    assert_eq!(hub.live(id).unwrap().assistant.attachments.len(), 1);
+
+    for _ in 0..600 {
+        hub.publish_event(id, ConversationEvent::QueueUpdated { queue: Vec::new() });
+    }
+    let (latest, replay, gap) = hub.subscribe_cursor(id, Some(1));
+    assert!(latest > 600);
+    assert!(gap);
+    assert!(replay.is_empty());
+
+    hub.publish_event(
+        id,
+        ConversationEvent::Completed {
+            message_id: "a1".to_string(),
+        },
+    );
+    assert!(hub.live(id).is_none());
+}
+
+#[test]
+fn history_messages_merge_tool_rows_and_reasoning() {
+    let user = MessageRow {
+        id: "u1".to_string(),
+        role: "user".to_string(),
+        content: "check the repo".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        ..Default::default()
+    };
+    let assistant_tool = MessageRow {
+        id: "a1".to_string(),
+        role: "assistant".to_string(),
+        content: "running shell".to_string(),
+        tool_calls: Some(r#"[{"id":"call-1","name":"shell","arguments":"{}"}]"#.to_string()),
+        reasoning_content: Some("thinking".to_string()),
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+        ..Default::default()
+    };
+    let tool_result = MessageRow {
+        id: "t1".to_string(),
+        role: "tool".to_string(),
+        content: "repo contents".to_string(),
+        tool_call_id: Some("call-1".to_string()),
+        tool_status: Some("ok".to_string()),
+        tool_duration_ms: Some(42),
+        created_at: "2026-01-01T00:00:02Z".to_string(),
+        ..Default::default()
+    };
+    let assistant_final = MessageRow {
+        id: "a2".to_string(),
+        role: "assistant".to_string(),
+        content: "all done".to_string(),
+        created_at: "2026-01-01T00:00:03Z".to_string(),
+        ..Default::default()
+    };
+
+    let messages = view::history_messages(&[
+        Arc::new(user),
+        Arc::new(assistant_tool),
+        Arc::new(tool_result),
+        Arc::new(assistant_final),
+    ]);
+    assert_eq!(messages.len(), 2);
+    let ChatMessage::Assistant(assistant) = &messages[1] else {
+        panic!("expected assistant message");
+    };
+    assert_eq!(assistant.id, "a1");
+    assert_eq!(assistant.parts.len(), 4);
+    assert!(matches!(
+        &assistant.parts[0],
+        AssistantPart::Reasoning { text, .. } if text == "thinking"
+    ));
+    assert!(matches!(
+        &assistant.parts[1],
+        AssistantPart::Text { text } if text == "running shell"
+    ));
+    match &assistant.parts[2] {
+        AssistantPart::Tool {
+            call_id,
+            name,
+            status,
+            duration_ms,
+            preview,
+            ..
+        } => {
+            assert_eq!(call_id, "call-1");
+            assert_eq!(name, "shell");
+            assert_eq!(*status, ToolStatus::Ok);
+            assert_eq!(*duration_ms, Some(42));
+            assert_eq!(preview.as_deref(), Some("repo contents"));
+        }
+        other => panic!("unexpected tool part: {other:?}"),
+    }
+    assert!(matches!(
+        &assistant.parts[3],
+        AssistantPart::Text { text } if text == "all done"
+    ));
+}
+
+#[test]
+fn history_messages_strip_partial_markers() {
+    let interrupted = MessageRow {
+        id: "a1".to_string(),
+        role: "assistant".to_string(),
+        content: "partial answer\n\n[interrupted]".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        ..Default::default()
+    };
+    let next_user = MessageRow {
+        id: "u1".to_string(),
+        role: "user".to_string(),
+        content: "try again".to_string(),
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+        ..Default::default()
+    };
+    let failed = MessageRow {
+        id: "a2".to_string(),
+        role: "assistant".to_string(),
+        content: "failed answer\n\n[failed]".to_string(),
+        created_at: "2026-01-01T00:00:02Z".to_string(),
+        ..Default::default()
+    };
+    let messages =
+        view::history_messages(&[Arc::new(interrupted), Arc::new(next_user), Arc::new(failed)]);
+    assert_eq!(messages.len(), 3);
+    let ChatMessage::Assistant(first) = &messages[0] else {
+        panic!("expected assistant message");
+    };
+    assert_eq!(first.state, AssistantState::Interrupted);
+    assert_eq!(first.parts.len(), 2);
+    assert!(matches!(
+        &first.parts[0],
+        AssistantPart::Text { text } if text == "partial answer"
+    ));
+    assert!(matches!(
+        &first.parts[1],
+        AssistantPart::Notice { tone: NoticeTone::Warn, text } if text == "本轮已中断"
+    ));
+    let ChatMessage::Assistant(second) = &messages[2] else {
+        panic!("expected assistant message");
+    };
+    assert_eq!(second.state, AssistantState::Failed);
+    assert!(matches!(
+        &second.parts[0],
+        AssistantPart::Text { text } if text == "failed answer"
+    ));
+    assert!(matches!(
+        &second.parts[1],
+        AssistantPart::Notice { tone: NoticeTone::Error, text } if text == "本轮处理失败"
+    ));
+}
+
+#[tokio::test]
+async fn channel_queries_are_isolated() {
+    let dir = std::env::temp_dir().join(format!("pish-webui-channels-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = crate::paths::PishPaths {
+        home: dir.clone(),
+        config: dir.join("config.json"),
+        db: dir.join("state.db"),
+        lock: dir.join("pish.lock"),
+        socket: dir.join("pish.sock"),
+        logs: dir.join("logs"),
+        memories: dir.join("memories"),
+        skills: dir.join("skills"),
+        attachments: dir.join("attachments"),
+    };
+    let store = crate::store::Store::open(&paths).await.unwrap();
+    store
+        .create_session_with_kind_channel("tg", "Telegram", "m", "sys", "user", "telegram")
+        .await
+        .unwrap();
+    store
+        .create_session_with_kind_channel("web", "WebUI", "m", "sys", "user", "webui")
+        .await
+        .unwrap();
+
+    let webui = store
+        .list_sessions_for_channel(20, crate::store::SessionListScope::HideCron, "webui")
+        .await
+        .unwrap();
+    assert_eq!(webui.len(), 1);
+    assert_eq!(webui[0].id, "web");
+    let telegram = store
+        .list_sessions_for_channel(20, crate::store::SessionListScope::HideCron, "telegram")
+        .await
+        .unwrap();
+    assert_eq!(telegram.len(), 1);
+    assert_eq!(telegram[0].id, "tg");
+    assert_eq!(
+        store.session_channel("web").await.unwrap().as_deref(),
+        Some("webui")
+    );
+    assert_eq!(store.session_channel("missing").await.unwrap(), None);
+
+    store
+        .insert_message_with_meta(
+            "p1",
+            "web",
+            crate::store::NewMessage {
+                role: "assistant",
+                content: "预设开场",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta {
+                is_preset: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.last_message_preview("web").await.unwrap(), "");
+    store
+        .insert_message_with_meta(
+            "r1",
+            "web",
+            crate::store::NewMessage {
+                role: "user",
+                content: "真实消息",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.last_message_preview("web").await.unwrap(), "真实消息");
+    store
+        .insert_message_with_meta(
+            "t1",
+            "tg",
+            crate::store::NewMessage {
+                role: "user",
+                content: "真实消息 telegram",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "p2",
+            "web",
+            crate::store::NewMessage {
+                role: "assistant",
+                content: "隐藏预设词",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta {
+                is_preset: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let hits = store
+        .search_messages(
+            "真实消息",
+            10,
+            crate::store::SearchOptions {
+                channel: Some("webui"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, "web");
+    let hits = store
+        .search_messages(
+            "真实消息",
+            10,
+            crate::store::SearchOptions {
+                channel: Some("telegram"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, "tg");
+    let hits = store
+        .search_messages(
+            "隐藏预设词",
+            10,
+            crate::store::SearchOptions {
+                channel: Some("webui"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(hits.is_empty());
+}
+
+#[test]
+fn history_messages_hide_preset_rows() {
+    let preset_user = MessageRow {
+        id: "p-user".to_string(),
+        role: "user".to_string(),
+        content: "预设用户".to_string(),
+        is_preset: true,
+        ..Default::default()
+    };
+    let preset_assistant = MessageRow {
+        id: "p-assistant".to_string(),
+        role: "assistant".to_string(),
+        content: "预设助手".to_string(),
+        is_preset: true,
+        ..Default::default()
+    };
+    let real_user = MessageRow {
+        id: "u1".to_string(),
+        role: "user".to_string(),
+        content: "真实问题".to_string(),
+        ..Default::default()
+    };
+    let real_assistant = MessageRow {
+        id: "a1".to_string(),
+        role: "assistant".to_string(),
+        content: "真实回答".to_string(),
+        ..Default::default()
+    };
+    let messages = view::history_messages(&[
+        Arc::new(preset_user),
+        Arc::new(preset_assistant),
+        Arc::new(real_user),
+        Arc::new(real_assistant),
+    ]);
+    assert_eq!(messages.len(), 2);
+    assert!(matches!(
+        &messages[0],
+        ChatMessage::User(user) if user.text == "真实问题"
+    ));
+    assert!(matches!(
+        &messages[1],
+        ChatMessage::Assistant(assistant)
+            if matches!(&assistant.parts[0], AssistantPart::Text { text } if text == "真实回答")
+    ));
+}
+
+#[test]
+fn history_page_paginates_groups_and_renders_summary_and_notice() {
+    let summary = MessageRow {
+        id: "s1".to_string(),
+        session_id: "s".to_string(),
+        role: "summary".to_string(),
+        content: "早期摘要".to_string(),
+        seq: 1,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        ..Default::default()
+    };
+    let user1 = MessageRow {
+        id: "u1".to_string(),
+        session_id: "s".to_string(),
+        role: "user".to_string(),
+        content: "第一问".to_string(),
+        seq: 2,
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+        ..Default::default()
+    };
+    let assistant1 = MessageRow {
+        id: "a1".to_string(),
+        session_id: "s".to_string(),
+        role: "assistant".to_string(),
+        content: "第一答".to_string(),
+        seq: 3,
+        created_at: "2026-01-01T00:00:02Z".to_string(),
+        ..Default::default()
+    };
+    let user2 = MessageRow {
+        id: "u2".to_string(),
+        session_id: "s".to_string(),
+        role: "user".to_string(),
+        content: "第二问".to_string(),
+        seq: 4,
+        created_at: "2026-01-01T00:00:03Z".to_string(),
+        ..Default::default()
+    };
+    let assistant2 = MessageRow {
+        id: "a2".to_string(),
+        session_id: "s".to_string(),
+        role: "assistant".to_string(),
+        content: "第二答".to_string(),
+        seq: 5,
+        created_at: "2026-01-01T00:00:04Z".to_string(),
+        ..Default::default()
+    };
+    let notice = MessageRow {
+        id: "n1".to_string(),
+        session_id: "s".to_string(),
+        role: "user".to_string(),
+        content: "后台任务完成".to_string(),
+        seq: 6,
+        created_at: "2026-01-01T00:00:05Z".to_string(),
+        finish_reason: Some("notice".to_string()),
+        ..Default::default()
+    };
+    let assistant3 = MessageRow {
+        id: "a3".to_string(),
+        session_id: "s".to_string(),
+        role: "assistant".to_string(),
+        content: "后台结果已整理".to_string(),
+        seq: 7,
+        created_at: "2026-01-01T00:00:06Z".to_string(),
+        ..Default::default()
+    };
+    let rows = [
+        summary, user1, assistant1, user2, assistant2, notice, assistant3,
+    ]
+    .into_iter()
+    .map(Arc::new)
+    .collect::<Vec<_>>();
+    let latest = view::history_page(&rows, None, 2);
+    assert!(latest.has_more);
+    assert_eq!(latest.next_before_seq, Some(4));
+    assert_eq!(latest.messages.len(), 4);
+    assert!(matches!(&latest.messages[0], ChatMessage::User(user) if user.text == "第二问"));
+    let ChatMessage::System(notice_message) = &latest.messages[2] else {
+        panic!("expected notice system message");
+    };
+    assert!(notice_message.text.contains("后台任务通知"));
+    let older = view::history_page(&rows, latest.next_before_seq, 2);
+    assert!(!older.has_more);
+    assert_eq!(older.next_before_seq, None);
+    assert_eq!(older.messages.len(), 3);
+    let ChatMessage::System(summary_message) = &older.messages[0] else {
+        panic!("expected summary system message");
+    };
+    assert!(summary_message.text.contains("上下文摘要"));
+}
+
+#[test]
+fn history_restores_clarify_cards_and_hides_raw_json_tool() {
+    let assistant = MessageRow {
+        id: "a1".to_string(),
+        session_id: "s".to_string(),
+        role: "assistant".to_string(),
+        content: String::new(),
+        tool_calls: Some(
+            r#"[{"id":"call-1","name":"clarify","arguments":"{\"questions\":[{\"question\":\"选哪个？\",\"choices\":[\"A\",\"B\"],\"multi_select\":false}]}"}]"#
+                .to_string(),
+        ),
+        seq: 2,
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+        ..Default::default()
+    };
+    let tool = MessageRow {
+        id: "t1".to_string(),
+        session_id: "s".to_string(),
+        role: "tool".to_string(),
+        content: r#"{"responses":[{"question":"选哪个？","choices_offered":["A","B"],"status":"answered","user_response":"B"}],"outcome":"submitted"}"#
+            .to_string(),
+        tool_call_id: Some("call-1".to_string()),
+        tool_status: Some("ok".to_string()),
+        seq: 3,
+        created_at: "2026-01-01T00:00:02Z".to_string(),
+        ..Default::default()
+    };
+    let messages = view::history_messages(&[Arc::new(assistant), Arc::new(tool)]);
+    assert_eq!(messages.len(), 1);
+    let ChatMessage::Assistant(assistant) = &messages[0] else {
+        panic!("expected assistant message");
+    };
+    assert_eq!(assistant.parts.len(), 1);
+    match &assistant.parts[0] {
+        AssistantPart::Clarify {
+            question,
+            choices,
+            state,
+            reason,
+            detail,
+            selected,
+            ..
+        } => {
+            assert_eq!(question, "选哪个？");
+            assert_eq!(
+                choices.as_deref(),
+                Some(&["A".to_string(), "B".to_string()][..])
+            );
+            assert_eq!(*state, ClarifyState::Settled);
+            assert_eq!(*reason, Some(ClarifyReason::Answered));
+            assert_eq!(detail.as_deref(), Some("B"));
+            assert_eq!(*selected, Some(vec![1]));
+        }
+        other => panic!("expected clarify part, got {other:?}"),
+    }
+}
+
+#[test]
+fn history_renders_file_attachments_without_exposing_local_paths() {
+    let files = serde_json::to_string(&vec![crate::attachments::StoredFile {
+        id: "file-1".to_string(),
+        name: "report.txt".to_string(),
+        mime: "text/plain".to_string(),
+        size: 5,
+        kind: "file".to_string(),
+        width: None,
+        height: None,
+        path: Some("C:/secret/workspace/report.txt".to_string()),
+    }])
+    .unwrap();
+    let user = MessageRow {
+        id: "u1".to_string(),
+        session_id: "s".to_string(),
+        role: "user".to_string(),
+        content: "请查看附件".to_string(),
+        files_json: Some(files),
+        seq: 1,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        ..Default::default()
+    };
+    let images = serde_json::to_string(&vec![crate::attachments::StoredImage {
+        mime: "image/png".to_string(),
+        sha256: "a".repeat(64),
+        bytes: 10,
+        width: 4,
+        height: 4,
+        path: None,
+    }])
+    .unwrap();
+    let user_with_image = MessageRow {
+        id: "u2".to_string(),
+        session_id: "s".to_string(),
+        role: "user".to_string(),
+        content: "看图".to_string(),
+        attachments_json: Some(images),
+        seq: 2,
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+        ..Default::default()
+    };
+    let messages = view::history_messages(&[Arc::new(user), Arc::new(user_with_image)]);
+    let ChatMessage::User(first) = &messages[0] else {
+        panic!("expected user message");
+    };
+    assert_eq!(first.attachments.len(), 1);
+    assert_eq!(first.attachments[0].kind, AttachmentKind::File);
+    assert_eq!(
+        first.attachments[0].url,
+        "/api/conversations/s/attachments/file-1"
+    );
+    let serialized = serde_json::to_string(first).unwrap();
+    assert!(!serialized.contains("secret"));
+    let ChatMessage::User(second) = &messages[1] else {
+        panic!("expected user message");
+    };
+    assert_eq!(second.attachments.len(), 1);
+    assert_eq!(second.attachments[0].kind, AttachmentKind::Image);
+    assert!(
+        second.attachments[0]
+            .url
+            .starts_with("/api/conversations/s/images/")
+    );
+}
+
+async fn test_webui_state(
+    dir: &std::path::Path,
+) -> (
+    Arc<AppState>,
+    tokio::sync::mpsc::UnboundedReceiver<CronTrigger>,
+) {
+    let paths = PishPaths {
+        home: dir.to_path_buf(),
+        config: dir.join("config.json"),
+        db: dir.join("state.db"),
+        lock: dir.join("pish.lock"),
+        socket: dir.join("pish.sock"),
+        logs: dir.join("logs"),
+        memories: dir.join("memories"),
+        skills: dir.join("skills"),
+        attachments: dir.join("attachments"),
+    };
+    paths.ensure().unwrap();
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config = Config {
+        api_base: "http://127.0.0.1:1/v1".to_string(),
+        api_key: "k".to_string(),
+        model: "m".to_string(),
+        context_window: 128_000,
+        workspace: workspace.clone(),
+        telegram: TelegramConfig {
+            bot_token: "token".to_string(),
+            allowed_user_id: Some(42),
+            ..TelegramConfig::default()
+        },
+        cron: CronConfig::default(),
+        ..Config::default()
+    };
+    let store = Store::open(&paths).await.unwrap();
+    let (cron, trigger_rx) = CronService::new(&paths, &config).await.unwrap();
+    let state = Arc::new(AppState {
+        sessions: SessionManager::new(store, workspace, dir.join("shell"), dir.join("attachments")),
+        cron,
+        config,
+        paths,
+        shutdown: CancellationToken::new(),
+        processes: ProcessRegistry::default(),
+        subagents: crate::subagent::registry::SubagentRegistry::default(),
+        update: Arc::new(std::sync::Mutex::new(UpdateInfo::default())),
+        instance_id: uuid::Uuid::new_v4().to_string(),
+        providers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        tool_payloads: std::sync::Mutex::new(std::collections::HashMap::new()),
+        telegram_client: std::sync::OnceLock::new(),
+        telegram_albums: crate::telegram::album::Albums::default(),
+        telegram_health: std::sync::Mutex::new(AdapterHealth::disabled()),
+        webui: Arc::new(WebuiHub::new()),
+        ipc_token: None,
+        handoff_requested: std::sync::atomic::AtomicBool::new(false),
+    });
+    (state, trigger_rx)
+}
+
+fn temp_webui_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pish-webui-{label}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn notification_store_crud_and_channel_isolation() {
+    let dir = temp_webui_dir("notifications");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let store = state.sessions.store();
+
+    let make = |title: &str, channel: &str, target: &str| NewNotification {
+        channel: channel.to_string(),
+        target: target.to_string(),
+        kind: "cron_result".to_string(),
+        title: title.to_string(),
+        body: format!("body:{title}"),
+        source_session_id: None,
+        source_job_id: None,
+        source_run_id: None,
+        files: Vec::new(),
+    };
+    let mut webui_ids = Vec::new();
+    for index in 0..3 {
+        let row = store
+            .insert_notification(make(&format!("n{index}"), "webui", "inbox"))
+            .await
+            .unwrap();
+        webui_ids.push(row.id);
+    }
+    let telegram = store
+        .insert_notification(make("tg", "telegram", "42"))
+        .await
+        .unwrap();
+
+    assert_eq!(store.unread_notification_count("webui").await.unwrap(), 3);
+    let webui = store
+        .list_notifications("webui", 10, 0, false)
+        .await
+        .unwrap();
+    assert_eq!(webui.len(), 3);
+    assert!(webui.iter().all(|row| row.channel == "webui"));
+    assert!(!webui.iter().any(|row| row.id == telegram.id));
+    let telegram_rows = store
+        .list_notifications("telegram", 10, 0, false)
+        .await
+        .unwrap();
+    assert_eq!(telegram_rows.len(), 1);
+    assert_eq!(telegram_rows[0].id, telegram.id);
+
+    assert!(
+        store
+            .mark_notification_read("webui", &webui_ids[0])
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.unread_notification_count("webui").await.unwrap(), 2);
+    assert!(
+        !store
+            .mark_notification_read("webui", &telegram.id)
+            .await
+            .unwrap(),
+        "another channel's notification must not be markable as webui"
+    );
+    assert_eq!(
+        store.unread_notification_count("telegram").await.unwrap(),
+        1
+    );
+
+    assert_eq!(store.mark_all_notifications_read("webui").await.unwrap(), 2);
+    assert_eq!(store.unread_notification_count("webui").await.unwrap(), 0);
+    assert!(
+        store
+            .list_notifications("webui", 10, 0, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.unread_notification_count("telegram").await.unwrap(),
+        1
+    );
+    assert_eq!(store.mark_all_notifications_read("webui").await.unwrap(), 0);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
+    let dir = temp_webui_dir("gateway-cron");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let webui_job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("webui job".to_string()),
+            origin_channel: Some("webui".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    let telegram_job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("telegram job".to_string()),
+            origin_channel: Some("telegram".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    let mut conn = gateway::ConnState::default();
+
+    let listed = gateway::handle_request(&state, &mut conn, "cron.list", serde_json::json!({}))
+        .await
+        .unwrap();
+    let jobs = listed["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1, "{listed}");
+    assert_eq!(jobs[0]["id"], webui_job.id.as_str());
+    assert_eq!(jobs[0]["originChannel"], "webui");
+    assert_eq!(jobs[0]["deliver"], "webui");
+    assert!(!listed.to_string().contains(&telegram_job.id));
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.pause",
+        serde_json::json!({"id": telegram_job.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+    assert_eq!(error.message, "计划任务不存在");
+    assert!(
+        state
+            .cron
+            .jobs
+            .get(&telegram_job.id)
+            .unwrap()
+            .unwrap()
+            .is_runnable()
+    );
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.pause",
+        serde_json::json!({"id": webui_job.id}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        state
+            .cron
+            .jobs
+            .get(&webui_job.id)
+            .unwrap()
+            .unwrap()
+            .is_paused()
+    );
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.resume",
+        serde_json::json!({"id": webui_job.id}),
+    )
+    .await
+    .unwrap();
+
+    let webui_exec = state
+        .cron
+        .store
+        .create_execution(&webui_job.id, "manual", None)
+        .await
+        .unwrap();
+    let telegram_exec = state
+        .cron
+        .store
+        .create_execution(&telegram_job.id, "manual", None)
+        .await
+        .unwrap();
+    let session = state
+        .sessions
+        .create_cron(
+            "m",
+            "system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "cron: webui job",
+            "webui",
+            &webui_job.id,
+            &webui_exec,
+        )
+        .await
+        .unwrap();
+    state
+        .cron
+        .store
+        .set_execution_session(&webui_exec, &session.id)
+        .await
+        .unwrap();
+    let file = crate::attachments::store_upload(
+        &state.paths,
+        &session.id,
+        "report.txt",
+        Some("text/plain"),
+        "测试文件报告内容".as_bytes(),
+    )
+    .unwrap();
+    let files_json = crate::attachments::stored_files_json(std::slice::from_ref(&file));
+    session
+        .push_message_meta(
+            state.sessions.store(),
+            "user",
+            "run prompt",
+            None,
+            None,
+            None,
+            MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    session
+        .push_message_meta(
+            state.sessions.store(),
+            "assistant",
+            "report body",
+            None,
+            None,
+            None,
+            MessageMeta {
+                files_json: files_json.clone(),
+                ..MessageMeta::default()
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .cron
+        .store
+        .set_execution_files(&webui_exec, files_json.as_deref())
+        .await
+        .unwrap();
+    state
+        .cron
+        .store
+        .finish_execution(&webui_exec, "completed", None, None, Some("delivered"))
+        .await
+        .unwrap();
+
+    let runs = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.runs.list",
+        serde_json::json!({"jobId": webui_job.id}),
+    )
+    .await
+    .unwrap();
+    let runs = runs["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["id"], webui_exec.as_str());
+    assert_eq!(runs[0]["jobName"], webui_job.name.as_str());
+    assert_eq!(
+        runs[0]["attachments"][0]["url"],
+        format!("/api/conversations/{}/attachments/{}", session.id, file.id)
+    );
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.runs.list",
+        serde_json::json!({"jobId": telegram_job.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.run.get",
+        serde_json::json!({"id": telegram_exec}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+
+    let detail = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.run.get",
+        serde_json::json!({"id": webui_exec}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["run"]["id"], webui_exec.as_str());
+    assert_eq!(
+        detail["run"]["attachments"][0]["url"],
+        format!("/api/conversations/{}/attachments/{}", session.id, file.id)
+    );
+    let messages = detail["messages"].as_array().unwrap();
+    assert!(!messages.is_empty());
+    assert!(
+        detail.to_string().contains("run prompt"),
+        "cron run detail must include the session transcript"
+    );
+
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.remove",
+        serde_json::json!({"id": webui_job.id}),
+    )
+    .await
+    .unwrap();
+    assert!(state.cron.jobs.get(&webui_job.id).unwrap().is_none());
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.remove",
+        serde_json::json!({"id": telegram_job.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+    assert!(state.cron.jobs.get(&telegram_job.id).unwrap().is_some());
+
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_gateway_notifications_list_and_mark_read() {
+    let dir = temp_webui_dir("gateway-notifications");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let store = state.sessions.store();
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        let row = store
+            .insert_notification(NewNotification {
+                channel: "webui".to_string(),
+                target: "inbox".to_string(),
+                kind: "cron_result".to_string(),
+                title: format!("job{index}"),
+                body: "done".to_string(),
+                source_session_id: None,
+                source_job_id: None,
+                source_run_id: None,
+                files: Vec::new(),
+            })
+            .await
+            .unwrap();
+        ids.push(row.id);
+    }
+    let telegram = store
+        .insert_notification(NewNotification {
+            channel: "telegram".to_string(),
+            target: "42".to_string(),
+            kind: "cron_result".to_string(),
+            title: "tg".to_string(),
+            body: "done".to_string(),
+            source_session_id: None,
+            source_job_id: None,
+            source_run_id: None,
+            files: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let mut conn = gateway::ConnState::default();
+    let listed = gateway::handle_request(
+        &state,
+        &mut conn,
+        "notifications.list",
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["notifications"].as_array().unwrap().len(), 3);
+    assert_eq!(listed["unreadCount"], 3);
+    assert!(listed.to_string().contains("job0"));
+
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "notifications.mark_read",
+        serde_json::json!({"id": ids[0]}),
+    )
+    .await
+    .unwrap();
+    let unread = gateway::handle_request(
+        &state,
+        &mut conn,
+        "notifications.list",
+        serde_json::json!({"unreadOnly": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unread["notifications"].as_array().unwrap().len(), 2);
+    assert_eq!(unread["unreadCount"], 2);
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "notifications.mark_read",
+        serde_json::json!({"id": telegram.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "notifications.mark_all_read",
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let all = gateway::handle_request(
+        &state,
+        &mut conn,
+        "notifications.list",
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(all["unreadCount"], 0);
+    assert!(
+        all["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["read"] == true)
+    );
+    assert_eq!(
+        store.unread_notification_count("telegram").await.unwrap(),
+        1
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_attachment_download_allows_cron_session_and_rejects_telegram() {
+    let dir = temp_webui_dir("download-permissions");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let cron = state
+        .sessions
+        .create_cron(
+            "m",
+            "system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "cron: webui",
+            "webui",
+            "job-1",
+            "run-1",
+        )
+        .await
+        .unwrap();
+    let telegram = state
+        .sessions
+        .create_with_preset_channel("m", "system".to_string(), None, "telegram")
+        .await
+        .unwrap();
+    let regular = state
+        .sessions
+        .create_with_preset_channel("m", "system".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let cron_file = crate::attachments::store_upload(
+        &state.paths,
+        &cron.id,
+        "report.txt",
+        Some("text/plain"),
+        b"hello",
+    )
+    .unwrap();
+    let telegram_file = crate::attachments::store_upload(
+        &state.paths,
+        &telegram.id,
+        "secret.txt",
+        Some("text/plain"),
+        b"secret",
+    )
+    .unwrap();
+
+    let auth = Arc::new(AuthState::new("token".to_string()));
+    let cookie = auth.create_session();
+    let server = super::ServerState {
+        app: state.clone(),
+        auth,
+        loopback_bind: true,
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("{}={cookie}", auth::SESSION_COOKIE)).unwrap(),
+    );
+
+    let response = super::download_attachment(
+        State(server.clone()),
+        Path((cron.id.clone(), cron_file.id.clone())),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"hello");
+
+    let response = super::download_attachment(
+        State(server.clone()),
+        Path((telegram.id.clone(), telegram_file.id.clone())),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let mut upload_headers = headers.clone();
+    upload_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    let response = super::upload_attachment(
+        State(server.clone()),
+        Path(cron.id.clone()),
+        axum::extract::Query(super::UploadQuery {
+            name: Some("cron-upload.txt".to_string()),
+        }),
+        upload_headers.clone(),
+        Body::from("x"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = super::upload_attachment(
+        State(server),
+        Path(regular.id.clone()),
+        axum::extract::Query(super::UploadQuery {
+            name: Some("normal.txt".to_string()),
+        }),
+        upload_headers,
+        Body::from("x"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    drop(cron);
+    drop(telegram);
+    drop(regular);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn conversation_meta_serializes_camel_case() {
+    let meta = ConversationMeta {
+        id: "c1".to_string(),
+        title: "Title".to_string(),
+        model: "m".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+        preview: "hello".to_string(),
+        running: false,
+    };
+    let value = serde_json::to_value(meta).unwrap();
+    assert_eq!(value["createdAt"], "2026-01-01T00:00:00Z");
+    assert_eq!(value["updatedAt"], "2026-01-01T00:00:00Z");
+}

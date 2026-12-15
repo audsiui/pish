@@ -88,6 +88,7 @@ impl SessionManager {
             .contains_key(id)
     }
 
+    #[cfg(test)]
     pub async fn create(&self, model: &str, system_prompt: String) -> Result<Arc<Session>> {
         self.create_kind(model, system_prompt, "user").await
     }
@@ -101,7 +102,28 @@ impl SessionManager {
         system_prompt: String,
         preset: Option<&crate::preset::Preset>,
     ) -> Result<Arc<Session>> {
-        let session = self.create(model, system_prompt).await?;
+        self.create_with_preset_channel(model, system_prompt, preset, "telegram")
+            .await
+    }
+
+    pub async fn create_with_preset_channel(
+        &self,
+        model: &str,
+        system_prompt: String,
+        preset: Option<&crate::preset::Preset>,
+        channel: &str,
+    ) -> Result<Arc<Session>> {
+        let session = self
+            .create_with_kind_channel(
+                model,
+                system_prompt,
+                self.workspace.clone(),
+                None,
+                "",
+                "user",
+                channel,
+            )
+            .await?;
         if let Some(preset) = preset
             && let Err(err) = self.inject_preset_messages(&session, preset).await
         {
@@ -139,6 +161,7 @@ impl SessionManager {
                     crate::store::MessageMeta {
                         reasoning_content: reasoning,
                         reasoning_carrier,
+                        is_preset: true,
                         ..Default::default()
                     },
                 )
@@ -147,6 +170,7 @@ impl SessionManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn create_kind(
         &self,
         model: &str,
@@ -166,6 +190,33 @@ impl SessionManager {
         title: &str,
         kind: &str,
     ) -> Result<Arc<Session>> {
+        let channel = if kind == "user" { "telegram" } else { "" };
+        self.create_with_kind_channel(
+            model,
+            system_prompt,
+            workspace,
+            toolsets,
+            title,
+            kind,
+            channel,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor; mirrors the persisted session fields"
+    )]
+    pub async fn create_with_kind_channel(
+        &self,
+        model: &str,
+        system_prompt: String,
+        workspace: PathBuf,
+        toolsets: Option<Vec<String>>,
+        title: &str,
+        kind: &str,
+        channel: &str,
+    ) -> Result<Arc<Session>> {
         let id = Uuid::new_v4().to_string();
         // Only a deviation from the defaults is stored: a `NULL` row reads back
         // as "inherit the manager's workspace / every tool", so an old row and
@@ -176,7 +227,7 @@ impl SessionManager {
             .as_ref()
             .map(|list| serde_json::to_string(list).expect("Vec<String> is serializable"));
         self.store
-            .create_session_with_kind(&id, "", model, &system_prompt, kind)
+            .create_session_with_kind_channel(&id, "", model, &system_prompt, kind, channel)
             .await?;
         if let Err(err) = self
             .store
@@ -210,6 +261,10 @@ impl SessionManager {
     }
 
     /// Create a session bound to an explicit workspace and tool subset (cron).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor; mirrors the persisted cron session fields"
+    )]
     pub async fn create_cron(
         &self,
         model: &str,
@@ -217,9 +272,30 @@ impl SessionManager {
         workspace: PathBuf,
         toolsets: Option<Vec<String>>,
         title: &str,
+        channel: &str,
+        cron_job_id: &str,
+        cron_run_id: &str,
     ) -> Result<Arc<Session>> {
-        self.create_with_kind(model, system_prompt, workspace, toolsets, title, "cron")
+        let session = self
+            .create_with_kind_channel(
+                model,
+                system_prompt,
+                workspace,
+                toolsets,
+                title,
+                "cron",
+                channel,
+            )
+            .await?;
+        if let Err(err) = self
+            .store
+            .set_session_cron_meta(&session.id, cron_job_id, cron_run_id)
             .await
+        {
+            let _ = self.delete(&session.id).await;
+            return Err(err);
+        }
+        Ok(session)
     }
 
     pub async fn resume(&self, id: &str) -> Result<Arc<Session>> {
@@ -271,10 +347,26 @@ impl SessionManager {
         self.resume(id).await
     }
 
+    #[cfg(test)]
     pub async fn list(&self, limit: i64, scope: SessionListScope) -> Result<Vec<SessionInfo>> {
         Ok(self
             .store
             .list_sessions(limit, scope)
+            .await?
+            .iter()
+            .map(SessionInfo::from)
+            .collect())
+    }
+
+    pub async fn list_channel(
+        &self,
+        limit: i64,
+        scope: SessionListScope,
+        channel: &str,
+    ) -> Result<Vec<SessionInfo>> {
+        Ok(self
+            .store
+            .list_sessions_for_channel(limit, scope, channel)
             .await?
             .iter()
             .map(SessionInfo::from)

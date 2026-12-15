@@ -503,6 +503,7 @@ async fn duplicate_telegram_message_creates_one_admission() {
                 text: "hi",
                 origin: Some("telegram:42"),
                 images_json: "[]",
+                files_json: None,
             })
             .await
             .unwrap();

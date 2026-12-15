@@ -183,13 +183,16 @@ impl Store {
              FROM {index}
              JOIN messages m ON m.rowid = {index}.rowid
              JOIN sessions s ON s.id = m.session_id
-             WHERE {index} MATCH ? AND s.kind <> 'subagent'
+             WHERE {index} MATCH ? AND s.kind <> 'subagent' AND m.is_preset = 0
+               AND (? IS NULL OR s.channel = ?)
                AND (? IS NULL OR m.session_id = ?)
              ORDER BY {order}
              LIMIT ? OFFSET ?"
         );
         let rows = sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(expression)
+            .bind(options.channel)
+            .bind(options.channel)
             .bind(options.session_id)
             .bind(options.session_id)
             .bind(limit)
@@ -219,7 +222,9 @@ impl Store {
                     m.seq, m.created_at
              FROM messages m
              JOIN sessions s ON s.id = m.session_id
-             WHERE s.kind <> 'subagent' AND (? IS NULL OR m.session_id = ?) AND (",
+             WHERE s.kind <> 'subagent' AND m.is_preset = 0
+               AND (? IS NULL OR s.channel = ?)
+               AND (? IS NULL OR m.session_id = ?) AND (",
         );
         for (index, _) in terms.iter().enumerate() {
             if index > 0 {
@@ -232,6 +237,8 @@ impl Store {
         // 动态部分只有 LIKE 占位符的数量；查询词全部走 bind，不拼接用户输入。
         let mut statement = sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(first.as_str())
+            .bind(options.channel)
+            .bind(options.channel)
             .bind(options.session_id)
             .bind(options.session_id);
         for term in terms {

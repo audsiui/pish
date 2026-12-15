@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, MessageId};
 
+use crate::channel::ChannelRoute;
 use crate::daemon::AppState;
 use crate::prompt::build_system_prompt;
 use crate::store::SessionListScope;
@@ -78,7 +79,10 @@ pub(crate) async fn handle_command(
         }
         "/resume" => {
             if arg.is_empty() {
-                let sessions = state.sessions.list(20, SessionListScope::HideCron).await?;
+                let sessions = state
+                    .sessions
+                    .list_channel(20, SessionListScope::HideCron, "telegram")
+                    .await?;
                 if sessions.is_empty() {
                     reply(bot, chat_id, "没有会话。", Some(trigger)).await?;
                 } else {
@@ -95,7 +99,10 @@ pub(crate) async fn handle_command(
                 }
             } else {
                 let target = if let Ok(index) = arg.parse::<usize>() {
-                    let sessions = state.sessions.list(20, SessionListScope::HideCron).await?;
+                    let sessions = state
+                        .sessions
+                        .list_channel(20, SessionListScope::HideCron, "telegram")
+                        .await?;
                     sessions
                         .get(index.saturating_sub(1))
                         .map(|item| item.id.clone())
@@ -104,6 +111,10 @@ pub(crate) async fn handle_command(
                     arg.to_string()
                 };
                 let target = state.sessions.resume(&target).await?;
+                if target.info().channel != "telegram" {
+                    reply(bot, chat_id, "会话不存在。", Some(trigger)).await?;
+                    return Ok(());
+                }
                 let message =
                     crate::telegram::interaction::switch_session(&state, route, target).await?;
                 reply(bot, chat_id, &message, Some(trigger)).await?;
@@ -279,7 +290,7 @@ pub(crate) async fn handle_command(
                             chat_id,
                             session,
                             TurnInput {
-                                origin: Some(format!("telegram:{}", chat_id.0)),
+                                origin: Some(ChannelRoute::Telegram { chat_id: chat_id.0 }),
                                 ..TurnInput::text(prompt)
                             },
                             telegram_submission_id(chat_id, trigger),

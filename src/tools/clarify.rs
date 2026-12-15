@@ -109,7 +109,7 @@ async fn run(runtime: &ToolRuntime, questions: &[Question]) -> Value {
             question.multi_select,
             index,
             total,
-            telegram_chat_id(runtime.origin.as_deref()),
+            telegram_chat_id(runtime.origin.as_ref()),
             answer_tx,
         );
         if !runtime.session.begin_clarify(pending) {
@@ -129,7 +129,7 @@ async fn run(runtime: &ToolRuntime, questions: &[Question]) -> Value {
             multi_select: question.multi_select,
             index,
             total,
-            chat_id: telegram_chat_id(runtime.origin.as_deref()),
+            chat_id: telegram_chat_id(runtime.origin.as_ref()),
         };
         if runtime.events.send(requested).is_err() {
             runtime.session.clear_clarify(&clarify_id);
@@ -276,8 +276,8 @@ fn short_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..10].to_string()
 }
 
-fn telegram_chat_id(origin: Option<&str>) -> Option<i64> {
-    origin?.strip_prefix("telegram:")?.parse::<i64>().ok()
+fn telegram_chat_id(origin: Option<&crate::channel::ChannelRoute>) -> Option<i64> {
+    origin.and_then(crate::channel::ChannelRoute::telegram_chat_id)
 }
 
 #[cfg(test)]
@@ -348,8 +348,18 @@ mod tests {
 
     #[test]
     fn chat_id_comes_only_from_a_telegram_origin() {
-        assert_eq!(telegram_chat_id(Some("telegram:42")), Some(42));
-        assert_eq!(telegram_chat_id(Some("cli")), None);
+        use crate::channel::ChannelRoute;
+        assert_eq!(
+            telegram_chat_id(Some(&ChannelRoute::Telegram { chat_id: 42 })),
+            Some(42)
+        );
+        assert_eq!(
+            telegram_chat_id(Some(&ChannelRoute::WebUi {
+                session_id: "s1".to_string()
+            })),
+            None
+        );
+        assert_eq!(telegram_chat_id(Some(&ChannelRoute::Local)), None);
         assert_eq!(telegram_chat_id(None), None);
     }
 }

@@ -344,6 +344,54 @@ fn default_replay_recent_images() -> usize {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebuiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_webui_host")]
+    pub host: String,
+    #[serde(default = "default_webui_port")]
+    pub port: u16,
+    /// Optional token override. Empty means use `PISH_WEBUI_TOKEN` or the
+    /// generated `$PISH_HOME/webui.token` file.
+    #[serde(default)]
+    pub token: String,
+}
+
+impl Default for WebuiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: default_webui_host(),
+            port: default_webui_port(),
+            token: String::new(),
+        }
+    }
+}
+
+impl WebuiConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn bind_host(&self) -> &str {
+        let host = self.host.trim();
+        if host.is_empty() { "127.0.0.1" } else { host }
+    }
+
+    pub fn is_loopback_bind(&self) -> bool {
+        matches!(self.bind_host(), "127.0.0.1" | "localhost" | "::1")
+    }
+}
+
+fn default_webui_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_webui_port() -> u16 {
+    8787
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub api_base: String,
     pub api_key: String,
@@ -358,6 +406,8 @@ pub struct Config {
     pub preset: String,
     #[serde(default)]
     pub telegram: TelegramConfig,
+    #[serde(default)]
+    pub webui: WebuiConfig,
     #[serde(default = "default_update_repo")]
     pub update_repo: Option<String>,
     #[serde(default)]
@@ -513,6 +563,7 @@ impl Default for Config {
             workspace: default_workspace(),
             preset: default_preset(),
             telegram: TelegramConfig::default(),
+            webui: WebuiConfig::default(),
             update_repo: default_update_repo(),
             cron: CronConfig::default(),
             max_turn_iterations: default_max_turn_iterations(),
@@ -676,6 +727,22 @@ impl Config {
         {
             self.telegram.allowed_user_id = Some(id);
         }
+        if let Ok(value) = std::env::var("PISH_WEBUI_TOKEN")
+            && !value.trim().is_empty()
+        {
+            self.webui.token = value.trim().to_string();
+        }
+        if let Ok(value) = std::env::var("PISH_WEBUI_HOST")
+            && !value.trim().is_empty()
+        {
+            self.webui.host = value.trim().to_string();
+        }
+        if let Ok(value) = std::env::var("PISH_WEBUI_PORT")
+            && let Ok(port) = value.trim().parse::<u16>()
+            && port > 0
+        {
+            self.webui.port = port;
+        }
         if let Ok(value) = std::env::var("PISH_UPDATE_REPO")
             && !value.trim().is_empty()
         {
@@ -808,6 +875,10 @@ impl Config {
             }
             "telegram.reactions" => Some(self.telegram.reactions.to_string()),
             "telegram.album_debounce_ms" => Some(self.telegram.album_debounce_ms.to_string()),
+            "webui.enabled" => Some(self.webui.enabled.to_string()),
+            "webui.host" => Some(self.webui.host.clone()),
+            "webui.port" => Some(self.webui.port.to_string()),
+            "webui.token" => Some(self.webui.token.clone()),
             "update_repo" => Some(self.update_repo.clone().unwrap_or_default()),
             "max_turn_iterations" => Some(self.max_turn_iterations.to_string()),
             "empty_response_retries" => Some(self.empty_response_retries.to_string()),
@@ -913,6 +984,30 @@ impl Config {
                     .parse::<u64>()
                     .with_context(|| format!("telegram.album_debounce_ms 必须是整数: {value}"))?
                     .min(ALBUM_DEBOUNCE_MAX_MS);
+            }
+            "webui.enabled" => {
+                self.webui.enabled = parse_bool_value(value)
+                    .with_context(|| format!("webui.enabled 必须是布尔值: {value}"))?;
+            }
+            "webui.host" => {
+                let host = value.trim();
+                if host.is_empty() {
+                    bail!("webui.host 不能为空");
+                }
+                self.webui.host = host.to_string();
+            }
+            "webui.port" => {
+                let port = value
+                    .trim()
+                    .parse::<u16>()
+                    .with_context(|| format!("webui.port 必须是整数: {value}"))?;
+                if port == 0 {
+                    bail!("webui.port 必须大于 0");
+                }
+                self.webui.port = port;
+            }
+            "webui.token" => {
+                self.webui.token = value.trim().to_string();
             }
             "update_repo" => {
                 if value.trim().is_empty() {
