@@ -81,6 +81,7 @@ impl PishPaths {
         self.memories.join("refs")
     }
 
+    #[cfg(windows)]
     pub fn ipc_token(&self) -> PathBuf {
         self.home.join("ipc.token")
     }

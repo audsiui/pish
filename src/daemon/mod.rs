@@ -6,7 +6,9 @@ mod turn;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use dispatch::{dispatch, send_result};
+pub(crate) use dispatch::dispatch;
+#[cfg(windows)]
+pub(crate) use dispatch::send_result;
 #[cfg(test)]
 pub(crate) use notices::start_notice_turn;
 pub(crate) use notices::{

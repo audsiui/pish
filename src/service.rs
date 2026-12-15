@@ -248,7 +248,7 @@ fn process_is_our_daemon(pid: u32, paths: &PishPaths) -> bool {
                 return false;
             }
         }
-        return true;
+        true
     }
     #[cfg(windows)]
     {
