@@ -89,6 +89,12 @@ impl PishPaths {
         self.home.join("webui.token")
     }
 
+    /// Persisted WebUI login sessions, keyed by a fingerprint of the active
+    /// login token so rotating the token invalidates old sessions.
+    pub fn webui_sessions(&self) -> PathBuf {
+        self.home.join("webui.sessions.json")
+    }
+
     pub fn pid_file(&self) -> PathBuf {
         self.home.join("daemon.pid")
     }

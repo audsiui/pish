@@ -48,7 +48,11 @@ import type {
 export interface CronBackend {
   listCron(): Promise<CronJobInfo[]>;
   listCronRuns(jobId?: string, limit?: number): Promise<CronRunInfo[]>;
-  getCronRun(id: string): Promise<CronRunDetailResult>;
+  getCronRun(
+    id: string,
+    beforeSeq?: number | null,
+    limit?: number,
+  ): Promise<CronRunDetailResult>;
   cronPause(id: string): Promise<void>;
   cronResume(id: string): Promise<void>;
   cronRemove(id: string): Promise<void>;
@@ -361,8 +365,10 @@ export function CronView({
   const [runDetail, setRunDetail] = useState<CronRunDetailResult | null>(null);
   const [runLoading, setRunLoading] = useState(false);
   const [runUnavailable, setRunUnavailable] = useState<string | null>(null);
+  const [runHistoryLoading, setRunHistoryLoading] = useState(false);
   const [sessionViewOpen, setSessionViewOpen] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const runRequestRef = useRef(0);
   const onErrorRef = useRef(onError);
   const consumedRef = useRef(onOpenRunConsumed);
   const unavailableRef = useRef(onRunUnavailable);
@@ -423,18 +429,19 @@ export function CronView({
   useEffect(() => {
     if (!openRunId) return;
     let disposed = false;
+    const requestId = ++runRequestRef.current;
     setRunUnavailable(null);
     setRunLoading(true);
     void backend
       .getCronRun(openRunId)
       .then((detail) => {
-        if (disposed) return;
+        if (disposed || requestId !== runRequestRef.current) return;
         setSessionViewOpen(false);
         setRunDetail(detail);
         setSelectedJobId(detail.run.jobId);
       })
       .catch((error: unknown) => {
-        if (disposed) return;
+        if (disposed || requestId !== runRequestRef.current) return;
         if (isNotFoundError(error)) {
           setRunDetail(null);
           setRunUnavailable('该计划任务或运行记录已删除，无法查看本次运行。');
@@ -444,7 +451,7 @@ export function CronView({
         }
       })
       .finally(() => {
-        if (!disposed) setRunLoading(false);
+        if (!disposed && requestId === runRequestRef.current) setRunLoading(false);
         consumedRef.current?.();
       });
     return () => {
@@ -453,12 +460,16 @@ export function CronView({
   }, [backend, openRunId]);
 
   const loadRunDetail = async (id: string) => {
+    const requestId = ++runRequestRef.current;
     setRunLoading(true);
     try {
       setSessionViewOpen(false);
       setRunUnavailable(null);
-      setRunDetail(await backend.getCronRun(id));
+      const detail = await backend.getCronRun(id);
+      if (requestId !== runRequestRef.current) return;
+      setRunDetail(detail);
     } catch (error) {
+      if (requestId !== runRequestRef.current) return;
       if (isNotFoundError(error)) {
         setRunDetail(null);
         setRunUnavailable('该计划任务或运行记录已删除，无法查看本次运行。');
@@ -467,7 +478,39 @@ export function CronView({
         onErrorRef.current(errorText(error));
       }
     } finally {
-      setRunLoading(false);
+      if (requestId === runRequestRef.current) setRunLoading(false);
+    }
+  };
+
+  const loadOlderRunMessages = async () => {
+    if (
+      !runDetail ||
+      !runDetail.hasMore ||
+      runDetail.nextBeforeSeq == null ||
+      runHistoryLoading
+    ) {
+      return;
+    }
+    const runId = runDetail.run.id;
+    const beforeSeq = runDetail.nextBeforeSeq;
+    setRunHistoryLoading(true);
+    try {
+      const page = await backend.getCronRun(runId, beforeSeq, 50);
+      setRunDetail((prev) => {
+        if (!prev || prev.run.id !== runId) return prev;
+        const existing = new Set(prev.messages.map((item) => item.id));
+        const older = page.messages.filter((item) => !existing.has(item.id));
+        return {
+          ...prev,
+          messages: [...older, ...prev.messages],
+          hasMore: page.hasMore,
+          nextBeforeSeq: page.nextBeforeSeq,
+        };
+      });
+    } catch (error) {
+      onErrorRef.current(errorText(error));
+    } finally {
+      setRunHistoryLoading(false);
     }
   };
 
@@ -490,6 +533,7 @@ export function CronView({
       else if (action === 'resume') await backend.cronResume(job.id);
       else await backend.cronRemove(job.id);
       if (action === 'remove' && selectedJobId === job.id) {
+        runRequestRef.current += 1;
         setSessionViewOpen(false);
         setRunDetail(null);
         setRunUnavailable(null);
@@ -595,6 +639,7 @@ export function CronView({
                     }}
                     styles={{ body: { padding: 12 } }}
                     onClick={() => {
+                      runRequestRef.current += 1;
                       setSessionViewOpen(false);
                       setSelectedJobId(job.id);
                       setRunDetail(null);
@@ -755,7 +800,18 @@ export function CronView({
                   />
                 </PaneState>
               ) : (
-                <Transcript messages={runDetail.messages} />
+                <>
+                  <Transcript messages={runDetail.messages} />
+                  {runDetail.hasMore && (
+                    <Button
+                      size="small"
+                      loading={runHistoryLoading}
+                      onClick={() => void loadOlderRunMessages()}
+                    >
+                      加载更早消息
+                    </Button>
+                  )}
+                </>
               )}
             </Flex>
           ) : (
@@ -913,7 +969,18 @@ export function CronView({
                   description="本次运行没有产生可显示的会话记录。"
                 />
               ) : (
-                <Transcript messages={runDetail.messages} />
+                <>
+                  <Transcript messages={runDetail.messages} />
+                  {runDetail.hasMore && (
+                    <Button
+                      size="small"
+                      loading={runHistoryLoading}
+                      onClick={() => void loadOlderRunMessages()}
+                    >
+                      加载更早消息
+                    </Button>
+                  )}
+                </>
               )}
             </Flex>
           )

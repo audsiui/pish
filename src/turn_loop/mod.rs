@@ -236,6 +236,23 @@ pub(crate) enum TurnStep {
     },
 }
 
+pub(crate) fn take_pending_files(
+    ctx: &TurnContext,
+    runtime: &crate::tools::ToolRuntime,
+) -> Option<String> {
+    let files = runtime.take_pending_files();
+    if files.is_empty() {
+        return None;
+    }
+    for file in &files {
+        let _ = ctx.events.send(TurnEvent::FileSent {
+            turn_id: ctx.turn_id.clone(),
+            file: file.clone(),
+        });
+    }
+    crate::attachments::stored_files_json(&files)
+}
+
 pub(crate) fn emit(ctx: &TurnContext, event: TurnEvent) {
     if ctx.notice {
         let _ = ctx.session.notice_events().send(event.clone());

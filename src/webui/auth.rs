@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -48,18 +51,73 @@ pub fn resolve_token(paths: &PishPaths, config: &Config) -> Result<String> {
     Ok(token)
 }
 
+#[derive(Serialize, Deserialize)]
+struct PersistedSessions {
+    token_id: String,
+    sessions: HashMap<String, i64>,
+}
+
+struct SessionStore {
+    path: PathBuf,
+    token_id: String,
+}
+
 pub struct AuthState {
     token: String,
     sessions: Mutex<HashMap<String, i64>>,
     tickets: Mutex<HashMap<String, i64>>,
+    store: Option<SessionStore>,
 }
 
 impl AuthState {
+    #[cfg(test)]
     pub fn new(token: String) -> Self {
         Self {
             token,
             sessions: Mutex::new(HashMap::new()),
             tickets: Mutex::new(HashMap::new()),
+            store: None,
+        }
+    }
+
+    /// Auth state whose cookie sessions survive a daemon restart. The file is
+    /// bound to a fingerprint of `token`: rotating the login token invalidates
+    /// every previously issued session.
+    pub fn persistent(token: String, path: PathBuf) -> Self {
+        let token_id = token_fingerprint(&token);
+        let now = now_secs();
+        let mut sessions = HashMap::new();
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(saved) = serde_json::from_str::<PersistedSessions>(&raw)
+            && saved.token_id == token_id
+        {
+            sessions = saved
+                .sessions
+                .into_iter()
+                .filter(|(_, expiry)| *expiry > now)
+                .collect();
+        }
+        Self {
+            token,
+            sessions: Mutex::new(sessions),
+            tickets: Mutex::new(HashMap::new()),
+            store: Some(SessionStore { path, token_id }),
+        }
+    }
+
+    fn persist_sessions(&self, sessions: &HashMap<String, i64>) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let payload = PersistedSessions {
+            token_id: store.token_id.clone(),
+            sessions: sessions.clone(),
+        };
+        let result = serde_json::to_vec_pretty(&payload)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| crate::paths::write_private(&store.path, &bytes));
+        if let Err(err) = result {
+            log::warn!("写入 WebUI 会话文件失败: {err:#}");
         }
     }
 
@@ -74,6 +132,7 @@ impl AuthState {
         let now = now_secs();
         sessions.retain(|_, expiry| *expiry > now);
         sessions.insert(id.clone(), expires_at);
+        self.persist_sessions(&sessions);
         id
     }
 
@@ -86,6 +145,7 @@ impl AuthState {
             Some(expiry) if expiry > now_secs() => true,
             Some(_) => {
                 sessions.remove(id);
+                self.persist_sessions(&sessions);
                 false
             }
             None => false,
@@ -94,7 +154,9 @@ impl AuthState {
 
     pub fn remove_session(&self, id: &str) {
         let mut sessions = self.sessions.lock().expect("lock poisoned");
-        sessions.remove(id);
+        if sessions.remove(id).is_some() {
+            self.persist_sessions(&sessions);
+        }
     }
 
     pub fn mint_ticket(&self) -> (String, i64) {
@@ -116,6 +178,16 @@ impl AuthState {
             None => false,
         }
     }
+}
+
+fn token_fingerprint(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {

@@ -42,6 +42,7 @@ import {
 } from './format';
 import type {
   AssistantMessage,
+  ClarifyChoiceInfo,
   ClarifyPart,
   ReasoningPart,
   TextPart,
@@ -210,6 +211,39 @@ function clarifySettledText(part: ClarifyPart): string {
   }
 }
 
+function ClarifyChoiceBody({
+  choice,
+  recommended,
+}: {
+  choice: ClarifyChoiceInfo;
+  recommended: boolean;
+}) {
+  return (
+    <Flex vertical gap={4} style={{ minWidth: 0 }}>
+      <Flex align="center" gap={6} wrap>
+        <div className="clarify-choice-label">
+          <Markdown text={choice.label} />
+        </div>
+        {recommended && (
+          <Tag color="blue" style={{ margin: 0 }}>
+            推荐
+          </Tag>
+        )}
+      </Flex>
+      {choice.description && (
+        <div className="clarify-choice-desc">
+          <Markdown text={choice.description} />
+        </div>
+      )}
+      {choice.preview && (
+        <div className="clarify-choice-preview">
+          <Markdown text={choice.preview} />
+        </div>
+      )}
+    </Flex>
+  );
+}
+
 function ClarifyCard({
   part,
   onAnswer,
@@ -222,6 +256,7 @@ function ClarifyCard({
   const [otherOpen, setOtherOpen] = useState(false);
   const [otherText, setOtherText] = useState('');
   const [busy, setBusy] = useState(false);
+  const choices = part.choices ?? [];
 
   if (part.state === 'settled') {
     const answered = part.reason === 'answered';
@@ -241,7 +276,9 @@ function ClarifyCard({
               </Tag>
             )}
           </Flex>
-          <Typography.Text>{part.question}</Typography.Text>
+          <div className="clarify-question">
+            <Markdown text={part.question} />
+          </div>
           <Typography.Text type={answered ? 'success' : 'secondary'}>
             {clarifySettledText(part)}
           </Typography.Text>
@@ -267,9 +304,7 @@ function ClarifyCard({
   };
 
   const submitSelected = () => {
-    const values = selected
-      .map((index) => part.choices?.[index] ?? '')
-      .filter(Boolean);
+    const values = selected.map((index) => choices[index]?.label ?? '').filter(Boolean);
     if (values.length > 0) void submit(values);
   };
 
@@ -277,12 +312,36 @@ function ClarifyCard({
     const value = otherText.trim();
     if (!value) return;
     if (part.multiSelect) {
-      const chosen = selected.map((index) => part.choices?.[index] ?? '').filter(Boolean);
+      const chosen = selected.map((index) => choices[index]?.label ?? '').filter(Boolean);
       void submit([...chosen, value]);
     } else {
       void submit([value]);
     }
   };
+
+  const choiceNodes = choices.map((choice, index) => {
+    const recommended = index === 0 && choices.length > 1;
+    return (
+      <div
+        key={`${index}-${choice.label}`}
+        className={`clarify-choice${recommended ? ' is-recommended' : ''}`}
+      >
+        {part.multiSelect ? (
+          <Checkbox
+            checked={selected.includes(index)}
+            disabled={busy}
+            onChange={() => toggle(index)}
+          >
+            <ClarifyChoiceBody choice={choice} recommended={recommended} />
+          </Checkbox>
+        ) : (
+          <Radio value={index} disabled={busy}>
+            <ClarifyChoiceBody choice={choice} recommended={recommended} />
+          </Radio>
+        )}
+      </div>
+    );
+  });
 
   return (
     <Card size="small" className="clarify-card">
@@ -301,33 +360,26 @@ function ClarifyCard({
             </Tag>
           )}
         </Flex>
-        <Typography.Text style={{ fontSize: 14 }}>{part.question}</Typography.Text>
-        {part.choices && part.choices.length > 0 &&
+        <div className="clarify-question">
+          <Markdown text={part.question} />
+        </div>
+        {choices.length > 0 &&
           (part.multiSelect ? (
             <Flex vertical gap={8} role="group" aria-label="选项">
-              {part.choices.map((choice, index) => (
-                <Checkbox
-                  key={choice}
-                  checked={selected.includes(index)}
-                  disabled={busy}
-                  onChange={() => toggle(index)}
-                >
-                  {choice}
-                </Checkbox>
-              ))}
+              {choiceNodes}
             </Flex>
           ) : (
             <Radio.Group
               disabled={busy}
               style={{ width: '100%' }}
-              onChange={(event) => void submit([String(event.target.value)])}
+              onChange={(event) => {
+                const index = Number(event.target.value);
+                const label = choices[index]?.label;
+                if (label) void submit([label]);
+              }}
             >
-              <Flex vertical gap={8}>
-                {part.choices.map((choice) => (
-                  <Radio key={choice} value={choice}>
-                    {choice}
-                  </Radio>
-                ))}
+              <Flex vertical gap={8} role="group" aria-label="选项">
+                {choiceNodes}
               </Flex>
             </Radio.Group>
           ))}

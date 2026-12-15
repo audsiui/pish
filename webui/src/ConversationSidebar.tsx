@@ -26,6 +26,7 @@ import {
   MoonOutlined,
   PlusOutlined,
   SearchOutlined,
+  SettingOutlined,
   SunOutlined,
 } from '@ant-design/icons';
 import { BrandMark } from './BrandMark';
@@ -36,8 +37,8 @@ import type { ConversationMeta, SearchHit } from './types';
 interface ConversationSidebarProps {
   conversations: ConversationMeta[];
   activeId: string | null;
-  view: 'chat' | 'cron';
-  onSelectView: (view: 'chat' | 'cron') => void;
+  view: 'chat' | 'cron' | 'settings';
+  onSelectView: (view: 'chat' | 'cron' | 'settings') => void;
   onSelect: (id: string) => void;
   onNew: () => void;
   onMenu: (action: 'rename' | 'delete', conversation: ConversationMeta) => void;
@@ -180,8 +181,8 @@ export function ConversationSidebar({
       <div style={{ padding: '6px 12px 8px' }}>
         <Segmented
           block
-          value={view}
-          aria-label="WebUI 视图"
+          value={view === 'settings' ? undefined : view}
+          aria-label="会话空间"
           options={[
             {
               value: 'chat',
@@ -367,15 +368,29 @@ export function ConversationSidebar({
       </Flex>
 
       <Flex
-        align="center"
+        vertical
         gap={8}
         className="sidebar-foot"
-        style={{ padding: '10px 14px 12px', borderTop: `1px solid ${token.colorBorderSecondary}` }}
+        style={{ padding: '10px 12px 12px', borderTop: `1px solid ${token.colorBorderSecondary}` }}
       >
-        <Badge status="warning" />
-        <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-          会话与 Telegram 隔离，技能 / 记忆共享
-        </Typography.Text>
+        <Button
+          block
+          size="middle"
+          icon={<SettingOutlined />}
+          type={view === 'settings' ? 'primary' : 'default'}
+          onClick={() => {
+            onSelectView('settings');
+            onClose?.();
+          }}
+        >
+          全局设置
+        </Button>
+        <Flex align="center" gap={8} style={{ padding: '0 2px' }}>
+          <Badge status="warning" />
+          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+            会话与 Telegram 隔离，技能 / 记忆共享
+          </Typography.Text>
+        </Flex>
       </Flex>
     </Flex>
   );

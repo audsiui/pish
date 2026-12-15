@@ -14,22 +14,9 @@ use super::compaction::compact_for_round;
 use super::finalize::TurnExit;
 use super::{
     MAX_INVALID_TOOL_ROUNDS, TurnContext, TurnExitReason, TurnState, TurnStep, combine_text,
+    take_pending_files,
 };
 use super::{empty, normalize, output, tool_batch, truncation, validation};
-
-fn take_pending_files(ctx: &TurnContext, runtime: &ToolRuntime) -> Option<String> {
-    let files = runtime.take_pending_files();
-    if files.is_empty() {
-        return None;
-    }
-    for file in &files {
-        let _ = ctx.events.send(crate::turn::TurnEvent::FileSent {
-            turn_id: ctx.turn_id.clone(),
-            file: file.clone(),
-        });
-    }
-    crate::attachments::stored_files_json(&files)
-}
 
 pub(crate) async fn handle_assistant_turn(
     ctx: &TurnContext,
@@ -74,6 +61,7 @@ pub(crate) async fn handle_assistant_turn(
                         finish_reason: Some("content_filter".to_string()),
                         reasoning_content: turn.reasoning_content.clone(),
                         reasoning_carrier: turn.reasoning_carrier,
+                        files_json: take_pending_files(ctx, runtime),
                         ..Default::default()
                     },
                 )

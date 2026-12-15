@@ -92,7 +92,7 @@ pub enum TurnEvent {
         session_id: String,
         clarify_id: String,
         question: String,
-        choices: Option<Vec<String>>,
+        choices: Option<Vec<crate::session::ClarifyChoice>>,
         multi_select: bool,
         index: usize,
         total: usize,

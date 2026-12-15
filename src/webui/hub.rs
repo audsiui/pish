@@ -71,7 +71,12 @@ impl WebuiHub {
         let _ = self.sender.send(HubBroadcast::Upsert { conversation });
     }
 
+    pub fn remove_stream(&self, id: &str) {
+        self.inner.lock().expect("lock poisoned").streams.remove(id);
+    }
+
     pub fn publish_removed(&self, id: String) {
+        self.remove_stream(&id);
         let _ = self.sender.send(HubBroadcast::Removed { id });
     }
 
@@ -391,6 +396,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
         }
         ConversationEvent::SystemMessage { .. }
         | ConversationEvent::QueueUpdated { .. }
+        | ConversationEvent::TodoUpdated { .. }
         | ConversationEvent::ConversationUpdated { .. }
         | ConversationEvent::Snapshot { .. } => {}
     }

@@ -257,6 +257,9 @@ export function applyConversationEvent(
     case 'queue_updated':
       return { ...detail, queue: event.queue };
 
+    case 'todo_updated':
+      return { ...detail, todos: event.todos };
+
     case 'conversation_updated':
       return { ...detail, meta: event.meta };
 

@@ -13,7 +13,7 @@ use crate::notifications::NewNotification;
 use crate::paths::PishPaths;
 use crate::process::ProcessRegistry;
 use crate::session::SessionManager;
-use crate::store::{MessageMeta, MessageRow, Store};
+use crate::store::{MessageMeta, MessageRow, NewTodo, Store};
 use crate::update::UpdateInfo;
 use crate::webui::auth::{self, AuthState};
 use crate::webui::gateway;
@@ -42,6 +42,39 @@ fn auth_sessions_and_single_use_tickets() {
     assert!(auth.consume_ticket(&ticket));
     assert!(!auth.consume_ticket(&ticket));
     assert!(!auth.consume_ticket("missing"));
+}
+
+#[test]
+fn auth_sessions_survive_restart_and_follow_the_token() {
+    let dir = temp_webui_dir("auth-persist");
+    let path = dir.join("webui.sessions.json");
+    let first = AuthState::persistent("token-a".to_string(), path.clone());
+    let session = first.create_session();
+    assert!(first.verify_session(&session));
+    drop(first);
+
+    let restarted = AuthState::persistent("token-a".to_string(), path.clone());
+    assert!(
+        restarted.verify_session(&session),
+        "a restarted daemon with the same token keeps the login session"
+    );
+    restarted.remove_session(&session);
+    drop(restarted);
+    let after_logout = AuthState::persistent("token-a".to_string(), path.clone());
+    assert!(!after_logout.verify_session(&session));
+
+    let rotated = AuthState::persistent("token-b".to_string(), path.clone());
+    let rotated_session = rotated.create_session();
+    drop(rotated);
+    assert!(
+        AuthState::persistent("token-b".to_string(), path.clone()).verify_session(&rotated_session)
+    );
+    assert!(
+        !AuthState::persistent("token-a".to_string(), path).verify_session(&rotated_session),
+        "a different login token must not accept another token's sessions"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -663,10 +696,13 @@ fn history_restores_clarify_cards_and_hides_raw_json_tool() {
             ..
         } => {
             assert_eq!(question, "选哪个？");
-            assert_eq!(
-                choices.as_deref(),
-                Some(&["A".to_string(), "B".to_string()][..])
-            );
+            let labels = choices.as_ref().map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.label.clone())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(labels, Some(vec!["A".to_string(), "B".to_string()]));
             assert_eq!(*state, ClarifyState::Settled);
             assert_eq!(*reason, Some(ClarifyReason::Answered));
             assert_eq!(detail.as_deref(), Some("B"));
@@ -728,7 +764,7 @@ fn history_renders_file_attachments_without_exposing_local_paths() {
         first.attachments[0].url,
         "/api/conversations/s/attachments/file-1"
     );
-    let serialized = serde_json::to_string(first).unwrap();
+    let serialized = serde_json::to_string(&first).unwrap();
     assert!(!serialized.contains("secret"));
     let ChatMessage::User(second) = &messages[1] else {
         panic!("expected user message");
@@ -804,6 +840,463 @@ fn temp_webui_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("pish-webui-{label}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[tokio::test]
+async fn webui_settings_snapshot_and_update_are_validated_and_masked() {
+    let dir = temp_webui_dir("settings");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    state.config.save(&state.paths).unwrap();
+    let mut conn = gateway::ConnState::default();
+
+    let snapshot =
+        gateway::handle_request(&state, &mut conn, "settings.get", serde_json::json!({}))
+            .await
+            .unwrap();
+    assert_eq!(snapshot["restartRequired"], false);
+    let groups = snapshot["groups"].as_array().unwrap();
+    assert!(groups.len() >= 10);
+    let group_ids = groups
+        .iter()
+        .map(|group| group["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    let fields = snapshot["fields"].as_array().unwrap();
+    assert!(
+        fields
+            .iter()
+            .all(|field| group_ids.contains(&field["group"].as_str().unwrap())),
+        "every field must reference a returned group"
+    );
+    let api_key = fields
+        .iter()
+        .find(|field| field["key"] == "api_key")
+        .unwrap();
+    assert_eq!(api_key["value"], "");
+    assert_eq!(api_key["configured"], true);
+    assert_eq!(api_key["secret"], true);
+    assert_eq!(api_key["envVars"], serde_json::json!(["PISH_API_KEY"]));
+    let reasoning = fields
+        .iter()
+        .find(|field| field["key"] == "reasoning_effort")
+        .unwrap();
+    assert_eq!(reasoning["value"], "auto");
+    assert_eq!(reasoning["defaultValue"], "auto");
+    assert_eq!(reasoning["nullable"], true);
+    assert!(fields.iter().any(|field| field["key"] == "cron.timezone"));
+    let threshold = fields
+        .iter()
+        .find(|field| field["key"] == "compression_threshold")
+        .unwrap();
+    assert_eq!(threshold["min"], 0.05);
+    assert_eq!(threshold["max"], 0.95);
+
+    let before = std::fs::read_to_string(&state.paths.config).unwrap();
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {"nope": "1"}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {"compression_threshold": 0.99}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(
+        std::fs::read_to_string(&state.paths.config).unwrap(),
+        before,
+        "rejected updates must not touch config.json"
+    );
+
+    let updated = gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {
+            "context_window": 64000,
+            "telegram.reactions": false,
+            "cron.timezone": "UTC",
+            "api_key": "new-secret"
+        }}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["restartRequired"], true);
+    let fields = updated["fields"].as_array().unwrap();
+    let field_value = |key: &str| {
+        fields.iter().find(|field| field["key"] == key).unwrap()["value"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(field_value("context_window"), "64000");
+    assert_eq!(field_value("telegram.reactions"), "false");
+    assert_eq!(field_value("cron.timezone"), "UTC");
+    assert_eq!(field_value("api_key"), "");
+    let saved = crate::config::Config::load_raw(&state.paths).unwrap();
+    assert_eq!(saved.context_window, 64_000);
+    assert!(!saved.telegram.reactions);
+    assert_eq!(saved.cron.timezone.as_deref(), Some("UTC"));
+    assert_eq!(saved.api_key, "new-secret");
+    assert!(!updated.to_string().contains("new-secret"));
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn collect_leaf_paths(value: &serde_json::Value, prefix: &mut String, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                let saved = prefix.len();
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(key);
+                // `pricing` is a map-valued field edited as one object.
+                if prefix == "pricing" {
+                    out.push(prefix.clone());
+                } else {
+                    collect_leaf_paths(child, prefix, out);
+                }
+                prefix.truncate(saved);
+            }
+        }
+        _ => out.push(prefix.clone()),
+    }
+}
+
+#[test]
+fn settings_catalog_covers_every_config_leaf() {
+    let root = serde_json::to_value(crate::config::Config::default()).unwrap();
+    let mut leaves = Vec::new();
+    collect_leaf_paths(&root, &mut String::new(), &mut leaves);
+    leaves.sort();
+    let mut keys = crate::webui::ops::editable_keys()
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(
+        keys, leaves,
+        "the settings catalog must expose every Config field exactly once"
+    );
+    assert_eq!(
+        keys.len(),
+        keys.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        "catalog keys must be unique"
+    );
+}
+
+#[tokio::test]
+async fn webui_settings_update_handles_lists_pricing_and_bounds() {
+    let dir = temp_webui_dir("settings-lists");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    state.config.save(&state.paths).unwrap();
+    let mut conn = gateway::ConnState::default();
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {"memory.ref_index_desc_limit": 19}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert!(error.message.contains("20"), "{}", error.message);
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {"context_window": "64000"}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {"cron.timezone": "Mars/Olympus"}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {"model": ""}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+
+    let updated = gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {
+            "skills.auto_load": ["alpha", "beta", "alpha"],
+            "pricing": {
+                "gpt-x": {
+                    "input_per_million": 1.5,
+                    "output_per_million": 3,
+                    "cached_input_per_million": 0.25
+                }
+            },
+            "cron.max_parallel_jobs": null,
+            "webui.token": ""
+        }}),
+    )
+    .await
+    .unwrap();
+    let fields = updated["fields"].as_array().unwrap();
+    let field = |key: &str| fields.iter().find(|field| field["key"] == key).unwrap();
+    assert_eq!(field("skills.auto_load")["value"], "alpha, beta");
+    assert_eq!(field("cron.max_parallel_jobs")["value"], "");
+    assert_eq!(field("webui.token")["configured"], false);
+    let pricing = field("pricing");
+    assert_eq!(pricing["entries"][0]["model"], "gpt-x");
+    assert_eq!(pricing["entries"][0]["inputPerMillion"], "1.5");
+    assert_eq!(pricing["entries"][0]["cachedInputPerMillion"], "0.25");
+    let saved = crate::config::Config::load_raw(&state.paths).unwrap();
+    assert_eq!(saved.skills.auto_load, vec!["alpha", "beta"]);
+    assert_eq!(saved.cron.max_parallel_jobs, None);
+    assert!(saved.webui.token.is_empty());
+    let price = saved.pricing.get("gpt-x").unwrap();
+    assert_eq!(price.input_per_million, 1.5);
+    assert_eq!(price.output_per_million, 3.0);
+    assert_eq!(price.cached_input_per_million, 0.25);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_runtime_status_logs_and_update_guards() {
+    let dir = temp_webui_dir("runtime-ops");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    state.config.save(&state.paths).unwrap();
+    let mut conn = gateway::ConnState::default();
+
+    let status =
+        gateway::handle_request(&state, &mut conn, "runtime.status", serde_json::json!({}))
+            .await
+            .unwrap();
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status["pid"], std::process::id());
+    assert_eq!(status["model"], "m");
+    assert_eq!(status["restartRequired"], false);
+    assert_eq!(status["telegramState"], "disabled");
+    assert!(
+        status["configPath"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("config.json"))
+    );
+
+    std::fs::create_dir_all(&state.paths.logs).unwrap();
+    let log_path = state.paths.logs.join("pish.log");
+    let content = (1..=30)
+        .map(|index| format!("line-{index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&log_path, content).unwrap();
+    let logs = gateway::handle_request(
+        &state,
+        &mut conn,
+        "runtime.logs",
+        serde_json::json!({"limit": 10}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(logs["file"], "pish.log");
+    assert_eq!(logs["truncated"], true);
+    let lines: Vec<&str> = logs["content"].as_str().unwrap().lines().collect();
+    assert_eq!(lines.len(), 10);
+    assert_eq!(lines[0], "line-21");
+    assert_eq!(lines[9], "line-30");
+
+    let mut without_repo = state.config.clone();
+    without_repo.update_repo = None;
+    without_repo.save(&state.paths).unwrap();
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "runtime.update.check",
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "update_unavailable");
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "runtime.update",
+        serde_json::json!({"force": true}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "update_unavailable");
+
+    assert!(state.begin_handoff());
+    let restarted = gateway::handle_request(
+        &state,
+        &mut conn,
+        "runtime.restart",
+        serde_json::json!({"force": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restarted["started"], false);
+    assert!(restarted["message"].as_str().unwrap().contains("进行中"));
+    state.abort_handoff();
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_conversation_snapshot_and_events_carry_todos() {
+    let dir = temp_webui_dir("todos");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let store = state.sessions.store();
+    store
+        .replace_todos(
+            &session.id,
+            &[
+                NewTodo {
+                    id: Some("t1"),
+                    content: "设计",
+                    status: "completed",
+                    parent: None,
+                },
+                NewTodo {
+                    id: Some("t2"),
+                    content: "实现",
+                    status: "in_progress",
+                    parent: Some("t1"),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let detail = view::conversation_detail(&state, &session).await.unwrap();
+    assert_eq!(detail.todos.len(), 2);
+    assert_eq!(detail.todos[0].content, "设计");
+    assert_eq!(detail.todos[1].status, "in_progress");
+    assert_eq!(detail.todos[1].parent.as_deref(), Some("t1"));
+
+    let before = state.webui.subscribe_cursor(&session.id, None).0;
+    state.webui.publish_event(
+        &session.id,
+        ConversationEvent::TodoUpdated {
+            todos: detail.todos.clone(),
+        },
+    );
+    let (latest, replay, gap) = state.webui.subscribe_cursor(&session.id, Some(before));
+    assert!(!gap);
+    assert_eq!(latest, before + 1);
+    assert_eq!(replay.len(), 1);
+    match &replay[0].event {
+        ConversationEvent::TodoUpdated { todos } => assert_eq!(todos.len(), 2),
+        other => panic!("expected todo event, got {other:?}"),
+    }
+
+    // An uncached conversation still reports its persisted todos.
+    let sid = "uncached-todos";
+    store
+        .create_session_with_kind_channel(sid, "Todos", "m", "sys", "user", "webui")
+        .await
+        .unwrap();
+    store
+        .replace_todos(
+            sid,
+            &[NewTodo {
+                id: Some("x1"),
+                content: "离线快照",
+                status: "pending",
+                parent: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let detail = view::conversation_detail_by_id(&state, sid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.todos.len(), 1);
+    assert_eq!(detail.todos[0].content, "离线快照");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn history_parses_rich_clarify_choices() {
+    let assistant = MessageRow {
+        id: "a1".to_string(),
+        session_id: "s1".to_string(),
+        role: "assistant".to_string(),
+        content: String::new(),
+        tool_calls: Some(
+            serde_json::json!([{
+                "id": "call-1",
+                "name": "clarify",
+                "arguments": "{\"questions\":[{\"question\":\"**选哪个**？\",\"choices\":[\"A\",{\"label\":\"B\",\"description\":\"更稳\",\"preview\":\"![x](https://example.com/x.png)\"}]}]}"
+            }])
+            .to_string(),
+        ),
+        ..Default::default()
+    };
+    let tool = MessageRow {
+        id: "t1".to_string(),
+        session_id: "s1".to_string(),
+        role: "tool".to_string(),
+        content: r#"{"responses":[{"question":"**选哪个**？","status":"answered","user_response":"B"}],"outcome":"submitted"}"#
+            .to_string(),
+        tool_call_id: Some("call-1".to_string()),
+        tool_status: Some("ok".to_string()),
+        ..Default::default()
+    };
+    let messages = view::history_messages(&[Arc::new(assistant), Arc::new(tool)]);
+    let ChatMessage::Assistant(assistant) = &messages[0] else {
+        panic!("expected assistant message");
+    };
+    match &assistant.parts[0] {
+        AssistantPart::Clarify {
+            choices,
+            selected,
+            detail,
+            ..
+        } => {
+            let choices = choices.as_ref().unwrap();
+            assert_eq!(choices.len(), 2);
+            assert_eq!(choices[0].label, "A");
+            assert_eq!(choices[1].label, "B");
+            assert_eq!(choices[1].description.as_deref(), Some("更稳"));
+            assert_eq!(
+                choices[1].preview.as_deref(),
+                Some("![x](https://example.com/x.png)")
+            );
+            assert_eq!(*selected, Some(vec![1]));
+            assert_eq!(detail.as_deref(), Some("B"));
+        }
+        other => panic!("expected clarify part, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -1108,6 +1601,19 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
         detail.to_string().contains("run prompt"),
         "cron run detail must include the session transcript"
     );
+    assert_eq!(detail["hasMore"], false);
+
+    for method in ["conversation.get", "conversation.history"] {
+        let error = gateway::handle_request(
+            &state,
+            &mut conn,
+            method,
+            serde_json::json!({"id": session.id}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "not_found", "{method}: {error:?}");
+    }
 
     let notification = state
         .sessions

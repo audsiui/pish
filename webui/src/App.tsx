@@ -44,6 +44,7 @@ import { AssistantTurn } from './AssistantTurn';
 import { ConversationSidebar } from './ConversationSidebar';
 import { CronView } from './CronView';
 import { EmptyState, NoConversation } from './EmptyState';
+import { GlobalSettingsView } from './GlobalSettingsView';
 import { NotificationsDrawer } from './NotificationsDrawer';
 import { ProcessStrip } from './ProcessStrip';
 import { ProcessesDrawer } from './ProcessesDrawer';
@@ -52,6 +53,7 @@ import { SettingsDrawer } from './SettingsDrawer';
 import { SubagentStrip } from './SubagentStrip';
 import { SubagentView } from './SubagentView';
 import { SubagentsDrawer } from './SubagentsDrawer';
+import { TodoPanel } from './TodoPanel';
 import { UiLoadingState } from './UiState';
 import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
 import { applyConversationEvent } from './conversationState';
@@ -75,6 +77,7 @@ const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const CONVERSATION_PAGE_SIZE = 30;
 const HISTORY_PAGE_SIZE = 20;
 const SUBAGENT_PAGE_SIZE = 50;
+const NOTIFICATION_PAGE_SIZE = 50;
 
 const FONT_FAMILY =
   '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
@@ -168,7 +171,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [conversationsHasMore, setConversationsHasMore] = useState(false);
   const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [view, setView] = useState<'chat' | 'cron'>('chat');
+  const [view, setView] = useState<'chat' | 'cron' | 'settings'>('chat');
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [models, setModels] = useState<string[]>([]);
@@ -176,6 +179,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<NotificationInfo[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [notificationsHasMore, setNotificationsHasMore] = useState(false);
+  const [loadingMoreNotifications, setLoadingMoreNotifications] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [pendingCronRunId, setPendingCronRunId] = useState<string | null>(null);
   const [subagents, setSubagents] = useState<SubagentInfo[]>([]);
@@ -227,11 +232,36 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
 
   const refreshNotifications = async () => {
     try {
-      const result = await backend.listNotifications();
+      const result = await backend.listNotifications({
+        limit: NOTIFICATION_PAGE_SIZE,
+        offset: 0,
+      });
       setNotifications(result.notifications);
       setUnreadCount(result.unreadCount);
+      setNotificationsHasMore(result.notifications.length >= NOTIFICATION_PAGE_SIZE);
     } catch (error) {
       message.error(`加载通知失败：${errorText(error)}`);
+    }
+  };
+
+  const loadMoreNotifications = async () => {
+    if (loadingMoreNotifications || !notificationsHasMore) return;
+    setLoadingMoreNotifications(true);
+    try {
+      const result = await backend.listNotifications({
+        limit: NOTIFICATION_PAGE_SIZE,
+        offset: notifications.length,
+      });
+      setNotifications((prev) => {
+        const existing = new Set(prev.map((entry) => entry.id));
+        return [...prev, ...result.notifications.filter((entry) => !existing.has(entry.id))];
+      });
+      setUnreadCount(result.unreadCount);
+      setNotificationsHasMore(result.notifications.length >= NOTIFICATION_PAGE_SIZE);
+    } catch (error) {
+      message.error(`加载更多通知失败：${errorText(error)}`);
+    } finally {
+      setLoadingMoreNotifications(false);
     }
   };
 
@@ -438,10 +468,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
 
     void (async () => {
       try {
-        const result = await backend.listNotifications();
+        const result = await backend.listNotifications({
+          limit: NOTIFICATION_PAGE_SIZE,
+          offset: 0,
+        });
         if (disposed) return;
         setNotifications(result.notifications);
         setUnreadCount(result.unreadCount);
+        setNotificationsHasMore(result.notifications.length >= NOTIFICATION_PAGE_SIZE);
       } catch (error) {
         if (!disposed) message.error(`加载通知失败：${errorText(error)}`);
       }
@@ -722,6 +756,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     setConversationsHasMore(false);
     setNotifications([]);
     setUnreadCount(0);
+    setNotificationsHasMore(false);
+    setLoadingMoreNotifications(false);
     setSubagents([]);
     setSubagentsOpen(false);
     setSelectedSubagentId(null);
@@ -1070,12 +1106,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
   };
 
-  const handleSelectView = (nextView: 'chat' | 'cron') => {
+  const handleSelectView = (nextView: 'chat' | 'cron' | 'settings') => {
     setView(nextView);
     setSidebarOpen(false);
     setSubagentsOpen(false);
     setProcessesOpen(false);
-    if (nextView === 'cron') {
+    if (nextView !== 'chat') {
       setSettingsOpen(false);
       setSelectedSubagentId(null);
       setSubagentDetail(null);
@@ -1297,6 +1333,19 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               aria-label="打开会话列表"
               onClick={() => setSidebarOpen(true)}
             />
+            {view === 'settings' && (
+              <Tooltip title="返回会话">
+                <Button
+                  className="subagent-back-btn"
+                  type="text"
+                  icon={<ArrowLeftOutlined />}
+                  aria-label="返回会话"
+                  onClick={() => handleSelectView('chat')}
+                >
+                  <span className="subagent-back-label">返回</span>
+                </Button>
+              </Tooltip>
+            )}
             {viewingSubagent && (
               <Tooltip title="返回父会话">
                 <Button
@@ -1325,6 +1374,20 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     子代理 ·{' '}
                     {activeSubagent ? subagentStatusLabel(activeSubagent.status) : '加载中'} ·{' '}
                     {activeSubagent?.model || '沿用父代理模型'} · 只读
+                  </Typography.Text>
+                </>
+              ) : view === 'settings' ? (
+                <>
+                  <Typography.Title
+                    level={5}
+                    className="chat-title"
+                    ellipsis
+                    style={{ margin: 0 }}
+                  >
+                    全局设置
+                  </Typography.Title>
+                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
+                    所有配置项 · 运行状态 · 日志 · 更新与重启
                   </Typography.Text>
                 </>
               ) : view === 'cron' ? (
@@ -1475,8 +1538,18 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           </Flex>
         </Layout.Header>
 
-        <Layout.Content className={view === 'cron' ? 'cron-body' : 'chat-body'}>
-          {view === 'cron' ? (
+        <Layout.Content
+          className={
+            view === 'settings'
+              ? 'settings-body'
+              : view === 'cron'
+                ? 'cron-body'
+                : 'chat-body'
+          }
+        >
+          {view === 'settings' ? (
+            <GlobalSettingsView backend={backend} />
+          ) : view === 'cron' ? (
             <CronView
               backend={backend}
               openRunId={pendingCronRunId}
@@ -1518,6 +1591,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             </Flex>
           ) : (
             <Flex vertical flex={1} className="chat-inner">
+              <TodoPanel key={detail.meta.id} todos={detail.todos} running={detail.running} />
               {detail.hasMore && (
                 <Flex justify="center" className="history-more">
                   <Button
@@ -1776,7 +1850,10 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         onClose={() => setNotificationsOpen(false)}
         notifications={notifications}
         unreadCount={unreadCount}
+        hasMore={notificationsHasMore}
+        loadingMore={loadingMoreNotifications}
         onRefresh={refreshNotifications}
+        onLoadMore={loadMoreNotifications}
         onMarkRead={handleMarkRead}
         onMarkAll={handleMarkAllRead}
         onOpenNotification={handleNotificationOpen}

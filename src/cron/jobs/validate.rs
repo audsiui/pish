@@ -68,11 +68,20 @@ pub(crate) fn validate_job(
     {
         targets.push(("failure_deliver", value));
     }
+    let origin = DeliveryTarget::parse(job.origin_channel.trim()).ok();
     for (label, value) in targets {
         let target = match DeliveryTarget::parse(value) {
             Ok(target) => target,
             Err(_) => bail!("{label} 只能是 telegram、local 或 webui: {value}"),
         };
+        if let Some(origin) = origin
+            && target != origin
+        {
+            bail!(
+                "{label} 必须与任务来源渠道 {} 一致: {value}",
+                origin.as_str()
+            );
+        }
         if target == DeliveryTarget::Telegram && !telegram_configured {
             bail!("{label}=telegram 需要先配置 Telegram bot token 与白名单用户");
         }

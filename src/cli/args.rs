@@ -56,6 +56,13 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCmd {
-    Get { key: String },
-    Set { key: String, value: String },
+    Get {
+        key: String,
+    },
+    Set {
+        key: String,
+        value: String,
+    },
+    /// 把 config.json 补全为当前版本的全部配置项（保留已设置的值）
+    Complete,
 }

@@ -1,6 +1,7 @@
 mod auth;
 mod gateway;
 pub(crate) mod hub;
+pub(crate) mod ops;
 pub(crate) mod protocol;
 #[cfg(test)]
 mod tests;
@@ -50,7 +51,7 @@ struct LoginRequest {
 pub async fn serve(state: Arc<AppState>) -> Result<()> {
     let webui = &state.config.webui;
     let token = auth::resolve_token(&state.paths, &state.config)?;
-    let auth = Arc::new(AuthState::new(token));
+    let auth = Arc::new(AuthState::persistent(token, state.paths.webui_sessions()));
     let host = webui.bind_host().to_string();
     let port = webui.port;
     let loopback_bind = webui.is_loopback_bind();

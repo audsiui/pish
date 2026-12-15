@@ -343,9 +343,14 @@ pub fn clarify_card_text(pending: &PendingClarifyInfo) -> String {
         Some(_) if pending.multi_select => "可多选：点选项切换，选好后点「发送」。",
         Some(_) => "点按钮，或直接回复序号/选项；Other 可自由输入。",
     };
+    let labels = pending
+        .choices
+        .as_ref()
+        .map(|choices| crate::clarify_text::choice_labels(choices))
+        .unwrap_or_default();
     crate::clarify_text::render_question(
         &pending.question,
-        pending.choices.as_deref().unwrap_or(&[]),
+        &labels,
         pending.index,
         pending.total,
         hint,
@@ -430,7 +435,7 @@ async fn handle_clarify_callback(
                 toast(bot, query, "这个提问需要输入文本").await;
                 return;
             };
-            let Some(choice) = choices.get(index) else {
+            let Some(choice) = choices.get(index).map(|choice| choice.label.clone()) else {
                 toast(bot, query, "选项不存在").await;
                 return;
             };
@@ -536,7 +541,11 @@ pub async fn answer_pending_clarify(
     if !answers_pending(&pending, reply_to) {
         return Ok(false);
     }
-    let choices = pending.choices.clone().unwrap_or_default();
+    let choices = pending
+        .choices
+        .as_ref()
+        .map(|choices| crate::clarify_text::choice_labels(choices))
+        .unwrap_or_default();
     let values = match crate::clarify_text::parse_text_answer(
         &choices,
         pending.multi_select,
@@ -596,7 +605,7 @@ fn selected_labels(pending: &PendingClarifyInfo) -> Vec<String> {
     pending
         .selected
         .iter()
-        .filter_map(|index| choices.get(*index).cloned())
+        .filter_map(|index| choices.get(*index).map(|choice| choice.label.clone()))
         .collect()
 }
 
@@ -661,7 +670,12 @@ mod tests {
         PendingClarifyInfo {
             id: "abc123".to_string(),
             question: "部署到哪？".to_string(),
-            choices: choices.map(|choices| choices.into_iter().map(str::to_string).collect()),
+            choices: choices.map(|choices| {
+                choices
+                    .into_iter()
+                    .map(crate::session::ClarifyChoice::new)
+                    .collect()
+            }),
             multi_select,
             index: 0,
             total: 1,

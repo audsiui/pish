@@ -608,59 +608,87 @@ impl Config {
         let mut config = Self::load_raw(paths)?;
         config.apply_env();
         config.workspace = Self::resolve_workspace(paths, &config.workspace);
-        if config.max_output_tokens == Some(0) {
-            config.max_output_tokens = None;
-        }
+        config.validate()?;
+        Ok(config)
+    }
 
-        if config.api_base.trim().is_empty() {
+    /// Validate a candidate the way startup would without persisting env
+    /// overrides. Returns the candidate normalized for disk (env values are
+    /// applied only to the validation clone).
+    pub(crate) fn validate_for_start(mut self, paths: &PishPaths) -> Result<Self> {
+        self.workspace = Self::resolve_workspace(paths, &self.workspace);
+        let mut startup = self.clone();
+        startup.apply_env();
+        startup.workspace = Self::resolve_workspace(paths, &startup.workspace);
+        startup.validate()?;
+        self.normalize();
+        Ok(self)
+    }
+
+    fn normalize(&mut self) {
+        if self.max_output_tokens == Some(0) {
+            self.max_output_tokens = None;
+        }
+        if self.context_window == 0 {
+            self.context_window = default_context_window();
+        }
+        self.skills.index_desc_limit = self.skills.index_desc_limit.clamp(60, 1024);
+        self.memory.ref_index_desc_limit = self.memory.ref_index_desc_limit.clamp(20, 200);
+        self.memory.ref_index_max_chars = self.memory.ref_index_max_chars.clamp(400, 10_000);
+        self.delegation.max_concurrent_children =
+            self.delegation.max_concurrent_children.clamp(1, 32);
+        self.delegation.max_tasks = self.delegation.max_tasks.clamp(1, 32);
+        if self.delegation.max_iterations == 0 {
+            self.delegation.max_iterations = default_delegation_max_iterations();
+        }
+        if self.delegation.max_summary_chars < 2_000 {
+            self.delegation.max_summary_chars = 2_000;
+        }
+        self.telegram.album_debounce_ms =
+            self.telegram.album_debounce_ms.min(ALBUM_DEBOUNCE_MAX_MS);
+    }
+
+    /// Normalize derived values and reject a configuration the daemon cannot
+    /// run with. `load` calls this after env overrides; the WebUI settings
+    /// update calls it on a candidate before writing it to disk.
+    pub(crate) fn validate(&mut self) -> Result<()> {
+        self.normalize();
+        if self.api_base.trim().is_empty() {
             bail!("config.api_base 不能为空");
         }
-        if config.api_key.trim().is_empty() {
+        if self.api_key.trim().is_empty() {
             bail!("config.api_key 不能为空；也可以用 PISH_API_KEY 覆盖");
         }
-        if config.model.trim().is_empty() {
+        if self.model.trim().is_empty() {
             bail!("config.model 不能为空");
         }
-        if config.context_window == 0 {
-            config.context_window = default_context_window();
-        }
-        if config.max_turn_iterations == 0 {
+        if self.max_turn_iterations == 0 {
             bail!("config.max_turn_iterations 必须大于 0");
         }
-        if !(0.05..=0.95).contains(&config.compression_threshold) {
+        if !(0.05..=0.95).contains(&self.compression_threshold) {
             bail!("config.compression_threshold 必须在 0.05 到 0.95 之间");
         }
-        if config.compression_keep_last_messages == 0 {
+        if self.compression_keep_last_messages == 0 {
             bail!("config.compression_keep_last_messages 必须大于 0");
         }
-        if config.max_queued_prompts == 0 {
+        if self.max_queued_prompts == 0 {
             bail!("config.max_queued_prompts 必须大于 0");
         }
-        config.skills.index_desc_limit = config.skills.index_desc_limit.clamp(60, 1024);
-        config.memory.ref_index_desc_limit = config.memory.ref_index_desc_limit.clamp(20, 200);
-        config.memory.ref_index_max_chars = config.memory.ref_index_max_chars.clamp(400, 10_000);
-        config.delegation.max_concurrent_children =
-            config.delegation.max_concurrent_children.clamp(1, 32);
-        config.delegation.max_tasks = config.delegation.max_tasks.clamp(1, 32);
-        if config.delegation.max_iterations == 0 {
-            config.delegation.max_iterations = default_delegation_max_iterations();
+        if !self.cron.failure_repeat_alert_hours.is_finite()
+            || self.cron.failure_repeat_alert_hours < 0.0
+        {
+            bail!("config.cron.failure_repeat_alert_hours 必须是有限的非负数");
         }
-        if config.delegation.max_summary_chars < 2_000 {
-            config.delegation.max_summary_chars = 2_000;
-        }
-        config.telegram.album_debounce_ms =
-            config.telegram.album_debounce_ms.min(ALBUM_DEBOUNCE_MAX_MS);
-        if let Some(repo) = config.update_repo.as_deref() {
+        if let Some(repo) = self.update_repo.as_deref() {
             validate_repo(repo)?;
         }
-        if !config.telegram.bot_token.trim().is_empty() && config.telegram.allowed_user_id.is_none()
-        {
+        if !self.telegram.bot_token.trim().is_empty() && self.telegram.allowed_user_id.is_none() {
             log::warn!(
                 "Telegram token 已配置但缺少 allowed_user_id；启动后私聊 bot 发送 /id 获取并填入配置"
             );
         }
 
-        Ok(config)
+        Ok(())
     }
 
     /// Relative workspaces resolve against PISH_HOME, not the ambient CWD: the
@@ -920,6 +948,33 @@ impl Config {
             "delegation.child_timeout_seconds" => {
                 Some(self.delegation.child_timeout_seconds.to_string())
             }
+            "memory.nudge_interval" => Some(self.memory.nudge_interval.to_string()),
+            "memory.ref_index_desc_limit" => Some(self.memory.ref_index_desc_limit.to_string()),
+            "memory.ref_index_max_chars" => Some(self.memory.ref_index_max_chars.to_string()),
+            "skills.index_desc_limit" => Some(self.skills.index_desc_limit.to_string()),
+            "skills.creation_nudge_interval" => {
+                Some(self.skills.creation_nudge_interval.to_string())
+            }
+            "skills.auto_load" => Some(self.skills.auto_load.join(", ")),
+            "review.enabled" => Some(self.review.enabled.to_string()),
+            "review.max_seconds" => Some(self.review.max_seconds.to_string()),
+            "cron.catch_up_missed" => Some(self.cron.catch_up_missed.to_string()),
+            "cron.retry_unreachable" => Some(self.cron.retry_unreachable.to_string()),
+            "cron.preflight" => Some(self.cron.preflight.to_string()),
+            "cron.wrap_response" => Some(self.cron.wrap_response.to_string()),
+            "cron.max_parallel_jobs" => Some(
+                self.cron
+                    .max_parallel_jobs
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            ),
+            "cron.output_retention" => Some(self.cron.output_retention.to_string()),
+            "cron.script_timeout_seconds" => Some(self.cron.script_timeout_seconds.to_string()),
+            "cron.failure_repeat_alert_hours" => {
+                Some(self.cron.failure_repeat_alert_hours.to_string())
+            }
+            "cron.failure_nudge_threshold" => Some(self.cron.failure_nudge_threshold.to_string()),
+            "cron.timezone" => Some(self.cron.timezone.clone().unwrap_or_default()),
             _ => None,
         }
     }
@@ -1199,8 +1254,135 @@ impl Config {
                         format!("delegation.child_timeout_seconds 必须是整数: {value}")
                     })?;
             }
+            "memory.nudge_interval" => {
+                self.memory.nudge_interval = value
+                    .trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("memory.nudge_interval 必须是整数: {value}"))?;
+            }
+            "memory.ref_index_desc_limit" => {
+                let parsed = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("memory.ref_index_desc_limit 必须是整数: {value}"))?;
+                if !(20..=200).contains(&parsed) {
+                    bail!("memory.ref_index_desc_limit 必须在 20 到 200 之间");
+                }
+                self.memory.ref_index_desc_limit = parsed;
+            }
+            "memory.ref_index_max_chars" => {
+                let parsed = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("memory.ref_index_max_chars 必须是整数: {value}"))?;
+                if !(400..=10_000).contains(&parsed) {
+                    bail!("memory.ref_index_max_chars 必须在 400 到 10000 之间");
+                }
+                self.memory.ref_index_max_chars = parsed;
+            }
+            "skills.index_desc_limit" => {
+                let parsed = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("skills.index_desc_limit 必须是整数: {value}"))?;
+                if !(60..=1024).contains(&parsed) {
+                    bail!("skills.index_desc_limit 必须在 60 到 1024 之间");
+                }
+                self.skills.index_desc_limit = parsed;
+            }
+            "skills.creation_nudge_interval" => {
+                self.skills.creation_nudge_interval =
+                    value.trim().parse::<u32>().with_context(|| {
+                        format!("skills.creation_nudge_interval 必须是整数: {value}")
+                    })?;
+            }
+            "skills.auto_load" => {
+                self.skills.auto_load = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+            "review.enabled" => {
+                self.review.enabled = parse_bool_value(value)
+                    .with_context(|| format!("review.enabled 必须是布尔值: {value}"))?;
+            }
+            "review.max_seconds" => {
+                self.review.max_seconds = value
+                    .trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("review.max_seconds 必须是整数: {value}"))?;
+            }
+            "cron.catch_up_missed" => {
+                self.cron.catch_up_missed = parse_bool_value(value)
+                    .with_context(|| format!("cron.catch_up_missed 必须是布尔值: {value}"))?;
+            }
+            "cron.retry_unreachable" => {
+                self.cron.retry_unreachable = parse_bool_value(value)
+                    .with_context(|| format!("cron.retry_unreachable 必须是布尔值: {value}"))?;
+            }
+            "cron.preflight" => {
+                self.cron.preflight = parse_bool_value(value)
+                    .with_context(|| format!("cron.preflight 必须是布尔值: {value}"))?;
+            }
+            "cron.wrap_response" => {
+                self.cron.wrap_response = parse_bool_value(value)
+                    .with_context(|| format!("cron.wrap_response 必须是布尔值: {value}"))?;
+            }
+            "cron.max_parallel_jobs" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    self.cron.max_parallel_jobs = None;
+                } else {
+                    let parsed = trimmed
+                        .parse::<usize>()
+                        .with_context(|| format!("cron.max_parallel_jobs 必须是整数: {value}"))?;
+                    self.cron.max_parallel_jobs = (parsed > 0).then_some(parsed);
+                }
+            }
+            "cron.output_retention" => {
+                self.cron.output_retention = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("cron.output_retention 必须是整数: {value}"))?;
+            }
+            "cron.script_timeout_seconds" => {
+                self.cron.script_timeout_seconds = value
+                    .trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("cron.script_timeout_seconds 必须是整数: {value}"))?;
+            }
+            "cron.failure_repeat_alert_hours" => {
+                let parsed = value.trim().parse::<f64>().with_context(|| {
+                    format!("cron.failure_repeat_alert_hours 必须是小数: {value}")
+                })?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    bail!("cron.failure_repeat_alert_hours 必须是有限的非负数: {value}");
+                }
+                self.cron.failure_repeat_alert_hours = parsed;
+            }
+            "cron.failure_nudge_threshold" => {
+                self.cron.failure_nudge_threshold = value
+                    .trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("cron.failure_nudge_threshold 必须是整数: {value}"))?;
+            }
+            "cron.timezone" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    self.cron.timezone = None;
+                } else {
+                    trimmed.parse::<chrono_tz::Tz>().map_err(|_| {
+                        anyhow::anyhow!(
+                            "cron.timezone 必须是 IANA 时区名（例如 Asia/Shanghai）: {value}"
+                        )
+                    })?;
+                    self.cron.timezone = Some(trimmed.to_string());
+                }
+            }
             _ => bail!(
-                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, telegram.bot_token, telegram.allowed_user_id, telegram.rich_messages, telegram.allow_cjk_rich_messages, telegram.reactions, telegram.album_debounce_ms, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, vision.replay_recent_images, turn_inactivity_timeout_seconds, clarify_timeout_seconds, delegation.enabled, delegation.max_concurrent_children, delegation.max_tasks, delegation.max_iterations, delegation.max_summary_chars, delegation.child_timeout_seconds"
+                "未知配置项 {key}；可用项: api_base, api_key, model, context_window, workspace, preset, telegram.*, webui.*, update_repo, max_turn_iterations, empty_response_retries, truncation_retries, max_compression_attempts, max_output_tokens, max_queued_prompts, max_cached_sessions, max_cached_session_bytes, compression_timeout_seconds, compression_threshold, compression_keep_last_messages, compression_model, reasoning_effort, vision_model, vision.replay_recent_images, turn_inactivity_timeout_seconds, clarify_timeout_seconds, memory.*, skills.*, review.enabled, review.max_seconds, delegation.*, cron.*"
             ),
         }
         Ok(())
@@ -1315,6 +1497,59 @@ mod tests {
             config.get("delegation.child_timeout_seconds").unwrap(),
             "600"
         );
+    }
+
+    #[test]
+    fn memory_skills_review_and_cron_keys_set_and_get() {
+        let mut config = Config::default();
+        assert_eq!(config.get("memory.nudge_interval").unwrap(), "10");
+        config.set("memory.nudge_interval", "0").unwrap();
+        assert_eq!(config.get("memory.nudge_interval").unwrap(), "0");
+        assert!(config.set("memory.ref_index_desc_limit", "19").is_err());
+        config.set("memory.ref_index_desc_limit", "80").unwrap();
+        assert_eq!(config.get("memory.ref_index_desc_limit").unwrap(), "80");
+        assert!(config.set("memory.ref_index_max_chars", "399").is_err());
+        config.set("memory.ref_index_max_chars", "4000").unwrap();
+        assert!(config.set("skills.index_desc_limit", "59").is_err());
+        config.set("skills.index_desc_limit", "120").unwrap();
+        config.set("skills.creation_nudge_interval", "5").unwrap();
+        assert_eq!(config.get("skills.creation_nudge_interval").unwrap(), "5");
+        config.set("skills.auto_load", " alpha ,, beta ").unwrap();
+        assert_eq!(config.get("skills.auto_load").unwrap(), "alpha, beta");
+        config.set("review.enabled", "off").unwrap();
+        assert_eq!(config.get("review.enabled").unwrap(), "false");
+        config.set("review.max_seconds", "0").unwrap();
+        assert_eq!(config.get("review.max_seconds").unwrap(), "0");
+        config.set("cron.preflight", "off").unwrap();
+        assert_eq!(config.get("cron.preflight").unwrap(), "false");
+        config.set("cron.max_parallel_jobs", "3").unwrap();
+        assert_eq!(config.get("cron.max_parallel_jobs").unwrap(), "3");
+        config.set("cron.max_parallel_jobs", "0").unwrap();
+        assert_eq!(config.get("cron.max_parallel_jobs").unwrap(), "");
+        config
+            .set("cron.failure_repeat_alert_hours", "1.5")
+            .unwrap();
+        assert_eq!(
+            config.get("cron.failure_repeat_alert_hours").unwrap(),
+            "1.5"
+        );
+        assert!(
+            config
+                .set("cron.failure_repeat_alert_hours", "inf")
+                .is_err()
+        );
+        assert!(
+            config
+                .set("cron.failure_repeat_alert_hours", "NaN")
+                .is_err()
+        );
+        assert!(config.set("cron.failure_repeat_alert_hours", "-1").is_err());
+        config.set("cron.timezone", "Asia/Shanghai").unwrap();
+        assert_eq!(config.get("cron.timezone").unwrap(), "Asia/Shanghai");
+        assert!(config.set("cron.timezone", "Mars/Olympus").is_err());
+        config.set("cron.timezone", "").unwrap();
+        assert_eq!(config.get("cron.timezone").unwrap(), "");
+        assert!(config.set("memory.nudge_interval", "many").is_err());
     }
 
     #[test]

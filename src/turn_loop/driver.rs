@@ -172,6 +172,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                     &mut state,
                     TurnExit::Failed { error },
                     TurnExitReason::Failed,
+                    None,
                 )
                 .await;
             }
@@ -204,6 +205,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             &mut state,
             TurnExit::Failed { error },
             TurnExitReason::Failed,
+            None,
         )
         .await;
     }
@@ -541,7 +543,9 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 let has_partial = !state.round_text.trim().is_empty();
                 if has_partial {
                     let mark = if interrupted { "interrupted" } else { "failed" };
-                    if let Err(err) = finalize::persist_partial(&ctx, &mut state, mark).await {
+                    if let Err(err) =
+                        finalize::persist_partial(&ctx, &mut state, mark, Some(&runtime)).await
+                    {
                         state.persistence_error = Some(format!("保存部分回复失败: {err:#}"));
                     }
                 }
@@ -587,7 +591,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     if let Some(mut guard) = lease.take() {
         guard.release().await;
     }
-    let outcome = finalize::finish(&ctx, &mut state, exit, exit_reason).await;
+    let outcome = finalize::finish(&ctx, &mut state, exit, exit_reason, Some(&runtime)).await;
     // The review is a detached task: the user's turn is already complete, and
     // the queue must be free to start the next prompt. It owns its own cancel
     // token and snapshots history before this return.

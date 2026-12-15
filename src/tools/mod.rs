@@ -248,7 +248,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "clarify",
-            "Ask the user 1-5 structured questions when a decision blocks progress and tools cannot resolve it. Each question offers choices or free text; multi_select allows several picks. Telegram adds an 'Other' free-text option. The result lists each question's answered/skipped/unanswered status plus timeout/cancel. Needs a live chat; not for background or cron work.",
+            "Ask the user 1-5 structured questions when a decision blocks progress and tools cannot resolve it. Each question offers up to 4 choices or free text; each choice is a label or {label, description, preview} where description/preview are Markdown shown by rich surfaces such as the WebUI. multi_select allows several picks. Telegram adds an 'Other' free-text option, and every surface can skip. The result lists each question's answered/skipped/unanswered status plus timeout/cancel. Needs a live chat; not for background or cron work.",
             schema::<clarify::ClarifyArgs>(),
         ),
         tool(

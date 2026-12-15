@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::{ToolRuntime, parse_args, tool_error, tool_ok};
-use crate::session::PendingClarify;
+use crate::session::{ClarifyChoice, PendingClarify};
 use crate::turn::TurnEvent;
 
 pub const MAX_QUESTIONS: usize = 5;
@@ -22,6 +22,9 @@ pub const MAX_CHOICES: usize = 4;
 /// A surface truncates or wraps long options; reject at the source so
 /// `choices_offered` never claims to have shown something the user cannot see.
 pub const MAX_CHOICE_CHARS: usize = 8000;
+/// Optional presentation hints on a rich choice.
+pub const MAX_CHOICE_DETAIL_CHARS: usize = 2_000;
+pub const MAX_CHOICE_PREVIEW_CHARS: usize = 8_000;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ClarifyArgs {
@@ -33,22 +36,45 @@ pub struct ClarifyArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ClarifyQuestionArgs {
-    /// The question itself. Put options in `choices`, never enumerated in this
-    /// text: options written here are prose the user cannot tap.
+    /// The question itself. Markdown is rendered by rich surfaces; put options
+    /// in `choices`, never enumerated in this text: options written here are
+    /// prose the user cannot tap.
     pub question: String,
     /// Up to four options, best first: the UI marks the first as Recommended.
-    /// Omit for an open-ended question.
+    /// Each option is either a plain label or `{ "label", "description"?,
+    /// "preview"? }`. `description` and `preview` (Markdown, may embed images)
+    /// are optional hints shown by rich surfaces such as the WebUI. Omit for
+    /// an open-ended question.
     #[serde(default)]
-    pub choices: Option<Vec<String>>,
+    pub choices: Option<Vec<ClarifyChoiceArgs>>,
     /// Allow more than one option (surfaces show toggles plus Send).
     #[serde(default)]
     pub multi_select: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ClarifyChoiceArgs {
+    Label(String),
+    Rich(ClarifyChoiceRich),
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ClarifyChoiceRich {
+    pub label: String,
+    /// Optional short Markdown explanation shown under the label.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional Markdown preview (snippet, table, or image link) shown when
+    /// choosing this option.
+    #[serde(default)]
+    pub preview: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct Question {
     text: String,
-    choices: Option<Vec<String>>,
+    choices: Option<Vec<ClarifyChoice>>,
     multi_select: bool,
 }
 
@@ -207,9 +233,15 @@ fn response_json(question: &Question, status: &str, values: Option<Vec<String>>)
         Some(values) => json!(values.into_iter().next().unwrap_or_default()),
         None => Value::Null,
     };
+    let offered = question.choices.as_ref().map(|choices| {
+        choices
+            .iter()
+            .map(|choice| choice.label.clone())
+            .collect::<Vec<_>>()
+    });
     json!({
         "question": question.text,
-        "choices_offered": question.choices,
+        "choices_offered": offered,
         "status": status,
         "user_response": answer,
     })
@@ -237,30 +269,50 @@ fn normalize(args: ClarifyArgs) -> Result<Vec<Question>, String> {
             // An empty array is the same as omitting it.
             Some(choices) if choices.is_empty() => None,
             Some(choices) => {
-                let choices = choices
-                    .into_iter()
-                    .map(|choice| choice.trim().to_string())
-                    .filter(|choice| !choice.is_empty())
-                    .collect::<Vec<_>>();
-                if choices.is_empty() {
+                let mut normalized = Vec::with_capacity(choices.len());
+                for (position, choice) in choices.into_iter().enumerate() {
+                    let (label, description, preview) = match choice {
+                        ClarifyChoiceArgs::Label(label) => (label, None, None),
+                        ClarifyChoiceArgs::Rich(rich) => {
+                            (rich.label, rich.description, rich.preview)
+                        }
+                    };
+                    let label = label.trim().to_string();
+                    if label.is_empty() {
+                        continue;
+                    }
+                    if label.chars().count() > MAX_CHOICE_CHARS {
+                        return Err(format!(
+                            "questions[{index}].choices[{position}] 有 {} 个字符，上限 {MAX_CHOICE_CHARS}；把细节移进 question 文本后重发",
+                            label.chars().count()
+                        ));
+                    }
+                    let description = clean_detail(
+                        description,
+                        MAX_CHOICE_DETAIL_CHARS,
+                        &format!("questions[{index}].choices[{position}].description"),
+                    )?;
+                    let preview = clean_detail(
+                        preview,
+                        MAX_CHOICE_PREVIEW_CHARS,
+                        &format!("questions[{index}].choices[{position}].preview"),
+                    )?;
+                    let mut choice = ClarifyChoice::new(label);
+                    choice.description = description;
+                    choice.preview = preview;
+                    normalized.push(choice);
+                }
+                if normalized.is_empty() {
                     return Err(format!(
                         "questions[{index}].choices 全为空；填入真实选项，或省略 choices 改为开放式提问"
                     ));
                 }
-                if choices.len() > MAX_CHOICES {
+                if normalized.len() > MAX_CHOICES {
                     return Err(format!(
                         "questions[{index}].choices 最多 {MAX_CHOICES} 项；把次要选项拆成另一个问题"
                     ));
                 }
-                for (position, choice) in choices.iter().enumerate() {
-                    if choice.chars().count() > MAX_CHOICE_CHARS {
-                        return Err(format!(
-                            "questions[{index}].choices[{position}] 有 {} 个字符，上限 {MAX_CHOICE_CHARS}；把细节移进 question 文本后重发",
-                            choice.chars().count()
-                        ));
-                    }
-                }
-                Some(choices)
+                Some(normalized)
             }
         };
         questions.push(Question {
@@ -270,6 +322,27 @@ fn normalize(args: ClarifyArgs) -> Result<Vec<Question>, String> {
         });
     }
     Ok(questions)
+}
+
+fn clean_detail(
+    value: Option<String>,
+    limit: usize,
+    field: &str,
+) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > limit {
+        return Err(format!(
+            "{field} 有 {} 个字符，上限 {limit}",
+            trimmed.chars().count()
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn short_id() -> String {
@@ -344,6 +417,41 @@ mod tests {
         .unwrap();
         assert!(questions[0].multi_select);
         assert_eq!(questions[0].choices.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rich_choices_keep_labels_separate_from_presentation_hints() {
+        let questions = parse(json!({"questions": [{
+            "question": "**选哪个**？",
+            "choices": [
+                "纯文本",
+                {
+                    "label": "带说明",
+                    "description": "看起来更好",
+                    "preview": "![图](https://example.com/a.png)"
+                }
+            ]
+        }]}))
+        .unwrap();
+        let choices = questions[0].choices.as_ref().unwrap();
+        assert_eq!(choices[0], ClarifyChoice::new("纯文本"));
+        assert_eq!(choices[1].label, "带说明");
+        assert_eq!(choices[1].description.as_deref(), Some("看起来更好"));
+        assert_eq!(
+            choices[1].preview.as_deref(),
+            Some("![图](https://example.com/a.png)")
+        );
+    }
+
+    #[test]
+    fn overlong_choice_detail_is_rejected_with_its_field() {
+        let long = "x".repeat(MAX_CHOICE_DETAIL_CHARS + 1);
+        let err = parse(json!({"questions": [{
+            "question": "pick",
+            "choices": [{"label": "a", "description": long}]
+        }]}))
+        .unwrap_err();
+        assert!(err.contains("choices[0].description"), "{err}");
     }
 
     #[test]

@@ -1,3 +1,10 @@
+use crate::session::ClarifyChoice;
+
+/// The plain labels a text or button surface answers with.
+pub fn choice_labels(choices: &[ClarifyChoice]) -> Vec<String> {
+    choices.iter().map(|choice| choice.label.clone()).collect()
+}
+
 /// What a typed line means for the pending question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextAnswer {

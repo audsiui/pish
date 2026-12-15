@@ -1,6 +1,6 @@
 mod args;
 mod daemon_cmds;
-mod logs;
+pub(crate) mod logs;
 mod manage;
 mod setup;
 

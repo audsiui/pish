@@ -32,7 +32,10 @@ interface NotificationsDrawerProps {
   onClose: () => void;
   notifications: NotificationInfo[];
   unreadCount: number;
+  hasMore?: boolean;
+  loadingMore?: boolean;
   onRefresh: () => Promise<void> | void;
+  onLoadMore?: () => Promise<void> | void;
   onMarkRead: (notification: NotificationInfo) => Promise<void> | void;
   onMarkAll: () => Promise<void> | void;
   onOpenNotification: (notification: NotificationInfo) => Promise<void> | void;
@@ -53,7 +56,10 @@ export function NotificationsDrawer({
   onClose,
   notifications,
   unreadCount,
+  hasMore = false,
+  loadingMore = false,
   onRefresh,
+  onLoadMore,
   onMarkRead,
   onMarkAll,
   onOpenNotification,
@@ -252,6 +258,12 @@ export function NotificationsDrawer({
             );
           }}
         />
+      )}
+
+      {notifications.length > 0 && hasMore && onLoadMore && (
+        <Button block loading={loadingMore} onClick={() => void onLoadMore()}>
+          加载更多通知
+        </Button>
       )}
 
       <Card

@@ -352,6 +352,33 @@ impl CronStore {
         Ok(rows)
     }
 
+    pub async fn list_executions_for_jobs(
+        &self,
+        job_ids: &[String],
+        limit: usize,
+    ) -> Result<Vec<ExecutionRow>> {
+        if job_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 500) as i64;
+        let placeholders = std::iter::repeat_n("?", job_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, job_id, source, status, scheduled_instant, claimed_at,
+                    started_at, finished_at, error, detail, delivery_outcome,
+                    session_id, files_json
+             FROM cron_executions WHERE job_id IN ({placeholders})
+             ORDER BY claimed_at DESC LIMIT ?"
+        );
+        let mut query = sqlx::query_as::<_, ExecutionRow>(sqlx::AssertSqlSafe(sql));
+        for job_id in job_ids {
+            query = query.bind(job_id);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
+        Ok(rows)
+    }
+
     /// Keep only the newest 1000 terminal executions.
     pub async fn prune_executions(&self) -> Result<usize> {
         // Literal SQL: sqlx 0.9 only accepts `&'static str` or `AssertSqlSafe`.
@@ -507,6 +534,15 @@ impl CronStore {
         .execute(&self.pool)
         .await?;
         Ok(action)
+    }
+
+    pub async fn incident_job_id(&self, id: &str) -> Result<Option<String>> {
+        let job_id: Option<String> =
+            sqlx::query_scalar("SELECT job_id FROM cron_incidents WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(job_id)
     }
 
     pub async fn ack_incident(&self, id: &str) -> Result<bool> {

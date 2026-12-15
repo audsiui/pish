@@ -127,7 +127,7 @@ async fn session_search_inner_with_channel(
             }
             let sort = parse_sort(args.sort.as_deref())?;
             let offset = args.offset.unwrap_or(0).min(1_000) as i64;
-            let mut rows = store
+            let rows = store
                 .search_messages(
                     &query,
                     limit as i64,
@@ -139,25 +139,6 @@ async fn session_search_inner_with_channel(
                     },
                 )
                 .await?;
-            if let Some(channel) = restrict_channel {
-                let mut seen = std::collections::HashMap::new();
-                let mut filtered = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let allowed = match seen.get(&row.session_id) {
-                        Some(allowed) => *allowed,
-                        None => {
-                            let allowed = store.session_channel(&row.session_id).await?.as_deref()
-                                == Some(channel);
-                            seen.insert(row.session_id.clone(), allowed);
-                            allowed
-                        }
-                    };
-                    if allowed {
-                        filtered.push(row);
-                    }
-                }
-                rows = filtered;
-            }
             let anchors = rows
                 .iter()
                 .map(|row| row.message_id.clone())
@@ -236,11 +217,24 @@ async fn session_search_inner_with_channel(
             }))
         }
         (None, None) => {
-            let sessions = store
-                .list_sessions(limit as i64, SessionListScope::HideCron)
-                .await?
+            let rows = match restrict_channel {
+                Some(channel) => {
+                    store
+                        .list_sessions_for_channel(
+                            limit as i64,
+                            SessionListScope::HideCron,
+                            channel,
+                        )
+                        .await?
+                }
+                None => {
+                    store
+                        .list_sessions(limit as i64, SessionListScope::HideCron)
+                        .await?
+                }
+            };
+            let sessions = rows
                 .into_iter()
-                .filter(|row| restrict_channel.is_none_or(|channel| row.channel == channel))
                 .map(|row| {
                     json!({
                         "id": row.id,

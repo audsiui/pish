@@ -716,6 +716,84 @@ async fn cronjob_tool_enforces_channel_isolation() {
     assert_eq!(listed["jobs"].as_array().unwrap().len(), 1, "{listed}");
     assert_eq!(listed["jobs"][0]["id"], webui_job_id.as_str(), "{listed}");
 
+    let webui_exec = state
+        .cron
+        .store
+        .create_execution(&webui_job_id, "manual", None)
+        .await
+        .unwrap();
+    let telegram_job_id = telegram_created["job"]["id"].as_str().unwrap().to_string();
+    let telegram_exec = state
+        .cron
+        .store
+        .create_execution(&telegram_job_id, "manual", None)
+        .await
+        .unwrap();
+    let webui_runs: Value = serde_json::from_str(
+        &tools::execute(&webui, "cronjob_manage", json!({"action": "runs"})).await,
+    )
+    .unwrap();
+    let runs = webui_runs["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{webui_runs}");
+    assert_eq!(runs[0]["id"], webui_exec.as_str(), "{webui_runs}");
+    assert!(!runs.iter().any(|row| row["id"] == telegram_exec.as_str()));
+
+    let webui_status: Value = serde_json::from_str(
+        &tools::execute(&webui, "cronjob_manage", json!({"action": "status"})).await,
+    )
+    .unwrap();
+    assert_eq!(webui_status["jobs"], 1, "{webui_status}");
+    let webui_doctor: Value = serde_json::from_str(
+        &tools::execute(&webui, "cronjob_manage", json!({"action": "doctor"})).await,
+    )
+    .unwrap();
+    assert_eq!(webui_doctor["jobs"], 1, "{webui_doctor}");
+
+    state
+        .cron
+        .store
+        .upsert_incident(&webui_job_id, "webui failure", None, false)
+        .await
+        .unwrap();
+    state
+        .cron
+        .store
+        .upsert_incident(&telegram_job_id, "telegram failure", None, false)
+        .await
+        .unwrap();
+    let all_incidents = state.cron.store.list_incidents(None).await.unwrap();
+    let webui_incident_id = all_incidents
+        .iter()
+        .find(|row| row.job_id == webui_job_id)
+        .unwrap()
+        .id
+        .clone();
+    let telegram_incident_id = all_incidents
+        .iter()
+        .find(|row| row.job_id == telegram_job_id)
+        .unwrap()
+        .id
+        .clone();
+    let telegram_incidents: Value = serde_json::from_str(
+        &tools::execute(
+            &telegram_runtime,
+            "cronjob_manage",
+            json!({"action": "incidents"}),
+        )
+        .await,
+    )
+    .unwrap();
+    let incident_rows = telegram_incidents["incidents"].as_array().unwrap();
+    assert_eq!(incident_rows.len(), 1, "{telegram_incidents}");
+    assert_eq!(incident_rows[0]["id"], telegram_incident_id.as_str());
+    let cross_ack = tools::execute(
+        &telegram_runtime,
+        "cronjob_manage",
+        json!({"action": "incidents", "incident_id": webui_incident_id}),
+    )
+    .await;
+    assert!(cross_ack.contains("未找到"), "{cross_ack}");
+
     drop(session);
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
@@ -1164,7 +1242,10 @@ async fn clarify_slot_answers_once_and_rejects_stale_ids() {
     let pending = crate::session::PendingClarify::new(
         "q1".to_string(),
         "pick".to_string(),
-        Some(vec!["A".to_string(), "B".to_string()]),
+        Some(vec![
+            crate::session::ClarifyChoice::new("A"),
+            crate::session::ClarifyChoice::new("B"),
+        ]),
         true,
         0,
         1,

@@ -59,6 +59,10 @@ pub async fn run_ticker(state: Arc<AppState>, mut trigger_rx: UnboundedReceiver<
 
 /// Scan for due jobs and start their runs. Returns how many were dispatched.
 pub async fn tick(state: &Arc<AppState>) -> Result<usize> {
+    tick_for_channel(state, None).await
+}
+
+pub async fn tick_for_channel(state: &Arc<AppState>, channel: Option<&str>) -> Result<usize> {
     let cron = state.cron.clone();
     let lock_path = state.paths.home.join("cron").join(".tick.lock");
     let Some(_tick_lock) = jobs::try_lock_file(&lock_path)? else {
@@ -75,7 +79,7 @@ pub async fn tick(state: &Arc<AppState>) -> Result<usize> {
     let default_zone = cron.jobs.default_zone();
     let scan = cron
         .jobs
-        .update(|all| Ok(scan_due(all, now, &cfg, default_zone)))?;
+        .update(|all| Ok(scan_due_for_channel(all, now, &cfg, default_zone, channel)))?;
 
     for booking in &scan.missed {
         if let Err(err) = cron
@@ -114,16 +118,30 @@ pub async fn tick(state: &Arc<AppState>) -> Result<usize> {
     Ok(dispatched)
 }
 
+#[cfg(test)]
 fn scan_due(
     all: &mut [CronJob],
     now: DateTime<Utc>,
     cfg: &CronConfig,
     default_zone: JobZone,
 ) -> ScanOutcome {
+    scan_due_for_channel(all, now, cfg, default_zone, None)
+}
+
+fn scan_due_for_channel(
+    all: &mut [CronJob],
+    now: DateTime<Utc>,
+    cfg: &CronConfig,
+    default_zone: JobZone,
+    channel: Option<&str>,
+) -> ScanOutcome {
     let mut due = Vec::new();
     let mut missed = Vec::new();
     for job in all.iter_mut() {
         jobs::normalize_record(job, default_zone);
+        if channel.is_some_and(|channel| job.origin_channel != channel) {
+            continue;
+        }
         if job.enabled
             && job.state == "scheduled"
             && (job.paused_at.is_some() || job.paused_reason.is_some())
@@ -577,9 +595,14 @@ fn read_heartbeat(path: &Path) -> Option<(i64, Option<u32>)> {
 }
 
 /// Scheduler health for the `cronjob_manage` status action.
-pub async fn status(state: &Arc<AppState>) -> Result<Value> {
+pub async fn status_for_channel(state: &Arc<AppState>, channel: Option<&str>) -> Result<Value> {
     let cron = state.cron.clone();
     let file = cron.jobs.load()?;
+    let jobs = file
+        .jobs
+        .iter()
+        .filter(|job| channel.is_none_or(|channel| job.origin_channel == channel))
+        .collect::<Vec<_>>();
     let now = Utc::now();
     let cron_dir = state.paths.home.join("cron");
     let heartbeat = read_heartbeat(&cron_dir.join("ticker_heartbeat"));
@@ -589,13 +612,11 @@ pub async fn status(state: &Arc<AppState>) -> Result<Value> {
     let running = heartbeat_age.is_some_and(|age| age <= HEARTBEAT_FRESH_SECONDS);
 
     let count = |state_name: &str| {
-        file.jobs
-            .iter()
+        jobs.iter()
             .filter(|job| job.effective_state() == state_name)
             .count()
     };
-    let due = file
-        .jobs
+    let due = jobs
         .iter()
         .filter(|job| {
             job.is_runnable()
@@ -603,24 +624,32 @@ pub async fn status(state: &Arc<AppState>) -> Result<Value> {
                 && !retry::hold_active(job.quota_hold_until.as_deref(), now)
         })
         .count();
-    let next_run = file
-        .jobs
+    let next_run = jobs
         .iter()
         .filter(|job| job.is_runnable())
         .filter_map(|job| job.next_run_at.clone())
         .min();
+    let allowed_ids = jobs
+        .iter()
+        .map(|job| job.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let running_jobs = cron
+        .running_ids()
+        .into_iter()
+        .filter(|id| allowed_ids.contains(id.as_str()))
+        .collect::<Vec<_>>();
 
     Ok(json!({
         "running": running,
         "heartbeat_age_secs": heartbeat_age.map(|age| age.max(0) as u64),
         "heartbeat_pid": heartbeat.and_then(|(_, pid)| pid),
         "last_success_age_secs": last_success_age.map(|age| age.max(0) as u64),
-        "jobs": file.jobs.len(),
+        "jobs": jobs.len(),
         "scheduled": count("scheduled"),
         "paused": count("paused"),
         "completed": count("completed"),
         "error": count("error"),
-        "running_jobs": cron.running_ids(),
+        "running_jobs": running_jobs,
         "due": due,
         "next_run_at": next_run,
     }))

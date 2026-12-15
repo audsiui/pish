@@ -116,17 +116,25 @@ fn caller_channel(runtime: &ToolRuntime) -> ChannelKind {
         .unwrap_or(ChannelKind::Local)
 }
 
+fn job_belongs_to_caller(job: &CronJob, caller: ChannelKind) -> bool {
+    job.origin_channel == caller.as_str()
+}
+
 fn ensure_same_channel(job: &CronJob, caller: ChannelKind) -> Result<(), String> {
-    let allowed = match caller {
-        ChannelKind::WebUi => job.origin_channel == "webui",
-        ChannelKind::Telegram => job.origin_channel == "telegram",
-        ChannelKind::Local => true,
-    };
-    if allowed {
+    if job_belongs_to_caller(job, caller) {
         Ok(())
     } else {
         Err(format!("未找到 cron 任务: {}", job.id))
     }
+}
+
+fn allowed_job_ids(jobs: &jobs::Jobs, caller: ChannelKind) -> Result<Vec<String>, String> {
+    jobs.all().map_err(|err| format!("{err:#}")).map(|all| {
+        all.into_iter()
+            .filter(|job| job_belongs_to_caller(job, caller))
+            .map(|job| job.id)
+            .collect()
+    })
 }
 
 fn resolve_for_caller(
@@ -229,12 +237,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 let rows: Vec<Value> = all
                     .iter()
                     .filter(|job| {
-                        let same_channel = match caller {
-                            ChannelKind::WebUi => job.origin_channel == "webui",
-                            ChannelKind::Telegram => job.origin_channel == "telegram",
-                            ChannelKind::Local => true,
-                        };
-                        same_channel
+                        job_belongs_to_caller(job, caller)
                             && (include_disabled
                                 || matches!(
                                     job.effective_state(),
@@ -389,26 +392,44 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let cancelled = cron.cancel(&job.id);
             tool_ok(json!({"ok": cancelled, "job_id": job.id}))
         }
-        "status" => match crate::cron::scheduler::status(&runtime.state).await {
-            Ok(status) => tool_ok(status),
-            Err(err) => tool_error(format!("{err:#}")),
-        },
+        "status" => {
+            match crate::cron::scheduler::status_for_channel(&runtime.state, Some(caller.as_str()))
+                .await
+            {
+                Ok(status) => tool_ok(status),
+                Err(err) => tool_error(format!("{err:#}")),
+            }
+        }
         "runs" => {
-            let job_id = match args.job_id.clone() {
+            let allowed = match args.job_id.clone() {
                 Some(target) => match resolve_for_caller(&cron.jobs, runtime, &target) {
-                    Ok(job) => Some(job.id),
+                    Ok(job) => vec![job.id],
                     Err(err) => return tool_error(err),
                 },
-                None => None,
+                None => match allowed_job_ids(&cron.jobs, caller) {
+                    Ok(ids) => ids,
+                    Err(err) => return tool_error(err),
+                },
             };
             let limit = args.limit.unwrap_or(20).clamp(1, 500);
-            match cron.store.list_executions(job_id.as_deref(), limit).await {
+            match cron.store.list_executions_for_jobs(&allowed, limit).await {
                 Ok(rows) => tool_ok(json!({"runs": rows})),
                 Err(err) => tool_error(format!("{err:#}")),
             }
         }
         "incidents" => {
+            let allowed = match allowed_job_ids(&cron.jobs, caller) {
+                Ok(ids) => ids,
+                Err(err) => return tool_error(err),
+            };
             if let Some(id) = args.incident_id.clone() {
+                let job_id = match cron.store.incident_job_id(&id).await {
+                    Ok(job_id) => job_id,
+                    Err(err) => return tool_error(format!("{err:#}")),
+                };
+                if !job_id.is_some_and(|job_id| allowed.contains(&job_id)) {
+                    return tool_error(format!("未找到 cron 异常: {id}"));
+                }
                 return match cron.store.ack_incident(&id).await {
                     Ok(acked) => tool_ok(json!({"acked": acked, "incident_id": id})),
                     Err(err) => tool_error(format!("{err:#}")),
@@ -423,7 +444,13 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 ));
             }
             match cron.store.list_incidents(args.state.as_deref()).await {
-                Ok(rows) => tool_ok(json!({"incidents": rows})),
+                Ok(rows) => {
+                    let rows: Vec<_> = rows
+                        .into_iter()
+                        .filter(|row| allowed.contains(&row.job_id))
+                        .collect();
+                    tool_ok(json!({"incidents": rows}))
+                }
                 Err(err) => tool_error(format!("{err:#}")),
             }
         }
@@ -474,6 +501,10 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
         }
         "doctor" => match cron.jobs.all() {
             Ok(all) => {
+                let all: Vec<CronJob> = all
+                    .into_iter()
+                    .filter(|job| job_belongs_to_caller(job, caller))
+                    .collect();
                 let issues = crate::cron::scheduler::doctor_report(
                     &all,
                     &cron.cfg,
@@ -484,10 +515,14 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             }
             Err(err) => tool_error(format!("{err:#}")),
         },
-        "tick" => match crate::cron::scheduler::tick(&runtime.state).await {
-            Ok(executed) => tool_ok(json!({"executed": executed})),
-            Err(err) => tool_error(format!("{err:#}")),
-        },
+        "tick" => {
+            match crate::cron::scheduler::tick_for_channel(&runtime.state, Some(caller.as_str()))
+                .await
+            {
+                Ok(executed) => tool_ok(json!({"executed": executed})),
+                Err(err) => tool_error(format!("{err:#}")),
+            }
+        }
         other => tool_error(format!(
             "未知 cronjob action: {other}（可用: create, list, update, pause, resume, remove, run, cancel, status, runs, incidents, notepad, doctor, tick）"
         )),

@@ -52,13 +52,23 @@ import type {
   QueueRemoveParams,
   RequestFrame,
   ResponseFrame,
+  RuntimeActionParams,
+  RuntimeLogsParams,
+  RuntimeLogsResult,
+  RuntimeRestartResult,
+  RuntimeStatus,
+  RuntimeUpdateCheckResult,
+  RuntimeUpdateResult,
   SearchHit,
+  SettingsSnapshot,
+  SettingsUpdateParams,
   SkillInfo,
   SkillsListResult,
   SubagentDetailResult,
   SubagentGetParams,
   SubagentsListParams,
   SubagentsListResult,
+  UpdateStatusInfo,
 } from './protocol.generated';
 import type {
   ConversationDetail,
@@ -771,10 +781,14 @@ export class GatewayBackend {
     return result.runs;
   }
 
-  async getCronRun(id: string): Promise<CronRunDetailResult> {
-    return this.request<CronRunDetailResult>('cron.run.get', {
-      id,
-    } satisfies CronRunGetParams);
+  async getCronRun(
+    id: string,
+    beforeSeq?: number | null,
+    limit = 50,
+  ): Promise<CronRunDetailResult> {
+    const params: CronRunGetParams = { id, limit };
+    if (beforeSeq != null) params.beforeSeq = beforeSeq;
+    return this.request<CronRunDetailResult>('cron.run.get', params);
   }
 
   async listNotifications(params?: {
@@ -819,6 +833,43 @@ export class GatewayBackend {
       'cron.remove',
       { id } satisfies CronJobActionParams,
     );
+  }
+
+  async getSettings(): Promise<SettingsSnapshot> {
+    return this.request<SettingsSnapshot>('settings.get');
+  }
+
+  async updateSettings(changes: Record<string, unknown>): Promise<SettingsSnapshot> {
+    return this.request<SettingsSnapshot>('settings.update', {
+      changes,
+    } satisfies SettingsUpdateParams);
+  }
+
+  async getRuntimeStatus(): Promise<RuntimeStatus> {
+    return this.request<RuntimeStatus>('runtime.status');
+  }
+
+  async getRuntimeLogs(limit = 200): Promise<RuntimeLogsResult> {
+    return this.request<RuntimeLogsResult>('runtime.logs', {
+      limit,
+    } satisfies RuntimeLogsParams);
+  }
+
+  async checkUpdate(): Promise<UpdateStatusInfo> {
+    const result = await this.request<RuntimeUpdateCheckResult>('runtime.update.check', {});
+    return result.update;
+  }
+
+  async restartRuntime(force = false): Promise<RuntimeRestartResult> {
+    return this.request<RuntimeRestartResult>('runtime.restart', {
+      force,
+    } satisfies RuntimeActionParams, 120_000);
+  }
+
+  async updateRuntime(force = false): Promise<RuntimeUpdateResult> {
+    return this.request<RuntimeUpdateResult>('runtime.update', {
+      force,
+    } satisfies RuntimeActionParams, 300_000);
   }
 
   async uploadAttachment(conversationId: string, file: File): Promise<AttachmentInfo> {

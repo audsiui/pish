@@ -140,6 +140,14 @@ pub(crate) async fn start_notice_turn(
                 true,
                 rx,
             );
+        } else {
+            tokio::spawn(deliver_notice_events(
+                state.clone(),
+                session,
+                origin,
+                text,
+                rx,
+            ));
         }
         return Ok(delivery_ids);
     }

@@ -33,7 +33,7 @@ export type AssistantPart =
       tone: NoticeTone;
     }
   | {
-      choices?: string[] | null;
+      choices?: ClarifyChoiceInfo[] | null;
       clarifyId: string;
       detail?: string | null;
       index: number;
@@ -142,6 +142,10 @@ export type ConversationEvent =
       type: "queue_updated";
     }
   | {
+      todos: TodoInfo[];
+      type: "todo_updated";
+    }
+  | {
       meta: ConversationMeta;
       type: "conversation_updated";
     }
@@ -153,6 +157,8 @@ export type EventFrameType = "event";
 export type HelloOkType = "hello-ok";
 export type RequestFrameType = "req";
 export type ResponseFrameType = "res";
+export type SettingsFieldKind =
+  "text" | "textarea" | "secret" | "bool" | "int" | "float" | "list" | "select" | "pricing";
 
 /**
  * Root type used only to generate the JSON Schema / TypeScript contract.
@@ -163,6 +169,7 @@ export interface ProtocolExport {
   background_process_info: BackgroundProcessInfo;
   chat_message: ChatMessage;
   clarify_answer: ConversationClarifyAnswerParams;
+  clarify_choice_info: ClarifyChoiceInfo;
   compact_result: ConversationCompactResult;
   connect: ConnectParams;
   conversation_detail: ConversationDetail;
@@ -219,9 +226,22 @@ export interface ProtocolExport {
   removed_payload: ConversationRemovedPayload;
   request: RequestFrame;
   response: ResponseFrame;
+  runtime_action: RuntimeActionParams;
+  runtime_logs_params: RuntimeLogsParams;
+  runtime_logs_result: RuntimeLogsResult;
+  runtime_restart_result: RuntimeRestartResult;
+  runtime_status: RuntimeStatus;
+  runtime_update_check_result: RuntimeUpdateCheckResult;
+  runtime_update_result: RuntimeUpdateResult;
   search_hit: SearchHit;
   sequenced_event: SequencedEvent;
+  service_status: ServiceStatusInfo;
   settings: ConversationSettings;
+  settings_field: SettingsField;
+  settings_group: SettingsGroup;
+  settings_pricing_entry: SettingsPricingEntry;
+  settings_snapshot: SettingsSnapshot;
+  settings_update: SettingsUpdateParams;
   skills_list: SkillsListResult;
   subagent_detail_result: SubagentDetailResult;
   subagent_get_params: SubagentGetParams;
@@ -232,8 +252,15 @@ export interface ProtocolExport {
   subagents_list_params: SubagentsListParams;
   subagents_list_result: SubagentsListResult;
   tick_payload: TickPayload;
+  todo_info: TodoInfo;
+  update_status: UpdateStatusInfo;
   upsert_payload: ConversationUpsertPayload;
   usage: UsageInfo;
+}
+export interface ClarifyChoiceInfo {
+  description?: string | null;
+  label: string;
+  preview?: string | null;
 }
 export interface AttachmentInfo {
   height?: number | null;
@@ -320,6 +347,7 @@ export interface ConversationDetail {
   running: boolean;
   settings: ConversationSettings;
   subagentUsage: UsageInfo;
+  todos?: TodoInfo[];
   usage: UsageInfo;
 }
 export interface ConversationMeta {
@@ -332,7 +360,7 @@ export interface ConversationMeta {
   updatedAt: string;
 }
 export interface PendingClarify {
-  choices?: string[] | null;
+  choices?: ClarifyChoiceInfo[] | null;
   clarifyId: string;
   index: number;
   multiSelect: boolean;
@@ -346,6 +374,12 @@ export interface QueueItem {
 }
 export interface ConversationSettings {
   reasoning: ReasoningLevel;
+}
+export interface TodoInfo {
+  content: string;
+  id: string;
+  parent?: string | null;
+  status: string;
 }
 export interface ConversationDiscardResult {
   ok: boolean;
@@ -454,7 +488,9 @@ export interface CronListResult {
   jobs: CronJobInfo[];
 }
 export interface CronRunDetailResult {
+  hasMore: boolean;
   messages: ChatMessage[];
+  nextBeforeSeq?: number | null;
   run: CronRunInfo;
 }
 export interface CronRunInfo {
@@ -474,7 +510,9 @@ export interface CronRunInfo {
   status: string;
 }
 export interface CronRunGetParams {
+  beforeSeq?: number | null;
   id: string;
+  limit?: number | null;
 }
 export interface CronRunsListParams {
   jobId?: string | null;
@@ -636,6 +674,124 @@ export interface ResponseFrame {
   ok: boolean;
   payload?: unknown;
   type: ResponseFrameType;
+}
+export interface RuntimeActionParams {
+  force?: boolean;
+}
+export interface RuntimeLogsParams {
+  limit?: number | null;
+}
+export interface RuntimeLogsResult {
+  content: string;
+  file?: string | null;
+  truncated: boolean;
+  updatedAt?: string | null;
+}
+export interface RuntimeRestartResult {
+  message: string;
+  started: boolean;
+}
+export interface RuntimeStatus {
+  configPath: string;
+  home: string;
+  logFile?: string | null;
+  model: string;
+  pid: number;
+  reasoningEffort?: string | null;
+  restartRequired: boolean;
+  service: ServiceStatusInfo;
+  sessions: number;
+  telegramAllowedUser?: number | null;
+  telegramEnabled: boolean;
+  telegramError?: string | null;
+  telegramState: string;
+  update: UpdateStatusInfo;
+  usage: UsageInfo;
+  version: string;
+  workspace: string;
+}
+export interface ServiceStatusInfo {
+  installed: boolean;
+  name: string;
+  path: string;
+}
+export interface UpdateStatusInfo {
+  available: boolean;
+  checkedAt?: string | null;
+  currentVersion: string;
+  error?: string | null;
+  latestVersion?: string | null;
+  releaseUrl?: string | null;
+}
+export interface RuntimeUpdateCheckResult {
+  update: UpdateStatusInfo;
+}
+export interface RuntimeUpdateResult {
+  message: string;
+  started: boolean;
+  update: UpdateStatusInfo;
+}
+export interface SettingsField {
+  /**
+   * For secret fields: whether the stored config currently has a value.
+   */
+  configured: boolean;
+  /**
+   * Value of the same field in a fresh `Config::default()`, when meaningful.
+   */
+  defaultValue?: string | null;
+  description: string;
+  /**
+   * Editable rows for `pricing` fields; empty for scalar fields.
+   */
+  entries?: SettingsPricingEntry[];
+  /**
+   * Whether any of `env_vars` is currently set in the daemon environment.
+   */
+  envOverridden: boolean;
+  /**
+   * Environment variables that override this field at load time.
+   */
+  envVars?: string[];
+  group: string;
+  key: string;
+  kind: SettingsFieldKind;
+  label: string;
+  max?: number | null;
+  min?: number | null;
+  /**
+   * Whether `null` is a valid value (empty input clears an optional field).
+   */
+  nullable: boolean;
+  options?: string[];
+  restartRequired: boolean;
+  secret: boolean;
+  value: string;
+}
+export interface SettingsPricingEntry {
+  cachedInputPerMillion: string;
+  inputPerMillion: string;
+  model: string;
+  outputPerMillion: string;
+}
+export interface SettingsGroup {
+  description: string;
+  id: string;
+  title: string;
+}
+export interface SettingsSnapshot {
+  configPath: string;
+  fields: SettingsField[];
+  groups: SettingsGroup[];
+  restartRequired: boolean;
+}
+export interface SettingsUpdateParams {
+  /**
+   * Map of dot-path field key to typed JSON value.
+   */
+  changes: {
+    [k: string]: unknown;
+  };
 }
 export interface SkillsListResult {
   skills: SkillInfo[];

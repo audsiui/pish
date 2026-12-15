@@ -215,6 +215,10 @@ impl AppState {
         // Commit the row deletion first. If it fails, the session is still
         // usable and its background processes must not be collateral damage.
         let child_ids = self.sessions.delete(session_id).await?;
+        self.webui.remove_stream(session_id);
+        for child_id in &child_ids {
+            self.webui.remove_stream(child_id);
+        }
         self.processes.kill_session(session_id).await;
         for child_id in &child_ids {
             self.processes.kill_session(child_id).await;

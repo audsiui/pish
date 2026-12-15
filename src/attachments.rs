@@ -223,6 +223,14 @@ fn sha256_hex(data: &[u8]) -> String {
     crate::cron::store::hex(&hasher.finalize())
 }
 
+fn valid_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
 fn image_dir(attachments_dir: &Path, session_id: &str) -> PathBuf {
     attachments_dir.join(session_id).join("images")
 }
@@ -230,6 +238,9 @@ fn image_dir(attachments_dir: &Path, session_id: &str) -> PathBuf {
 /// Persist one already-prepared image under its content hash. Writing the same
 /// bytes twice is a no-op.
 pub fn store_image(paths: &PishPaths, session_id: &str, image: &ImageData) -> Result<StoredImage> {
+    if !valid_session_id(session_id) {
+        bail!("非法会话 ID");
+    }
     let dir = image_dir(&paths.attachments, session_id);
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("创建图片附件目录失败: {}", dir.display()))?;
@@ -328,6 +339,9 @@ pub fn count_history_images<M: crate::store::MessageRef>(history: &[M]) -> usize
 /// Read one content-addressed image and verify its hash before handing the bytes
 /// to the model; a truncated file must never be sent as a different picture.
 fn load_by_sha_in(attachments_dir: &Path, session_id: &str, sha: &str) -> Result<ImageData> {
+    if !valid_session_id(session_id) {
+        bail!("非法会话 ID");
+    }
     if sha.is_empty() || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("图片附件哈希非法: {sha}");
     }
@@ -549,6 +563,9 @@ pub fn store_upload(
     mime_hint: Option<&str>,
     data: &[u8],
 ) -> Result<StoredFile> {
+    if !valid_session_id(session_id) {
+        bail!("非法会话 ID");
+    }
     if data.len() > MAX_UPLOAD_BYTES {
         bail!(
             "附件过大（{} 字节），上限 {} MiB",
@@ -633,6 +650,9 @@ fn absolute_path(path: &Path) -> String {
 /// Read one upload back with its metadata. The path is recomputed from the
 /// current profile home so moved profiles still work.
 pub fn load_upload(paths: &PishPaths, session_id: &str, id: &str) -> Result<(StoredFile, Vec<u8>)> {
+    if !valid_session_id(session_id) {
+        bail!("非法会话 ID");
+    }
     if !valid_upload_id(id) {
         bail!("非法附件 ID");
     }
@@ -1012,6 +1032,8 @@ mod tests {
         assert_eq!(sent_data, b"%PDF-test");
 
         assert!(load_upload(&paths, "s", "../escape").is_err());
+        assert!(load_upload(&paths, "../escape", &file.id).is_err());
+        assert!(store_upload(&paths, "../escape", "x.txt", Some("text/plain"), b"x").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,0 +1,1139 @@
+//! Settings snapshot/update and runtime diagnostics for the WebUI.
+//!
+//! The settings editor is schema-driven: `FIELDS` is the single catalog of
+//! every leaf in `Config` (a coverage test asserts nothing is missing) with
+//! labels, grouping, types, options, env-var overrides and numeric bounds.
+//! Updates carry typed JSON values addressed by dot-path; the backend applies
+//! them to a serialized config, deserializes it back into `Config`, validates
+//! it the same way startup does, and only then writes `config.json`.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::config::Config;
+use crate::daemon::AppState;
+use crate::paths::PishPaths;
+use crate::usage::ModelPrice;
+use crate::webui::protocol::{
+    RuntimeLogsResult, RuntimeStatus, ServiceStatusInfo, SettingsField, SettingsFieldKind,
+    SettingsGroup, SettingsPricingEntry, SettingsSnapshot, UpdateStatusInfo, UsageInfo,
+};
+
+struct GroupSpec {
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+}
+
+const GROUPS: &[GroupSpec] = &[
+    GroupSpec {
+        id: "model",
+        title: "模型与连接",
+        description: "API 凭据、默认模型、思考强度、人格预设与工作区。",
+    },
+    GroupSpec {
+        id: "context",
+        title: "上下文与缓存",
+        description: "上下文窗口、单回合限制、排队上限与内存缓存预算。",
+    },
+    GroupSpec {
+        id: "compression",
+        title: "压缩与重试",
+        description: "上下文自动压缩阈值、摘要模型与空响应/截断重试。",
+    },
+    GroupSpec {
+        id: "vision",
+        title: "视觉与图片",
+        description: "图片在模型上下文中的重放策略。",
+    },
+    GroupSpec {
+        id: "telegram",
+        title: "Telegram 通道",
+        description: "Bot 凭据、允许的用户与 Telegram 渲染行为。",
+    },
+    GroupSpec {
+        id: "webui",
+        title: "WebUI",
+        description: "WebUI 开关、监听地址、端口与登录 Token；变更需要重启 daemon。",
+    },
+    GroupSpec {
+        id: "cron",
+        title: "定时任务",
+        description: "调度器补跑、重试、保留策略与默认时区；另有环境变量 PISH_CRON_TIMEOUT 控制 Agent 运行空闲超时（无配置文件对应项）。",
+    },
+    GroupSpec {
+        id: "memory",
+        title: "记忆",
+        description: "记忆复盘节奏与引用索引预算。",
+    },
+    GroupSpec {
+        id: "skills",
+        title: "技能",
+        description: "技能索引预算、自动全文加载与沉淀复盘节奏。",
+    },
+    GroupSpec {
+        id: "review",
+        title: "后台自审",
+        description: "记忆复盘与技能沉淀共用的后台任务设置。",
+    },
+    GroupSpec {
+        id: "delegation",
+        title: "子代理",
+        description: "delegate_task 的并发、任务数与超时限制。",
+    },
+    GroupSpec {
+        id: "pricing",
+        title: "模型计费",
+        description: "按精确模型名配置每百万 token 价格（美元），用于会话与子代理成本估算；未配置的模型按 0 计费。",
+    },
+    GroupSpec {
+        id: "update",
+        title: "更新与维护",
+        description: "自动更新所用的 GitHub 仓库。",
+    },
+];
+
+struct FieldSpec {
+    key: &'static str,
+    group: &'static str,
+    label: &'static str,
+    description: &'static str,
+    kind: SettingsFieldKind,
+    options: &'static [&'static str],
+    nullable: bool,
+    env_vars: &'static [&'static str],
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+macro_rules! field {
+    ($kind:ident, $key:literal, $group:literal, $label:literal, $desc:literal) => {
+        FieldSpec {
+            kind: SettingsFieldKind::$kind,
+            key: $key,
+            group: $group,
+            label: $label,
+            description: $desc,
+            options: &[],
+            nullable: false,
+            env_vars: &[],
+            min: None,
+            max: None,
+        }
+    };
+    ($kind:ident, $key:literal, $group:literal, $label:literal, $desc:literal, $($name:ident = $value:expr),+ $(,)?) => {{
+        let mut spec = field!($kind, $key, $group, $label, $desc);
+        $(spec.$name = $value;)+
+        spec
+    }};
+}
+
+const REASONING_OPTIONS: &[&str] = &[
+    "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+const FIELDS: &[FieldSpec] = &[
+    // ---- model ----
+    field!(
+        Text,
+        "api_base",
+        "model",
+        "API Base URL",
+        "OpenAI 兼容接口地址。",
+        env_vars = &["PISH_API_BASE"]
+    ),
+    field!(
+        Secret,
+        "api_key",
+        "model",
+        "API Key",
+        "留空保持不变；也可用 PISH_API_KEY 覆盖。",
+        env_vars = &["PISH_API_KEY"]
+    ),
+    field!(
+        Text,
+        "model",
+        "model",
+        "默认模型",
+        "新建会话使用的模型；会话内可单独切换。",
+        env_vars = &["PISH_MODEL"]
+    ),
+    field!(
+        Select,
+        "reasoning_effort",
+        "model",
+        "默认思考强度",
+        "新会话默认值；auto 表示不发送 reasoning_effort（沿用服务商默认，不等于关闭思考，关闭请选 none）。",
+        nullable = true,
+        options = REASONING_OPTIONS,
+        env_vars = &["PISH_REASONING_EFFORT"]
+    ),
+    field!(
+        Text,
+        "preset",
+        "model",
+        "人格预设",
+        "~/.pish/presets/<name>.json；留空则不注入人格预设。"
+    ),
+    field!(
+        Text,
+        "workspace",
+        "model",
+        "工作区目录",
+        "相对路径按 PISH_HOME 解析；保存时会写入解析后的绝对路径。",
+        env_vars = &["PISH_WORKSPACE"]
+    ),
+    field!(
+        Text,
+        "vision_model",
+        "model",
+        "视觉模型",
+        "view_image 工具使用的模型；留空则把图片附加到主会话。",
+        nullable = true,
+        env_vars = &["PISH_VISION_MODEL"]
+    ),
+    field!(
+        Int,
+        "turn_inactivity_timeout_seconds",
+        "model",
+        "回合空闲超时（秒）",
+        "超过该时间没有服务商活动则取消回合；0 表示关闭。",
+        min = Some(0.0),
+        env_vars = &["PISH_TURN_INACTIVITY_TIMEOUT"]
+    ),
+    field!(
+        Int,
+        "clarify_timeout_seconds",
+        "model",
+        "Clarify 超时（秒）",
+        "clarify 工具等待用户回答的时限；有效范围 30-1800 秒。",
+        min = Some(30.0),
+        max = Some(1800.0),
+        env_vars = &["PISH_CLARIFY_TIMEOUT_SECONDS"]
+    ),
+    // ---- context ----
+    field!(
+        Int,
+        "context_window",
+        "context",
+        "上下文窗口（tokens）",
+        "用于计算压缩阈值；必须大于 0。",
+        min = Some(1.0),
+        env_vars = &["PISH_CONTEXT_WINDOW"]
+    ),
+    field!(
+        Int,
+        "max_output_tokens",
+        "context",
+        "最大输出 tokens",
+        "计算压缩阈值时为输出预留的 token 数；留空表示不预留。",
+        nullable = true,
+        min = Some(1.0),
+        env_vars = &["PISH_MAX_OUTPUT_TOKENS"]
+    ),
+    field!(
+        Int,
+        "max_turn_iterations",
+        "context",
+        "单回合最大模型轮次",
+        "必须大于 0；到达上限后回合结束。",
+        min = Some(1.0),
+        env_vars = &["PISH_MAX_TURN_ITERATIONS"]
+    ),
+    field!(
+        Int,
+        "max_queued_prompts",
+        "context",
+        "会话最大排队数",
+        "必须大于 0；排队中的用户消息上限。",
+        min = Some(1.0),
+        env_vars = &["PISH_MAX_QUEUED_PROMPTS"]
+    ),
+    field!(
+        Int,
+        "max_cached_sessions",
+        "context",
+        "内存缓存会话数",
+        "0 表示不限制；仅淘汰空闲且未被其他调用方持有的会话。",
+        min = Some(0.0)
+    ),
+    field!(
+        Int,
+        "max_cached_session_bytes",
+        "context",
+        "内存缓存字节上限",
+        "缓存历史与解码后重放图片的近似预算；0 表示不限制。",
+        min = Some(0.0)
+    ),
+    // ---- compression ----
+    field!(
+        Float,
+        "compression_threshold",
+        "compression",
+        "压缩阈值（0.05-0.95）",
+        "上下文占用达到该比例时触发自动压缩。",
+        min = Some(0.05),
+        max = Some(0.95),
+        env_vars = &["PISH_COMPRESSION_THRESHOLD"]
+    ),
+    field!(
+        Int,
+        "compression_keep_last_messages",
+        "compression",
+        "压缩保留最近消息数",
+        "压缩时始终原样保留的最近消息数量；必须大于 0。",
+        min = Some(1.0),
+        env_vars = &["PISH_COMPRESSION_KEEP_LAST_MESSAGES"]
+    ),
+    field!(
+        Int,
+        "compression_timeout_seconds",
+        "compression",
+        "压缩超时（秒）",
+        "单次自动/手动压缩的时限；0 表示不限制。",
+        min = Some(0.0),
+        env_vars = &["PISH_COMPRESSION_TIMEOUT_SECONDS"]
+    ),
+    field!(
+        Text,
+        "compression_model",
+        "compression",
+        "摘要模型",
+        "用于生成上下文的摘要；留空复用会话模型。",
+        nullable = true,
+        env_vars = &["PISH_COMPRESSION_MODEL"]
+    ),
+    field!(
+        Int,
+        "max_compression_attempts",
+        "compression",
+        "单次压缩最大尝试",
+        "一次压缩事件允许的摘要尝试次数。",
+        min = Some(0.0),
+        env_vars = &["PISH_MAX_COMPRESSION_ATTEMPTS"]
+    ),
+    field!(
+        Int,
+        "empty_response_retries",
+        "compression",
+        "空响应重试次数",
+        "模型返回空内容时的额外尝试次数。",
+        min = Some(0.0),
+        env_vars = &["PISH_EMPTY_RESPONSE_RETRIES"]
+    ),
+    field!(
+        Int,
+        "truncation_retries",
+        "compression",
+        "截断重试次数",
+        "响应被 max_tokens 截断时的额外尝试次数。",
+        min = Some(0.0),
+        env_vars = &["PISH_TRUNCATION_RETRIES"]
+    ),
+    // ---- vision ----
+    field!(
+        Int,
+        "vision.replay_recent_images",
+        "vision",
+        "重放最近图片数",
+        "最近 N 张图片以像素重新发送给模型，更早的图片保留为文本占位符；0 表示全部只发占位符。",
+        min = Some(0.0)
+    ),
+    // ---- telegram ----
+    field!(
+        Secret,
+        "telegram.bot_token",
+        "telegram",
+        "Bot Token",
+        "留空保持不变；也可用 PISH_TELEGRAM_TOKEN 覆盖。",
+        env_vars = &["PISH_TELEGRAM_TOKEN"]
+    ),
+    field!(
+        Int,
+        "telegram.allowed_user_id",
+        "telegram",
+        "允许的 Telegram 用户 ID",
+        "只服务该用户；留空表示不限制（建议配置后重启）。",
+        nullable = true,
+        min = Some(1.0),
+        env_vars = &["PISH_TELEGRAM_USER_ID"]
+    ),
+    field!(
+        Bool,
+        "telegram.rich_messages",
+        "telegram",
+        "启用 Telegram 富消息",
+        "表格、任务列表、折叠块与数学块按 Bot API 富消息发送。"
+    ),
+    field!(
+        Bool,
+        "telegram.allow_cjk_rich_messages",
+        "telegram",
+        "CJK 文本也使用富消息",
+        "部分 Telegram 桌面端中文富消息会字形重叠，默认关闭。"
+    ),
+    field!(
+        Bool,
+        "telegram.reactions",
+        "telegram",
+        "使用 Telegram 表情回应",
+        "接收 👀、完成 👍、失败 👎，打断时清除。"
+    ),
+    field!(
+        Int,
+        "telegram.album_debounce_ms",
+        "telegram",
+        "相册聚合等待（毫秒）",
+        "0 表示每张图片单独成回合；上限 10000 毫秒。",
+        min = Some(0.0),
+        max = Some(10_000.0)
+    ),
+    // ---- webui ----
+    field!(
+        Bool,
+        "webui.enabled",
+        "webui",
+        "启用 WebUI",
+        "重启后生效；关闭后将无法再通过 WebUI 访问，需要用 CLI 或重新编辑配置开启。"
+    ),
+    field!(
+        Text,
+        "webui.host",
+        "webui",
+        "监听地址",
+        "默认 127.0.0.1；非回环地址对外暴露时请确保 token 与网络环境安全。",
+        env_vars = &["PISH_WEBUI_HOST"]
+    ),
+    field!(
+        Int,
+        "webui.port",
+        "webui",
+        "监听端口",
+        "默认 8787；范围 1-65535。",
+        min = Some(1.0),
+        max = Some(65535.0),
+        env_vars = &["PISH_WEBUI_PORT"]
+    ),
+    field!(
+        Secret,
+        "webui.token",
+        "webui",
+        "登录 Token",
+        "留空表示使用 PISH_WEBUI_TOKEN 或生成的 $PISH_HOME/webui.token 文件；轮换 Token 会使旧登录会话失效。",
+        env_vars = &["PISH_WEBUI_TOKEN"]
+    ),
+    // ---- cron ----
+    field!(
+        Bool,
+        "cron.catch_up_missed",
+        "cron",
+        "补跑停机期间错过的任务",
+        "周期任务在停机后启动时补跑一次，而不是只记为 missed。"
+    ),
+    field!(
+        Bool,
+        "cron.retry_unreachable",
+        "cron",
+        "重试未触达模型的任务",
+        "服务商不可达或数据库忙碌导致未触达模型时重试。"
+    ),
+    field!(
+        Bool,
+        "cron.preflight",
+        "cron",
+        "运行前校验任务配置",
+        "每次运行前校验任务配置。"
+    ),
+    field!(
+        Bool,
+        "cron.wrap_response",
+        "cron",
+        "包装定时任务投递内容",
+        "投递内容带定时任务头尾信息。"
+    ),
+    field!(
+        Int,
+        "cron.max_parallel_jobs",
+        "cron",
+        "最大并行定时任务数",
+        "留空或 0 表示不限制；也可用 PISH_CRON_MAX_PARALLEL 覆盖。",
+        nullable = true,
+        min = Some(0.0),
+        env_vars = &["PISH_CRON_MAX_PARALLEL"]
+    ),
+    field!(
+        Int,
+        "cron.output_retention",
+        "cron",
+        "保留输出文件数",
+        "每个任务保留的输出文档数；0 表示全部保留。",
+        min = Some(0.0)
+    ),
+    field!(
+        Int,
+        "cron.session_retention",
+        "cron",
+        "保留定时任务会话数",
+        "旧会话及其 shell/attachments 目录会被清理；0 表示全部保留。",
+        min = Some(0.0)
+    ),
+    field!(
+        Int,
+        "cron.script_timeout_seconds",
+        "cron",
+        "脚本/监控执行超时（秒）",
+        "0 表示不限制；也可用 PISH_CRON_SCRIPT_TIMEOUT 覆盖。",
+        min = Some(0.0),
+        env_vars = &["PISH_CRON_SCRIPT_TIMEOUT"]
+    ),
+    field!(
+        Float,
+        "cron.failure_repeat_alert_hours",
+        "cron",
+        "持续失败重复告警间隔（小时）",
+        "0 表示关闭重复告警。",
+        min = Some(0.0)
+    ),
+    field!(
+        Int,
+        "cron.failure_nudge_threshold",
+        "cron",
+        "连续失败提醒阈值",
+        "连续失败达到该次数后追加复盘提醒；0 表示关闭。",
+        min = Some(0.0)
+    ),
+    field!(
+        Text,
+        "cron.timezone",
+        "cron",
+        "默认时区",
+        "IANA 时区名（如 Asia/Shanghai）；留空使用系统本地时区。",
+        nullable = true
+    ),
+    // ---- memory ----
+    field!(
+        Int,
+        "memory.nudge_interval",
+        "memory",
+        "记忆复盘间隔（回合）",
+        "每 N 个完成的用户回合触发一次记忆复盘；0 关闭。",
+        min = Some(0.0)
+    ),
+    field!(
+        Int,
+        "memory.ref_index_desc_limit",
+        "memory",
+        "记忆引用描述上限（字符）",
+        "范围 20-200。",
+        min = Some(20.0),
+        max = Some(200.0)
+    ),
+    field!(
+        Int,
+        "memory.ref_index_max_chars",
+        "memory",
+        "记忆引用索引预算（字符）",
+        "范围 400-10000。",
+        min = Some(400.0),
+        max = Some(10_000.0)
+    ),
+    // ---- skills ----
+    field!(
+        Int,
+        "skills.index_desc_limit",
+        "skills",
+        "技能索引描述上限（字符）",
+        "范围 60-1024。",
+        min = Some(60.0),
+        max = Some(1024.0)
+    ),
+    field!(
+        Int,
+        "skills.creation_nudge_interval",
+        "skills",
+        "技能沉淀复盘间隔（工具迭代）",
+        "每 N 次工具迭代触发一次技能复盘；0 关闭。",
+        min = Some(0.0)
+    ),
+    field!(
+        List,
+        "skills.auto_load",
+        "skills",
+        "自动全文加载的技能",
+        "启用 skills 工具集的会话会在启动时全文注入这些技能；填写技能名列表。"
+    ),
+    // ---- review ----
+    field!(
+        Bool,
+        "review.enabled",
+        "review",
+        "启用后台自审",
+        "关闭后记忆复盘与技能沉淀都不再自动进行。"
+    ),
+    field!(
+        Int,
+        "review.max_seconds",
+        "review",
+        "后台自审时限（秒）",
+        "单次后台自审的总时限；0 表示不限制。",
+        min = Some(0.0)
+    ),
+    // ---- delegation ----
+    field!(
+        Bool,
+        "delegation.enabled",
+        "delegation",
+        "启用子代理",
+        "关闭后 delegate_task 会直接报错。",
+        env_vars = &["PISH_DELEGATION_ENABLED"]
+    ),
+    field!(
+        Int,
+        "delegation.max_concurrent_children",
+        "delegation",
+        "最大并发子代理数",
+        "同时运行的子代理数量上限；范围 1-32。",
+        min = Some(1.0),
+        max = Some(32.0),
+        env_vars = &["PISH_DELEGATION_MAX_CHILDREN"]
+    ),
+    field!(
+        Int,
+        "delegation.max_tasks",
+        "delegation",
+        "单次最大子任务数",
+        "一次 delegate_task 最多派发的任务数；范围 1-32。",
+        min = Some(1.0),
+        max = Some(32.0),
+        env_vars = &["PISH_DELEGATION_MAX_TASKS"]
+    ),
+    field!(
+        Int,
+        "delegation.max_iterations",
+        "delegation",
+        "子代理最大模型轮次",
+        "每个子代理回合的模型往返上限；必须大于 0。",
+        min = Some(1.0),
+        env_vars = &["PISH_DELEGATION_MAX_ITERATIONS"]
+    ),
+    field!(
+        Int,
+        "delegation.max_summary_chars",
+        "delegation",
+        "回传摘要字符上限",
+        "回传父对话的 summary 字符上限（会按父上下文预算收紧）；最小 2000。",
+        min = Some(2000.0),
+        env_vars = &["PISH_DELEGATION_MAX_SUMMARY_CHARS"]
+    ),
+    field!(
+        Int,
+        "delegation.child_timeout_seconds",
+        "delegation",
+        "子代理空闲超时（秒）",
+        "0 表示沿用全局 turn_inactivity_timeout_seconds。",
+        min = Some(0.0),
+        env_vars = &["PISH_DELEGATION_CHILD_TIMEOUT"]
+    ),
+    // ---- pricing ----
+    field!(
+        Pricing,
+        "pricing",
+        "pricing",
+        "模型计费",
+        "按精确模型名配置每百万 token 单价（美元）；未配置的模型按 0 计费。"
+    ),
+    // ---- update ----
+    field!(
+        Text,
+        "update_repo",
+        "update",
+        "更新仓库",
+        "GitHub 的 owner/name；留空表示禁用自动更新。",
+        nullable = true,
+        env_vars = &["PISH_UPDATE_REPO"]
+    ),
+];
+
+#[cfg(test)]
+pub(crate) fn editable_keys() -> Vec<&'static str> {
+    FIELDS.iter().map(|spec| spec.key).collect()
+}
+
+fn env_is_set(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn json_pointer(key: &str) -> String {
+    let mut pointer = String::new();
+    for segment in key.split('.') {
+        pointer.push('/');
+        pointer.push_str(segment);
+    }
+    pointer
+}
+
+fn display_from_value(kind: SettingsFieldKind, key: &str, value: Option<&Value>) -> String {
+    match kind {
+        SettingsFieldKind::Bool => value
+            .and_then(Value::as_bool)
+            .map(|flag| flag.to_string())
+            .unwrap_or_default(),
+        SettingsFieldKind::Int => value
+            .and_then(Value::as_u64)
+            .map(|number| number.to_string())
+            .unwrap_or_default(),
+        SettingsFieldKind::Float => value
+            .and_then(Value::as_f64)
+            .map(|number| number.to_string())
+            .unwrap_or_default(),
+        SettingsFieldKind::List => value
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+        SettingsFieldKind::Select if key == "reasoning_effort" => {
+            match value.and_then(Value::as_str) {
+                None | Some("auto") => "auto".to_string(),
+                Some(other) => other.to_string(),
+            }
+        }
+        SettingsFieldKind::Text
+        | SettingsFieldKind::Textarea
+        | SettingsFieldKind::Secret
+        | SettingsFieldKind::Select => value
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        SettingsFieldKind::Pricing => String::new(),
+    }
+}
+
+fn pricing_entries(
+    pricing: &std::collections::HashMap<String, ModelPrice>,
+) -> Vec<SettingsPricingEntry> {
+    let mut entries = pricing
+        .iter()
+        .map(|(model, price)| SettingsPricingEntry {
+            model: model.clone(),
+            input_per_million: price.input_per_million.to_string(),
+            output_per_million: price.output_per_million.to_string(),
+            cached_input_per_million: price.cached_input_per_million.to_string(),
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.model.cmp(&right.model));
+    entries
+}
+
+fn build_fields(
+    raw: &Config,
+    raw_root: &Value,
+    default_root: &Value,
+) -> Result<Vec<SettingsField>> {
+    let mut fields = Vec::with_capacity(FIELDS.len());
+    for spec in FIELDS {
+        let is_secret = matches!(spec.kind, SettingsFieldKind::Secret);
+        let raw_json = raw_root.pointer(&json_pointer(spec.key));
+        let default_json = default_root.pointer(&json_pointer(spec.key));
+        let configured = match spec.kind {
+            SettingsFieldKind::Secret => raw_json
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty()),
+            SettingsFieldKind::Pricing => !raw.pricing.is_empty(),
+            _ => true,
+        };
+        let entries = if spec.kind == SettingsFieldKind::Pricing {
+            pricing_entries(&raw.pricing)
+        } else {
+            Vec::new()
+        };
+        let value = if is_secret {
+            String::new()
+        } else {
+            display_from_value(spec.kind, spec.key, raw_json)
+        };
+        let default_value = if is_secret || spec.kind == SettingsFieldKind::Pricing {
+            None
+        } else {
+            Some(display_from_value(spec.kind, spec.key, default_json))
+        };
+        fields.push(SettingsField {
+            key: spec.key.to_string(),
+            group: spec.group.to_string(),
+            label: spec.label.to_string(),
+            description: spec.description.to_string(),
+            kind: spec.kind,
+            value,
+            default_value,
+            options: spec
+                .options
+                .iter()
+                .map(|option| (*option).to_string())
+                .collect(),
+            nullable: spec.nullable,
+            secret: is_secret,
+            configured,
+            env_vars: spec
+                .env_vars
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            env_overridden: spec.env_vars.iter().any(|name| env_is_set(name)),
+            entries,
+            min: spec.min,
+            max: spec.max,
+            restart_required: true,
+        });
+    }
+    Ok(fields)
+}
+
+/// Whether the config on disk differs from the running daemon snapshot.
+pub(crate) fn restart_required(paths: &PishPaths, running: &Config) -> bool {
+    match Config::load(paths) {
+        Ok(disk) => {
+            let disk = serde_json::to_value(&disk).ok();
+            let running = serde_json::to_value(running).ok();
+            disk != running
+        }
+        Err(_) => true,
+    }
+}
+
+pub(crate) fn snapshot(paths: &PishPaths, running: &Config) -> Result<SettingsSnapshot> {
+    let raw = Config::load_raw(paths)?;
+    let raw_root = serde_json::to_value(&raw)?;
+    let default_root = serde_json::to_value(Config::default())?;
+    Ok(SettingsSnapshot {
+        groups: GROUPS
+            .iter()
+            .map(|group| SettingsGroup {
+                id: group.id.to_string(),
+                title: group.title.to_string(),
+                description: group.description.to_string(),
+            })
+            .collect(),
+        fields: build_fields(&raw, &raw_root, &default_root)?,
+        config_path: paths.config.display().to_string(),
+        restart_required: restart_required(paths, running),
+    })
+}
+
+pub(crate) enum SettingsError {
+    Invalid(String),
+    Internal(anyhow::Error),
+}
+
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn format_bound(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{}", value as i64)
+    } else {
+        value.to_string()
+    }
+}
+
+fn check_numeric(spec: &FieldSpec, number: f64) -> Result<(), String> {
+    if !number.is_finite() {
+        return Err(format!("{} 必须是有限数字", spec.key));
+    }
+    if let Some(min) = spec.min
+        && number < min
+    {
+        return Err(match spec.max {
+            Some(max) => format!(
+                "{} 取值范围为 {} 到 {}，收到 {number}",
+                spec.key,
+                format_bound(min),
+                format_bound(max)
+            ),
+            None => format!("{} 不能小于 {}，收到 {number}", spec.key, format_bound(min)),
+        });
+    }
+    if let Some(max) = spec.max
+        && number > max
+    {
+        return Err(format!(
+            "{} 不能大于 {}，收到 {number}",
+            spec.key,
+            format_bound(max)
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_pricing(value: Value) -> Result<Value, String> {
+    let Value::Object(map) = value else {
+        return Err(
+            "pricing 必须是 {模型名: {input_per_million, output_per_million, cached_input_per_million}} 对象"
+                .to_string(),
+        );
+    };
+    let mut normalized = serde_json::Map::new();
+    for (model, entry) in map {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("pricing 的模型名不能为空".to_string());
+        }
+        if normalized.contains_key(model) {
+            return Err(format!("pricing 中模型名重复: {model}"));
+        }
+        let Value::Object(fields) = entry else {
+            return Err(format!("pricing.{model} 必须是价格对象"));
+        };
+        let mut priced = serde_json::Map::new();
+        for field in [
+            "input_per_million",
+            "output_per_million",
+            "cached_input_per_million",
+        ] {
+            let raw = fields
+                .get(field)
+                .cloned()
+                .unwrap_or_else(|| Value::from(0.0));
+            let Some(number) = raw.as_f64() else {
+                return Err(format!("pricing.{model}.{field} 必须是数字"));
+            };
+            if !number.is_finite() || number < 0.0 {
+                return Err(format!("pricing.{model}.{field} 必须是非负数字"));
+            }
+            priced.insert(field.to_string(), Value::from(number));
+        }
+        normalized.insert(model.to_string(), Value::Object(priced));
+    }
+    Ok(Value::Object(normalized))
+}
+
+fn normalize_change_value(spec: &FieldSpec, value: Value) -> Result<Value, String> {
+    if spec.key == "cron.timezone" {
+        return match value {
+            Value::Null => Ok(Value::Null),
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    Ok(Value::Null)
+                } else {
+                    trimmed.parse::<chrono_tz::Tz>().map_err(|_| {
+                        format!(
+                            "cron.timezone 必须是 IANA 时区名（例如 Asia/Shanghai），收到 {text}"
+                        )
+                    })?;
+                    Ok(Value::String(trimmed.to_string()))
+                }
+            }
+            other => Err(format!("cron.timezone 需要字符串，收到 {other}")),
+        };
+    }
+    if value.is_null() {
+        return if spec.nullable {
+            Ok(Value::Null)
+        } else {
+            Err(format!("{} 不能为空", spec.key))
+        };
+    }
+    match spec.kind {
+        SettingsFieldKind::Text | SettingsFieldKind::Textarea | SettingsFieldKind::Secret => {
+            match value {
+                Value::String(text) => Ok(Value::String(text)),
+                other => Err(format!("{} 需要字符串，收到 {other}", spec.key)),
+            }
+        }
+        SettingsFieldKind::Select => {
+            let Value::String(text) = value else {
+                return Err(format!("{} 需要字符串选项", spec.key));
+            };
+            if spec.key == "reasoning_effort" && text == "auto" {
+                return Ok(Value::Null);
+            }
+            if !spec.options.is_empty() && !spec.options.contains(&text.as_str()) {
+                return Err(format!(
+                    "{} 只能取 {}，收到 {text}",
+                    spec.key,
+                    spec.options.join("/")
+                ));
+            }
+            Ok(Value::String(text))
+        }
+        SettingsFieldKind::Bool => match value {
+            Value::Bool(flag) => Ok(Value::Bool(flag)),
+            other => Err(format!("{} 需要布尔值，收到 {other}", spec.key)),
+        },
+        SettingsFieldKind::Int => {
+            let Some(number) = value.as_u64() else {
+                return Err(format!("{} 需要非负整数，收到 {value}", spec.key));
+            };
+            check_numeric(spec, number as f64)?;
+            Ok(value)
+        }
+        SettingsFieldKind::Float => {
+            let Some(number) = value.as_f64() else {
+                return Err(format!("{} 需要数字，收到 {value}", spec.key));
+            };
+            check_numeric(spec, number)?;
+            Ok(value)
+        }
+        SettingsFieldKind::List => {
+            let Value::Array(items) = value else {
+                return Err(format!("{} 需要字符串列表", spec.key));
+            };
+            let mut list = Vec::new();
+            for item in items {
+                let Value::String(text) = item else {
+                    return Err(format!("{} 的列表项必须是字符串", spec.key));
+                };
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
+                    list.push(trimmed.to_string());
+                }
+            }
+            Ok(Value::Array(list.into_iter().map(Value::String).collect()))
+        }
+        SettingsFieldKind::Pricing => normalize_pricing(value),
+    }
+}
+
+pub(crate) fn update(
+    paths: &PishPaths,
+    running: &Config,
+    changes: &BTreeMap<String, Value>,
+) -> std::result::Result<SettingsSnapshot, SettingsError> {
+    if changes.is_empty() {
+        return snapshot(paths, running).map_err(SettingsError::Internal);
+    }
+    let _guard = SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let raw = Config::load_raw(paths).map_err(SettingsError::Internal)?;
+    let mut root = serde_json::to_value(&raw).map_err(|err| SettingsError::Internal(err.into()))?;
+    for (key, value) in changes {
+        let spec = FIELDS
+            .iter()
+            .find(|spec| spec.key == key)
+            .ok_or_else(|| SettingsError::Invalid(format!("未知或不支持修改的配置项: {key}")))?;
+        let normalized =
+            normalize_change_value(spec, value.clone()).map_err(SettingsError::Invalid)?;
+        let pointer = json_pointer(key);
+        let target = root
+            .pointer_mut(&pointer)
+            .ok_or_else(|| SettingsError::Invalid(format!("配置路径不存在: {key}")))?;
+        *target = normalized;
+        // Deserialize right after each change so type errors name the field.
+        serde_json::from_value::<Config>(root.clone())
+            .map_err(|err| SettingsError::Invalid(format!("{key}: {err}")))?;
+    }
+    let candidate: Config =
+        serde_json::from_value(root).map_err(|err| SettingsError::Invalid(format!("{err}")))?;
+    let candidate = candidate
+        .validate_for_start(paths)
+        .map_err(|err| SettingsError::Invalid(format!("{err:#}")))?;
+    candidate.save(paths).map_err(SettingsError::Internal)?;
+    snapshot(paths, running).map_err(SettingsError::Internal)
+}
+
+const LOG_TAIL_BYTES: u64 = 256 * 1024;
+const LOG_MIN_LINES: u32 = 10;
+const LOG_MAX_LINES: u32 = 1_000;
+
+pub(crate) fn logs(paths: &PishPaths, limit: Option<u32>) -> Result<RuntimeLogsResult> {
+    let limit = limit.unwrap_or(200).clamp(LOG_MIN_LINES, LOG_MAX_LINES) as usize;
+    let Some(path) = crate::cli::logs::latest_log(paths)? else {
+        return Ok(RuntimeLogsResult {
+            file: None,
+            content: String::new(),
+            truncated: false,
+            updated_at: None,
+        });
+    };
+    let mut file = std::fs::File::open(&path)
+        .with_context(|| format!("打开日志文件失败: {}", path.display()))?;
+    let metadata = file.metadata()?;
+    let len = metadata.len();
+    let start = len.saturating_sub(LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    let mut truncated = start > 0;
+    if truncated && let Some(index) = text.find('\n') {
+        text.drain(..=index);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() > limit {
+        text = lines[lines.len() - limit..].join("\n");
+        truncated = true;
+    }
+    let updated_at = metadata
+        .modified()
+        .ok()
+        .map(|time| chrono::DateTime::<chrono::Local>::from(time).to_rfc3339());
+    Ok(RuntimeLogsResult {
+        file: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        content: text,
+        truncated,
+        updated_at,
+    })
+}
+
+pub(crate) fn update_status_info(info: &crate::update::UpdateInfo) -> UpdateStatusInfo {
+    UpdateStatusInfo {
+        available: info.available,
+        current_version: info.current_version.clone(),
+        latest_version: info.latest_version.clone(),
+        release_url: info.release_url.clone(),
+        checked_at: info.checked_at.clone(),
+        error: info.error.clone(),
+    }
+}
+
+pub(crate) async fn runtime_status(state: &AppState) -> Result<RuntimeStatus> {
+    let report = crate::report::RuntimeReport::collect(state).await?;
+    let service = crate::service::status(&state.paths);
+    let log_file = crate::cli::logs::latest_log(&state.paths)
+        .ok()
+        .flatten()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+    Ok(RuntimeStatus {
+        version: report.version,
+        pid: report.pid,
+        home: report.home.display().to_string(),
+        workspace: report.workspace.display().to_string(),
+        config_path: state.paths.config.display().to_string(),
+        model: report.model,
+        reasoning_effort: report.reasoning_effort,
+        telegram_enabled: report.telegram,
+        telegram_allowed_user: report.telegram_allowed_user,
+        telegram_state: report.telegram_health.state,
+        telegram_error: report.telegram_health.error,
+        sessions: report.sessions,
+        usage: UsageInfo {
+            prompt_tokens: report.usage.prompt_tokens.max(0) as u64,
+            completion_tokens: report.usage.completion_tokens.max(0) as u64,
+            total_tokens: report.usage.total_tokens.max(0) as u64,
+            cached_tokens: report.usage.cached_tokens.max(0) as u64,
+            cost_usd: report.usage.estimated_cost_usd,
+        },
+        update: update_status_info(&report.update),
+        service: ServiceStatusInfo {
+            installed: service.installed,
+            name: service.name,
+            path: service.path.display().to_string(),
+        },
+        log_file,
+        restart_required: restart_required(&state.paths, &state.config),
+    })
+}

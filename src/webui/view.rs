@@ -10,15 +10,18 @@ use crate::daemon::AppState;
 use crate::process::{ProcessInfo as RuntimeProcessInfo, ProcessStatus};
 use crate::reasoning::ReasoningLevel;
 use crate::session::Session;
-use crate::store::{MessageRow, NotificationRow, Store, SubagentDelegationRow, SubagentRunRow};
+use crate::store::{
+    MessageRow, NotificationRow, Store, SubagentDelegationRow, SubagentRunRow, TodoRow,
+};
 use crate::subagent::SubagentResult;
 use crate::subagent::registry::SubagentSnapshot;
 use crate::webui::protocol::{
     AssistantMessage, AssistantPart, AssistantRole, AssistantState, AttachmentInfo, AttachmentKind,
-    BackgroundProcessInfo, ChatMessage, ClarifyReason, ClarifyState, ConversationDetail,
-    ConversationMeta, ConversationSettings, CronJobInfo, CronRunInfo, NoticeTone, NotificationInfo,
-    PendingClarify, QueueItem, SkillInfo, SubagentInfo, SubagentLiveInfo, SubagentResultInfo,
-    SubagentRetryInfo, SystemMessage, SystemRole, ToolStatus, UsageInfo, UserMessage, UserRole,
+    BackgroundProcessInfo, ChatMessage, ClarifyChoiceInfo, ClarifyReason, ClarifyState,
+    ConversationDetail, ConversationMeta, ConversationSettings, CronJobInfo, CronRunInfo,
+    NoticeTone, NotificationInfo, PendingClarify, QueueItem, SkillInfo, SubagentInfo,
+    SubagentLiveInfo, SubagentResultInfo, SubagentRetryInfo, SystemMessage, SystemRole, TodoInfo,
+    ToolStatus, UsageInfo, UserMessage, UserRole,
 };
 
 /// Groups of raw rows rendered as one logical chat turn; the initial snapshot
@@ -39,6 +42,31 @@ pub fn preview_text(content: &str) -> String {
         format!("{}…", cleaned.chars().take(80).collect::<String>())
     } else {
         cleaned
+    }
+}
+
+pub fn clarify_choice_info(choice: &crate::session::ClarifyChoice) -> ClarifyChoiceInfo {
+    ClarifyChoiceInfo {
+        label: choice.label.clone(),
+        description: choice.description.clone(),
+        preview: choice.preview.clone(),
+    }
+}
+
+pub fn clarify_choices_info(
+    choices: &Option<Vec<crate::session::ClarifyChoice>>,
+) -> Option<Vec<ClarifyChoiceInfo>> {
+    choices
+        .as_ref()
+        .map(|choices| choices.iter().map(clarify_choice_info).collect())
+}
+
+pub fn todo_info(row: &TodoRow) -> TodoInfo {
+    TodoInfo {
+        id: row.id.clone(),
+        content: row.content.clone(),
+        status: row.status.clone(),
+        parent: row.parent.clone(),
     }
 }
 
@@ -445,7 +473,7 @@ pub async fn conversation_detail(
         .map(|pending| PendingClarify {
             clarify_id: pending.id,
             question: pending.question,
-            choices: pending.choices,
+            choices: clarify_choices_info(&pending.choices),
             multi_select: pending.multi_select,
             index: pending.index as u32,
             total: pending.total as u32,
@@ -466,6 +494,14 @@ pub async fn conversation_detail(
     };
     let subagent_usage =
         usage_info_from_totals(&state.sessions.store().subagent_usage(&session.id).await?);
+    let todos = state
+        .sessions
+        .store()
+        .list_todos(&session.id)
+        .await?
+        .iter()
+        .map(todo_info)
+        .collect();
     let running = session.is_busy() || info.active_turn.is_some();
 
     Ok(ConversationDetail {
@@ -478,6 +514,7 @@ pub async fn conversation_detail(
         subagent_usage,
         running,
         paused: session.is_queue_paused(),
+        todos,
         has_more: page.has_more,
         next_before_seq: page.next_before_seq,
     })
@@ -491,7 +528,8 @@ pub async fn conversation_detail_by_id(
     id: &str,
 ) -> Result<Option<ConversationDetail>> {
     if let Some(session) = state.sessions.peek_cached(id) {
-        if session.info().channel != "webui" {
+        let info = session.info();
+        if info.channel != "webui" || info.kind == "cron" {
             return Ok(None);
         }
         return conversation_detail(state, &session).await.map(Some);
@@ -500,7 +538,7 @@ pub async fn conversation_detail_by_id(
     let Some(row) = store.get_session(id).await? else {
         return Ok(None);
     };
-    if row.channel != "webui" {
+    if row.channel != "webui" || row.kind == "cron" {
         return Ok(None);
     }
     let page = history_page_from_store(store, id, None, HISTORY_PAGE_GROUPS).await?;
@@ -529,6 +567,7 @@ pub async fn conversation_detail_by_id(
         cost_usd: row.estimated_cost_usd,
     };
     let subagent_usage = usage_info_from_totals(&store.subagent_usage(id).await?);
+    let todos = store.list_todos(id).await?.iter().map(todo_info).collect();
     let meta = ConversationMeta {
         id: row.id,
         title: row.title,
@@ -548,6 +587,7 @@ pub async fn conversation_detail_by_id(
         subagent_usage,
         running,
         paused: row.queue_paused != 0,
+        todos,
         has_more: page.has_more,
         next_before_seq: page.next_before_seq,
     }))
@@ -698,6 +738,7 @@ pub fn history_page(
     }
 }
 
+#[cfg(test)]
 pub fn history_messages(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
     let mut out = Vec::new();
     for group in history_groups(rows) {
@@ -890,9 +931,21 @@ fn push_clarify_parts(message: &mut AssistantMessage, call_id: &str, arguments: 
     struct ClarifyQuestion {
         question: String,
         #[serde(default)]
-        choices: Option<Vec<String>>,
+        choices: Option<Vec<ClarifyChoiceArg>>,
         #[serde(default)]
         multi_select: Option<bool>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum ClarifyChoiceArg {
+        Label(String),
+        Rich {
+            label: String,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default)]
+            preview: Option<String>,
+        },
     }
     let Ok(args) = serde_json::from_str::<ClarifyArgs>(arguments) else {
         return false;
@@ -902,10 +955,38 @@ fn push_clarify_parts(message: &mut AssistantMessage, call_id: &str, arguments: 
         return false;
     }
     for (index, item) in args.questions.into_iter().enumerate() {
+        let choices = item.choices.map(|choices| {
+            choices
+                .into_iter()
+                .filter_map(|choice| match choice {
+                    ClarifyChoiceArg::Label(label) => {
+                        let label = label.trim().to_string();
+                        (!label.is_empty()).then_some(ClarifyChoiceInfo {
+                            label,
+                            description: None,
+                            preview: None,
+                        })
+                    }
+                    ClarifyChoiceArg::Rich {
+                        label,
+                        description,
+                        preview,
+                    } => {
+                        let label = label.trim().to_string();
+                        (!label.is_empty()).then_some(ClarifyChoiceInfo {
+                            label,
+                            description,
+                            preview,
+                        })
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let choices = choices.filter(|choices| !choices.is_empty());
         message.parts.push(AssistantPart::Clarify {
             clarify_id: format!("history-{call_id}-{index}"),
             question: item.question,
-            choices: item.choices,
+            choices,
             multi_select: item.multi_select.unwrap_or(false),
             index: index as u32 + 1,
             total,
@@ -984,7 +1065,7 @@ fn settle_clarify_parts(message: &mut AssistantMessage, call_id: &str, content: 
                 let indices: Vec<u32> = offered
                     .iter()
                     .enumerate()
-                    .filter(|(_, choice)| values.iter().any(|value| value == choice.as_str()))
+                    .filter(|(_, choice)| values.iter().any(|value| value == &choice.label))
                     .map(|(choice_index, _)| choice_index as u32)
                     .collect();
                 *selected = (!indices.is_empty()).then_some(indices);

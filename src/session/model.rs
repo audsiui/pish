@@ -7,6 +7,7 @@ use crate::turn::TurnEvents;
 use crate::turn::TurnInput;
 use chrono::DateTime;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -222,6 +223,28 @@ impl CurrentTurn {
     }
 }
 
+/// One clarify option. `label` is what every surface sends back as the
+/// answer; `description` and `preview` (Markdown, may embed images) are
+/// presentation hints that richer surfaces (WebUI) render.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClarifyChoice {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+impl ClarifyChoice {
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            description: None,
+            preview: None,
+        }
+    }
+}
+
 /// One question waiting for a surface answer. The session owns the slot, so a
 /// turn (which serializes tool calls) has at most one question in flight and
 /// the answer needs no global registry. Dropping the slot drops the sender,
@@ -229,7 +252,7 @@ impl CurrentTurn {
 pub struct PendingClarify {
     pub id: String,
     pub question: String,
-    pub choices: Option<Vec<String>>,
+    pub choices: Option<Vec<ClarifyChoice>>,
     pub multi_select: bool,
     pub index: usize,
     pub total: usize,
@@ -253,7 +276,7 @@ impl PendingClarify {
     pub fn new(
         id: String,
         question: String,
-        choices: Option<Vec<String>>,
+        choices: Option<Vec<ClarifyChoice>>,
         multi_select: bool,
         index: usize,
         total: usize,
@@ -282,7 +305,7 @@ impl PendingClarify {
 pub struct PendingClarifyInfo {
     pub id: String,
     pub question: String,
-    pub choices: Option<Vec<String>>,
+    pub choices: Option<Vec<ClarifyChoice>>,
     pub multi_select: bool,
     pub index: usize,
     pub total: usize,

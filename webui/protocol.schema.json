@@ -19,6 +19,9 @@
     "clarify_answer": {
       "$ref": "#/$defs/ConversationClarifyAnswerParams"
     },
+    "clarify_choice_info": {
+      "$ref": "#/$defs/ClarifyChoiceInfo"
+    },
     "compact_result": {
       "$ref": "#/$defs/ConversationCompactResult"
     },
@@ -187,14 +190,53 @@
     "response": {
       "$ref": "#/$defs/ResponseFrame"
     },
+    "runtime_action": {
+      "$ref": "#/$defs/RuntimeActionParams"
+    },
+    "runtime_logs_params": {
+      "$ref": "#/$defs/RuntimeLogsParams"
+    },
+    "runtime_logs_result": {
+      "$ref": "#/$defs/RuntimeLogsResult"
+    },
+    "runtime_restart_result": {
+      "$ref": "#/$defs/RuntimeRestartResult"
+    },
+    "runtime_status": {
+      "$ref": "#/$defs/RuntimeStatus"
+    },
+    "runtime_update_check_result": {
+      "$ref": "#/$defs/RuntimeUpdateCheckResult"
+    },
+    "runtime_update_result": {
+      "$ref": "#/$defs/RuntimeUpdateResult"
+    },
     "search_hit": {
       "$ref": "#/$defs/SearchHit"
     },
     "sequenced_event": {
       "$ref": "#/$defs/SequencedEvent"
     },
+    "service_status": {
+      "$ref": "#/$defs/ServiceStatusInfo"
+    },
     "settings": {
       "$ref": "#/$defs/ConversationSettings"
+    },
+    "settings_field": {
+      "$ref": "#/$defs/SettingsField"
+    },
+    "settings_group": {
+      "$ref": "#/$defs/SettingsGroup"
+    },
+    "settings_pricing_entry": {
+      "$ref": "#/$defs/SettingsPricingEntry"
+    },
+    "settings_snapshot": {
+      "$ref": "#/$defs/SettingsSnapshot"
+    },
+    "settings_update": {
+      "$ref": "#/$defs/SettingsUpdateParams"
     },
     "skills_list": {
       "$ref": "#/$defs/SkillsListResult"
@@ -225,6 +267,12 @@
     },
     "tick_payload": {
       "$ref": "#/$defs/TickPayload"
+    },
+    "todo_info": {
+      "$ref": "#/$defs/TodoInfo"
+    },
+    "update_status": {
+      "$ref": "#/$defs/UpdateStatusInfo"
     },
     "upsert_payload": {
       "$ref": "#/$defs/ConversationUpsertPayload"
@@ -296,6 +344,22 @@
     "subagents_list_result",
     "subagent_get_params",
     "subagent_detail_result",
+    "clarify_choice_info",
+    "todo_info",
+    "settings_group",
+    "settings_pricing_entry",
+    "settings_field",
+    "settings_snapshot",
+    "settings_update",
+    "update_status",
+    "service_status",
+    "runtime_status",
+    "runtime_logs_params",
+    "runtime_logs_result",
+    "runtime_action",
+    "runtime_restart_result",
+    "runtime_update_result",
+    "runtime_update_check_result",
     "background_process_info",
     "processes_list_params",
     "processes_list_result",
@@ -496,7 +560,7 @@
                 "null"
               ],
               "items": {
-                "type": "string"
+                "$ref": "#/$defs/ClarifyChoiceInfo"
               }
             },
             "clarifyId": {
@@ -687,6 +751,29 @@
         }
       ]
     },
+    "ClarifyChoiceInfo": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label"
+      ]
+    },
     "ClarifyReason": {
       "type": "string",
       "enum": [
@@ -852,6 +939,13 @@
         },
         "subagentUsage": {
           "$ref": "#/$defs/UsageInfo"
+        },
+        "todos": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TodoInfo"
+          }
         },
         "usage": {
           "$ref": "#/$defs/UsageInfo"
@@ -1213,6 +1307,25 @@
           "required": [
             "type",
             "queue"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "todos": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TodoInfo"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "todo_updated"
+            }
+          },
+          "required": [
+            "type",
+            "todos"
           ]
         },
         {
@@ -1795,11 +1908,21 @@
     "CronRunDetailResult": {
       "type": "object",
       "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
         "messages": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChatMessage"
           }
+        },
+        "nextBeforeSeq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
         },
         "run": {
           "$ref": "#/$defs/CronRunInfo"
@@ -1807,14 +1930,30 @@
       },
       "required": [
         "run",
-        "messages"
+        "messages",
+        "hasMore"
       ]
     },
     "CronRunGetParams": {
       "type": "object",
       "properties": {
+        "beforeSeq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
         "id": {
           "type": "string"
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "required": [
@@ -2301,7 +2440,7 @@
             "null"
           ],
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/ClarifyChoiceInfo"
           }
         },
         "clarifyId": {
@@ -2570,6 +2709,188 @@
         "res"
       ]
     },
+    "RuntimeActionParams": {
+      "type": "object",
+      "properties": {
+        "force": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "RuntimeLogsParams": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      }
+    },
+    "RuntimeLogsResult": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "content",
+        "truncated"
+      ]
+    },
+    "RuntimeRestartResult": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "started": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "started",
+        "message"
+      ]
+    },
+    "RuntimeStatus": {
+      "type": "object",
+      "properties": {
+        "configPath": {
+          "type": "string"
+        },
+        "home": {
+          "type": "string"
+        },
+        "logFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reasoningEffort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "restartRequired": {
+          "type": "boolean"
+        },
+        "service": {
+          "$ref": "#/$defs/ServiceStatusInfo"
+        },
+        "sessions": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "telegramAllowedUser": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "telegramEnabled": {
+          "type": "boolean"
+        },
+        "telegramError": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "telegramState": {
+          "type": "string"
+        },
+        "update": {
+          "$ref": "#/$defs/UpdateStatusInfo"
+        },
+        "usage": {
+          "$ref": "#/$defs/UsageInfo"
+        },
+        "version": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "pid",
+        "home",
+        "workspace",
+        "configPath",
+        "model",
+        "telegramEnabled",
+        "telegramState",
+        "sessions",
+        "usage",
+        "update",
+        "service",
+        "restartRequired"
+      ]
+    },
+    "RuntimeUpdateCheckResult": {
+      "type": "object",
+      "properties": {
+        "update": {
+          "$ref": "#/$defs/UpdateStatusInfo"
+        }
+      },
+      "required": [
+        "update"
+      ]
+    },
+    "RuntimeUpdateResult": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "started": {
+          "type": "boolean"
+        },
+        "update": {
+          "$ref": "#/$defs/UpdateStatusInfo"
+        }
+      },
+      "required": [
+        "started",
+        "message",
+        "update"
+      ]
+    },
     "SearchHit": {
       "type": "object",
       "properties": {
@@ -2636,6 +2957,218 @@
       "required": [
         "version",
         "connId"
+      ]
+    },
+    "ServiceStatusInfo": {
+      "type": "object",
+      "properties": {
+        "installed": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "installed",
+        "name",
+        "path"
+      ]
+    },
+    "SettingsField": {
+      "type": "object",
+      "properties": {
+        "configured": {
+          "description": "For secret fields: whether the stored config currently has a value.",
+          "type": "boolean"
+        },
+        "defaultValue": {
+          "description": "Value of the same field in a fresh `Config::default()`, when meaningful.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "entries": {
+          "description": "Editable rows for `pricing` fields; empty for scalar fields.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SettingsPricingEntry"
+          }
+        },
+        "envOverridden": {
+          "description": "Whether any of `env_vars` is currently set in the daemon environment.",
+          "type": "boolean"
+        },
+        "envVars": {
+          "description": "Environment variables that override this field at load time.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "group": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/SettingsFieldKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "max": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "min": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "nullable": {
+          "description": "Whether `null` is a valid value (empty input clears an optional field).",
+          "type": "boolean"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "restartRequired": {
+          "type": "boolean"
+        },
+        "secret": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "group",
+        "label",
+        "description",
+        "kind",
+        "value",
+        "nullable",
+        "secret",
+        "configured",
+        "envOverridden",
+        "restartRequired"
+      ]
+    },
+    "SettingsFieldKind": {
+      "type": "string",
+      "enum": [
+        "text",
+        "textarea",
+        "secret",
+        "bool",
+        "int",
+        "float",
+        "list",
+        "select",
+        "pricing"
+      ]
+    },
+    "SettingsGroup": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "description"
+      ]
+    },
+    "SettingsPricingEntry": {
+      "type": "object",
+      "properties": {
+        "cachedInputPerMillion": {
+          "type": "string"
+        },
+        "inputPerMillion": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "outputPerMillion": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "inputPerMillion",
+        "outputPerMillion",
+        "cachedInputPerMillion"
+      ]
+    },
+    "SettingsSnapshot": {
+      "type": "object",
+      "properties": {
+        "configPath": {
+          "type": "string"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SettingsField"
+          }
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SettingsGroup"
+          }
+        },
+        "restartRequired": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "groups",
+        "fields",
+        "configPath",
+        "restartRequired"
+      ]
+    },
+    "SettingsUpdateParams": {
+      "type": "object",
+      "properties": {
+        "changes": {
+          "description": "Map of dot-path field key to typed JSON value.",
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "changes"
       ]
     },
     "SkillInfo": {
@@ -3093,12 +3626,76 @@
         "ts"
       ]
     },
+    "TodoInfo": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "content",
+        "status"
+      ]
+    },
     "ToolStatus": {
       "type": "string",
       "enum": [
         "running",
         "ok",
         "error"
+      ]
+    },
+    "UpdateStatusInfo": {
+      "type": "object",
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "checkedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "currentVersion": {
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latestVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "releaseUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "available",
+        "currentVersion"
       ]
     },
     "UsageInfo": {

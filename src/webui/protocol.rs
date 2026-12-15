@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -117,7 +119,7 @@ pub enum AssistantPart {
         clarify_id: String,
         question: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        choices: Option<Vec<String>>,
+        choices: Option<Vec<ClarifyChoiceInfo>>,
         multi_select: bool,
         index: u32,
         total: u32,
@@ -228,16 +230,36 @@ pub struct QueueItem {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClarifyChoiceInfo {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingClarify {
     pub clarify_id: String,
     pub question: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub choices: Option<Vec<String>>,
+    pub choices: Option<Vec<ClarifyChoiceInfo>>,
     pub multi_select: bool,
     pub index: u32,
     pub total: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoInfo {
+    pub id: String,
+    pub content: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -258,6 +280,8 @@ pub struct ConversationDetail {
     pub subagent_usage: UsageInfo,
     pub running: bool,
     pub paused: bool,
+    #[serde(default)]
+    pub todos: Vec<TodoInfo>,
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_before_seq: Option<i64>,
@@ -340,6 +364,9 @@ pub enum ConversationEvent {
     },
     QueueUpdated {
         queue: Vec<QueueItem>,
+    },
+    TodoUpdated {
+        todos: Vec<TodoInfo>,
     },
     ConversationUpdated {
         meta: ConversationMeta,
@@ -845,6 +872,10 @@ pub struct CronRunsListResult {
 #[serde(rename_all = "camelCase")]
 pub struct CronRunGetParams {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -852,6 +883,9 @@ pub struct CronRunGetParams {
 pub struct CronRunDetailResult {
     pub run: CronRunInfo,
     pub messages: Vec<ChatMessage>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1029,6 +1063,182 @@ pub struct ProcessEntryResult {
     pub process: BackgroundProcessInfo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsFieldKind {
+    Text,
+    Textarea,
+    Secret,
+    Bool,
+    Int,
+    Float,
+    List,
+    Select,
+    Pricing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPricingEntry {
+    pub model: String,
+    pub input_per_million: String,
+    pub output_per_million: String,
+    pub cached_input_per_million: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsGroup {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsField {
+    pub key: String,
+    pub group: String,
+    pub label: String,
+    pub description: String,
+    pub kind: SettingsFieldKind,
+    pub value: String,
+    /// Value of the same field in a fresh `Config::default()`, when meaningful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// Whether `null` is a valid value (empty input clears an optional field).
+    pub nullable: bool,
+    pub secret: bool,
+    /// For secret fields: whether the stored config currently has a value.
+    pub configured: bool,
+    /// Environment variables that override this field at load time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<String>,
+    /// Whether any of `env_vars` is currently set in the daemon environment.
+    pub env_overridden: bool,
+    /// Editable rows for `pricing` fields; empty for scalar fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<SettingsPricingEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    pub restart_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSnapshot {
+    pub groups: Vec<SettingsGroup>,
+    pub fields: Vec<SettingsField>,
+    pub config_path: String,
+    pub restart_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsUpdateParams {
+    /// Map of dot-path field key to typed JSON value.
+    pub changes: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStatusInfo {
+    pub available: bool,
+    pub current_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceStatusInfo {
+    pub installed: bool,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatus {
+    pub version: String,
+    pub pid: u32,
+    pub home: String,
+    pub workspace: String,
+    pub config_path: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    pub telegram_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_allowed_user: Option<u64>,
+    pub telegram_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_error: Option<String>,
+    pub sessions: i64,
+    pub usage: UsageInfo,
+    pub update: UpdateStatusInfo,
+    pub service: ServiceStatusInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<String>,
+    pub restart_required: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeLogsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeLogsResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub content: String,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeActionParams {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeRestartResult {
+    pub started: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeUpdateResult {
+    pub started: bool,
+    pub message: String,
+    pub update: UpdateStatusInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeUpdateCheckResult {
+    pub update: UpdateStatusInfo,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationEventPayload {
@@ -1121,6 +1331,22 @@ pub struct ProtocolExport {
     pub subagents_list_result: SubagentsListResult,
     pub subagent_get_params: SubagentGetParams,
     pub subagent_detail_result: SubagentDetailResult,
+    pub clarify_choice_info: ClarifyChoiceInfo,
+    pub todo_info: TodoInfo,
+    pub settings_group: SettingsGroup,
+    pub settings_pricing_entry: SettingsPricingEntry,
+    pub settings_field: SettingsField,
+    pub settings_snapshot: SettingsSnapshot,
+    pub settings_update: SettingsUpdateParams,
+    pub update_status: UpdateStatusInfo,
+    pub service_status: ServiceStatusInfo,
+    pub runtime_status: RuntimeStatus,
+    pub runtime_logs_params: RuntimeLogsParams,
+    pub runtime_logs_result: RuntimeLogsResult,
+    pub runtime_action: RuntimeActionParams,
+    pub runtime_restart_result: RuntimeRestartResult,
+    pub runtime_update_result: RuntimeUpdateResult,
+    pub runtime_update_check_result: RuntimeUpdateCheckResult,
     pub background_process_info: BackgroundProcessInfo,
     pub processes_list_params: ProcessesListParams,
     pub processes_list_result: ProcessesListResult,

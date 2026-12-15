@@ -3,7 +3,7 @@ import { Button } from 'antd';
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
 
 const INLINE_SOURCE =
-  /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*([^*\n]+)\*\*)|(__([^_\n]+)__)|(~~([^~\n]+)~~)/g;
+  /(!\[([^\]\n]*)\]\(([^)\s]+)\))|(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*([^*\n]+)\*\*)|(__([^_\n]+)__)|(~~([^~\n]+)~~)/g;
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const re = new RegExp(INLINE_SOURCE.source, 'g');
@@ -16,14 +16,32 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     const key = `${keyPrefix}-${index}`;
     index += 1;
     if (match[1]) {
+      const alt = match[2];
+      const url = match[3];
+      if (/^(https?:\/\/|\/api\/)/i.test(url)) {
+        nodes.push(
+          <img
+            key={key}
+            className="md-image"
+            src={url}
+            alt={alt}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            decoding="async"
+          />,
+        );
+      } else {
+        nodes.push(match[0]);
+      }
+    } else if (match[4]) {
       nodes.push(
         <code key={key} className="md-inline-code">
-          {match[1].slice(1, -1)}
+          {match[4].slice(1, -1)}
         </code>,
       );
-    } else if (match[2]) {
-      const label = match[3];
-      const url = match[4];
+    } else if (match[5]) {
+      const label = match[6];
+      const url = match[7];
       if (/^(https?:\/\/|mailto:)/i.test(url)) {
         nodes.push(
           <a key={key} href={url} target="_blank" rel="noopener noreferrer">
@@ -33,12 +51,12 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       } else {
         nodes.push(match[0]);
       }
-    } else if (match[5]) {
-      nodes.push(<strong key={key}>{renderInline(match[6], key)}</strong>);
-    } else if (match[7]) {
-      nodes.push(<strong key={key}>{renderInline(match[8], key)}</strong>);
-    } else if (match[9]) {
-      nodes.push(<del key={key}>{renderInline(match[10], key)}</del>);
+    } else if (match[8]) {
+      nodes.push(<strong key={key}>{renderInline(match[9], key)}</strong>);
+    } else if (match[10]) {
+      nodes.push(<strong key={key}>{renderInline(match[11], key)}</strong>);
+    } else if (match[12]) {
+      nodes.push(<del key={key}>{renderInline(match[13], key)}</del>);
     }
     lastIndex = re.lastIndex;
   }

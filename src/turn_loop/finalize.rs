@@ -47,17 +47,20 @@ pub(crate) async fn persist_partial(
     ctx: &TurnContext,
     state: &mut TurnState,
     mark: &str,
+    runtime: Option<&crate::tools::ToolRuntime>,
 ) -> anyhow::Result<Option<String>> {
     let text = state.round_text.trim();
     if text.is_empty() {
         return Ok(None);
     }
+    let files_json = runtime.and_then(|runtime| super::take_pending_files(ctx, runtime));
     let content = format!("{text}\n\n[{mark}]");
     let meta = MessageMeta {
         finish_reason: Some(mark.to_string()),
         reasoning_content: (!state.round_reasoning.trim().is_empty())
             .then(|| state.round_reasoning.clone()),
         reasoning_carrier: state.round_reasoning_carrier,
+        files_json,
         ..Default::default()
     };
     let row = ctx
@@ -85,6 +88,7 @@ async fn close_failed_turn(
     state: &mut TurnState,
     exit: &TurnExit,
     exit_reason: TurnExitReason,
+    runtime: Option<&crate::tools::ToolRuntime>,
 ) -> Option<String> {
     if matches!(exit, TurnExit::Completed)
         || matches!(
@@ -107,6 +111,7 @@ async fn close_failed_turn(
     };
     let meta = MessageMeta {
         finish_reason: Some("failed_turn".to_string()),
+        files_json: runtime.and_then(|runtime| super::take_pending_files(ctx, runtime)),
         ..Default::default()
     };
     match ctx
@@ -135,6 +140,7 @@ pub(crate) async fn finish(
     state: &mut TurnState,
     mut exit: TurnExit,
     mut exit_reason: TurnExitReason,
+    runtime: Option<&crate::tools::ToolRuntime>,
 ) -> TurnOutcome {
     let store = ctx.state.sessions.store().clone();
 
@@ -145,6 +151,7 @@ pub(crate) async fn finish(
     {
         let meta = MessageMeta {
             finish_reason: Some(exit_reason.as_str().to_string()),
+            files_json: runtime.and_then(|runtime| super::take_pending_files(ctx, runtime)),
             ..Default::default()
         };
         match ctx
@@ -164,10 +171,15 @@ pub(crate) async fn finish(
         exit_reason = TurnExitReason::Failed;
     }
 
-    if let Some(err) = close_failed_turn(ctx, state, &exit, exit_reason).await
+    if let Some(err) = close_failed_turn(ctx, state, &exit, exit_reason, runtime).await
         && state.persistence_error.is_none()
     {
         state.persistence_error = Some(err);
+    }
+    if let Some(runtime) = runtime {
+        // A tool may have produced a file after the last saved assistant row.
+        // Emit the live event even if there is no new row left to attach it to.
+        let _ = super::take_pending_files(ctx, runtime);
     }
     if let TurnExit::Failed { error } = &mut exit
         && let Some(persist_error) = state.persistence_error.as_ref()

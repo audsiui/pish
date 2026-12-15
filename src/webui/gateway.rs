@@ -36,9 +36,11 @@ use crate::webui::protocol::{
     NotificationMarkReadParams, NotificationsListParams, NotificationsListResult, OkResult,
     PROTOCOL_VERSION, PendingClarify, ProcessActionParams, ProcessEntryResult, ProcessLogParams,
     ProcessLogResult, ProcessWriteParams, ProcessesListParams, ProcessesListResult,
-    QueueRemoveParams, RequestFrame, ResponseFrame, ResponseFrameType, SearchHit, ServerInfo,
-    SkillsListResult, SubagentDetailResult, SubagentGetParams, SubagentsListParams,
-    SubagentsListResult, SystemMessage, ToolStatus, UsageInfo,
+    QueueRemoveParams, RequestFrame, ResponseFrame, ResponseFrameType, RuntimeActionParams,
+    RuntimeLogsParams, RuntimeRestartResult, RuntimeUpdateCheckResult, RuntimeUpdateResult,
+    SearchHit, ServerInfo, SettingsUpdateParams, SkillsListResult, SubagentDetailResult,
+    SubagentGetParams, SubagentsListParams, SubagentsListResult, SystemMessage, ToolStatus,
+    UsageInfo,
 };
 use crate::webui::view;
 
@@ -83,6 +85,13 @@ const METHODS: &[&str] = &[
     "notifications.list",
     "notifications.mark_read",
     "notifications.mark_all_read",
+    "settings.get",
+    "settings.update",
+    "runtime.status",
+    "runtime.logs",
+    "runtime.restart",
+    "runtime.update",
+    "runtime.update.check",
 ];
 
 const EVENTS: &[&str] = &[
@@ -333,7 +342,8 @@ fn now_iso() -> String {
 
 async fn require_conversation(state: &AppState, id: &str) -> Result<Arc<Session>, GatewayError> {
     let session = state.sessions.resume(id).await.map_err(|_| not_found(id))?;
-    if session.info().channel != "webui" {
+    let info = session.info();
+    if info.channel != "webui" || info.kind == "cron" {
         return Err(not_found(id));
     }
     Ok(session)
@@ -456,6 +466,13 @@ pub(crate) async fn handle_request(
         "notifications.list" => list_notifications(state, params).await,
         "notifications.mark_read" => mark_notification_read(state, params).await,
         "notifications.mark_all_read" => mark_all_notifications_read(state).await,
+        "settings.get" => settings_get(state),
+        "settings.update" => settings_update(state, params),
+        "runtime.status" => runtime_status(state).await,
+        "runtime.logs" => runtime_logs(state, params),
+        "runtime.restart" => runtime_restart(state, params).await,
+        "runtime.update" => runtime_update(state, params).await,
+        "runtime.update.check" => runtime_update_check(state).await,
         other => Err(GatewayError {
             code: "method_not_found".to_string(),
             message: format!("未知方法: {other}"),
@@ -653,7 +670,8 @@ async fn discard_conversation(state: &Arc<AppState>, params: Value) -> Result<Va
 async fn history_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: ConversationHistoryParams = parse_params(params)?;
     let allowed = if let Some(session) = state.sessions.peek_cached(&params.id) {
-        session.info().channel == "webui"
+        let info = session.info();
+        info.channel == "webui" && info.kind != "cron"
     } else {
         state
             .sessions
@@ -661,7 +679,7 @@ async fn history_conversation(state: &Arc<AppState>, params: Value) -> Result<Va
             .get_session(&params.id)
             .await
             .map_err(internal_error)?
-            .is_some_and(|row| row.channel == "webui")
+            .is_some_and(|row| row.channel == "webui" && row.kind != "cron")
     };
     if !allowed {
         return Err(not_found(&params.id));
@@ -824,16 +842,27 @@ async fn get_cron_run(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         .filter(|job| job.origin_channel == "webui")
         .ok_or_else(|| gateway_error("not_found", "计划任务不存在"))?;
     let run = view::cron_run_info(&row, &job.name);
-    let mut messages = Vec::new();
-    if let Some(session_id) = row.session_id.as_deref() {
-        match state.sessions.resume(session_id).await {
-            Ok(session) => messages = view::history_messages(&session.messages_snapshot()),
-            Err(err) => {
-                log::warn!("加载 cron 运行会话 {session_id} 失败: {err:#}");
-            }
-        }
-    }
-    to_json(CronRunDetailResult { run, messages })
+    let page = match row.session_id.as_deref() {
+        Some(session_id) => view::conversation_history_page(
+            state.sessions.store(),
+            session_id,
+            params.before_seq,
+            Some(params.limit.unwrap_or(50)),
+        )
+        .await
+        .map_err(internal_error)?,
+        None => view::HistoryPage {
+            messages: Vec::new(),
+            has_more: false,
+            next_before_seq: None,
+        },
+    };
+    to_json(CronRunDetailResult {
+        run,
+        messages: page.messages,
+        has_more: page.has_more,
+        next_before_seq: page.next_before_seq,
+    })
 }
 
 async fn require_webui_parent(state: &AppState, id: &str) -> Result<(), GatewayError> {
@@ -844,7 +873,7 @@ async fn require_webui_parent(state: &AppState, id: &str) -> Result<(), GatewayE
         .await
         .map_err(internal_error)?
         .ok_or_else(|| not_found(id))?;
-    if row.channel != "webui" {
+    if row.channel != "webui" || row.kind == "cron" {
         return Err(not_found(id));
     }
     Ok(())
@@ -1116,6 +1145,218 @@ async fn mark_all_notifications_read(state: &Arc<AppState>) -> Result<Value, Gat
         .await
         .map_err(internal_error)?;
     to_json(OkResult { ok: true })
+}
+
+fn settings_get(state: &AppState) -> Result<Value, GatewayError> {
+    let snapshot = crate::webui::ops::snapshot(&state.paths, &state.config)
+        .map_err(|err| gateway_error("settings_failed", format!("{err:#}")))?;
+    to_json(snapshot)
+}
+
+fn settings_update(state: &AppState, params: Value) -> Result<Value, GatewayError> {
+    let params: SettingsUpdateParams = parse_params(params)?;
+    match crate::webui::ops::update(&state.paths, &state.config, &params.changes) {
+        Ok(snapshot) => to_json(snapshot),
+        Err(crate::webui::ops::SettingsError::Invalid(message)) => {
+            Err(gateway_error("invalid_params", message))
+        }
+        Err(crate::webui::ops::SettingsError::Internal(err)) => Err(internal_error(err)),
+    }
+}
+
+async fn runtime_status(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    let status = crate::webui::ops::runtime_status(state)
+        .await
+        .map_err(internal_error)?;
+    to_json(status)
+}
+
+fn runtime_logs(state: &AppState, params: Value) -> Result<Value, GatewayError> {
+    let params: RuntimeLogsParams = if params.is_null() {
+        RuntimeLogsParams::default()
+    } else {
+        parse_params(params)?
+    };
+    let result = crate::webui::ops::logs(&state.paths, params.limit).map_err(internal_error)?;
+    to_json(result)
+}
+
+async fn refresh_update(
+    state: &Arc<AppState>,
+) -> Result<crate::webui::protocol::UpdateStatusInfo, GatewayError> {
+    let config = crate::config::Config::load(&state.paths)
+        .map_err(|err| gateway_error("config_failed", format!("读取配置失败：{err:#}")))?;
+    let Some(repo) = config.update_repo.filter(|repo| !repo.trim().is_empty()) else {
+        return Err(gateway_error(
+            "update_unavailable",
+            "未配置 update_repo；可在全局设置中填写 GitHub owner/name",
+        ));
+    };
+    refresh_update_with_repo(state, repo).await
+}
+
+async fn refresh_update_with_repo(
+    state: &Arc<AppState>,
+    repo: String,
+) -> Result<crate::webui::protocol::UpdateStatusInfo, GatewayError> {
+    let paths = state.paths.clone();
+    let checked =
+        tokio::task::spawn_blocking(move || crate::update::check_and_cache(&paths, &repo))
+            .await
+            .map_err(|err| {
+                gateway_error("update_check_failed", format!("检查更新任务失败：{err}"))
+            })?;
+    match checked {
+        Ok(info) => {
+            *state.update.lock().expect("lock poisoned") = info.clone();
+            Ok(crate::webui::ops::update_status_info(&info))
+        }
+        Err(err) => Err(gateway_error(
+            "update_check_failed",
+            format!("检查更新失败：{err:#}"),
+        )),
+    }
+}
+
+async fn runtime_update_check(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    let update = refresh_update(state).await?;
+    to_json(RuntimeUpdateCheckResult { update })
+}
+
+fn schedule_shutdown(state: &Arc<AppState>) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        // Let the response frame leave the socket before the daemon drains.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        state.shutdown.cancel();
+    });
+}
+
+async fn runtime_restart(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: RuntimeActionParams = if params.is_null() {
+        RuntimeActionParams::default()
+    } else {
+        parse_params(params)?
+    };
+    if !params.force {
+        let busy = state.sessions.busy_sessions();
+        if !busy.is_empty() {
+            return to_json(RuntimeRestartResult {
+                started: false,
+                message: format!(
+                    "{}。为避免打断未完成回合，未重启；勾选“强制”可跳过检查。",
+                    crate::handoff::format_busy(&busy)
+                ),
+            });
+        }
+    }
+    if !state.begin_handoff() {
+        return to_json(RuntimeRestartResult {
+            started: false,
+            message: "重启或更新已在进行中，请稍候。".to_string(),
+        });
+    }
+    let launched = crate::handoff::prepare(
+        &state.paths,
+        &state.config,
+        None,
+        params.force,
+        crate::handoff::HandoffAction::Restart,
+        None,
+    )
+    .and_then(|request| crate::handoff::launch(&state.paths, request));
+    if let Err(err) = launched {
+        state.abort_handoff();
+        return Err(gateway_error(
+            "restart_failed",
+            format!("重启未执行：{err:#}\n旧 daemon 继续运行。"),
+        ));
+    }
+    schedule_shutdown(state);
+    to_json(RuntimeRestartResult {
+        started: true,
+        message: "正在重启 daemon…旧进程退出后会自动拉起。".to_string(),
+    })
+}
+
+async fn runtime_update(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: RuntimeActionParams = if params.is_null() {
+        RuntimeActionParams::default()
+    } else {
+        parse_params(params)?
+    };
+    // Disk config, not the startup snapshot: the settings page may have just
+    // written a new update_repo.
+    let config = crate::config::Config::load(&state.paths)
+        .map_err(|err| gateway_error("config_failed", format!("读取配置失败：{err:#}")))?;
+    let Some(repo) = config.update_repo.filter(|repo| !repo.trim().is_empty()) else {
+        return Err(gateway_error(
+            "update_unavailable",
+            "未配置 update_repo；可在全局设置中填写 GitHub owner/name",
+        ));
+    };
+    if let Err(err) = crate::update::ensure_managed_install(params.force) {
+        let hint = if params.force {
+            ""
+        } else {
+            "\n勾选“强制”可跳过开发构建检查。"
+        };
+        return Err(gateway_error(
+            "update_failed",
+            format!("无法自动更新：{err:#}{hint}"),
+        ));
+    }
+    let update = refresh_update_with_repo(state, repo.clone()).await?;
+    if !update.available {
+        return to_json(RuntimeUpdateResult {
+            started: false,
+            message: format!("已是最新版本 v{}。", update.current_version),
+            update,
+        });
+    }
+    if !params.force {
+        let busy = state.sessions.busy_sessions();
+        if !busy.is_empty() {
+            return to_json(RuntimeUpdateResult {
+                started: false,
+                message: format!(
+                    "{}。为避免打断未完成回合，未更新；勾选“强制”可跳过检查。",
+                    crate::handoff::format_busy(&busy)
+                ),
+                update,
+            });
+        }
+    }
+    if !state.begin_handoff() {
+        return to_json(RuntimeUpdateResult {
+            started: false,
+            message: "重启或更新已在进行中，请稍候。".to_string(),
+            update,
+        });
+    }
+    let launched = crate::handoff::prepare(
+        &state.paths,
+        &state.config,
+        None,
+        params.force,
+        crate::handoff::HandoffAction::Update,
+        Some(repo),
+    )
+    .and_then(|request| crate::handoff::launch(&state.paths, request));
+    if let Err(err) = launched {
+        state.abort_handoff();
+        return Err(gateway_error(
+            "update_failed",
+            format!("更新未执行：{err:#}\n旧 daemon 继续运行。"),
+        ));
+    }
+    schedule_shutdown(state);
+    let target = update.latest_version.as_deref().unwrap_or("新版本");
+    to_json(RuntimeUpdateResult {
+        started: true,
+        message: format!("正在更新到 v{target}…daemon 会短暂离线，完成后会自动拉起。"),
+        update,
+    })
 }
 
 async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
@@ -1515,11 +1756,13 @@ async fn run_turn_bridge(
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
-                let status = if status == "ok" {
+                let ok = status == "ok";
+                let status = if ok {
                     ToolStatus::Ok
                 } else {
                     ToolStatus::Error
                 };
+                let todo_changed = ok && name == "todo_list";
                 state.webui.publish_event(
                     &session.id,
                     ConversationEvent::ToolCompleted {
@@ -1530,6 +1773,9 @@ async fn run_turn_bridge(
                         duration_ms,
                     },
                 );
+                if todo_changed {
+                    publish_todos(&state, &session.id).await;
+                }
             }
             TurnEvent::ClarifyRequested {
                 clarify_id,
@@ -1548,7 +1794,7 @@ async fn run_turn_bridge(
                             clarify: PendingClarify {
                                 clarify_id,
                                 question,
-                                choices,
+                                choices: view::clarify_choices_info(&choices),
                                 multi_select,
                                 index: index as u32,
                                 total: total as u32,
@@ -1717,6 +1963,18 @@ pub(crate) fn spawn_compaction_bridge(
         }
         publish_upsert(&state, &session).await;
     });
+}
+
+async fn publish_todos(state: &AppState, session_id: &str) {
+    match state.sessions.store().list_todos(session_id).await {
+        Ok(rows) => {
+            let todos = rows.iter().map(view::todo_info).collect();
+            state
+                .webui
+                .publish_event(session_id, ConversationEvent::TodoUpdated { todos });
+        }
+        Err(err) => log::warn!("读取 todo 快照失败（{session_id}）: {err:#}"),
+    }
 }
 
 fn format_thousands(value: u64) -> String {

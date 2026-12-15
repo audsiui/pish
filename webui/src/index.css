@@ -1569,3 +1569,262 @@ textarea {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ============================ Todo panel ============================ */
+
+.todo-panel.ant-card {
+  box-shadow: none;
+}
+
+.todo-panel-list {
+  max-height: 168px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+/* ============================ Rich clarify ============================ */
+
+.clarify-question .md p,
+.clarify-choice-label .md p {
+  margin: 0;
+}
+
+.clarify-question .md {
+  font-size: 14px;
+}
+
+.clarify-choice {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.clarify-choice.is-recommended {
+  border-color: var(--accent);
+  background: var(--accent-softer);
+}
+
+.clarify-choice .ant-radio-wrapper,
+.clarify-choice .ant-checkbox-wrapper {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  margin: 0;
+}
+
+.clarify-choice .ant-radio-wrapper > span:last-child,
+.clarify-choice .ant-checkbox-wrapper > span:last-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.clarify-choice-label .md {
+  font-size: 14px;
+}
+
+.clarify-choice-desc .md,
+.clarify-choice-preview .md {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.clarify-choice-preview .md {
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+}
+
+.clarify-choice-preview .md-code {
+  margin: 4px 0;
+}
+
+.md-image {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  margin: 6px 0;
+  border-radius: 8px;
+}
+
+/* ============================ Settings & ops ============================ */
+
+.settings-body.ant-layout-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 18px calc(24px + var(--safe-bottom));
+  background: var(--app-bg);
+}
+
+.settings-page {
+  max-width: 1080px;
+  margin: 0 auto;
+}
+
+.settings-page-section {
+  padding-bottom: 12px;
+}
+
+.runtime-log-pre {
+  margin: 0;
+  padding: 12px;
+  max-height: 420px;
+  overflow: auto;
+  border-radius: 10px;
+  background: var(--code-bg);
+  color: var(--code-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 760px) {
+  .settings-body.ant-layout-content {
+    padding: 8px 10px calc(20px + var(--safe-bottom));
+  }
+}
+
+/* ============================ Global settings layout ============================ */
+
+.settings-header {
+  margin: 2px 0 6px;
+}
+
+.settings-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 6px 18px -14px rgba(15, 23, 42, 0.35);
+}
+
+.settings-layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.settings-nav {
+  position: sticky;
+  top: 78px;
+  flex: 0 0 178px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: calc(100vh - 170px);
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.settings-nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-nav-item:hover {
+  background: var(--surface-soft);
+  color: var(--text-primary);
+}
+
+.settings-nav-pending {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.settings-sections {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.settings-section {
+  scroll-margin-top: 78px;
+}
+
+.settings-field {
+  padding: 12px 2px;
+}
+
+.settings-field:first-child {
+  padding-top: 2px;
+}
+
+.settings-field:last-child {
+  padding-bottom: 2px;
+}
+
+.settings-field-label {
+  font-size: 13.5px;
+}
+
+.settings-field-key {
+  font-size: 10.5px;
+}
+
+.settings-field-desc {
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.settings-field-meta {
+  font-size: 11.5px;
+}
+
+.pricing-row {
+  width: 100%;
+}
+
+@media (max-width: 900px) {
+  .settings-layout {
+    flex-direction: column;
+  }
+
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+    width: 100%;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .settings-nav-item {
+    width: auto;
+    border: 1px solid var(--border);
+  }
+
+  .settings-field-control {
+    width: 100%;
+  }
+
+  .settings-field-control > * {
+    width: 100%;
+  }
+}
