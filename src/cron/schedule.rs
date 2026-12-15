@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::time::Duration;
 
+/// Upper bound accepted by `interval_schedule`; chrono can represent a wider
+/// range, but rejecting absurd input keeps the stored schedule and the
+/// next-run arithmetic from wrapping or panicking.
+const MAX_INTERVAL_SECONDS: u64 = i64::MAX as u64 / 1000;
+
 /// How a job's schedule is interpreted. `Local` means "whatever the OS local
 /// zone is"; it is deliberately not faked into an IANA name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +247,9 @@ fn interval_schedule(duration: Duration) -> Result<Schedule> {
     if seconds == 0 {
         bail!("间隔必须大于 0");
     }
+    if seconds > MAX_INTERVAL_SECONDS {
+        bail!("间隔过大");
+    }
     let display = format!("every {}", interval_unit(seconds));
     Ok(Schedule::Interval { seconds, display })
 }
@@ -439,7 +447,11 @@ pub fn compute_next_run(
         }
         Schedule::Interval { seconds, .. } => {
             let base = parse_instant(last_run_at).unwrap_or_else(Utc::now);
-            let next = base + ChronoDuration::seconds(*seconds as i64);
+            let seconds = i64::try_from(*seconds).context("间隔过大")?;
+            let delta = ChronoDuration::try_seconds(seconds).context("间隔过大")?;
+            let next = base
+                .checked_add_signed(delta)
+                .context("间隔超出可表示的时间范围")?;
             Ok(Some(zone.render(next)))
         }
         Schedule::Cron { expr, .. } => {
@@ -517,6 +529,18 @@ mod tests {
         assert!(parse_schedule("30分钟", zone).is_err());
         assert!(parse_duration("每天").is_none());
         assert!(parse_schedule("0m", zone).is_err());
+    }
+
+    #[test]
+    fn absurd_interval_is_rejected_without_panicking() {
+        let zone = JobZone::Local;
+        assert!(parse_schedule("18446744073709551615s", zone).is_err());
+        let schedule = Schedule::Interval {
+            seconds: MAX_INTERVAL_SECONDS,
+            display: String::new(),
+        };
+        let err = compute_next_run(&schedule, None, zone).unwrap_err();
+        assert!(err.to_string().contains("间隔"), "{err}");
     }
 
     #[test]

@@ -556,9 +556,16 @@ impl Config {
     pub fn load(paths: &PishPaths) -> Result<Self> {
         let mut config = Self::load_raw(paths)?;
         config.apply_env();
-        config.workspace = expand_tilde(&config.workspace);
-        if let Ok(absolute) = std::path::absolute(&config.workspace) {
-            config.workspace = absolute;
+        let workspace = expand_tilde(&config.workspace);
+        config.workspace = if workspace.is_absolute() {
+            workspace
+        } else {
+            // Resolve against PISH_HOME, not the ambient CWD: the daemon may
+            // be started by a service manager with a different working dir.
+            paths.home.join(workspace)
+        };
+        if config.max_output_tokens == Some(0) {
+            config.max_output_tokens = None;
         }
 
         if config.api_base.trim().is_empty() {
@@ -847,7 +854,11 @@ impl Config {
                     bail!("context_window 必须大于 0");
                 }
             }
-            "workspace" => self.workspace = expand_tilde(Path::new(value)),
+            "workspace" => {
+                let workspace = expand_tilde(Path::new(value));
+                self.workspace = std::path::absolute(&workspace)
+                    .with_context(|| format!("无法解析工作区路径: {}", workspace.display()))?;
+            }
             "preset" => {
                 let name = value.trim();
                 if name.is_empty() {

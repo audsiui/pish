@@ -183,12 +183,12 @@ enum BlockKind {
     Paragraph,
 }
 
-struct Fence {
+pub(crate) struct Fence {
     mark: char,
     width: usize,
 }
 
-fn fence_opener(line: &str) -> Option<Fence> {
+pub(crate) fn fence_opener(line: &str) -> Option<Fence> {
     let trimmed = line.trim_start();
     let mark = trimmed.chars().next()?;
     if mark != '`' && mark != '~' {
@@ -205,7 +205,7 @@ fn fence_opener(line: &str) -> Option<Fence> {
     Some(Fence { mark, width })
 }
 
-fn closes_fence(line: &str, fence: &Fence) -> bool {
+pub(crate) fn closes_fence(line: &str, fence: &Fence) -> bool {
     let trimmed = line.trim_start();
     let width = trimmed.chars().take_while(|&ch| ch == fence.mark).count();
     width >= fence.width && trimmed[width..].trim().is_empty()
@@ -523,7 +523,7 @@ async fn send_rich_message_to(
             } else {
                 SendErrorKind::Lost
             };
-            SendError::new(kind, err.to_string())
+            SendError::new(kind, err.without_url().to_string())
         })?;
     let status = response.status();
     let text = response.text().await.map_err(|err| {
@@ -533,7 +533,7 @@ async fn send_rich_message_to(
             } else {
                 SendErrorKind::Lost
             },
-            err.to_string(),
+            err.without_url().to_string(),
         )
     })?;
     let Ok(parsed) = serde_json::from_str::<Value>(&text) else {

@@ -38,9 +38,25 @@ pub(crate) enum DeliveryOutcome {
 pub(crate) struct ReplySegments {
     text: String,
     sent: std::collections::HashSet<String>,
+    lagged: bool,
 }
 
 impl ReplySegments {
+    /// Record that at least one streamed delta was dropped. The completion
+    /// handler replaces the partial buffer with the persisted message.
+    pub(crate) fn set_lagged(&mut self) {
+        self.lagged = true;
+    }
+
+    pub(crate) fn lagged(&self) -> bool {
+        self.lagged
+    }
+
+    /// Replace the partial buffer with the authoritative persisted text.
+    pub(crate) fn replace_text(&mut self, text: String) {
+        self.text = text;
+        self.lagged = false;
+    }
     /// Fold one event, returning the text to deliver now, if any.
     pub(crate) fn apply(&mut self, event: &TurnEvent) -> Option<String> {
         match event {
@@ -166,7 +182,10 @@ pub(crate) async fn telegram_events(
                 let event = match event {
                     Ok(event) => event,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                        log::warn!("telegram 事件流落后，丢弃 {missed} 条增量");
+                        log::warn!(
+                            "telegram 事件流落后，丢失 {missed} 条增量；完成时回读完整消息"
+                        );
+                        segments.set_lagged();
                         continue;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -363,6 +382,28 @@ pub(crate) async fn telegram_events(
                     }
                     settled => {
                         let completed = matches!(settled, TurnEvent::Completed { .. });
+                        if let TurnEvent::Completed { message_id, .. } = &settled
+                            && segments.lagged()
+                        {
+                            let messages = session.messages_snapshot();
+                            let full = messages
+                                .iter()
+                                .find(|message| {
+                                    message.id.as_str() == message_id.as_str()
+                                        && message.role == "assistant"
+                                })
+                                .or_else(|| {
+                                    messages.iter().rev().find(|message| {
+                                        message.role == "assistant"
+                                            && !message.content.trim().is_empty()
+                                    })
+                                });
+                            if let Some(message) = full {
+                                segments.replace_text(message.content.clone());
+                            } else {
+                                log::warn!("telegram 事件流落后，无法从消息表恢复完整回复");
+                            }
+                        }
                         let outcome = match segments.apply(&settled) {
                             Some(text) => deliver_text(&state, chat_id, &text, trigger).await,
                             None => DeliveryOutcome::Sent,
@@ -601,5 +642,24 @@ mod tests {
         );
 
         harness.cleanup();
+    }
+
+    #[test]
+    fn lagged_segment_can_be_replaced_by_the_complete_message() {
+        let mut segments = ReplySegments::default();
+        segments.apply(&TurnEvent::Text {
+            turn_id: "t".to_string(),
+            text: "partial".to_string(),
+        });
+        segments.set_lagged();
+        segments.replace_text("complete".to_string());
+        let delivered = segments.apply(&TurnEvent::Completed {
+            turn_id: "t".to_string(),
+            message_id: "m".to_string(),
+            exit_reason: "completed".to_string(),
+            usage: crate::usage::TokenUsage::default(),
+            estimated_cost_usd: 0.0,
+        });
+        assert_eq!(delivered.as_deref(), Some("complete"));
     }
 }

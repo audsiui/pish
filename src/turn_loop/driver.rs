@@ -60,13 +60,44 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         .await
         {
             Ok(guard) => {
-                if let Some(admission_id) = ctx.admission_id.as_deref()
-                    && let Err(err) = store.mark_admission_started(admission_id, &turn_id).await
-                {
-                    log::warn!("标记 admission started 失败: {err:#}");
+                let start_state = async {
+                    if let Some(admission_id) = ctx.admission_id.as_deref() {
+                        store.mark_admission_started(admission_id, &turn_id).await?;
+                    }
+                    store.set_active_turn(&session.id, Some(&turn_id)).await?;
+                    Ok::<(), anyhow::Error>(())
                 }
-                if let Err(err) = store.set_active_turn(&session.id, Some(&turn_id)).await {
-                    log::warn!("写入 active_turn 失败: {err:#}");
+                .await;
+                if let Err(err) = start_state {
+                    let error = format!("启动回合状态写入失败: {err:#}");
+                    emit(
+                        &ctx,
+                        TurnEvent::Failed {
+                            turn_id: turn_id.clone(),
+                            error: error.clone(),
+                            exit_reason: TurnExitReason::Failed.as_str().to_string(),
+                        },
+                    );
+                    if let Some(admission_id) = ctx.admission_id.as_deref() {
+                        let _ = store
+                            .finish_admission(
+                                admission_id,
+                                crate::store::AdmissionStatus::Failed,
+                                "start_state_failed",
+                                Some(&error),
+                            )
+                            .await;
+                    }
+                    ctx.session.finish_turn_state(&turn_id);
+                    return TurnOutcome {
+                        status: TurnStatus::Failed,
+                        exit_reason: TurnExitReason::Failed,
+                        final_response: None,
+                        message_id: None,
+                        usage: TokenUsage::default(),
+                        estimated_cost_usd: 0.0,
+                        iterations: 0,
+                    };
                 }
                 lease = Some(guard);
             }

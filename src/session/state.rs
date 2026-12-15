@@ -230,7 +230,9 @@ impl Session {
                 if !(start..slot).any(|index| plan.should_replay(index)) {
                     continue;
                 }
-                if let Some(images) = cache.get(&row.id) {
+                if let Some(images) = cache.get(&row.id)
+                    && images.len() == count
+                {
                     out.insert(row.id.clone(), images);
                 } else if let Some(json) = row.attachments_json.clone() {
                     wanted.push((row.id.clone(), row.session_id.clone(), json));

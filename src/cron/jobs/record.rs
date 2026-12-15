@@ -277,6 +277,10 @@ pub fn normalize_record(job: &mut CronJob, zone: JobZone) {
         )
         .ok()
         .flatten();
+        if job.next_run_at.is_none() {
+            job.state = "completed".to_string();
+            job.enabled = false;
+        }
     }
 }
 

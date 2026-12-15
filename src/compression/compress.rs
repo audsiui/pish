@@ -328,7 +328,6 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
                 store,
                 failures,
                 ineffective,
-                now,
                 events,
                 turn_id,
                 phase,
@@ -355,7 +354,6 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
             store,
             failures,
             ineffective,
-            now,
             events,
             turn_id,
             phase,
@@ -525,7 +523,6 @@ async fn record_failure(
     store: &crate::store::Store,
     failures: u32,
     ineffective: u32,
-    now: chrono::DateTime<Utc>,
     events: &TurnEvents,
     turn_id: Option<&str>,
     phase: CompactionPhase,
@@ -535,7 +532,7 @@ async fn record_failure(
     error: &str,
 ) -> Result<()> {
     let failures = failures.saturating_add(1);
-    let cooldown = now + cooldown_seconds(failures);
+    let cooldown = Utc::now() + cooldown_seconds(failures);
     session
         .set_compression_state(store, failures, Some(cooldown))
         .await?;

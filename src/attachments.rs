@@ -53,6 +53,9 @@ impl StoredImage {
 
 pub const MAX_IMAGE_SIDE: u32 = 2048;
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Reject absurd images before the decoder allocates their full pixel buffer.
+const MAX_DECODE_SIDE: u32 = 8192;
+const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const FALLBACK_IMAGE_SIDE: u32 = 1536;
 
 fn fit(width: u32, height: u32, max_side: u32) -> (u32, u32) {
@@ -159,7 +162,14 @@ pub fn prepare_image(image: ImageData) -> Result<ImageData> {
     }
     let format =
         image::guess_format(&image.data).map_err(|err| anyhow::anyhow!("图片解码失败: {err}"))?;
-    let mut decoded = image::load_from_memory_with_format(&image.data, format)
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&image.data), format);
+    reader.limits(limits);
+    let mut decoded = reader
+        .decode()
         .map_err(|err| anyhow::anyhow!("图片解码失败: {err}"))?;
     if decoded.width() == 0 || decoded.height() == 0 {
         bail!("图片解码失败: 宽高为 0");

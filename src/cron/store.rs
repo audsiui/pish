@@ -311,6 +311,7 @@ impl CronStore {
         job_id: &str,
         error: &str,
         repeat_after: Option<Duration>,
+        suppress: bool,
     ) -> Result<IncidentAction> {
         let signature = error_signature(error);
         let id = incident_id(job_id, &signature);
@@ -326,22 +327,32 @@ impl CronStore {
         .await?;
 
         let Some(existing) = existing else {
+            // A parked retry is not the final failure. Record it as detected
+            // with no alert timestamp so the eventual non-parked failure can
+            // still alert.
+            let state = if suppress { "detected" } else { "alerted" };
+            let alerted_at = (!suppress).then_some(at.as_str());
             sqlx::query(
                 "INSERT INTO cron_incidents
                  (id, job_id, error_sig, failure_type, state, detail, occurrences,
                   first_at, last_at, alerted_at)
-                 VALUES (?, ?, ?, 'run_failure', 'alerted', ?, 1, ?, ?, ?)",
+                 VALUES (?, ?, ?, 'run_failure', ?, ?, 1, ?, ?, ?)",
             )
             .bind(&id)
             .bind(job_id)
             .bind(&signature)
+            .bind(state)
             .bind(error.trim())
             .bind(&at)
             .bind(&at)
-            .bind(&at)
+            .bind(alerted_at)
             .execute(&self.pool)
             .await?;
-            return Ok(IncidentAction::Alert);
+            return Ok(if suppress {
+                IncidentAction::Silent
+            } else {
+                IncidentAction::Alert
+            });
         };
 
         let reopen = matches!(existing.state.as_str(), "resolved" | "closed");
@@ -356,7 +367,9 @@ impl CronStore {
                     Utc::now() - last >= chrono::Duration::from_std(after).unwrap_or_default()
                 })
             });
-        let action = if due_for_alert {
+        let action = if suppress {
+            IncidentAction::Silent
+        } else if due_for_alert {
             IncidentAction::Alert
         } else {
             IncidentAction::Silent
@@ -693,6 +706,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parked_retry_does_not_suppress_the_final_alert() {
+        let (store, root) = store().await;
+        let parked = store
+            .upsert_incident("job-2", "provider timeout after 30s", None, true)
+            .await
+            .unwrap();
+        assert_eq!(parked, IncidentAction::Silent);
+        let final_failure = store
+            .upsert_incident("job-2", "provider timeout after 30s", None, false)
+            .await
+            .unwrap();
+        assert_eq!(final_failure, IncidentAction::Alert);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn incidents_dedupe_and_resolve() {
         let (store, root) = store().await;
         let first = store
@@ -700,6 +729,7 @@ mod tests {
                 "job-1",
                 "provider timeout after 30s",
                 Some(Duration::from_secs(3600)),
+                false,
             )
             .await
             .unwrap();
@@ -709,6 +739,7 @@ mod tests {
                 "job-1",
                 "provider timeout after 45s",
                 Some(Duration::from_secs(3600)),
+                false,
             )
             .await
             .unwrap();
@@ -734,7 +765,7 @@ mod tests {
 
         // A resolved incident reopens and alerts again.
         let third = store
-            .upsert_incident("job-1", "provider timeout after 60s", None)
+            .upsert_incident("job-1", "provider timeout after 60s", None, false)
             .await
             .unwrap();
         assert_eq!(third, IncidentAction::Alert);

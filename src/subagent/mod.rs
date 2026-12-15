@@ -12,9 +12,9 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 /// Tools a child may not use. Delegation would recurse, clarify/send_file need
-/// a live surface the child does not have, and memory (core or references) and
-/// cron write past the task.
-pub(crate) const BLOCKED_TOOLS: [&str; 8] = [
+/// a live surface the child does not have, and memory, cron, session deletion
+/// and skill management write past the child's task.
+pub(crate) const BLOCKED_TOOLS: [&str; 10] = [
     "delegate_task",
     "clarify",
     "memory",
@@ -23,6 +23,8 @@ pub(crate) const BLOCKED_TOOLS: [&str; 8] = [
     "memory_ref_manage",
     "cronjob_manage",
     "send_file",
+    "session_delete",
+    "skill_manage",
 ];
 
 #[derive(Debug, Clone, Deserialize)]

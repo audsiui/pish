@@ -79,6 +79,8 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "~/pish-workspace".to_string());
     let workspace = expand_tilde(Path::new(&ask("工作区目录", &workspace_default)?));
+    let workspace = std::path::absolute(&workspace)
+        .with_context(|| format!("无法解析工作区路径: {}", workspace.display()))?;
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("创建工作区失败: {}", workspace.display()))?;
     if ensure_workspace_agents(&workspace)? {
@@ -178,22 +180,19 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
         }
     }
     let was_running = crate::service::is_running(paths, rt);
-    match crate::service::install(paths).and_then(|()| {
-        if was_running {
-            crate::service::restart(paths, rt)
-        } else {
-            crate::service::start(paths, rt)
-        }
-    }) {
-        Ok(()) => println!(
-            "系统服务已安装并{}。",
-            if was_running { "重启" } else { "启动" }
-        ),
-        Err(err) => {
-            eprintln!("系统服务安装失败: {err:#}");
-            println!("仍可手动运行 `pish daemon`。");
-        }
-    }
+    crate::service::install(paths)
+        .and_then(|()| {
+            if was_running {
+                crate::service::restart(paths, rt)
+            } else {
+                crate::service::start(paths, rt)
+            }
+        })
+        .context("系统服务安装或启动失败；仍可手动运行 `pish daemon`")?;
+    println!(
+        "系统服务已安装并{}。",
+        if was_running { "重启" } else { "启动" }
+    );
     Ok(())
 }
 

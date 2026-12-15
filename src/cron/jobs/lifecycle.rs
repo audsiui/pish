@@ -292,6 +292,12 @@ pub fn update_job(
             job.paused_reason = None;
         } else if job.is_runnable() {
             job.next_run_at = compute_next_run(&job.schedule, job.last_run_at.as_deref(), zone)?;
+            if job.next_run_at.is_none() {
+                // A one-shot that already ran has no next occurrence; without
+                // this it would stay scheduled forever with no next_run_at.
+                job.state = "completed".to_string();
+                job.enabled = false;
+            }
         }
 
         validate_job(&job, all, telegram_enabled, jobs.scripts_dir())?;

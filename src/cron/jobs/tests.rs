@@ -132,6 +132,42 @@ fn pause_resume_update_and_repeat() {
 }
 
 #[test]
+fn updating_a_consumed_one_shot_marks_it_completed() {
+    let root = temp_root("once-update");
+    let paths = test_paths(&root);
+    let jobs = Jobs::new(&paths, zone());
+
+    let job = create_job(&jobs, false, new_prompt_job("in 1h", "once")).unwrap();
+    let stamp = RunStamp {
+        success: true,
+        manual: true,
+        ladder_rung: false,
+        cancelled: false,
+        error: None,
+        delivery_error: None,
+    };
+    mark_job_run(&jobs, &job.id, stamp).unwrap();
+
+    // A manual run leaves the old next_run_at in place; updating the job must
+    // notice that the one-shot is spent instead of parking it forever.
+    let updated = update_job(
+        &jobs,
+        false,
+        &job.id,
+        JobPatch {
+            prompt: Some("updated".to_string()),
+            ..JobPatch::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(updated.state, "completed");
+    assert!(!updated.enabled);
+    assert!(updated.next_run_at.is_none());
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn create_rejects_past_one_shot_and_bad_config() {
     let root = temp_root("validate-cron");
     let paths = test_paths(&root);

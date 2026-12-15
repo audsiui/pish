@@ -99,13 +99,18 @@ pub(crate) async fn submit_turn(
     let images_json = if input.images.is_empty() {
         "[]".to_string()
     } else {
-        turn_loop::admission::persist_queue_images(
+        match turn_loop::admission::persist_queue_images(
             &state.paths,
             &session.id,
             &admission_id,
             &input.images,
-        )
-        .map_err(|err| format!("{err:#}"))?
+        ) {
+            Ok(json) => json,
+            Err(err) => {
+                turn_loop::admission::delete_queue_images(&state.paths, &session.id, &admission_id);
+                return Err(format!("{err:#}"));
+            }
+        }
     };
     let paused = session.is_queue_paused();
     let (row, created) = state
@@ -121,7 +126,12 @@ pub(crate) async fn submit_turn(
             images_json: &images_json,
         })
         .await
-        .map_err(|err| format!("{err:#}"))?;
+        .map_err(|err| {
+            if images_json != "[]" {
+                turn_loop::admission::delete_queue_images(&state.paths, &session.id, &admission_id);
+            }
+            format!("{err:#}")
+        })?;
     if !created {
         if images_json != "[]" {
             turn_loop::admission::delete_queue_images(&state.paths, &session.id, &admission_id);
@@ -243,6 +253,11 @@ pub(crate) async fn restore_queued_admissions_with(
             Ok(images) => images,
             Err(err) => {
                 log::warn!("恢复排队图片失败: {err:#}");
+                turn_loop::admission::delete_queue_images(
+                    &state.paths,
+                    &admission.session_id,
+                    &admission.id,
+                );
                 let _ = state
                     .sessions
                     .store()
@@ -307,6 +322,13 @@ pub(crate) async fn restore_queued_admissions_with(
             }
             Ok(StartOutcome::Queued) => {}
             Err(err) => {
+                if admission.images_json != "[]" {
+                    turn_loop::admission::delete_queue_images(
+                        &state.paths,
+                        &admission.session_id,
+                        &admission.id,
+                    );
+                }
                 let _ = state
                     .sessions
                     .store()

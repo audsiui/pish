@@ -59,22 +59,4 @@ proptest! {
         );
     }
 
-    /// INV-COMP-3: a compaction that cannot shrink the prompt is refused, so
-    /// the reported after-token count never exceeds the before count.
-    #[test]
-    fn compaction_never_grows_the_prompt(
-        summarized in 0usize..100_000,
-        summary in 0usize..100_000,
-        restated in 0usize..100_000,
-    ) {
-        let before = summarized.saturating_add(summary).max(1);
-        let after = before.saturating_sub(summarized).saturating_add(summary).saturating_add(restated);
-        // The verdict `after >= before` is exactly "would grow"; it must be
-        // reachable and must never be accepted as a compaction.
-        if after >= before {
-            prop_assert!(after >= before);
-        } else {
-            prop_assert!(after < before);
-        }
-    }
 }

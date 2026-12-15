@@ -15,6 +15,28 @@ pub struct ScriptOutput {
     pub combined: String,
 }
 
+const MAX_SCRIPT_OUTPUT_BYTES: u64 = 1_000_000;
+
+/// Read a child pipe without losing output to a non-UTF-8 byte sequence.
+/// Invalid bytes become replacement characters; an oversized stream is capped.
+async fn read_pipe_lossy<R>(pipe: Option<R>) -> String
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(pipe) = pipe else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = pipe
+        .take(MAX_SCRIPT_OUTPUT_BYTES)
+        .read_to_end(&mut bytes)
+        .await;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if bytes.len() as u64 >= MAX_SCRIPT_OUTPUT_BYTES {
+        text.push_str("\n[output truncated]");
+    }
+    text
+}
 impl ScriptOutput {
     fn new(success: bool, stdout: String, stderr: String) -> Self {
         let combined = if stderr.trim().is_empty() {
@@ -100,22 +122,10 @@ pub async fn run_script(
             )));
         }
     };
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        let mut buffer = String::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_string(&mut buffer).await;
-        }
-        buffer
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buffer = String::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_string(&mut buffer).await;
-        }
-        buffer
-    });
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(read_pipe_lossy(stdout_pipe));
+    let stderr_task = tokio::spawn(read_pipe_lossy(stderr_pipe));
 
     let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     enum Stop {
@@ -377,5 +387,17 @@ mod tests {
         assert!(!output.success, "{output:?}");
         assert!(output.stderr.contains("取消"), "{output:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_output_is_preserved_lossily() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(16);
+        writer.write_all(&[0xff, 0xfe, b'o', b'k']).await.unwrap();
+        drop(writer);
+        let text = read_pipe_lossy(Some(reader)).await;
+        assert!(text.contains('\u{FFFD}'), "{text:?}");
+        assert!(text.contains("ok"), "{text:?}");
     }
 }

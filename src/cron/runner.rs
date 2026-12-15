@@ -636,7 +636,7 @@ async fn fail_with_notice(
     // Failure notices are de-duplicated by incident signature.
     let action = cron
         .store
-        .upsert_incident(&job.id, &error, cron.repeat_alert_after())
+        .upsert_incident(&job.id, &error, cron.repeat_alert_after(), retry_parked)
         .await
         .unwrap_or(IncidentAction::Silent);
     let streak = cron
@@ -699,10 +699,20 @@ async fn finish_run(state: &Arc<AppState>, job: &CronJob, stamp: RunStamp<'_>) {
     if let Err(err) = jobs::mark_job_run(&cron.jobs, &job.id, stamp) {
         log::warn!("记录 cron 运行结果失败（{}）: {err:#}", job.id);
     }
-    if stamp.success
-        && let Err(err) = cron.store.close_incidents_for_job(&job.id).await
-    {
-        log::warn!("关闭 cron incident 失败（{}）: {err:#}", job.id);
+    if stamp.success {
+        if let Some(error) = stamp.delivery_error {
+            // The run succeeded but the report never reached the user. Try the
+            // job's failure target once; a silent success is worse than a
+            // duplicate notice.
+            let text = format!("cron 任务「{}」结果投递失败：{error}", job.name);
+            let outcome = cron.deliver_failure(job, &text).await;
+            if let Some(error) = outcome.error() {
+                log::warn!("cron 投递失败告警也失败（{}）: {error}", job.id);
+            }
+        }
+        if let Err(err) = cron.store.close_incidents_for_job(&job.id).await {
+            log::warn!("关闭 cron incident 失败（{}）: {err:#}", job.id);
+        }
     }
 }
 

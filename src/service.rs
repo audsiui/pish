@@ -68,18 +68,18 @@ pub fn stop(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     });
     // Give a healthy daemon its drain window before the service manager (or
     // Windows taskkill) gets involved. A wedged daemon then takes the fallback.
-    if wait_stopped_for(paths, rt, Duration::from_secs(3)) {
+    if wait_stopped_for(paths, rt, Duration::from_secs(3), pid) {
         let still_alive = pid.is_some_and(process_is_pish);
         if !still_alive {
             return Ok(());
         }
     }
-    platform_stop(paths, pid).ok();
-    wait_stopped(paths, rt)
+    platform_stop(paths, pid)?;
+    wait_stopped(paths, rt, pid)
 }
 
 pub fn restart(paths: &PishPaths, rt: &Runtime) -> Result<()> {
-    stop(paths, rt).ok();
+    stop(paths, rt)?;
     if installed(paths) {
         platform_start(paths)?;
     } else {
@@ -262,10 +262,10 @@ fn wait_ready(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     bail!("daemon 启动超时；查看 {}", paths.logs.display())
 }
 
-fn wait_stopped_for(paths: &PishPaths, rt: &Runtime, timeout: Duration) -> bool {
+fn wait_stopped_for(paths: &PishPaths, rt: &Runtime, timeout: Duration, pid: Option<u32>) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if !is_running(paths, rt) {
+        if !is_running(paths, rt) && !pid.is_some_and(process_is_pish) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -273,8 +273,8 @@ fn wait_stopped_for(paths: &PishPaths, rt: &Runtime, timeout: Duration) -> bool 
     false
 }
 
-fn wait_stopped(paths: &PishPaths, rt: &Runtime) -> Result<()> {
-    if wait_stopped_for(paths, rt, Duration::from_secs(5)) {
+fn wait_stopped(paths: &PishPaths, rt: &Runtime, pid: Option<u32>) -> Result<()> {
+    if wait_stopped_for(paths, rt, Duration::from_secs(5), pid) {
         return Ok(());
     }
     bail!("daemon 停止超时")
@@ -437,14 +437,23 @@ fn platform_install(paths: &PishPaths) -> Result<()> {
             .output();
         let _ = fs::remove_file(config.join("systemd/user/pish.service"));
     }
-    run_checked(
-        Command::new("systemctl").args(["daemon-reload"]),
-        "systemctl daemon-reload 失败",
-    )?;
-    run_checked(
-        Command::new("systemctl").args(["enable", "pish.service"]),
-        "启用 pish.service 失败",
-    )?;
+    let install = (|| -> Result<()> {
+        run_checked(
+            Command::new("systemctl").args(["daemon-reload"]),
+            "systemctl daemon-reload 失败",
+        )?;
+        run_checked(
+            Command::new("systemctl").args(["enable", "pish.service"]),
+            "启用 pish.service 失败",
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = install {
+        // Do not leave a half-installed unit behind: `platform_installed`
+        // treats the file as proof that the service is configured.
+        let _ = fs::remove_file(&unit);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -462,11 +471,37 @@ fn platform_start(_paths: &PishPaths) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_stop(_paths: &PishPaths, _pid: Option<u32>) -> Result<()> {
+fn platform_stop(_paths: &PishPaths, pid: Option<u32>) -> Result<()> {
     let _ = Command::new("systemctl")
         .args(["stop", "pish.service"])
         .output();
+    // A manually started daemon (or a wedged one) is not covered by the
+    // service manager; terminate the exact PID we probed.
+    let Some(pid) = pid else {
+        return Ok(());
+    };
+    if !process_is_pish(pid) {
+        return Ok(());
+    }
+    terminate_pish(pid);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_pish(pid: u32) {
+    // SAFETY: `pid` came from `runtime.describe` or the pid file, and
+    // `process_is_pish` confirmed it is still a pish process. `kill` only
+    // sends a signal to that process.
+    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !process_is_pish(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // SAFETY: Same PID check as above; SIGKILL is the final fallback.
+    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

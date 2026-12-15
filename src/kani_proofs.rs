@@ -59,7 +59,9 @@ fn image_replay_plan_is_a_bounded_suffix() {
 /// it never panics on arbitrary bytes.
 #[kani::proof]
 fn probe_dimensions_is_total() {
-    let bytes: [u8; 16] = kani::any();
+    // 64 bytes cover the PNG header (>= 24), GIF and the JPEG marker chain
+    // head; 16 bytes never reached the PNG branch.
+    let bytes: [u8; 64] = kani::any();
     if let Some((width, height)) = probe_dimensions(&bytes) {
         assert!(width > 0);
         assert!(height > 0);

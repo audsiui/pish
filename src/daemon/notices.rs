@@ -129,7 +129,6 @@ pub(crate) async fn start_notice_turn(
         return Ok(delivery_ids);
     }
     let (events, rx) = turn_events();
-    tokio::spawn(deliver_notice_events(state.clone(), origin, text, rx));
     if let Err(err) = submit_turn(
         state.clone(),
         session.clone(),
@@ -147,6 +146,9 @@ pub(crate) async fn start_notice_turn(
         }
         return Err(err);
     }
+    // Start the wire consumer only after the admission is durable; otherwise a
+    // cancelled or failed enqueue still sends the fallback to the user.
+    tokio::spawn(deliver_notice_events(state.clone(), origin, text, rx));
     Ok(delivery_ids)
 }
 

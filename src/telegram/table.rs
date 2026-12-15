@@ -16,6 +16,8 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use super::rich::{Fence, closes_fence, fence_opener};
+
 use regex::Regex;
 
 /// Optional outer pipes, dash cells with optional alignment colons, and at
@@ -154,15 +156,23 @@ pub(crate) fn wrap_tables(input: &str) -> String {
     }
     let lines: Vec<&str> = input.split('\n').collect();
     let mut out: Vec<String> = Vec::new();
-    let mut in_fence = false;
+    let mut fence: Option<Fence> = None;
     let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i];
-        let fence_line = line.trim_start().starts_with("```");
-        if fence_line {
-            in_fence = !in_fence;
+        let opener = if fence.is_none() {
+            fence_opener(line)
+        } else {
+            None
+        };
+        let closes = fence.as_ref().is_some_and(|open| closes_fence(line, open));
+        let fence_line = opener.is_some() || closes;
+        if let Some(open) = opener {
+            fence = Some(open);
+        } else if closes {
+            fence = None;
         }
-        let starts_table = !(in_fence || fence_line)
+        let starts_table = !(fence.is_some() || fence_line)
             && line.contains('|')
             && lines.get(i + 1).is_some_and(|next| is_separator(next));
         if starts_table {
@@ -350,6 +360,14 @@ mod tests {
     fn fenced_code_keeps_its_pipes() {
         let text = "```\n| a | b |\n| --- | --- |\n| 1 | 2 |\n```\n";
         assert_eq!(wrap_tables(text), text);
+    }
+
+    #[test]
+    fn tilde_and_wide_backtick_fences_keep_pipes() {
+        let tilde = "~~~markdown\n| a | b |\n| --- | --- |\n| 1 | 2 |\n~~~\n";
+        assert_eq!(wrap_tables(tilde), tilde);
+        let wide = "````markdown\n```\n| a | b |\n| --- | --- |\n```\n````\n";
+        assert_eq!(wrap_tables(wide), wide);
     }
 
     #[test]

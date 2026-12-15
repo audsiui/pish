@@ -154,9 +154,10 @@ pub(crate) fn update(paths: &PishPaths, rt: &Runtime, check_only: bool, force: b
         return Ok(());
     }
 
+    crate::update::ensure_managed_install(force).context("拒绝从开发构建更新")?;
     let was_running = crate::service::is_running(paths, rt);
     if was_running && !force {
-        let busy = busy_sessions(paths, rt);
+        let busy = busy_sessions(paths, rt).context("查询忙碌会话失败")?;
         if !busy.is_empty() {
             bail!(
                 "有 {} 个会话正在运行：{}；使用 `pish update --force` 强制中断",
@@ -194,15 +195,16 @@ pub(crate) fn update(paths: &PishPaths, rt: &Runtime, check_only: bool, force: b
     }
 }
 
-pub(crate) fn busy_sessions(paths: &PishPaths, rt: &Runtime) -> Vec<String> {
+pub(crate) fn busy_sessions(paths: &PishPaths, rt: &Runtime) -> Result<Vec<String>> {
     rt.block_on(async {
-        let Ok(mut client) = IpcClient::connect(paths).await else {
-            return Vec::new();
-        };
-        let Ok(info) = client.call("runtime.busy", json!({})).await else {
-            return Vec::new();
-        };
-        info["sessions"]
+        let mut client = IpcClient::connect(paths)
+            .await
+            .context("连接 daemon 失败")?;
+        let info = client
+            .call("runtime.busy", json!({}))
+            .await
+            .context("查询 daemon 忙碌会话失败")?;
+        Ok(info["sessions"]
             .as_array()
             .map(|items| {
                 items
@@ -210,6 +212,6 @@ pub(crate) fn busy_sessions(paths: &PishPaths, rt: &Runtime) -> Vec<String> {
                     .filter_map(|item| item.as_str().map(ToString::to_string))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default())
     })
 }
