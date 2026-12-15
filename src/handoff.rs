@@ -615,7 +615,13 @@ fn process_alive(pid: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn process_alive(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return std::path::Path::new(&format!("/proc/{pid}")).exists();
+    };
+    let Some((_, rest)) = stat.rsplit_once(") ") else {
+        return true;
+    };
+    !matches!(rest.as_bytes().first(), Some(b'Z' | b'X' | b'x'))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
