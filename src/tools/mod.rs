@@ -734,9 +734,12 @@ mod schema_tests {
         let file = vec!["file".to_string()];
         let file_tools = definitions_for(Some(&file), &[]).unwrap();
         let names = tool_names(&file_tools);
-        assert!(names.contains(&"read_file".to_string()), "{names:?}");
-        assert!(!names.contains(&"terminal".to_string()), "{names:?}");
-        assert!(!names.contains(&"cronjob_manage".to_string()), "{names:?}");
+        assert!(names.iter().any(|name| name == "read_file"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "terminal"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name == "cronjob_manage"),
+            "{names:?}"
+        );
 
         assert!(
             definitions_for(Some(&[]), &[]).unwrap().is_empty(),
@@ -745,14 +748,17 @@ mod schema_tests {
 
         let all = definitions_for(None, &[]).unwrap();
         assert!(all.len() > file_tools.len());
-        assert!(tool_names(&all).contains(&"cronjob_manage".to_string()));
-        assert!(tool_names(&all).contains(&"delegate_task".to_string()));
+        assert!(tool_names(&all).iter().any(|name| name == "cronjob_manage"));
+        assert!(tool_names(&all).iter().any(|name| name == "delegate_task"));
 
         let excluded = definitions_for(None, &["terminal", "cronjob_manage"]).unwrap();
         let names = tool_names(&excluded);
-        assert!(!names.contains(&"terminal".to_string()), "{names:?}");
-        assert!(!names.contains(&"cronjob_manage".to_string()), "{names:?}");
-        assert!(names.contains(&"read_file".to_string()), "{names:?}");
+        assert!(!names.iter().any(|name| name == "terminal"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name == "cronjob_manage"),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|name| name == "read_file"), "{names:?}");
     }
 
     #[test]

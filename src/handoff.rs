@@ -896,8 +896,8 @@ mod tests {
         assert_eq!(argv[0], "systemd-run");
         // `--collect` + `--unit` are what keep the helper alive after the
         // daemon's own unit stops.
-        assert!(argv.contains(&"--quiet".to_string()), "{argv:?}");
-        assert!(argv.contains(&"--collect".to_string()), "{argv:?}");
+        assert!(argv.iter().any(|arg| arg == "--quiet"), "{argv:?}");
+        assert!(argv.iter().any(|arg| arg == "--collect"), "{argv:?}");
         assert!(argv.iter().any(|arg| arg == "--unit"), "{argv:?}");
         assert!(
             argv.iter().any(|arg| arg == "pish-handoff-unit"),
