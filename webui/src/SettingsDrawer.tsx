@@ -18,6 +18,7 @@ import {
   theme,
 } from 'antd';
 import {
+  ApartmentOutlined,
   CompressOutlined,
   DeleteOutlined,
   ExperimentOutlined,
@@ -142,10 +143,32 @@ export function SettingsDrawer({
       )
     : skills;
 
-  const cachedTokens = detail?.usage.cachedTokens ?? 0;
-  const cacheRate = detail ? cacheHitRate(cachedTokens, detail.usage.promptTokens) : 0;
-  const cacheRateLabel = detail
-    ? formatCacheHitRate(cachedTokens, detail.usage.promptTokens)
+  const subagentUsage = detail?.subagentUsage;
+  const combinedUsage = detail
+    ? {
+        promptTokens: detail.usage.promptTokens + (subagentUsage?.promptTokens ?? 0),
+        completionTokens:
+          detail.usage.completionTokens + (subagentUsage?.completionTokens ?? 0),
+        totalTokens: detail.usage.totalTokens + (subagentUsage?.totalTokens ?? 0),
+        cachedTokens: (detail.usage.cachedTokens ?? 0) + (subagentUsage?.cachedTokens ?? 0),
+        costUsd: detail.usage.costUsd + (subagentUsage?.costUsd ?? 0),
+      }
+    : null;
+  const cachedTokens = combinedUsage?.cachedTokens ?? 0;
+  const cacheRate = combinedUsage
+    ? cacheHitRate(cachedTokens, combinedUsage.promptTokens)
+    : 0;
+  const cacheRateLabel = combinedUsage
+    ? formatCacheHitRate(cachedTokens, combinedUsage.promptTokens)
+    : '0%';
+  const hasSubagentUsage =
+    (subagentUsage?.totalTokens ?? 0) > 0 || (subagentUsage?.promptTokens ?? 0) > 0;
+  const subagentCached = subagentUsage?.cachedTokens ?? 0;
+  const subagentRate = subagentUsage
+    ? cacheHitRate(subagentCached, subagentUsage.promptTokens)
+    : 0;
+  const subagentRateLabel = subagentUsage
+    ? formatCacheHitRate(subagentCached, subagentUsage.promptTokens)
     : '0%';
   const reasoningValue = detail
     ? REASONING_OPTIONS.some((option) => option.value === detail.settings.reasoning)
@@ -288,30 +311,94 @@ export function SettingsDrawer({
           <Card
             size="small"
             className="settings-section"
-            title={<Typography.Text strong>会话用量</Typography.Text>}
+            title={
+              <Flex align="center" gap={8}>
+                <Typography.Text strong>会话用量</Typography.Text>
+                {hasSubagentUsage && (
+                  <Tag color="processing" style={{ margin: 0 }}>
+                    含子代理
+                  </Tag>
+                )}
+              </Flex>
+            }
             styles={{ body: { padding: 16 } }}
           >
-            <Flex wrap="wrap" gap={10}>
-              <UsageCard label="输入 tokens" value={formatTokens(detail.usage.promptTokens)} />
-              <UsageCard
-                label="输出 tokens"
-                value={formatTokens(detail.usage.completionTokens)}
-              />
-              <UsageCard label="合计 tokens" value={formatTokens(detail.usage.totalTokens)} />
-              <UsageCard
-                label="缓存命中"
-                value={formatTokens(cachedTokens)}
-                sub="tokens"
-              />
-              <UsageCard label="缓存命中率" value={cacheRateLabel}>
-                <Progress
-                  percent={Number(cacheRate.toFixed(1))}
-                  showInfo={false}
-                  size="small"
-                  style={{ margin: 0 }}
+            <Flex vertical gap={12}>
+              <Flex wrap="wrap" gap={10}>
+                <UsageCard
+                  label="输入 tokens"
+                  value={formatTokens(combinedUsage?.promptTokens ?? 0)}
                 />
-              </UsageCard>
-              <UsageCard label="估算费用" value={formatCost(detail.usage.costUsd)} />
+                <UsageCard
+                  label="输出 tokens"
+                  value={formatTokens(combinedUsage?.completionTokens ?? 0)}
+                />
+                <UsageCard
+                  label="合计 tokens"
+                  value={formatTokens(combinedUsage?.totalTokens ?? 0)}
+                />
+                <UsageCard
+                  label="缓存命中"
+                  value={formatTokens(cachedTokens)}
+                  sub="tokens"
+                />
+                <UsageCard label="缓存命中率" value={cacheRateLabel}>
+                  <Progress
+                    percent={Number(cacheRate.toFixed(1))}
+                    showInfo={false}
+                    size="small"
+                    style={{ margin: 0 }}
+                  />
+                </UsageCard>
+                <UsageCard
+                  label="估算费用"
+                  value={formatCost(combinedUsage?.costUsd ?? 0)}
+                />
+              </Flex>
+              {hasSubagentUsage && subagentUsage && (
+                <Card
+                  size="small"
+                  type="inner"
+                  title={
+                    <Flex align="center" gap={6}>
+                      <ApartmentOutlined style={{ color: token.colorPrimary }} />
+                      <Typography.Text strong>其中：子代理用量</Typography.Text>
+                    </Flex>
+                  }
+                  styles={{ body: { padding: 12 } }}
+                >
+                  <Flex wrap="wrap" gap={10}>
+                    <UsageCard
+                      label="子代理输入"
+                      value={formatTokens(subagentUsage.promptTokens)}
+                    />
+                    <UsageCard
+                      label="子代理输出"
+                      value={formatTokens(subagentUsage.completionTokens)}
+                    />
+                    <UsageCard
+                      label="子代理合计"
+                      value={formatTokens(subagentUsage.totalTokens)}
+                    />
+                    <UsageCard
+                      label="子代理缓存命中"
+                      value={formatTokens(subagentCached)}
+                      sub={`命中率 ${subagentRateLabel}`}
+                    >
+                      <Progress
+                        percent={Number(subagentRate.toFixed(1))}
+                        showInfo={false}
+                        size="small"
+                        style={{ margin: 0 }}
+                      />
+                    </UsageCard>
+                    <UsageCard
+                      label="子代理费用"
+                      value={formatCost(subagentUsage.costUsd)}
+                    />
+                  </Flex>
+                </Card>
+              )}
             </Flex>
           </Card>
 

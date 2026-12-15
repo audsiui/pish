@@ -45,6 +45,14 @@ pub struct ProcessOutput {
     pub output: String,
 }
 
+/// WebUI-tailored log view: retained output tail plus whether older text was
+/// omitted or the in-memory buffer already dropped the beginning.
+pub struct ProcessLogTail {
+    pub info: ProcessInfo,
+    pub output: String,
+    pub truncated: bool,
+}
+
 pub struct ProcessRequest {
     pub command: String,
     pub cwd: PathBuf,
@@ -238,6 +246,24 @@ impl ProcessRegistry {
         rows
     }
 
+    /// Processes owned by one session. Used by the WebUI surface so a
+    /// conversation can inspect only terminals it started.
+    pub async fn list_for_session(&self, session_id: &str) -> Vec<ProcessInfo> {
+        let states = {
+            let inner = self.inner.lock().await;
+            inner.values().cloned().collect::<Vec<_>>()
+        };
+        let mut rows = Vec::with_capacity(states.len());
+        for state in states {
+            let state = state.lock().await;
+            if state.session_id == session_id {
+                rows.push(state.info.clone());
+            }
+        }
+        rows.sort_by(|left, right| left.started_at.cmp(&right.started_at));
+        rows
+    }
+
     /// Status plus only the output produced since the previous poll.
     pub async fn poll(&self, id: &str) -> Result<ProcessOutput> {
         let state = self.state(id).await?;
@@ -346,32 +372,13 @@ impl ProcessRegistry {
     /// Write raw text to the process stdin; `submit` appends a newline.
     pub async fn write(&self, id: &str, data: &str, submit: bool) -> Result<()> {
         let state = self.state(id).await?;
-        let stdin = {
-            let state = state.lock().await;
-            state.stdin.clone()
-        };
-        let mut guard = stdin.lock().await;
-        let stdin = guard
-            .as_mut()
-            .with_context(|| format!("进程 stdin 已关闭或不可用: {id}"))?;
-        stdin.write_all(data.as_bytes()).await?;
-        if submit {
-            stdin.write_all(b"\n").await?;
-        }
-        stdin.flush().await?;
-        Ok(())
+        write_state(state, data, submit).await
     }
 
     /// Close the process stdin (EOF) without killing the process.
     pub async fn close(&self, id: &str) -> Result<()> {
         let state = self.state(id).await?;
-        let stdin = {
-            let state = state.lock().await;
-            state.stdin.clone()
-        };
-        let mut guard = stdin.lock().await;
-        *guard = None;
-        Ok(())
+        close_state(state).await
     }
 
     pub async fn kill(&self, id: &str) -> Result<ProcessInfo> {
@@ -381,6 +388,54 @@ impl ProcessRegistry {
         Ok(state.info.clone())
     }
 
+    pub async fn log_tail_for_session(
+        &self,
+        session_id: &str,
+        id: &str,
+        limit: Option<usize>,
+    ) -> Result<ProcessLogTail> {
+        let state = self.state_for_session(session_id, id).await?;
+        let state = state.lock().await;
+        let output = stripped_output(&state);
+        let lines = output.lines().collect::<Vec<_>>();
+        let limit = limit.unwrap_or(1000).clamp(1, 2000);
+        let truncated = state.truncated || lines.len() > limit;
+        let start = lines.len().saturating_sub(limit);
+        let output = if lines.is_empty() {
+            String::new()
+        } else {
+            lines[start..].join("\n")
+        };
+        Ok(ProcessLogTail {
+            info: state.info.clone(),
+            output,
+            truncated,
+        })
+    }
+
+    pub async fn kill_for_session(&self, session_id: &str, id: &str) -> Result<ProcessInfo> {
+        let state = self.state_for_session(session_id, id).await?;
+        let mut state = state.lock().await;
+        kill_state_locked(&mut state).await;
+        Ok(state.info.clone())
+    }
+
+    pub async fn write_for_session(
+        &self,
+        session_id: &str,
+        id: &str,
+        data: &str,
+        submit: bool,
+    ) -> Result<()> {
+        let state = self.state_for_session(session_id, id).await?;
+        write_state(state, data, submit).await
+    }
+
+    pub async fn close_for_session(&self, session_id: &str, id: &str) -> Result<()> {
+        let state = self.state_for_session(session_id, id).await?;
+        close_state(state).await
+    }
+
     async fn state(&self, id: &str) -> Result<Arc<Mutex<ProcessState>>> {
         self.inner
             .lock()
@@ -388,6 +443,22 @@ impl ProcessRegistry {
             .get(id)
             .cloned()
             .with_context(|| format!("未找到后台进程: {id}"))
+    }
+
+    async fn state_for_session(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Arc<Mutex<ProcessState>>> {
+        let state = self.state(id).await?;
+        let owned = {
+            let state = state.lock().await;
+            state.session_id == session_id
+        };
+        if !owned {
+            anyhow::bail!("未找到后台进程: {id}");
+        }
+        Ok(state)
     }
 
     async fn prune(&self) {
@@ -419,6 +490,33 @@ impl ProcessRegistry {
             inner.remove(&id);
         }
     }
+}
+
+async fn write_state(state: Arc<Mutex<ProcessState>>, data: &str, submit: bool) -> Result<()> {
+    let (id, stdin) = {
+        let state = state.lock().await;
+        (state.info.id.clone(), state.stdin.clone())
+    };
+    let mut guard = stdin.lock().await;
+    let stdin = guard
+        .as_mut()
+        .with_context(|| format!("进程 stdin 已关闭或不可用: {id}"))?;
+    stdin.write_all(data.as_bytes()).await?;
+    if submit {
+        stdin.write_all(b"\n").await?;
+    }
+    stdin.flush().await?;
+    Ok(())
+}
+
+async fn close_state(state: Arc<Mutex<ProcessState>>) -> Result<()> {
+    let stdin = {
+        let state = state.lock().await;
+        state.stdin.clone()
+    };
+    let mut guard = stdin.lock().await;
+    *guard = None;
+    Ok(())
 }
 
 fn new_command(script: &Path) -> Command {

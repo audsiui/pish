@@ -61,7 +61,6 @@ export function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void })
       <Prompts
         className="empty-prompts"
         title="试试这些"
-        vertical
         items={items}
         onItemClick={({ data }) => {
           const action = PROMPT_ACTIONS.find((item) => item.key === data.key);

@@ -160,6 +160,7 @@ export type ResponseFrameType = "res";
 export interface ProtocolExport {
   assistant_part: AssistantPart;
   attachment_info: AttachmentInfo;
+  background_process_info: BackgroundProcessInfo;
   chat_message: ChatMessage;
   clarify_answer: ConversationClarifyAnswerParams;
   compact_result: ConversationCompactResult;
@@ -205,6 +206,13 @@ export interface ProtocolExport {
   notifications_list_params: NotificationsListParams;
   notifications_list_result: NotificationsListResult;
   ok: OkResult;
+  process_action_params: ProcessActionParams;
+  process_entry_result: ProcessEntryResult;
+  process_log_params: ProcessLogParams;
+  process_log_result: ProcessLogResult;
+  process_write_params: ProcessWriteParams;
+  processes_list_params: ProcessesListParams;
+  processes_list_result: ProcessesListResult;
   queue_remove: QueueRemoveParams;
   reasoning_set: ConversationReasoningSetParams;
   reasoning_set_result: ConversationReasoningSetResult;
@@ -215,6 +223,14 @@ export interface ProtocolExport {
   sequenced_event: SequencedEvent;
   settings: ConversationSettings;
   skills_list: SkillsListResult;
+  subagent_detail_result: SubagentDetailResult;
+  subagent_get_params: SubagentGetParams;
+  subagent_info: SubagentInfo;
+  subagent_live_info: SubagentLiveInfo;
+  subagent_result_info: SubagentResultInfo;
+  subagent_retry_info: SubagentRetryInfo;
+  subagents_list_params: SubagentsListParams;
+  subagents_list_result: SubagentsListResult;
   tick_payload: TickPayload;
   upsert_payload: ConversationUpsertPayload;
   usage: UsageInfo;
@@ -228,6 +244,14 @@ export interface AttachmentInfo {
   size: number;
   url: string;
   width?: number | null;
+}
+export interface BackgroundProcessInfo {
+  command: string;
+  exitCode?: number | null;
+  id: string;
+  pid?: number | null;
+  startedAt: string;
+  status: string;
 }
 export interface UserMessage {
   at: string;
@@ -295,6 +319,7 @@ export interface ConversationDetail {
   queue: QueueItem[];
   running: boolean;
   settings: ConversationSettings;
+  subagentUsage: UsageInfo;
   usage: UsageInfo;
 }
 export interface ConversationMeta {
@@ -554,6 +579,37 @@ export interface NotificationsListResult {
 export interface OkResult {
   ok: boolean;
 }
+export interface ProcessActionParams {
+  conversationId: string;
+  id: string;
+}
+export interface ProcessEntryResult {
+  process: BackgroundProcessInfo;
+}
+export interface ProcessLogParams {
+  conversationId: string;
+  id: string;
+  limit?: number | null;
+}
+export interface ProcessLogResult {
+  output: string;
+  process: BackgroundProcessInfo;
+  truncated: boolean;
+}
+export interface ProcessWriteParams {
+  conversationId: string;
+  data: string;
+  id: string;
+  submit: boolean;
+}
+export interface ProcessesListParams {
+  conversationId: string;
+}
+export interface ProcessesListResult {
+  processes: BackgroundProcessInfo[];
+  runningCount: number;
+  totalCount: number;
+}
 export interface QueueRemoveParams {
   id: string;
   itemId: string;
@@ -583,6 +639,81 @@ export interface ResponseFrame {
 }
 export interface SkillsListResult {
   skills: SkillInfo[];
+}
+export interface SubagentDetailResult {
+  hasMore: boolean;
+  messages: ChatMessage[];
+  nextBeforeSeq?: number | null;
+  subagent: SubagentInfo;
+}
+export interface SubagentInfo {
+  childSessionId: string;
+  createdAt: string;
+  delegationId: string;
+  delegationStatus: string;
+  goal: string;
+  live?: SubagentLiveInfo | null;
+  model: string;
+  parentSessionId: string;
+  result?: SubagentResultInfo | null;
+  status: string;
+  subagentId: string;
+  taskIndex: number;
+  updatedAt: string;
+}
+export interface SubagentLiveInfo {
+  cachedTokens: number;
+  completionTokens: number;
+  contextTokens: number;
+  estimatedCostUsd: number;
+  iteration: number;
+  lastText: string;
+  lastTool: string;
+  lastToolPreview: string;
+  maxIterations: number;
+  model: string;
+  promptTokens: number;
+  requests: number;
+  retry?: SubagentRetryInfo | null;
+  runningSeconds: number;
+  toolCount: number;
+}
+export interface SubagentRetryInfo {
+  attempt: number;
+  delayMs: number;
+  maxAttempts: number;
+  reason: string;
+}
+export interface SubagentResultInfo {
+  apiCalls: number;
+  cachedTokens: number;
+  completionTokens: number;
+  costUsd: number;
+  durationSeconds: number;
+  error?: string | null;
+  exitReason: string;
+  missedSteer?: string | null;
+  model: string;
+  promptTokens: number;
+  status: string;
+  summary?: string | null;
+  summaryFullPath?: string | null;
+  summaryTruncated: boolean;
+  truncated: boolean;
+}
+export interface SubagentGetParams {
+  beforeSeq?: number | null;
+  conversationId: string;
+  limit?: number | null;
+  subagentId: string;
+}
+export interface SubagentsListParams {
+  conversationId: string;
+}
+export interface SubagentsListResult {
+  runningCount: number;
+  subagents: SubagentInfo[];
+  totalCount: number;
 }
 export interface TickPayload {
   ts: number;

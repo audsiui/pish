@@ -288,6 +288,7 @@ async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) ->
             output: after
                 .completion_tokens
                 .saturating_sub(before.completion_tokens),
+            cached: after.cached_tokens.saturating_sub(before.cached_tokens),
         },
         cost_usd: (after.estimated_cost_usd - before.estimated_cost_usd).max(0.0),
         summary_truncated: false,

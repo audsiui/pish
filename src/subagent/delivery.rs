@@ -94,6 +94,7 @@ mod tests {
             tokens: SubagentTokens {
                 input: 10,
                 output: 5,
+                cached: 0,
             },
             cost_usd: 0.0,
             summary_truncated: false,

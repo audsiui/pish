@@ -141,6 +141,23 @@ impl Store {
         Ok(())
     }
 
+    pub async fn list_subagent_delegations(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<SubagentDelegationRow>> {
+        let rows = sqlx::query_as::<_, SubagentDelegationRow>(
+            "SELECT delegation_id, parent_session_id, origin, status, created_at, updated_at,
+                    delivered_at
+             FROM subagent_delegations
+             WHERE parent_session_id = ?
+             ORDER BY created_at DESC, delegation_id DESC",
+        )
+        .bind(parent_session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn list_subagent_runs(&self, delegation_id: &str) -> Result<Vec<SubagentRunRow>> {
         let rows = sqlx::query_as::<_, SubagentRunRow>(
             "SELECT subagent_id, delegation_id, child_session_id, task_index, goal, status,
@@ -151,6 +168,15 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    pub async fn subagent_child_cached_tokens(&self, child_session_id: &str) -> Result<u64> {
+        let cached: Option<i64> =
+            sqlx::query_scalar("SELECT cached_tokens FROM sessions WHERE id = ?")
+                .bind(child_session_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(cached.unwrap_or(0).max(0) as u64)
     }
 
     pub async fn get_subagent_delegation(
@@ -189,6 +215,25 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    /// Owning surface of a subagent child session's parent, when the child was
+    /// created through a delegation. Used only by the WebUI attachment gate so
+    /// WebUI-created child transcripts stay readable without exposing Telegram
+    /// child sessions.
+    pub async fn subagent_parent_channel(&self, child_session_id: &str) -> Result<Option<String>> {
+        let channel: Option<String> = sqlx::query_scalar(
+            "SELECT p.channel
+             FROM subagent_runs r
+             JOIN subagent_delegations d ON d.delegation_id = r.delegation_id
+             JOIN sessions p ON p.id = d.parent_session_id
+             WHERE r.child_session_id = ?
+             LIMIT 1",
+        )
+        .bind(child_session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(channel)
     }
 
     pub async fn subagent_usage(&self, parent_session_id: &str) -> Result<UsageTotals> {

@@ -56,6 +56,8 @@ pub(crate) struct DelegationArgs {
 pub(crate) struct SubagentTokens {
     pub input: u64,
     pub output: u64,
+    #[serde(default)]
+    pub cached: u64,
 }
 
 /// What one child reports back. Persisted as `subagent_runs.result_json`, so the

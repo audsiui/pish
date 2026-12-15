@@ -250,11 +250,14 @@ struct UploadQuery {
 }
 
 async fn session_is_webui_surface(state: &ServerState, id: &str) -> bool {
-    state
-        .app
-        .sessions
-        .store()
-        .session_channel(id)
+    let store = state.app.sessions.store();
+    if store.session_channel(id).await.ok().flatten().as_deref() == Some("webui") {
+        return true;
+    }
+    // WebUI-created subagent transcripts borrow their parent's surface for
+    // downloads; Telegram children never pass this gate.
+    store
+        .subagent_parent_channel(id)
         .await
         .ok()
         .flatten()
@@ -263,19 +266,11 @@ async fn session_is_webui_surface(state: &ServerState, id: &str) -> bool {
 }
 
 async fn session_is_webui_conversation(state: &ServerState, id: &str) -> bool {
-    if !session_is_webui_surface(state, id).await {
+    let store = state.app.sessions.store();
+    if store.session_channel(id).await.ok().flatten().as_deref() != Some("webui") {
         return false;
     }
-    state
-        .app
-        .sessions
-        .store()
-        .session_kind(id)
-        .await
-        .ok()
-        .flatten()
-        .as_deref()
-        != Some("cron")
+    store.session_kind(id).await.ok().flatten().as_deref() != Some("cron")
 }
 
 async fn upload_attachment(

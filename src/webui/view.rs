@@ -7,14 +7,18 @@ use crate::channel::ChannelKind;
 use crate::cron::jobs::CronJob;
 use crate::cron::store::ExecutionRow;
 use crate::daemon::AppState;
+use crate::process::{ProcessInfo as RuntimeProcessInfo, ProcessStatus};
 use crate::reasoning::ReasoningLevel;
 use crate::session::Session;
-use crate::store::{MessageRow, NotificationRow, Store};
+use crate::store::{MessageRow, NotificationRow, Store, SubagentDelegationRow, SubagentRunRow};
+use crate::subagent::SubagentResult;
+use crate::subagent::registry::SubagentSnapshot;
 use crate::webui::protocol::{
     AssistantMessage, AssistantPart, AssistantRole, AssistantState, AttachmentInfo, AttachmentKind,
-    ChatMessage, ClarifyReason, ClarifyState, ConversationDetail, ConversationMeta,
-    ConversationSettings, CronJobInfo, CronRunInfo, NoticeTone, NotificationInfo, PendingClarify,
-    QueueItem, SkillInfo, SystemMessage, SystemRole, ToolStatus, UsageInfo, UserMessage, UserRole,
+    BackgroundProcessInfo, ChatMessage, ClarifyReason, ClarifyState, ConversationDetail,
+    ConversationMeta, ConversationSettings, CronJobInfo, CronRunInfo, NoticeTone, NotificationInfo,
+    PendingClarify, QueueItem, SkillInfo, SubagentInfo, SubagentLiveInfo, SubagentResultInfo,
+    SubagentRetryInfo, SystemMessage, SystemRole, ToolStatus, UsageInfo, UserMessage, UserRole,
 };
 
 /// Groups of raw rows rendered as one logical chat turn; the initial snapshot
@@ -112,6 +116,130 @@ pub fn list_cron_jobs(state: &AppState, channel: ChannelKind) -> Result<Vec<Cron
         .filter(|job| job.origin_channel == channel.as_str())
         .map(cron_job_info)
         .collect())
+}
+
+fn usage_info_from_totals(totals: &crate::store::UsageTotals) -> UsageInfo {
+    UsageInfo {
+        prompt_tokens: totals.prompt_tokens.max(0) as u64,
+        completion_tokens: totals.completion_tokens.max(0) as u64,
+        total_tokens: totals.total_tokens.max(0) as u64,
+        cached_tokens: totals.cached_tokens.max(0) as u64,
+        cost_usd: totals.estimated_cost_usd,
+    }
+}
+
+fn strip_process_origin_prefix(command: &str) -> &str {
+    for prefix in ["$env:PISH_ORIGIN = '", "export PISH_ORIGIN='"] {
+        if let Some(rest) = command.strip_prefix(prefix)
+            && let Some((_, after)) = rest.split_once("';")
+        {
+            return after.trim_start_matches(['\r', '\n']);
+        }
+    }
+    command
+}
+
+pub fn background_process_info(info: &RuntimeProcessInfo) -> BackgroundProcessInfo {
+    let status = match info.status {
+        ProcessStatus::Running => "running",
+        ProcessStatus::Exited => "exited",
+        ProcessStatus::Killed => "killed",
+    };
+    BackgroundProcessInfo {
+        id: info.id.clone(),
+        command: strip_process_origin_prefix(&info.command).to_string(),
+        pid: info.pid,
+        status: status.to_string(),
+        exit_code: info.exit_code,
+        started_at: info.started_at.clone(),
+    }
+}
+
+pub fn subagent_info(
+    row: &SubagentRunRow,
+    delegation: &SubagentDelegationRow,
+    live: Option<&SubagentSnapshot>,
+    cached_fallback: u64,
+) -> SubagentInfo {
+    let parsed_result = row
+        .result_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<SubagentResult>(json).ok());
+    let live_info = live.map(|snapshot| SubagentLiveInfo {
+        running_seconds: snapshot.running_seconds,
+        tool_count: snapshot.tool_count,
+        last_tool: snapshot.last_tool.clone(),
+        last_tool_preview: snapshot.last_tool_preview.clone(),
+        last_text: snapshot.last_text.clone(),
+        requests: snapshot.requests,
+        iteration: snapshot.iteration,
+        max_iterations: snapshot.max_iterations,
+        context_tokens: snapshot.context_tokens,
+        model: snapshot.model.clone(),
+        prompt_tokens: snapshot.prompt_tokens,
+        completion_tokens: snapshot.completion_tokens,
+        cached_tokens: snapshot.cached_tokens,
+        estimated_cost_usd: snapshot.estimated_cost_usd,
+        retry: snapshot.retry.as_ref().map(|retry| SubagentRetryInfo {
+            attempt: retry.attempt,
+            max_attempts: retry.max_attempts,
+            delay_ms: retry.delay_ms,
+            reason: retry.reason.clone(),
+        }),
+    });
+    let result_info = parsed_result.as_ref().map(|result| SubagentResultInfo {
+        status: result.status.clone(),
+        exit_reason: result.exit_reason.clone(),
+        truncated: result.truncated,
+        summary: result.summary.clone(),
+        error: result.error.clone(),
+        api_calls: result.api_calls,
+        duration_seconds: result.duration_seconds,
+        model: result.model.clone(),
+        prompt_tokens: result.tokens.input,
+        completion_tokens: result.tokens.output,
+        cached_tokens: if result.tokens.cached > 0 {
+            result.tokens.cached
+        } else {
+            cached_fallback
+        },
+        cost_usd: result.cost_usd,
+        summary_truncated: result.summary_truncated,
+        summary_full_path: result.summary_full_path.clone(),
+        missed_steer: result.missed_steer.clone(),
+    });
+    let status = if row.status == "running" {
+        live.map(|snapshot| snapshot.status.clone())
+            .unwrap_or_else(|| row.status.clone())
+    } else {
+        row.status.clone()
+    };
+    let model = live_info
+        .as_ref()
+        .map(|live| live.model.clone())
+        .filter(|model| !model.is_empty())
+        .or_else(|| {
+            result_info
+                .as_ref()
+                .map(|result| result.model.clone())
+                .filter(|model| !model.is_empty())
+        })
+        .unwrap_or_default();
+    SubagentInfo {
+        subagent_id: row.subagent_id.clone(),
+        delegation_id: row.delegation_id.clone(),
+        parent_session_id: delegation.parent_session_id.clone(),
+        child_session_id: row.child_session_id.clone(),
+        task_index: row.task_index.max(0) as u32,
+        goal: row.goal.clone(),
+        status,
+        delegation_status: delegation.status.clone(),
+        created_at: row.created_at.clone(),
+        updated_at: row.updated_at.clone(),
+        model,
+        live: live_info,
+        result: result_info,
+    }
 }
 
 pub fn cron_run_info(row: &ExecutionRow, job_name: &str) -> CronRunInfo {
@@ -336,6 +464,8 @@ pub async fn conversation_detail(
         cached_tokens: info.cached_tokens,
         cost_usd: info.estimated_cost_usd,
     };
+    let subagent_usage =
+        usage_info_from_totals(&state.sessions.store().subagent_usage(&session.id).await?);
     let running = session.is_busy() || info.active_turn.is_some();
 
     Ok(ConversationDetail {
@@ -345,6 +475,7 @@ pub async fn conversation_detail(
         pending_clarify,
         settings: ConversationSettings { reasoning },
         usage,
+        subagent_usage,
         running,
         paused: session.is_queue_paused(),
         has_more: page.has_more,
@@ -397,6 +528,7 @@ pub async fn conversation_detail_by_id(
         cached_tokens: row.cached_tokens.max(0) as u64,
         cost_usd: row.estimated_cost_usd,
     };
+    let subagent_usage = usage_info_from_totals(&store.subagent_usage(id).await?);
     let meta = ConversationMeta {
         id: row.id,
         title: row.title,
@@ -413,6 +545,7 @@ pub async fn conversation_detail_by_id(
         pending_clarify: None,
         settings: ConversationSettings { reasoning },
         usage,
+        subagent_usage,
         running,
         paused: row.queue_paused != 0,
         has_more: page.has_more,

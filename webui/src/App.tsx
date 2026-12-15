@@ -15,6 +15,7 @@ import {
   Space,
   Spin,
   Tag,
+  Tooltip,
   Typography,
   theme as antdTheme,
 } from 'antd';
@@ -22,9 +23,12 @@ import type { ThemeConfig } from 'antd';
 import { Bubble, Sender, XProvider } from '@ant-design/x';
 import type { BubbleItemType, BubbleListProps } from '@ant-design/x';
 import {
+  ApartmentOutlined,
+  ArrowLeftOutlined,
   BellOutlined,
   ClockCircleOutlined,
   CloseOutlined,
+  CodeOutlined,
   FileOutlined,
   MenuOutlined,
   PaperClipOutlined,
@@ -40,10 +44,16 @@ import { AssistantTurn } from './AssistantTurn';
 import { ConversationSidebar } from './ConversationSidebar';
 import { CronView } from './CronView';
 import { EmptyState, NoConversation } from './EmptyState';
-import { Markdown } from './Markdown';
 import { NotificationsDrawer } from './NotificationsDrawer';
+import { ProcessStrip } from './ProcessStrip';
+import { ProcessesDrawer } from './ProcessesDrawer';
+import { SystemNoticeCard } from './SystemNoticeCard';
 import { SettingsDrawer } from './SettingsDrawer';
+import { SubagentStrip } from './SubagentStrip';
+import { SubagentView } from './SubagentView';
+import { SubagentsDrawer } from './SubagentsDrawer';
 import { UiLoadingState } from './UiState';
+import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
 import { applyConversationEvent } from './conversationState';
 import { GatewayBackend } from './gatewayBackend';
 import { LoginView } from './LoginView';
@@ -53,14 +63,18 @@ import type {
   ConversationMeta,
   NotificationInfo,
   ReasoningLevel,
+  BackgroundProcessInfo,
   SearchHit,
   SkillInfo,
+  SubagentDetailResult,
+  SubagentInfo,
 } from './types';
 
 const backend = new GatewayBackend();
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const CONVERSATION_PAGE_SIZE = 30;
 const HISTORY_PAGE_SIZE = 20;
+const SUBAGENT_PAGE_SIZE = 50;
 
 const FONT_FAMILY =
   '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
@@ -81,6 +95,22 @@ function errorText(error: unknown): string {
 
 function isNotFoundError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'not_found';
+}
+
+function mergeSubagentDetail(
+  prev: SubagentDetailResult | null,
+  next: SubagentDetailResult,
+): SubagentDetailResult {
+  if (!prev || prev.subagent.subagentId !== next.subagent.subagentId) return next;
+  const latestIds = new Set(next.messages.map((item) => item.id));
+  const older = prev.messages.filter((item) => !latestIds.has(item.id));
+  if (older.length === 0) return next;
+  return {
+    ...next,
+    messages: [...older, ...next.messages],
+    hasMore: prev.hasMore,
+    nextBeforeSeq: prev.nextBeforeSeq,
+  };
 }
 
 export default function App() {
@@ -148,6 +178,18 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [unreadCount, setUnreadCount] = useState(0);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [pendingCronRunId, setPendingCronRunId] = useState<string | null>(null);
+  const [subagents, setSubagents] = useState<SubagentInfo[]>([]);
+  const [subagentsLoading, setSubagentsLoading] = useState(false);
+  const [subagentsOpen, setSubagentsOpen] = useState(false);
+  const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
+  const [subagentDetail, setSubagentDetail] = useState<SubagentDetailResult | null>(null);
+  const [subagentLoading, setSubagentLoading] = useState(false);
+  const [subagentError, setSubagentError] = useState<string | null>(null);
+  const [subagentHistoryLoading, setSubagentHistoryLoading] = useState(false);
+  const [processes, setProcesses] = useState<BackgroundProcessInfo[]>([]);
+  const [processesLoading, setProcessesLoading] = useState(false);
+  const [processesOpen, setProcessesOpen] = useState(false);
+  const [selectedProcessId, setSelectedProcessId] = useState<string | null>(null);
   const [input, setInput] = useState('');
   const [stagedAttachments, setStagedAttachments] = useState<AttachmentInfo[]>([]);
   const [uploading, setUploading] = useState(0);
@@ -161,6 +203,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const focusLoadingRef = useRef(false);
+  const detailRunning = Boolean(detail?.running);
   const openNotificationRef = useRef<(item: NotificationInfo) => Promise<void>>(
     async () => undefined,
   );
@@ -189,6 +232,38 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setUnreadCount(result.unreadCount);
     } catch (error) {
       message.error(`加载通知失败：${errorText(error)}`);
+    }
+  };
+
+  const refreshSubagents = async () => {
+    const conversationId = activeIdRef.current;
+    if (!conversationId) return;
+    setSubagentsLoading(true);
+    try {
+      const result = await backend.listSubagents(conversationId);
+      if (activeIdRef.current === conversationId) {
+        setSubagents(result.subagents);
+      }
+    } catch (error) {
+      if (!isNotFoundError(error)) message.error(errorText(error));
+    } finally {
+      setSubagentsLoading(false);
+    }
+  };
+
+  const refreshProcesses = async () => {
+    const conversationId = activeIdRef.current;
+    if (!conversationId) return;
+    setProcessesLoading(true);
+    try {
+      const result = await backend.listProcesses(conversationId);
+      if (activeIdRef.current === conversationId) {
+        setProcesses(result.processes);
+      }
+    } catch (error) {
+      if (!isNotFoundError(error)) message.error(errorText(error));
+    } finally {
+      setProcessesLoading(false);
     }
   };
 
@@ -235,6 +310,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
     setNotificationsOpen(false);
     if (item.kind.startsWith('cron_') && item.sourceRunId) {
+      setSelectedSubagentId(null);
+      setSubagentDetail(null);
+      setSubagentError(null);
+      setProcessesOpen(false);
+      setSelectedProcessId(null);
       setView('cron');
       setPendingCronRunId(item.sourceRunId);
       setSidebarOpen(false);
@@ -242,10 +322,16 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
     if (item.sourceSessionId) {
       const sessionId = item.sourceSessionId;
+      setSelectedSubagentId(null);
+      setSubagentDetail(null);
+      setSubagentError(null);
+      setProcessesOpen(false);
+      setSelectedProcessId(null);
       setView('chat');
       setSidebarOpen(false);
       setSettingsOpen(false);
       if (activeIdRef.current !== sessionId) {
+        setProcesses([]);
         setInput('');
         setStagedAttachments([]);
         setUploading(0);
@@ -430,6 +516,103 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   }, [authState, activeId, message]);
 
   useEffect(() => {
+    if (authState !== 'ready' || view !== 'chat' || !activeId) {
+      return;
+    }
+    let disposed = false;
+    let timer: number | undefined;
+    const load = async () => {
+      try {
+        const result = await backend.listSubagents(activeId);
+        if (disposed) return;
+        setSubagents(result.subagents);
+        setSubagentsLoading(false);
+        const delay = result.runningCount > 0 || detailRunning ? 900 : 3000;
+        timer = window.setTimeout(() => void load(), delay);
+      } catch (error) {
+        if (disposed) return;
+        setSubagentsLoading(false);
+        if (isNotFoundError(error)) {
+          setSubagents([]);
+          return;
+        }
+        timer = window.setTimeout(() => void load(), 3000);
+      }
+    };
+    void load();
+    return () => {
+      disposed = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [authState, view, activeId, detailRunning]);
+
+  useEffect(() => {
+    if (authState !== 'ready' || view !== 'chat' || !activeId) {
+      return;
+    }
+    let disposed = false;
+    let timer: number | undefined;
+    const load = async () => {
+      try {
+        const result = await backend.listProcesses(activeId);
+        if (disposed) return;
+        setProcesses(result.processes);
+        const delay = result.runningCount > 0 || detailRunning ? 900 : 3000;
+        timer = window.setTimeout(() => void load(), delay);
+      } catch (error) {
+        if (disposed) return;
+        if (isNotFoundError(error)) {
+          setProcesses([]);
+          return;
+        }
+        timer = window.setTimeout(() => void load(), 3000);
+      }
+    };
+    void load();
+    return () => {
+      disposed = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [authState, view, activeId, detailRunning]);
+
+  useEffect(() => {
+    if (authState !== 'ready' || view !== 'chat' || !activeId || !selectedSubagentId) return;
+    let disposed = false;
+    let timer: number | undefined;
+    const subagentId = selectedSubagentId;
+    const load = async (initial: boolean) => {
+      try {
+        const result = await backend.getSubagent(activeId, subagentId, null, SUBAGENT_PAGE_SIZE);
+        if (disposed) return;
+        setSubagentDetail((prev) => mergeSubagentDetail(prev, result));
+        setSubagentError(null);
+        setSubagentLoading(false);
+        const live =
+          Boolean(result.subagent.live) ||
+          result.subagent.status === 'running' ||
+          result.subagent.status === 'stopping';
+        if (live) timer = window.setTimeout(() => void load(false), 900);
+      } catch (error) {
+        if (disposed) return;
+        setSubagentLoading(false);
+        if (initial) {
+          setSubagentDetail(null);
+          setSubagentError(errorText(error));
+        } else if (isNotFoundError(error)) {
+          setSubagentError(errorText(error));
+        } else {
+          timer = window.setTimeout(() => void load(false), 2500);
+        }
+      }
+    };
+    void load(true);
+    return () => {
+      disposed = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [authState, view, activeId, selectedSubagentId]);
+
+  useEffect(() => {
     if (
       authState !== 'ready' ||
       !pendingFocus ||
@@ -515,6 +698,15 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         shape: 'corner',
         classNames: { root: 'pish-bubble-user', content: 'pish-user-content' },
       },
+      system: {
+        placement: 'start',
+        variant: 'borderless',
+        shape: 'default',
+        classNames: {
+          root: 'pish-bubble-system',
+          content: 'pish-bubble-system-content',
+        },
+      },
     }),
     [],
   );
@@ -530,6 +722,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     setConversationsHasMore(false);
     setNotifications([]);
     setUnreadCount(0);
+    setSubagents([]);
+    setSubagentsOpen(false);
+    setSelectedSubagentId(null);
+    setSubagentDetail(null);
+    setSubagentError(null);
+    setProcesses([]);
+    setProcessesOpen(false);
+    setSelectedProcessId(null);
     setAuthState('ready');
   };
 
@@ -552,7 +752,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const selectConversation = (id: string) => {
     setSidebarOpen(false);
     setView('chat');
+    setSelectedSubagentId(null);
+    setSubagentDetail(null);
+    setSubagentError(null);
+    setSubagentsOpen(false);
+    setProcessesOpen(false);
+    setSelectedProcessId(null);
     if (id === activeId) return;
+    setProcesses([]);
     setInput('');
     setStagedAttachments([]);
     setUploading(0);
@@ -566,6 +773,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     try {
       const meta = await backend.createConversation();
       setView('chat');
+      setSubagents([]);
+      setSubagentsOpen(false);
+      setSelectedSubagentId(null);
+      setSubagentDetail(null);
+      setSubagentError(null);
+      setProcesses([]);
+      setProcessesOpen(false);
+      setSelectedProcessId(null);
       setInput('');
       setStagedAttachments([]);
       setUploading(0);
@@ -589,7 +804,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     });
     setSidebarOpen(false);
     setView('chat');
+    setSubagentsOpen(false);
+    setSelectedSubagentId(null);
+    setSubagentDetail(null);
+    setSubagentError(null);
+    setProcessesOpen(false);
+    setSelectedProcessId(null);
     if (activeId !== hit.sessionId) {
+      setProcesses([]);
       setInput('');
       setStagedAttachments([]);
       setUploading(0);
@@ -613,6 +835,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           await backend.deleteConversation(conversation.id);
           if (activeId === conversation.id) {
             setSettingsOpen(false);
+            setSubagentsOpen(false);
+            setSubagents([]);
+            setSelectedSubagentId(null);
+            setSubagentDetail(null);
+            setSubagentError(null);
+            setProcessesOpen(false);
+            setProcesses([]);
+            setSelectedProcessId(null);
             setInput('');
             setStagedAttachments([]);
             setUploading(0);
@@ -843,7 +1073,100 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const handleSelectView = (nextView: 'chat' | 'cron') => {
     setView(nextView);
     setSidebarOpen(false);
-    if (nextView === 'cron') setSettingsOpen(false);
+    setSubagentsOpen(false);
+    setProcessesOpen(false);
+    if (nextView === 'cron') {
+      setSettingsOpen(false);
+      setSelectedSubagentId(null);
+      setSubagentDetail(null);
+      setSubagentError(null);
+      setSelectedProcessId(null);
+    }
+  };
+
+  const handleOpenSubagents = () => {
+    setSubagentsOpen(true);
+    void refreshSubagents();
+  };
+
+  const handleOpenProcesses = () => {
+    setProcessesOpen(true);
+    void refreshProcesses();
+  };
+
+  const handleOpenSettings = () => {
+    setSettingsOpen(true);
+    const conversationId = activeId;
+    if (!conversationId) return;
+    void backend
+      .getConversation(conversationId)
+      .then((loaded) => {
+        if (activeIdRef.current === conversationId) setDetail(loaded);
+      })
+      .catch(() => undefined);
+  };
+
+  const handleSelectProcessFromStrip = (process: BackgroundProcessInfo) => {
+    setSelectedProcessId(process.id);
+    setProcessesOpen(true);
+    void refreshProcesses();
+  };
+
+  const handleSelectSubagent = (subagent: SubagentInfo) => {
+    setView('chat');
+    setSelectedSubagentId(subagent.subagentId);
+    setSubagentDetail(null);
+    setSubagentError(null);
+    setSubagentLoading(true);
+    setSubagentsOpen(false);
+    setSidebarOpen(false);
+  };
+
+  const handleBackToParent = () => {
+    setSelectedSubagentId(null);
+    setSubagentDetail(null);
+    setSubagentError(null);
+    setSubagentsOpen(false);
+  };
+
+  const handleLoadOlderSubagent = async () => {
+    if (
+      !activeId ||
+      !selectedSubagentId ||
+      !subagentDetail?.hasMore ||
+      subagentDetail.nextBeforeSeq == null ||
+      subagentHistoryLoading
+    ) {
+      return;
+    }
+    setSubagentHistoryLoading(true);
+    const conversationId = activeId;
+    const subagentId = selectedSubagentId;
+    const beforeSeq = subagentDetail.nextBeforeSeq;
+    try {
+      const page = await backend.getSubagent(
+        conversationId,
+        subagentId,
+        beforeSeq,
+        SUBAGENT_PAGE_SIZE,
+      );
+      setSubagentDetail((prev) => {
+        if (!prev || prev.subagent.subagentId !== subagentId) return prev;
+        const existing = new Set(prev.messages.map((item) => item.id));
+        const older = page.messages.filter((item) => !existing.has(item.id));
+        return {
+          ...prev,
+          subagent: page.subagent,
+          messages: [...older, ...prev.messages],
+          hasMore: page.hasMore,
+          nextBeforeSeq: page.nextBeforeSeq,
+        };
+      });
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setSubagentHistoryLoading(false);
+    }
   };
 
   const bubbleItems: BubbleItemType[] = detail
@@ -875,9 +1198,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             key: item.id,
             role: 'system',
             content: (
-              <Flex className="system-message-content" data-message-id={item.id}>
-                <Markdown text={item.text} />
-              </Flex>
+              <div className="system-message-content" data-message-id={item.id}>
+                <SystemNoticeCard text={item.text} tone={item.tone} />
+              </div>
             ),
           };
         }
@@ -892,6 +1215,19 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         };
       })
     : [];
+
+  const viewingSubagent = view === 'chat' && selectedSubagentId !== null;
+  const activeSubagent =
+    (subagentDetail && subagentDetail.subagent.subagentId === selectedSubagentId
+      ? subagentDetail.subagent
+      : null) ??
+    subagents.find((item) => item.subagentId === selectedSubagentId) ??
+    null;
+  const runningSubagentCount = subagents.filter(
+    (item) => isSubagentActive(item.status) || Boolean(item.live),
+  ).length;
+  const subagentBadgeCount = runningSubagentCount > 0 ? runningSubagentCount : subagents.length;
+  const runningProcessCount = processes.filter((item) => item.status === 'running').length;
 
   return (
     <Layout className="pish-app" hasSider>
@@ -961,8 +1297,37 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               aria-label="打开会话列表"
               onClick={() => setSidebarOpen(true)}
             />
+            {viewingSubagent && (
+              <Tooltip title="返回父会话">
+                <Button
+                  className="subagent-back-btn"
+                  type="text"
+                  icon={<ArrowLeftOutlined />}
+                  aria-label="返回父会话"
+                  onClick={handleBackToParent}
+                >
+                  <span className="subagent-back-label">返回</span>
+                </Button>
+              </Tooltip>
+            )}
             <Flex vertical gap={0} flex={1} style={{ minWidth: 0 }}>
-              {view === 'cron' ? (
+              {viewingSubagent ? (
+                <>
+                  <Typography.Title
+                    level={5}
+                    className="chat-title"
+                    ellipsis
+                    style={{ margin: 0 }}
+                  >
+                    {activeSubagent?.goal || '子代理'}
+                  </Typography.Title>
+                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
+                    子代理 ·{' '}
+                    {activeSubagent ? subagentStatusLabel(activeSubagent.status) : '加载中'} ·{' '}
+                    {activeSubagent?.model || '沿用父代理模型'} · 只读
+                  </Typography.Text>
+                </>
+              ) : view === 'cron' ? (
                 <>
                   <Typography.Title
                     level={5}
@@ -1012,7 +1377,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               )}
             </Flex>
             <Space className="chat-header-actions" size={6} align="center" style={{ flex: 'none' }}>
-              {view === 'chat' && detail?.running && (
+              {view === 'chat' && detail && !viewingSubagent && detail.running && (
                 <Button
                   className="stop-btn"
                   danger
@@ -1022,6 +1387,66 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 >
                   停止
                 </Button>
+              )}
+              {view === 'chat' && activeId && (
+                <Tooltip
+                  title={
+                    runningSubagentCount > 0
+                      ? `${runningSubagentCount} 个子代理运行中 · 共 ${subagents.length} 个`
+                      : subagents.length > 0
+                        ? `共 ${subagents.length} 个子代理`
+                        : '查看子代理'
+                  }
+                >
+                  <Badge
+                    count={subagentBadgeCount}
+                    size="small"
+                    overflowCount={99}
+                    offset={[-2, 4]}
+                    color={runningSubagentCount > 0 ? '#2563eb' : '#8c8c8c'}
+                  >
+                    <Button
+                      className="subagents-btn"
+                      type="text"
+                      shape="round"
+                      icon={<ApartmentOutlined />}
+                      aria-label="子代理"
+                      onClick={handleOpenSubagents}
+                    >
+                      <span className="header-entry-label">子代理</span>
+                    </Button>
+                  </Badge>
+                </Tooltip>
+              )}
+              {view === 'chat' && activeId && (
+                <Tooltip
+                  title={
+                    runningProcessCount > 0
+                      ? `${runningProcessCount} 个后台终端运行中 · 共 ${processes.length} 个`
+                      : processes.length > 0
+                        ? `共 ${processes.length} 个后台终端`
+                        : '查看后台终端'
+                  }
+                >
+                  <Badge
+                    count={runningProcessCount}
+                    size="small"
+                    overflowCount={99}
+                    offset={[-2, 4]}
+                    color="#2563eb"
+                  >
+                    <Button
+                      className="processes-btn"
+                      type="text"
+                      shape="round"
+                      icon={<CodeOutlined />}
+                      aria-label="后台终端"
+                      onClick={handleOpenProcesses}
+                    >
+                      <span className="header-entry-label">终端</span>
+                    </Button>
+                  </Badge>
+                </Tooltip>
               )}
               <Badge count={unreadCount} size="small" overflowCount={99} offset={[-2, 4]}>
                 <Button
@@ -1036,14 +1461,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   }}
                 />
               </Badge>
-              {view === 'chat' && detail && (
+              {view === 'chat' && detail && !viewingSubagent && (
                 <Button
                   className="icon-btn"
                   type="text"
                   shape="circle"
                   icon={<SettingOutlined />}
                   aria-label="会话设置"
-                  onClick={() => setSettingsOpen(true)}
+                  onClick={handleOpenSettings}
                 />
               )}
             </Space>
@@ -1064,6 +1489,16 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               }}
               onError={(msg) => message.error(msg)}
             />
+          ) : viewingSubagent ? (
+            <SubagentView
+              detail={subagentDetail}
+              loading={subagentLoading}
+              error={subagentError}
+              onBack={handleBackToParent}
+              onOpenList={handleOpenSubagents}
+              onLoadOlder={handleLoadOlderSubagent}
+              loadingOlder={subagentHistoryLoading}
+            />
           ) : !detail ? (
             activeId || !booted ? (
               <Flex flex={1} align="center" justify="center" className="center-state">
@@ -1073,7 +1508,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 />
               </Flex>
             ) : (
-              <NoConversation onNew={() => void handleNewConversation()} />
+              <Flex flex={1} align="center" justify="center" className="empty-wrap">
+                <NoConversation onNew={() => void handleNewConversation()} />
+              </Flex>
             )
           ) : detail.messages.length === 0 ? (
             <Flex flex={1} align="center" justify="center" className="empty-wrap">
@@ -1102,7 +1539,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           )}
         </Layout.Content>
 
-        {view === 'chat' && detail && (
+        {view === 'chat' && detail && !viewingSubagent && (
           <Layout.Footer
             className="composer-area"
             onDragOver={(event) => {
@@ -1115,6 +1552,16 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               }
             }}
           >
+            <SubagentStrip
+              subagents={subagents}
+              onOpenAll={handleOpenSubagents}
+              onSelect={handleSelectSubagent}
+            />
+            <ProcessStrip
+              processes={processes}
+              onOpenAll={handleOpenProcesses}
+              onSelect={handleSelectProcessFromStrip}
+            />
             {detail.paused && (
               <Alert
                 className="paused-banner"
@@ -1333,6 +1780,31 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         onMarkRead={handleMarkRead}
         onMarkAll={handleMarkAllRead}
         onOpenNotification={handleNotificationOpen}
+      />
+
+      <SubagentsDrawer
+        open={subagentsOpen}
+        onClose={() => setSubagentsOpen(false)}
+        subagents={subagents}
+        runningCount={runningSubagentCount}
+        loading={subagentsLoading}
+        activeSubagentId={selectedSubagentId}
+        onSelect={handleSelectSubagent}
+        onRefresh={refreshSubagents}
+      />
+
+      <ProcessesDrawer
+        open={processesOpen}
+        onClose={() => setProcessesOpen(false)}
+        conversationId={activeId}
+        processes={processes}
+        runningCount={runningProcessCount}
+        loading={processesLoading}
+        selectedId={selectedProcessId}
+        onSelect={setSelectedProcessId}
+        onRefresh={refreshProcesses}
+        onError={(msg) => message.error(msg)}
+        backend={backend}
       />
 
       <Modal

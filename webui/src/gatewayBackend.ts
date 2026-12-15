@@ -42,12 +42,23 @@ import type {
   NotificationsListParams,
   NotificationsListResult,
   OkResult,
+  ProcessActionParams,
+  ProcessEntryResult,
+  ProcessLogParams,
+  ProcessLogResult,
+  ProcessWriteParams,
+  ProcessesListParams,
+  ProcessesListResult,
   QueueRemoveParams,
   RequestFrame,
   ResponseFrame,
   SearchHit,
   SkillInfo,
   SkillsListResult,
+  SubagentDetailResult,
+  SubagentGetParams,
+  SubagentsListParams,
+  SubagentsListResult,
 } from './protocol.generated';
 import type {
   ConversationDetail,
@@ -681,6 +692,71 @@ export class GatewayBackend {
       limit,
     } satisfies ConversationsSearchParams);
     return result.hits;
+  }
+
+  async listSubagents(conversationId: string): Promise<SubagentsListResult> {
+    return this.request<SubagentsListResult>(
+      'subagents.list',
+      { conversationId } satisfies SubagentsListParams,
+    );
+  }
+
+  async getSubagent(
+    conversationId: string,
+    subagentId: string,
+    beforeSeq?: number | null,
+    limit = 50,
+  ): Promise<SubagentDetailResult> {
+    const params: SubagentGetParams = { conversationId, subagentId, limit };
+    if (beforeSeq != null) params.beforeSeq = beforeSeq;
+    return this.request<SubagentDetailResult>('subagent.get', params);
+  }
+
+  async listProcesses(conversationId: string): Promise<ProcessesListResult> {
+    return this.request<ProcessesListResult>(
+      'processes.list',
+      { conversationId } satisfies ProcessesListParams,
+    );
+  }
+
+  async getProcessLog(
+    conversationId: string,
+    id: string,
+    limit = 1000,
+  ): Promise<ProcessLogResult> {
+    return this.request<ProcessLogResult>('processes.log', {
+      conversationId,
+      id,
+      limit,
+    } satisfies ProcessLogParams);
+  }
+
+  async killProcess(conversationId: string, id: string): Promise<ProcessEntryResult> {
+    return this.request<ProcessEntryResult>('processes.kill', {
+      conversationId,
+      id,
+    } satisfies ProcessActionParams);
+  }
+
+  async writeProcess(
+    conversationId: string,
+    id: string,
+    data: string,
+    submit = true,
+  ): Promise<void> {
+    await this.request<OkResult>('processes.write', {
+      conversationId,
+      id,
+      data,
+      submit,
+    } satisfies ProcessWriteParams);
+  }
+
+  async closeProcessStdin(conversationId: string, id: string): Promise<void> {
+    await this.request<OkResult>('processes.close', {
+      conversationId,
+      id,
+    } satisfies ProcessActionParams);
   }
 
   async listCron(): Promise<CronJobInfo[]> {

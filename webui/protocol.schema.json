@@ -10,6 +10,9 @@
     "attachment_info": {
       "$ref": "#/$defs/AttachmentInfo"
     },
+    "background_process_info": {
+      "$ref": "#/$defs/BackgroundProcessInfo"
+    },
     "chat_message": {
       "$ref": "#/$defs/ChatMessage"
     },
@@ -145,6 +148,27 @@
     "ok": {
       "$ref": "#/$defs/OkResult"
     },
+    "process_action_params": {
+      "$ref": "#/$defs/ProcessActionParams"
+    },
+    "process_entry_result": {
+      "$ref": "#/$defs/ProcessEntryResult"
+    },
+    "process_log_params": {
+      "$ref": "#/$defs/ProcessLogParams"
+    },
+    "process_log_result": {
+      "$ref": "#/$defs/ProcessLogResult"
+    },
+    "process_write_params": {
+      "$ref": "#/$defs/ProcessWriteParams"
+    },
+    "processes_list_params": {
+      "$ref": "#/$defs/ProcessesListParams"
+    },
+    "processes_list_result": {
+      "$ref": "#/$defs/ProcessesListResult"
+    },
     "queue_remove": {
       "$ref": "#/$defs/QueueRemoveParams"
     },
@@ -174,6 +198,30 @@
     },
     "skills_list": {
       "$ref": "#/$defs/SkillsListResult"
+    },
+    "subagent_detail_result": {
+      "$ref": "#/$defs/SubagentDetailResult"
+    },
+    "subagent_get_params": {
+      "$ref": "#/$defs/SubagentGetParams"
+    },
+    "subagent_info": {
+      "$ref": "#/$defs/SubagentInfo"
+    },
+    "subagent_live_info": {
+      "$ref": "#/$defs/SubagentLiveInfo"
+    },
+    "subagent_result_info": {
+      "$ref": "#/$defs/SubagentResultInfo"
+    },
+    "subagent_retry_info": {
+      "$ref": "#/$defs/SubagentRetryInfo"
+    },
+    "subagents_list_params": {
+      "$ref": "#/$defs/SubagentsListParams"
+    },
+    "subagents_list_result": {
+      "$ref": "#/$defs/SubagentsListResult"
     },
     "tick_payload": {
       "$ref": "#/$defs/TickPayload"
@@ -240,6 +288,22 @@
     "cron_runs_list_result",
     "cron_run_get_params",
     "cron_run_detail_result",
+    "subagent_info",
+    "subagent_live_info",
+    "subagent_result_info",
+    "subagent_retry_info",
+    "subagents_list_params",
+    "subagents_list_result",
+    "subagent_get_params",
+    "subagent_detail_result",
+    "background_process_info",
+    "processes_list_params",
+    "processes_list_result",
+    "process_log_params",
+    "process_log_result",
+    "process_action_params",
+    "process_write_params",
+    "process_entry_result",
     "ok",
     "sequenced_event",
     "event_payload",
@@ -572,6 +636,44 @@
         "file"
       ]
     },
+    "BackgroundProcessInfo": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "exitCode": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "id": {
+          "type": "string"
+        },
+        "pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "command",
+        "status",
+        "startedAt"
+      ]
+    },
     "ChatMessage": {
       "anyOf": [
         {
@@ -748,6 +850,9 @@
         "settings": {
           "$ref": "#/$defs/ConversationSettings"
         },
+        "subagentUsage": {
+          "$ref": "#/$defs/UsageInfo"
+        },
         "usage": {
           "$ref": "#/$defs/UsageInfo"
         }
@@ -758,6 +863,7 @@
         "queue",
         "settings",
         "usage",
+        "subagentUsage",
         "running",
         "paused",
         "hasMore"
@@ -2226,6 +2332,134 @@
         "total"
       ]
     },
+    "ProcessActionParams": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversationId",
+        "id"
+      ]
+    },
+    "ProcessEntryResult": {
+      "type": "object",
+      "properties": {
+        "process": {
+          "$ref": "#/$defs/BackgroundProcessInfo"
+        }
+      },
+      "required": [
+        "process"
+      ]
+    },
+    "ProcessLogParams": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "conversationId",
+        "id"
+      ]
+    },
+    "ProcessLogResult": {
+      "type": "object",
+      "properties": {
+        "output": {
+          "type": "string"
+        },
+        "process": {
+          "$ref": "#/$defs/BackgroundProcessInfo"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "process",
+        "output",
+        "truncated"
+      ]
+    },
+    "ProcessWriteParams": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "data": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "submit": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "conversationId",
+        "id",
+        "data",
+        "submit"
+      ]
+    },
+    "ProcessesListParams": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversationId"
+      ]
+    },
+    "ProcessesListResult": {
+      "type": "object",
+      "properties": {
+        "processes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BackgroundProcessInfo"
+          }
+        },
+        "runningCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "totalCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "processes",
+        "runningCount",
+        "totalCount"
+      ]
+    },
     "QueueItem": {
       "type": "object",
       "properties": {
@@ -2431,6 +2665,381 @@
       },
       "required": [
         "skills"
+      ]
+    },
+    "SubagentDetailResult": {
+      "type": "object",
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          }
+        },
+        "nextBeforeSeq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "subagent": {
+          "$ref": "#/$defs/SubagentInfo"
+        }
+      },
+      "required": [
+        "subagent",
+        "messages",
+        "hasMore"
+      ]
+    },
+    "SubagentGetParams": {
+      "type": "object",
+      "properties": {
+        "beforeSeq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "subagentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversationId",
+        "subagentId"
+      ]
+    },
+    "SubagentInfo": {
+      "type": "object",
+      "properties": {
+        "childSessionId": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "delegationId": {
+          "type": "string"
+        },
+        "delegationStatus": {
+          "type": "string"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "live": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubagentLiveInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "parentSessionId": {
+          "type": "string"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubagentResultInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "type": "string"
+        },
+        "subagentId": {
+          "type": "string"
+        },
+        "taskIndex": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "subagentId",
+        "delegationId",
+        "parentSessionId",
+        "childSessionId",
+        "taskIndex",
+        "goal",
+        "status",
+        "delegationStatus",
+        "createdAt",
+        "updatedAt",
+        "model"
+      ]
+    },
+    "SubagentLiveInfo": {
+      "type": "object",
+      "properties": {
+        "cachedTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "completionTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "contextTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "estimatedCostUsd": {
+          "type": "number",
+          "format": "double"
+        },
+        "iteration": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "lastText": {
+          "type": "string"
+        },
+        "lastTool": {
+          "type": "string"
+        },
+        "lastToolPreview": {
+          "type": "string"
+        },
+        "maxIterations": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "model": {
+          "type": "string"
+        },
+        "promptTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "requests": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubagentRetryInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runningSeconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "toolCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "runningSeconds",
+        "toolCount",
+        "lastTool",
+        "lastToolPreview",
+        "lastText",
+        "requests",
+        "iteration",
+        "maxIterations",
+        "contextTokens",
+        "model",
+        "promptTokens",
+        "completionTokens",
+        "cachedTokens",
+        "estimatedCostUsd"
+      ]
+    },
+    "SubagentResultInfo": {
+      "type": "object",
+      "properties": {
+        "apiCalls": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "cachedTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "completionTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "costUsd": {
+          "type": "number",
+          "format": "double"
+        },
+        "durationSeconds": {
+          "type": "number",
+          "format": "double"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exitReason": {
+          "type": "string"
+        },
+        "missedSteer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "promptTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "status": {
+          "type": "string"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summaryFullPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summaryTruncated": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "status",
+        "exitReason",
+        "truncated",
+        "apiCalls",
+        "durationSeconds",
+        "model",
+        "promptTokens",
+        "completionTokens",
+        "cachedTokens",
+        "costUsd",
+        "summaryTruncated"
+      ]
+    },
+    "SubagentRetryInfo": {
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "delayMs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "maxAttempts": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt",
+        "maxAttempts",
+        "delayMs",
+        "reason"
+      ]
+    },
+    "SubagentsListParams": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversationId"
+      ]
+    },
+    "SubagentsListResult": {
+      "type": "object",
+      "properties": {
+        "runningCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "subagents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SubagentInfo"
+          }
+        },
+        "totalCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "subagents",
+        "runningCount",
+        "totalCount"
       ]
     },
     "SystemMessage": {

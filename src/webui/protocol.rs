@@ -255,6 +255,7 @@ pub struct ConversationDetail {
     pub pending_clarify: Option<PendingClarify>,
     pub settings: ConversationSettings,
     pub usage: UsageInfo,
+    pub subagent_usage: UsageInfo,
     pub running: bool,
     pub paused: bool,
     pub has_more: bool,
@@ -855,6 +856,181 @@ pub struct CronRunDetailResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct SubagentsListParams {
+    pub conversation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentRetryInfo {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub delay_ms: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentLiveInfo {
+    pub running_seconds: u64,
+    pub tool_count: u32,
+    pub last_tool: String,
+    pub last_tool_preview: String,
+    pub last_text: String,
+    pub requests: u32,
+    pub iteration: u32,
+    pub max_iterations: u32,
+    pub context_tokens: u64,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub estimated_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<SubagentRetryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentResultInfo {
+    pub status: String,
+    pub exit_reason: String,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub api_calls: u32,
+    pub duration_seconds: f64,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+    pub summary_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_full_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_steer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentInfo {
+    pub subagent_id: String,
+    pub delegation_id: String,
+    pub parent_session_id: String,
+    pub child_session_id: String,
+    pub task_index: u32,
+    pub goal: String,
+    pub status: String,
+    pub delegation_status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<SubagentLiveInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<SubagentResultInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentsListResult {
+    pub subagents: Vec<SubagentInfo>,
+    pub running_count: u32,
+    pub total_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentGetParams {
+    pub conversation_id: String,
+    pub subagent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentDetailResult {
+    pub subagent: SubagentInfo,
+    pub messages: Vec<ChatMessage>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundProcessInfo {
+    pub id: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessesListParams {
+    pub conversation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessesListResult {
+    pub processes: Vec<BackgroundProcessInfo>,
+    pub running_count: u32,
+    pub total_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessLogParams {
+    pub conversation_id: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessLogResult {
+    pub process: BackgroundProcessInfo,
+    pub output: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessActionParams {
+    pub conversation_id: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessWriteParams {
+    pub conversation_id: String,
+    pub id: String,
+    pub data: String,
+    pub submit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessEntryResult {
+    pub process: BackgroundProcessInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct ConversationEventPayload {
     pub conversation_id: String,
     pub seq: u64,
@@ -937,6 +1113,22 @@ pub struct ProtocolExport {
     pub cron_runs_list_result: CronRunsListResult,
     pub cron_run_get_params: CronRunGetParams,
     pub cron_run_detail_result: CronRunDetailResult,
+    pub subagent_info: SubagentInfo,
+    pub subagent_live_info: SubagentLiveInfo,
+    pub subagent_result_info: SubagentResultInfo,
+    pub subagent_retry_info: SubagentRetryInfo,
+    pub subagents_list_params: SubagentsListParams,
+    pub subagents_list_result: SubagentsListResult,
+    pub subagent_get_params: SubagentGetParams,
+    pub subagent_detail_result: SubagentDetailResult,
+    pub background_process_info: BackgroundProcessInfo,
+    pub processes_list_params: ProcessesListParams,
+    pub processes_list_result: ProcessesListResult,
+    pub process_log_params: ProcessLogParams,
+    pub process_log_result: ProcessLogResult,
+    pub process_action_params: ProcessActionParams,
+    pub process_write_params: ProcessWriteParams,
+    pub process_entry_result: ProcessEntryResult,
     pub ok: OkResult,
     pub sequenced_event: SequencedEvent,
     pub event_payload: ConversationEventPayload,

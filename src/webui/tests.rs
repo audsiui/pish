@@ -84,6 +84,27 @@ fn host_and_origin_guard_checks_loopback_and_remote() {
 }
 
 #[test]
+fn background_process_display_strips_origin_assignment() {
+    let make = |command: &str| crate::process::ProcessInfo {
+        id: "proc-1".to_string(),
+        command: command.to_string(),
+        pid: Some(42),
+        status: crate::process::ProcessStatus::Running,
+        exit_code: None,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    let windows = view::background_process_info(&make(
+        "$env:PISH_ORIGIN = 'webui:abc';\nWrite-Output 'hello'",
+    ));
+    assert_eq!(windows.command, "Write-Output 'hello'");
+    let unix =
+        view::background_process_info(&make("export PISH_ORIGIN='telegram:42';\necho hello"));
+    assert_eq!(unix.command, "echo hello");
+    let plain = view::background_process_info(&make("echo hello"));
+    assert_eq!(plain.command, "echo hello");
+}
+
+#[test]
 fn hub_tracks_replay_window_and_live_parts() {
     let hub = WebuiHub::new();
     let id = "conv-1";
@@ -1442,6 +1463,666 @@ async fn webui_attachment_download_allows_cron_session_and_rejects_telegram() {
     drop(cron);
     drop(telegram);
     drop(regular);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_subagents_list_and_get_are_channel_scoped() {
+    let dir = temp_webui_dir("subagents");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let store = state.sessions.store().clone();
+    let parent = state
+        .sessions
+        .create_with_kind_channel(
+            "m",
+            "system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "WebUI Parent",
+            "user",
+            "webui",
+        )
+        .await
+        .unwrap();
+    let telegram_parent = state
+        .sessions
+        .create_with_kind_channel(
+            "m",
+            "system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "Telegram Parent",
+            "user",
+            "telegram",
+        )
+        .await
+        .unwrap();
+    let child_done = state
+        .sessions
+        .create_with_kind(
+            "m",
+            "subagent system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "subagent: done",
+            "subagent",
+        )
+        .await
+        .unwrap();
+    let child_live = state
+        .sessions
+        .create_with_kind(
+            "m",
+            "subagent system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "subagent: live",
+            "subagent",
+        )
+        .await
+        .unwrap();
+    let telegram_child = state
+        .sessions
+        .create_with_kind(
+            "m",
+            "subagent system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "subagent: telegram",
+            "subagent",
+        )
+        .await
+        .unwrap();
+    child_done
+        .push_message(&store, "user", "do the work")
+        .await
+        .unwrap();
+    child_done
+        .push_message(&store, "assistant", "finished child result")
+        .await
+        .unwrap();
+    child_live
+        .push_message(&store, "user", "watch the live task")
+        .await
+        .unwrap();
+    store
+        .add_usage(
+            &child_done.id,
+            &crate::usage::TokenUsage {
+                prompt_tokens: 120,
+                completion_tokens: 45,
+                total_tokens: 165,
+                cached_tokens: 90,
+                reasoning_tokens: 0,
+            },
+            0.012,
+        )
+        .await
+        .unwrap();
+    child_live
+        .add_usage(
+            &store,
+            &crate::usage::TokenUsage {
+                prompt_tokens: 40,
+                completion_tokens: 10,
+                total_tokens: 50,
+                cached_tokens: 20,
+                reasoning_tokens: 0,
+            },
+            0.002,
+        )
+        .await
+        .unwrap();
+
+    store
+        .create_subagent_delegation("deleg_webui", &parent.id, Some("webui"))
+        .await
+        .unwrap();
+    store
+        .create_subagent_run(
+            "sa-done",
+            "deleg_webui",
+            &child_done.id,
+            0,
+            "finish the task",
+        )
+        .await
+        .unwrap();
+    store
+        .create_subagent_run(
+            "sa-live",
+            "deleg_webui",
+            &child_live.id,
+            1,
+            "watch the live task",
+        )
+        .await
+        .unwrap();
+    let result = crate::subagent::SubagentResult {
+        task_index: 0,
+        subagent_id: "sa-done".to_string(),
+        session_id: child_done.id.clone(),
+        status: "completed".to_string(),
+        exit_reason: "completed".to_string(),
+        truncated: false,
+        summary: Some("child summary".to_string()),
+        error: None,
+        api_calls: 2,
+        duration_seconds: 1.25,
+        model: "m".to_string(),
+        tokens: crate::subagent::SubagentTokens {
+            input: 120,
+            output: 45,
+            cached: 90,
+        },
+        cost_usd: 0.012,
+        summary_truncated: false,
+        summary_full_path: None,
+        missed_steer: None,
+    };
+    store
+        .finish_subagent_run(
+            "sa-done",
+            "completed",
+            Some(&serde_json::to_string(&result).unwrap()),
+        )
+        .await
+        .unwrap();
+    store
+        .create_subagent_delegation("deleg_tg", &telegram_parent.id, Some("telegram"))
+        .await
+        .unwrap();
+    store
+        .create_subagent_run(
+            "sa-tg",
+            "deleg_tg",
+            &telegram_child.id,
+            0,
+            "telegram secret",
+        )
+        .await
+        .unwrap();
+
+    state
+        .subagents
+        .register(crate::subagent::registry::RunningSubagent {
+            subagent_id: "sa-live".to_string(),
+            delegation_id: "deleg_webui".to_string(),
+            parent_session_id: parent.id.clone(),
+            child_session_id: child_live.id.clone(),
+            goal: "watch the live task".to_string(),
+            started_at: std::time::Instant::now(),
+            status: "running".to_string(),
+            session: child_live.clone(),
+            cancel: CancellationToken::new(),
+            tool_count: std::sync::atomic::AtomicU32::new(0),
+            last_tool: std::sync::Mutex::new(String::new()),
+            requests: std::sync::atomic::AtomicU32::new(0),
+            iteration: std::sync::atomic::AtomicU32::new(0),
+            max_iterations: std::sync::atomic::AtomicU32::new(0),
+            last_text: std::sync::Mutex::new(String::new()),
+            last_tool_preview: std::sync::Mutex::new(String::new()),
+            retry: std::sync::Mutex::new(None),
+        });
+    state.subagents.note_step("sa-live", 2, 8);
+    state.subagents.note_tool_started("sa-live", "read_file");
+    state.subagents.note_tool_completed("sa-live", "ok preview");
+    state.subagents.note_text("sa-live", "live text");
+    state.subagents.note_usage("sa-live");
+
+    let mut conn = gateway::ConnState::default();
+    let listed = gateway::handle_request(
+        &state,
+        &mut conn,
+        "subagents.list",
+        serde_json::json!({"conversationId": parent.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["totalCount"], 2);
+    assert_eq!(listed["runningCount"], 1);
+    let rows = listed["subagents"].as_array().unwrap();
+    let done = rows
+        .iter()
+        .find(|row| row["subagentId"] == "sa-done")
+        .unwrap();
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["delegationStatus"], "running");
+    assert_eq!(done["model"], "m");
+    assert_eq!(done["result"]["summary"], "child summary");
+    assert_eq!(done["result"]["promptTokens"], 120);
+    assert_eq!(done["result"]["completionTokens"], 45);
+    assert_eq!(done["result"]["cachedTokens"], 90);
+    let live = rows
+        .iter()
+        .find(|row| row["subagentId"] == "sa-live")
+        .unwrap();
+    assert_eq!(live["status"], "running");
+    assert_eq!(live["live"]["lastTool"], "read_file");
+    assert_eq!(live["live"]["lastToolPreview"], "ok preview");
+    assert_eq!(live["live"]["toolCount"], 1);
+    assert_eq!(live["live"]["requests"], 1);
+    assert_eq!(live["live"]["iteration"], 2);
+    assert_eq!(live["live"]["maxIterations"], 8);
+    assert_eq!(live["live"]["lastText"], "live text");
+    assert_eq!(live["live"]["cachedTokens"], 20);
+    assert!(live.get("result").is_none());
+
+    let detail = gateway::handle_request(
+        &state,
+        &mut conn,
+        "subagent.get",
+        serde_json::json!({"conversationId": parent.id, "subagentId": "sa-done"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["subagent"]["subagentId"], "sa-done");
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
+    assert!(
+        detail["messages"]
+            .to_string()
+            .contains("finished child result")
+    );
+    assert_eq!(detail["hasMore"], false);
+    let live_detail = gateway::handle_request(
+        &state,
+        &mut conn,
+        "subagent.get",
+        serde_json::json!({"conversationId": parent.id, "subagentId": "sa-live"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_detail["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(live_detail["subagent"]["live"]["lastText"], "live text");
+    let conversation = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.get",
+        serde_json::json!({"id": parent.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(conversation["conversation"]["usage"]["promptTokens"], 0);
+    assert_eq!(
+        conversation["conversation"]["subagentUsage"]["promptTokens"],
+        160
+    );
+    assert_eq!(
+        conversation["conversation"]["subagentUsage"]["completionTokens"],
+        55
+    );
+    assert_eq!(
+        conversation["conversation"]["subagentUsage"]["totalTokens"],
+        215
+    );
+    assert_eq!(
+        conversation["conversation"]["subagentUsage"]["cachedTokens"],
+        110
+    );
+    assert!(
+        (conversation["conversation"]["subagentUsage"]["costUsd"]
+            .as_f64()
+            .unwrap()
+            - 0.014)
+            .abs()
+            < 1e-9
+    );
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "subagents.list",
+        serde_json::json!({"conversationId": telegram_parent.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "subagent.get",
+        serde_json::json!({"conversationId": parent.id, "subagentId": "sa-tg"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "subagent.get",
+        serde_json::json!({"conversationId": telegram_parent.id, "subagentId": "sa-tg"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+
+    let child_file = crate::attachments::store_upload(
+        &state.paths,
+        &child_done.id,
+        "child.txt",
+        Some("text/plain"),
+        b"webui child",
+    )
+    .unwrap();
+    let tg_file = crate::attachments::store_upload(
+        &state.paths,
+        &telegram_child.id,
+        "tg.txt",
+        Some("text/plain"),
+        b"telegram child",
+    )
+    .unwrap();
+    let auth = Arc::new(AuthState::new("token".to_string()));
+    let cookie = auth.create_session();
+    let server = super::ServerState {
+        app: state.clone(),
+        auth,
+        loopback_bind: true,
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("{}={cookie}", auth::SESSION_COOKIE)).unwrap(),
+    );
+    let response = super::download_attachment(
+        State(server.clone()),
+        Path((child_done.id.clone(), child_file.id.clone())),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"webui child");
+    let response = super::download_attachment(
+        State(server.clone()),
+        Path((telegram_child.id.clone(), tg_file.id.clone())),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let mut upload_headers = headers;
+    upload_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    let response = super::upload_attachment(
+        State(server),
+        Path(child_done.id.clone()),
+        axum::extract::Query(super::UploadQuery {
+            name: Some("child-upload.txt".to_string()),
+        }),
+        upload_headers,
+        Body::from("x"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    state.subagents.finish("sa-live");
+    drop(child_done);
+    drop(child_live);
+    drop(telegram_child);
+    drop(parent);
+    drop(telegram_parent);
+    drop(store);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn start_test_process(
+    state: &Arc<AppState>,
+    session: &Arc<crate::session::Session>,
+    command: &str,
+) -> crate::process::ProcessInfo {
+    state
+        .processes
+        .start(
+            crate::process::ProcessRequest {
+                command: command.to_string(),
+                cwd: state.config.workspace.clone(),
+                env: None,
+                script_dir: state.paths.home.join("shell").join(&session.id),
+                notify: false,
+            },
+            session.clone(),
+            state.sessions.store().clone(),
+            None,
+        )
+        .await
+        .unwrap()
+}
+
+async fn wait_test_process(
+    state: &Arc<AppState>,
+    session_id: &str,
+    id: &str,
+    wanted: crate::process::ProcessStatus,
+) -> bool {
+    for _ in 0..120 {
+        let found = state
+            .processes
+            .list_for_session(session_id)
+            .await
+            .iter()
+            .any(|process| process.id == id && process.status == wanted);
+        if found {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn webui_processes_are_session_scoped_and_manageable() {
+    use crate::process::ProcessStatus;
+    let dir = temp_webui_dir("processes");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let store = state.sessions.store().clone();
+    let parent = state
+        .sessions
+        .create_with_kind_channel(
+            "m",
+            "system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "WebUI Parent",
+            "user",
+            "webui",
+        )
+        .await
+        .unwrap();
+    let telegram_parent = state
+        .sessions
+        .create_with_kind_channel(
+            "m",
+            "system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "Telegram Parent",
+            "user",
+            "telegram",
+        )
+        .await
+        .unwrap();
+    let sleep_cmd = if cfg!(windows) {
+        "Start-Sleep -Seconds 30"
+    } else {
+        "sleep 30"
+    };
+    let echo_cmd = if cfg!(windows) {
+        "Write-Output 'hello-webui-process'"
+    } else {
+        "echo hello-webui-process"
+    };
+    let stdin_cmd = if cfg!(windows) {
+        "$line = [Console]::In.ReadLine(); Write-Output ('got:' + $line)"
+    } else {
+        "IFS= read -r line; echo \"got:$line\""
+    };
+    let close_cmd = if cfg!(windows) {
+        "Write-Output 'waiting-eof'; [void][Console]::In.ReadToEnd()"
+    } else {
+        "echo waiting-eof; cat >/dev/null"
+    };
+    let webui_sleep = start_test_process(&state, &parent, sleep_cmd).await;
+    let telegram_sleep = start_test_process(&state, &telegram_parent, sleep_cmd).await;
+    let echo = start_test_process(&state, &parent, echo_cmd).await;
+    let stdin = start_test_process(&state, &parent, stdin_cmd).await;
+    let eof = start_test_process(&state, &parent, close_cmd).await;
+    assert!(
+        wait_test_process(&state, &parent.id, &echo.id, ProcessStatus::Exited).await,
+        "echo process did not exit"
+    );
+
+    let mut conn = gateway::ConnState::default();
+    let listed = gateway::handle_request(
+        &state,
+        &mut conn,
+        "processes.list",
+        serde_json::json!({"conversationId": parent.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["totalCount"], 4);
+    assert_eq!(listed["runningCount"], 3);
+    let rows = listed["processes"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["id"] == webui_sleep.id));
+    assert!(rows.iter().any(|row| row["id"] == echo.id));
+    assert!(!listed.to_string().contains(&telegram_sleep.id));
+    assert_eq!(rows.last().unwrap()["id"], echo.id);
+    assert_eq!(rows.last().unwrap()["status"], "exited");
+
+    let log = gateway::handle_request(
+        &state,
+        &mut conn,
+        "processes.log",
+        serde_json::json!({"conversationId": parent.id, "id": echo.id, "limit": 50}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        log["output"]
+            .as_str()
+            .unwrap()
+            .contains("hello-webui-process"),
+        "{log}"
+    );
+    assert_eq!(log["process"]["status"], "exited");
+    assert_eq!(log["truncated"], false);
+
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "processes.write",
+        serde_json::json!({
+            "conversationId": parent.id,
+            "id": stdin.id,
+            "data": "hello",
+            "submit": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        wait_test_process(&state, &parent.id, &stdin.id, ProcessStatus::Exited).await,
+        "stdin process did not exit after write"
+    );
+    let stdin_log = gateway::handle_request(
+        &state,
+        &mut conn,
+        "processes.log",
+        serde_json::json!({"conversationId": parent.id, "id": stdin.id}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        stdin_log["output"].as_str().unwrap().contains("got:hello"),
+        "{stdin_log}"
+    );
+
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "processes.close",
+        serde_json::json!({"conversationId": parent.id, "id": eof.id}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        wait_test_process(&state, &parent.id, &eof.id, ProcessStatus::Exited).await,
+        "eof process did not exit after closing stdin"
+    );
+
+    let killed = gateway::handle_request(
+        &state,
+        &mut conn,
+        "processes.kill",
+        serde_json::json!({"conversationId": parent.id, "id": webui_sleep.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(killed["process"]["status"], "killed");
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "processes.list",
+        serde_json::json!({"conversationId": telegram_parent.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+    for (method, params) in [
+        (
+            "processes.log",
+            serde_json::json!({"conversationId": parent.id, "id": telegram_sleep.id}),
+        ),
+        (
+            "processes.kill",
+            serde_json::json!({"conversationId": parent.id, "id": telegram_sleep.id}),
+        ),
+        (
+            "processes.write",
+            serde_json::json!({
+                "conversationId": parent.id,
+                "id": telegram_sleep.id,
+                "data": "x",
+                "submit": true
+            }),
+        ),
+        (
+            "processes.close",
+            serde_json::json!({"conversationId": parent.id, "id": telegram_sleep.id}),
+        ),
+    ] {
+        let error = gateway::handle_request(&state, &mut conn, method, params)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "not_found", "{method}");
+    }
+    assert_eq!(
+        state
+            .processes
+            .list_for_session(&telegram_parent.id)
+            .await
+            .len(),
+        1
+    );
+    assert!(
+        state
+            .processes
+            .list()
+            .await
+            .iter()
+            .any(|process| process.id == telegram_sleep.id
+                && process.status == ProcessStatus::Running)
+    );
+
+    state.processes.kill_session(&parent.id).await;
+    state.processes.kill_session(&telegram_parent.id).await;
+    drop(store);
+    drop(parent);
+    drop(telegram_parent);
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }

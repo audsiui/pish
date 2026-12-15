@@ -378,22 +378,59 @@ textarea {
 }
 
 .pish-bubble-list .ant-bubble-system .ant-bubble-body {
+  flex: 1;
+  align-items: stretch;
   width: 100%;
-  align-items: center;
+  max-width: 100%;
 }
 
-.pish-bubble-list .ant-bubble-system .ant-bubble-content {
-  width: fit-content;
+.pish-bubble-list .ant-bubble-system .ant-bubble-content,
+.pish-bubble-list .pish-bubble-system-content {
+  width: 100%;
   max-width: 100%;
   min-height: 0 !important;
-  padding: 5px 12px !important;
+  padding: 0 !important;
   border: none !important;
-  border-radius: 999px !important;
-  background: var(--surface-2) !important;
-  color: var(--text-secondary) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: inherit !important;
   box-shadow: none !important;
-  font-size: 12.5px;
-  text-align: center;
+  text-align: start;
+}
+
+.system-notice-alert.ant-alert {
+  width: 100%;
+  align-items: flex-start;
+  padding: 10px 14px;
+  border-radius: 14px;
+}
+
+.system-notice-alert .ant-alert-icon {
+  margin-top: 2px;
+}
+
+.system-notice-alert .ant-alert-section {
+  min-width: 0;
+}
+
+.system-notice-alert .ant-alert-description {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.system-notice-body {
+  min-width: 0;
+}
+
+.system-notice-body.is-collapsed {
+  max-height: 168px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 62%, transparent 100%);
+}
+
+.system-notice-body .md {
+  font-size: 13.5px;
 }
 
 .user-message-content {
@@ -403,6 +440,162 @@ textarea {
 .system-message-content {
   width: 100%;
   min-width: 0;
+}
+
+/* ============================ Subagents ============================ */
+
+.subagent-back-btn.ant-btn {
+  flex: none;
+  height: 38px;
+  padding-inline: 8px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.subagents-btn.ant-btn,
+.processes-btn.ant-btn {
+  flex: none;
+  height: 38px;
+  padding-inline: 10px;
+  border-radius: 999px;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.subagents-btn.ant-btn:hover,
+.processes-btn.ant-btn:hover {
+  color: var(--text);
+}
+
+.subagent-strip.ant-card,
+.process-strip.ant-card {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto 8px;
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.subagent-strip-row,
+.process-strip-row {
+  cursor: pointer;
+  padding: 5px 8px;
+  border-radius: 10px;
+  transition: background 150ms ease;
+}
+
+.subagent-strip-row:hover,
+.process-strip-row:hover {
+  background: var(--surface-2);
+}
+
+.subagent-strip-row:focus-visible,
+.process-strip-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.subagent-view {
+  min-height: 0;
+  background: var(--chat-bg);
+}
+
+.subagent-view-scroll {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  padding: 16px 24px 28px;
+  overflow-y: auto;
+}
+
+.subagent-view-inner {
+  width: 100%;
+  max-width: 900px;
+  margin: 0 auto;
+}
+
+.subagent-status-card.ant-card {
+  border-radius: 16px;
+}
+
+.subagent-status-card .ant-card-body {
+  padding: 14px 16px;
+}
+
+.subagent-status-card .ant-descriptions-item-content {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.subagent-live-output {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.subagent-result-collapse.ant-collapse {
+  margin-inline: -4px;
+}
+
+.subagent-result-collapse .ant-collapse-content-box {
+  padding: 4px 8px 0 !important;
+}
+
+.subagent-transcript-head {
+  padding: 2px 2px 0;
+}
+
+.subagent-message-list {
+  width: 100%;
+}
+
+.subagent-message-card.ant-card {
+  border-radius: 14px;
+}
+
+.subagent-message-card .ant-card-body {
+  min-width: 0;
+}
+
+.subagent-empty-card.ant-card {
+  border-style: dashed;
+  border-radius: 14px;
+  background: transparent;
+}
+
+.subagent-roster-item:hover {
+  border-color: var(--border-strong) !important;
+}
+
+.subagent-roster-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.process-roster-item:hover {
+  border-color: var(--border-strong) !important;
+}
+
+.process-roster-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.process-log-output {
+  max-height: 320px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border-radius: 10px;
+  background: var(--code-bg);
+  color: var(--code-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  tab-size: 2;
 }
 
 /* ============================ Composer ============================ */
@@ -926,7 +1119,6 @@ textarea {
 }
 
 .tool-input-command {
-  border-inline-start: 3px solid var(--accent);
   color: var(--text);
 }
 
@@ -1065,7 +1257,8 @@ textarea {
 
 .empty-state {
   width: 100%;
-  max-width: 560px;
+  max-width: 760px;
+  margin-inline: auto;
   padding: 24px 0;
 }
 
@@ -1091,29 +1284,52 @@ textarea {
 
 .empty-prompts {
   width: 100%;
+  max-width: 720px;
 }
 
 .empty-prompts .ant-prompts-title {
+  margin-bottom: 10px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-tertiary);
   letter-spacing: 0.04em;
+  text-align: center;
   text-transform: uppercase;
 }
 
+.empty-prompts .ant-prompts-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  align-items: stretch;
+  justify-content: center;
+  overflow: visible;
+  padding-inline: 0;
+}
+
 .empty-prompts .ant-prompts-item {
-  padding: 11px 13px;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: 13px 14px;
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--surface);
+  text-align: start;
   transition:
     border-color 160ms ease,
-    background 160ms ease;
+    background 160ms ease,
+    transform 160ms ease;
 }
 
 .empty-prompts .ant-prompts-item:hover {
   border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
   background: var(--accent-softer);
+  transform: translateY(-1px);
+}
+
+.empty-prompts .ant-prompts-item-content {
+  width: 100%;
 }
 
 .empty-prompts .ant-prompts-item-label {
@@ -1274,6 +1490,10 @@ textarea {
     max-width: 860px;
   }
 
+  .subagent-view-scroll {
+    padding: 16px 24px 28px;
+  }
+
   .chat-inner {
     max-width: 900px;
   }
@@ -1290,6 +1510,10 @@ textarea {
     padding: 8px 10px;
   }
 
+  .subagent-view-scroll {
+    padding: 10px 12px 24px;
+  }
+
   .cron-body.ant-layout-content {
     padding: 8px;
   }
@@ -1302,6 +1526,27 @@ textarea {
 }
 
 @media (max-width: 640px) {
+  .header-entry-label,
+  .subagent-back-label {
+    display: none;
+  }
+
+  .subagents-btn.ant-btn,
+  .processes-btn.ant-btn,
+  .subagent-back-btn.ant-btn {
+    width: 38px;
+    min-width: 38px;
+    padding-inline: 0;
+  }
+
+  .subagent-status-card .ant-card-body {
+    padding: 12px;
+  }
+
+  .process-log-output {
+    max-height: 240px;
+  }
+
   .pish-bubble-list .ant-bubble-avatar {
     display: none;
   }

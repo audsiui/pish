@@ -21,21 +21,24 @@ use crate::store::{SearchOptions, SearchSort, SessionListScope};
 use crate::turn::{TurnEvent, TurnInput};
 use crate::webui::hub::HubBroadcast;
 use crate::webui::protocol::{
-    ClarifyReason, ConnectParams, ConversationClarifyAnswerParams, ConversationCompactResult,
-    ConversationDiscardResult, ConversationEvent, ConversationEventPayload, ConversationGetResult,
-    ConversationHistoryParams, ConversationHistoryResult, ConversationIdParams,
-    ConversationInterruptResult, ConversationModelSetParams, ConversationModelSetResult,
-    ConversationReasoningSetParams, ConversationReasoningSetResult, ConversationSendParams,
-    ConversationSendResult, ConversationSubscribeParams, ConversationSubscribeResult,
-    ConversationsCreateResult, ConversationsListParams, ConversationsListResult,
-    ConversationsRenameParams, ConversationsRenameResult, ConversationsSearchParams,
-    ConversationsSearchResult, CronJobActionParams, CronListResult, CronRunDetailResult,
-    CronRunGetParams, CronRunsListParams, CronRunsListResult, EventFrame, EventFrameType,
-    GatewayError, GatewayFeatures, GatewayPolicy, HelloAuth, HelloOk, HelloOkType, HelloSnapshot,
-    ModelsListResult, NoticeTone, NotificationMarkReadParams, NotificationsListParams,
-    NotificationsListResult, OkResult, PROTOCOL_VERSION, PendingClarify, QueueRemoveParams,
-    RequestFrame, ResponseFrame, ResponseFrameType, SearchHit, ServerInfo, SkillsListResult,
-    SystemMessage, ToolStatus, UsageInfo,
+    BackgroundProcessInfo, ClarifyReason, ConnectParams, ConversationClarifyAnswerParams,
+    ConversationCompactResult, ConversationDiscardResult, ConversationEvent,
+    ConversationEventPayload, ConversationGetResult, ConversationHistoryParams,
+    ConversationHistoryResult, ConversationIdParams, ConversationInterruptResult,
+    ConversationModelSetParams, ConversationModelSetResult, ConversationReasoningSetParams,
+    ConversationReasoningSetResult, ConversationSendParams, ConversationSendResult,
+    ConversationSubscribeParams, ConversationSubscribeResult, ConversationsCreateResult,
+    ConversationsListParams, ConversationsListResult, ConversationsRenameParams,
+    ConversationsRenameResult, ConversationsSearchParams, ConversationsSearchResult,
+    CronJobActionParams, CronListResult, CronRunDetailResult, CronRunGetParams, CronRunsListParams,
+    CronRunsListResult, EventFrame, EventFrameType, GatewayError, GatewayFeatures, GatewayPolicy,
+    HelloAuth, HelloOk, HelloOkType, HelloSnapshot, ModelsListResult, NoticeTone,
+    NotificationMarkReadParams, NotificationsListParams, NotificationsListResult, OkResult,
+    PROTOCOL_VERSION, PendingClarify, ProcessActionParams, ProcessEntryResult, ProcessLogParams,
+    ProcessLogResult, ProcessWriteParams, ProcessesListParams, ProcessesListResult,
+    QueueRemoveParams, RequestFrame, ResponseFrame, ResponseFrameType, SearchHit, ServerInfo,
+    SkillsListResult, SubagentDetailResult, SubagentGetParams, SubagentsListParams,
+    SubagentsListResult, SystemMessage, ToolStatus, UsageInfo,
 };
 use crate::webui::view;
 
@@ -70,6 +73,13 @@ const METHODS: &[&str] = &[
     "cron.remove",
     "cron.runs.list",
     "cron.run.get",
+    "subagents.list",
+    "subagent.get",
+    "processes.list",
+    "processes.log",
+    "processes.kill",
+    "processes.write",
+    "processes.close",
     "notifications.list",
     "notifications.mark_read",
     "notifications.mark_all_read",
@@ -436,6 +446,13 @@ pub(crate) async fn handle_request(
         "cron.remove" => cron_job_action(state, params, CronAction::Remove).await,
         "cron.runs.list" => list_cron_runs(state, params).await,
         "cron.run.get" => get_cron_run(state, params).await,
+        "subagents.list" => list_subagents(state, params).await,
+        "subagent.get" => get_subagent(state, params).await,
+        "processes.list" => list_processes(state, params).await,
+        "processes.log" => get_process_log(state, params).await,
+        "processes.kill" => kill_process(state, params).await,
+        "processes.write" => write_process(state, params).await,
+        "processes.close" => close_process_stdin(state, params).await,
         "notifications.list" => list_notifications(state, params).await,
         "notifications.mark_read" => mark_notification_read(state, params).await,
         "notifications.mark_all_read" => mark_all_notifications_read(state).await,
@@ -817,6 +834,217 @@ async fn get_cron_run(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         }
     }
     to_json(CronRunDetailResult { run, messages })
+}
+
+async fn require_webui_parent(state: &AppState, id: &str) -> Result<(), GatewayError> {
+    let row = state
+        .sessions
+        .store()
+        .get_session(id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found(id))?;
+    if row.channel != "webui" {
+        return Err(not_found(id));
+    }
+    Ok(())
+}
+
+fn subagent_not_found() -> GatewayError {
+    gateway_error("not_found", "子代理不存在")
+}
+
+async fn list_subagents(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: SubagentsListParams = parse_params(params)?;
+    require_webui_parent(state, &params.conversation_id).await?;
+    let store = state.sessions.store();
+    let delegations = store
+        .list_subagent_delegations(&params.conversation_id)
+        .await
+        .map_err(internal_error)?;
+    let mut entries = Vec::with_capacity(delegations.len());
+    for delegation in delegations {
+        let runs = store
+            .list_subagent_runs(&delegation.delegation_id)
+            .await
+            .map_err(internal_error)?;
+        entries.push((delegation, runs));
+    }
+    let live = state.subagents.list(&params.conversation_id);
+    let mut subagents = Vec::new();
+    for (delegation, runs) in entries {
+        for run in runs {
+            let snapshot = live
+                .iter()
+                .find(|snapshot| snapshot.subagent_id == run.subagent_id);
+            let cached_fallback = store
+                .subagent_child_cached_tokens(&run.child_session_id)
+                .await
+                .map_err(internal_error)?;
+            subagents.push(view::subagent_info(
+                &run,
+                &delegation,
+                snapshot,
+                cached_fallback,
+            ));
+        }
+    }
+    let running_count = subagents
+        .iter()
+        .filter(|subagent| matches!(subagent.status.as_str(), "running" | "stopping"))
+        .count() as u32;
+    let total_count = subagents.len() as u32;
+    to_json(SubagentsListResult {
+        subagents,
+        running_count,
+        total_count,
+    })
+}
+
+async fn get_subagent(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: SubagentGetParams = parse_params(params)?;
+    require_webui_parent(state, &params.conversation_id).await?;
+    let store = state.sessions.store();
+    let run = store
+        .get_subagent_run(&params.subagent_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(subagent_not_found)?;
+    let delegation = store
+        .get_subagent_delegation(&run.delegation_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(subagent_not_found)?;
+    if delegation.parent_session_id != params.conversation_id {
+        return Err(subagent_not_found());
+    }
+    let snapshot = state
+        .subagents
+        .list(&delegation.parent_session_id)
+        .into_iter()
+        .find(|snapshot| snapshot.subagent_id == run.subagent_id);
+    let cached_fallback = store
+        .subagent_child_cached_tokens(&run.child_session_id)
+        .await
+        .map_err(internal_error)?;
+    let subagent = view::subagent_info(&run, &delegation, snapshot.as_ref(), cached_fallback);
+    let page = view::conversation_history_page(
+        store,
+        &run.child_session_id,
+        params.before_seq,
+        Some(params.limit.unwrap_or(50)),
+    )
+    .await
+    .map_err(internal_error)?;
+    to_json(SubagentDetailResult {
+        subagent,
+        messages: page.messages,
+        has_more: page.has_more,
+        next_before_seq: page.next_before_seq,
+    })
+}
+
+fn process_not_found() -> GatewayError {
+    gateway_error("not_found", "后台进程不存在")
+}
+
+fn process_error(err: anyhow::Error) -> GatewayError {
+    let message = format!("{err:#}");
+    if message.contains("未找到后台进程") {
+        process_not_found()
+    } else {
+        gateway_error("process_failed", message)
+    }
+}
+
+async fn list_processes(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ProcessesListParams = parse_params(params)?;
+    require_webui_parent(state, &params.conversation_id).await?;
+    let mut rows = state
+        .processes
+        .list_for_session(&params.conversation_id)
+        .await;
+    rows.sort_by(|left, right| {
+        let left_running = left.status == crate::process::ProcessStatus::Running;
+        let right_running = right.status == crate::process::ProcessStatus::Running;
+        right_running
+            .cmp(&left_running)
+            .then_with(|| right.started_at.cmp(&left.started_at))
+    });
+    let running_count = rows
+        .iter()
+        .filter(|row| row.status == crate::process::ProcessStatus::Running)
+        .count() as u32;
+    let total_count = rows.len() as u32;
+    let processes: Vec<BackgroundProcessInfo> =
+        rows.iter().map(view::background_process_info).collect();
+    to_json(ProcessesListResult {
+        processes,
+        running_count,
+        total_count,
+    })
+}
+
+async fn get_process_log(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ProcessLogParams = parse_params(params)?;
+    require_webui_parent(state, &params.conversation_id).await?;
+    let tail = state
+        .processes
+        .log_tail_for_session(
+            &params.conversation_id,
+            &params.id,
+            params.limit.map(|limit| limit as usize),
+        )
+        .await
+        .map_err(process_error)?;
+    to_json(ProcessLogResult {
+        process: view::background_process_info(&tail.info),
+        output: tail.output,
+        truncated: tail.truncated,
+    })
+}
+
+async fn kill_process(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ProcessActionParams = parse_params(params)?;
+    require_webui_parent(state, &params.conversation_id).await?;
+    let info = state
+        .processes
+        .kill_for_session(&params.conversation_id, &params.id)
+        .await
+        .map_err(process_error)?;
+    to_json(ProcessEntryResult {
+        process: view::background_process_info(&info),
+    })
+}
+
+async fn write_process(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ProcessWriteParams = parse_params(params)?;
+    require_webui_parent(state, &params.conversation_id).await?;
+    if params.data.len() > 64 * 1024 {
+        return Err(gateway_error("invalid_params", "输入内容不能超过 64 KiB"));
+    }
+    state
+        .processes
+        .write_for_session(
+            &params.conversation_id,
+            &params.id,
+            &params.data,
+            params.submit,
+        )
+        .await
+        .map_err(process_error)?;
+    to_json(OkResult { ok: true })
+}
+
+async fn close_process_stdin(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ProcessActionParams = parse_params(params)?;
+    require_webui_parent(state, &params.conversation_id).await?;
+    state
+        .processes
+        .close_for_session(&params.conversation_id, &params.id)
+        .await
+        .map_err(process_error)?;
+    to_json(OkResult { ok: true })
 }
 
 async fn list_notifications(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
