@@ -243,6 +243,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
         ConversationEvent::ToolStarted {
             call_id,
             name,
+            arguments,
             index,
             total,
             ..
@@ -257,7 +258,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
                 name: name.clone(),
                 status: ToolStatus::Running,
                 duration_ms: None,
-                preview: None,
+                arguments: arguments.clone(),
                 index: *index,
                 total: *total,
             });
@@ -267,7 +268,6 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
             name,
             status,
             duration_ms,
-            preview,
             ..
         } => {
             let Some(live) = stream.live.as_mut() else {
@@ -275,11 +275,9 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
             };
             let parts = &mut live.assistant.parts;
             if let Some(AssistantPart::Tool {
-                call_id: part_id,
                 name: part_name,
                 status: part_status,
                 duration_ms: part_duration,
-                preview: part_preview,
                 ..
             }) = parts.iter_mut().find(
                 |part| matches!(part, AssistantPart::Tool { call_id: id, .. } if id == call_id),
@@ -291,8 +289,6 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
                     ToolStatus::Error
                 };
                 *part_duration = Some(*duration_ms);
-                *part_preview = Some(preview.clone());
-                let _ = part_id;
             }
         }
         ConversationEvent::ClarifyRequested { clarify, .. } => {

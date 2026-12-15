@@ -162,6 +162,148 @@ impl Store {
             .collect())
     }
 
+    /// Sequence numbers of the newest visible history-group starts (user or
+    /// summary rows) below `before_seq`, newest first. The WebUI pages by these
+    /// groups so a long tool-call chain is never split across pages.
+    pub async fn load_history_group_starts(
+        &self,
+        session_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<i64>> {
+        let limit = limit.max(1) as i64;
+        let rows = match before_seq {
+            Some(before) => {
+                sqlx::query_scalar(
+                    "SELECT seq FROM messages
+                 WHERE session_id = ? AND archived = 0 AND is_preset = 0
+                   AND role IN ('user', 'summary') AND seq < ?
+                 ORDER BY seq DESC LIMIT ?",
+                )
+                .bind(session_id)
+                .bind(before)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT seq FROM messages
+                 WHERE session_id = ? AND archived = 0 AND is_preset = 0
+                   AND role IN ('user', 'summary')
+                 ORDER BY seq DESC LIMIT ?",
+                )
+                .bind(session_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        Ok(rows)
+    }
+
+    /// Visible active rows in `[min_seq, max_seq)` ordered oldest-first.
+    pub async fn load_visible_messages_range(
+        &self,
+        session_id: &str,
+        min_seq: i64,
+        max_seq: Option<i64>,
+    ) -> Result<Vec<MessageRow>> {
+        let rows = match max_seq {
+            Some(max) => {
+                sqlx::query_as::<_, MessageRow>(
+                    "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                        created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                        reasoning_content, reasoning_carrier, rough_text_tokens, image_count,
+                        is_preset, files_json
+                 FROM messages
+                 WHERE session_id = ? AND archived = 0 AND is_preset = 0
+                   AND seq >= ? AND seq < ?
+                 ORDER BY seq ASC",
+                )
+                .bind(session_id)
+                .bind(min_seq)
+                .bind(max)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, MessageRow>(
+                    "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                        created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                        reasoning_content, reasoning_carrier, rough_text_tokens, image_count,
+                        is_preset, files_json
+                 FROM messages
+                 WHERE session_id = ? AND archived = 0 AND is_preset = 0 AND seq >= ?
+                 ORDER BY seq ASC",
+                )
+                .bind(session_id)
+                .bind(min_seq)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        Ok(rows)
+    }
+
+    /// Latest visible active rows below `before_seq`, returned oldest-first.
+    pub async fn load_visible_messages_before(
+        &self,
+        session_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let limit = limit.max(1) as i64;
+        let mut rows = match before_seq {
+            Some(before) => {
+                sqlx::query_as::<_, MessageRow>(
+                    "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                        created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                        reasoning_content, reasoning_carrier, rough_text_tokens, image_count,
+                        is_preset, files_json
+                 FROM messages
+                 WHERE session_id = ? AND archived = 0 AND is_preset = 0 AND seq < ?
+                 ORDER BY seq DESC LIMIT ?",
+                )
+                .bind(session_id)
+                .bind(before)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, MessageRow>(
+                    "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                        created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                        reasoning_content, reasoning_carrier, rough_text_tokens, image_count,
+                        is_preset, files_json
+                 FROM messages
+                 WHERE session_id = ? AND archived = 0 AND is_preset = 0
+                 ORDER BY seq DESC LIMIT ?",
+                )
+                .bind(session_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub async fn has_visible_messages_before(&self, session_id: &str, seq: i64) -> Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM messages
+             WHERE session_id = ? AND archived = 0 AND is_preset = 0 AND seq < ?
+             LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(seq)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
     /// Older active rows for history pagination; returned oldest-first.
     pub async fn load_messages_before(
         &self,

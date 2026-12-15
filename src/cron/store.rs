@@ -198,6 +198,21 @@ impl CronStore {
         Ok(())
     }
 
+    /// Remove the execution and incident ledger for a deleted job.
+    pub async fn delete_job_ledger(&self, job_id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM cron_executions WHERE job_id = ?")
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM cron_incidents WHERE job_id = ?")
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn set_execution_session(&self, id: &str, session_id: &str) -> Result<()> {
         sqlx::query("UPDATE cron_executions SET session_id = ? WHERE id = ?")
             .bind(session_id)

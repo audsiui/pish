@@ -22,10 +22,10 @@ mod search_tests;
 mod tests;
 
 pub use model::{
-    AdmissionRow, AdmissionStatus, MessageMeta, MessagePreview, MessageRef, MessageRow, NewMessage,
-    NewTodo, NotificationRow, RecoveryReport, SearchNeighbors, SearchOptions, SearchRow,
-    SearchSort, SessionLease, SessionListScope, SessionRow, SessionRuntimeRow, Store,
-    SubmitAdmission, TelegramOutboxRow, TodoRow, UsageTotals,
+    AdmissionRow, AdmissionStatus, ConversationSummaryRow, MessageMeta, MessagePreview, MessageRef,
+    MessageRow, NewMessage, NewTodo, NotificationRow, RecoveryReport, SearchNeighbors,
+    SearchOptions, SearchRow, SearchSort, SessionLease, SessionListScope, SessionRow,
+    SessionRuntimeRow, Store, SubmitAdmission, TelegramOutboxRow, TodoRow, UsageTotals,
 };
 pub use subagent::{SubagentDelegationRow, SubagentRunRow};
 

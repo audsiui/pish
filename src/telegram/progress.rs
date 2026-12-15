@@ -781,6 +781,7 @@ mod tests {
             turn_id: "turn-1".to_string(),
             call_id: "call-1".to_string(),
             name: "read_file".to_string(),
+            arguments: "{}".to_string(),
             index: 0,
             total: 2,
         });
@@ -788,6 +789,7 @@ mod tests {
             turn_id: "turn-1".to_string(),
             call_id: "call-2".to_string(),
             name: "read_file".to_string(),
+            arguments: "{}".to_string(),
             index: 1,
             total: 2,
         });

@@ -944,6 +944,10 @@ async fn tool_batch_parallel_segment_keeps_order() {
             && matches!(&events[1], TurnEvent::ToolStarted { call_id, .. } if call_id == "call-b"),
         "{events:?}"
     );
+    assert!(
+        matches!(&events[0], TurnEvent::ToolStarted { arguments, .. } if arguments.contains("\"path\"")),
+        "{events:?}"
+    );
 
     let tool_rows = harness
         .session

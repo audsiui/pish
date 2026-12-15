@@ -1,26 +1,45 @@
-import { useState, type ReactNode } from 'react';
-import { Button, Input } from 'antd';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  Alert,
+  Avatar,
+  Button,
+  Card,
+  Checkbox,
+  Collapse,
+  Flex,
+  Input,
+  Radio,
+  Spin,
+  Tag,
+  Typography,
+  theme,
+} from 'antd';
 import { Think } from '@ant-design/x';
 import {
   CheckCircleFilled,
-  CheckOutlined,
   ClockCircleOutlined,
   CloseCircleFilled,
   CodeOutlined,
   CopyOutlined,
-  DownOutlined,
+  DeleteOutlined,
   EditOutlined,
   FileTextOutlined,
-  InfoCircleOutlined,
   LoadingOutlined,
+  PaperClipOutlined,
   QuestionCircleOutlined,
   ReadOutlined,
+  SearchOutlined,
   ThunderboltOutlined,
-  WarningOutlined,
 } from '@ant-design/icons';
 import { AttachmentGrid } from './AttachmentGrid';
 import { Markdown } from './Markdown';
-import { formatCost, formatDurationMs, formatTokens } from './format';
+import { ToolInputCard } from './ToolInputCard';
+import {
+  formatCacheHitRate,
+  formatCost,
+  formatDurationMs,
+  formatTokens,
+} from './format';
 import type {
   AssistantMessage,
   ClarifyPart,
@@ -30,13 +49,40 @@ import type {
 } from './types';
 
 const TOOL_META: Record<string, { label: string; icon: ReactNode }> = {
+  terminal: { label: '运行命令', icon: <CodeOutlined /> },
   shell: { label: '运行命令', icon: <CodeOutlined /> },
+  process: { label: '后台进程', icon: <ThunderboltOutlined /> },
   read_file: { label: '读取文件', icon: <ReadOutlined /> },
   write_file: { label: '写入文件', icon: <FileTextOutlined /> },
+  patch: { label: '修改文件', icon: <EditOutlined /> },
+  list_files: { label: '列出文件', icon: <FileTextOutlined /> },
+  search_files: { label: '搜索文件', icon: <SearchOutlined /> },
+  view_image: { label: '查看图片', icon: <FileTextOutlined /> },
+  send_file: { label: '发送文件', icon: <PaperClipOutlined /> },
+  session_search: { label: '搜索会话', icon: <SearchOutlined /> },
+  session_delete: { label: '删除会话', icon: <DeleteOutlined /> },
+  delegate_task: { label: '委派任务', icon: <ThunderboltOutlined /> },
+  cronjob_manage: { label: '计划任务', icon: <ClockCircleOutlined /> },
+  todo_list: { label: '任务清单', icon: <CheckCircleFilled /> },
+  memory: { label: '更新记忆', icon: <FileTextOutlined /> },
+  memory_view: { label: '读取记忆', icon: <ReadOutlined /> },
+  memory_refs_list: { label: '记忆引用', icon: <ReadOutlined /> },
+  memory_ref_manage: { label: '管理记忆引用', icon: <EditOutlined /> },
+  skill_view: { label: '查看技能', icon: <ReadOutlined /> },
+  skills_list: { label: '技能列表', icon: <ReadOutlined /> },
+  skill_manage: { label: '管理技能', icon: <EditOutlined /> },
   clarify: { label: '提问确认', icon: <QuestionCircleOutlined /> },
 };
 
 function ReasoningBlock({ part }: { part: ReasoningPart }) {
+  const [expanded, setExpanded] = useState(part.streaming);
+  const wasStreaming = useRef(part.streaming);
+  useEffect(() => {
+    if (wasStreaming.current && !part.streaming) {
+      setExpanded(false);
+    }
+    wasStreaming.current = part.streaming;
+  }, [part.streaming]);
   const title = part.streaming
     ? '正在思考…'
     : part.durationMs != null
@@ -44,56 +90,108 @@ function ReasoningBlock({ part }: { part: ReasoningPart }) {
       : '已思考';
   return (
     <Think
-      key={part.streaming ? 'live' : 'done'}
       className="reasoning-block"
       title={title}
       loading={part.streaming}
       blink={part.streaming}
-      defaultExpanded={part.streaming}
+      expanded={expanded}
+      onExpand={setExpanded}
       destroyOnHidden={false}
     >
-      <div className="reasoning-text">{part.text || '…'}</div>
+      <Typography.Paragraph
+        className="reasoning-text"
+        style={{ margin: 0, whiteSpace: 'pre-wrap', color: 'inherit' }}
+      >
+        {part.text || '…'}
+      </Typography.Paragraph>
     </Think>
   );
 }
 
 function ToolCard({ part }: { part: ToolPart }) {
+  const { token } = theme.useToken();
   const [open, setOpen] = useState(false);
   const meta = TOOL_META[part.name] ?? { label: part.name, icon: <ThunderboltOutlined /> };
   const statusIcon =
     part.status === 'running' ? (
-      <LoadingOutlined spin />
+      <LoadingOutlined spin style={{ color: token.colorPrimary }} />
     ) : part.status === 'ok' ? (
-      <CheckCircleFilled className="tool-ok" />
+      <CheckCircleFilled style={{ color: token.colorSuccess }} />
     ) : (
-      <CloseCircleFilled className="tool-error" />
+      <CloseCircleFilled style={{ color: token.colorError }} />
     );
   const duration = part.durationMs != null ? formatDurationMs(part.durationMs) : '';
-  const hasPreview = Boolean(part.preview);
+  const argumentsText = part.arguments ?? '';
+  const hasInput = argumentsText.trim().length > 0;
+
+  const header = (
+    <Flex align="center" gap={8} style={{ minWidth: 0 }}>
+      <Avatar
+        shape="square"
+        size={24}
+        icon={meta.icon}
+        style={{
+          flex: 'none',
+          background: token.colorFillTertiary,
+          color: token.colorTextSecondary,
+        }}
+      />
+      <Typography.Text strong style={{ fontSize: 13, flex: 'none' }}>
+        {part.status === 'running' ? `${meta.label}中…` : meta.label}
+      </Typography.Text>
+      <Typography.Text
+        code
+        ellipsis
+        style={{ fontSize: 11, minWidth: 0, flex: '0 1 auto' }}
+      >
+        {part.name}
+      </Typography.Text>
+      <Flex align="center" gap={6} style={{ marginLeft: 'auto', flex: 'none' }}>
+        {duration && (
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            {duration}
+          </Typography.Text>
+        )}
+        {statusIcon}
+      </Flex>
+    </Flex>
+  );
+
+  if (!hasInput) {
+    return (
+      <Card
+        size="small"
+        className={`tool-card tool-${part.status}`}
+        styles={{ body: { padding: '8px 10px' } }}
+      >
+        {header}
+      </Card>
+    );
+  }
 
   return (
-    <div className={`tool-card tool-${part.status}`}>
-      <button
-        type="button"
-        className="tool-head"
-        aria-expanded={hasPreview ? open : undefined}
-        onClick={() => {
-          if (hasPreview) setOpen((value) => !value);
-        }}
-      >
-        <span className="tool-icon">{meta.icon}</span>
-        <span className="tool-label">{part.status === 'running' ? `${meta.label}中…` : meta.label}</span>
-        <code className="tool-name">{part.name}</code>
-        <span className="tool-status">
-          {duration && <span className="tool-duration">{duration}</span>}
-          {statusIcon}
-        </span>
-        {hasPreview && (
-          <DownOutlined className="tool-chevron" rotate={open ? 180 : 0} />
-        )}
-      </button>
-      {open && part.preview && <pre className="tool-preview">{part.preview}</pre>}
-    </div>
+    <Collapse
+      ghost
+      size="small"
+      className={`tool-card tool-${part.status}`}
+      style={{
+        border: `1px solid ${token.colorBorderSecondary}`,
+        borderRadius: token.borderRadiusLG,
+        background: token.colorFillQuaternary,
+      }}
+      activeKey={open ? ['input'] : []}
+      onChange={(keys) => {
+        const active = Array.isArray(keys) ? keys : [keys];
+        setOpen(active.includes('input'));
+      }}
+      items={[
+        {
+          key: 'input',
+          label: header,
+          children: <ToolInputCard name={part.name} argumentsText={argumentsText} />,
+        },
+      ]}
+    />
   );
 }
 
@@ -119,6 +217,7 @@ function ClarifyCard({
   part: ClarifyPart;
   onAnswer: (clarifyId: string, values: string[]) => Promise<void>;
 }) {
+  const { token } = theme.useToken();
   const [selected, setSelected] = useState<number[]>(part.selected ?? []);
   const [otherOpen, setOtherOpen] = useState(false);
   const [otherText, setOtherText] = useState('');
@@ -127,19 +226,27 @@ function ClarifyCard({
   if (part.state === 'settled') {
     const answered = part.reason === 'answered';
     return (
-      <div className={`clarify-card clarify-settled ${answered ? 'is-answered' : ''}`}>
-        <div className="clarify-head">
-          {answered ? <CheckCircleFilled /> : <ClockCircleOutlined />}
-          <span>需要确认</span>
-          {part.total > 1 && (
-            <span className="clarify-step">
-              {part.index}/{part.total}
-            </span>
-          )}
-        </div>
-        <div className="clarify-question">{part.question}</div>
-        <div className="clarify-result">{clarifySettledText(part)}</div>
-      </div>
+      <Card size="small" className={`clarify-card clarify-settled ${answered ? 'is-answered' : ''}`}>
+        <Flex vertical gap={6}>
+          <Flex align="center" gap={6}>
+            {answered ? (
+              <CheckCircleFilled style={{ color: token.colorSuccess }} />
+            ) : (
+              <ClockCircleOutlined style={{ color: token.colorTextTertiary }} />
+            )}
+            <Typography.Text strong>需要确认</Typography.Text>
+            {part.total > 1 && (
+              <Tag style={{ margin: 0 }}>
+                {part.index}/{part.total}
+              </Tag>
+            )}
+          </Flex>
+          <Typography.Text>{part.question}</Typography.Text>
+          <Typography.Text type={answered ? 'success' : 'secondary'}>
+            {clarifySettledText(part)}
+          </Typography.Text>
+        </Flex>
+      </Card>
     );
   }
 
@@ -178,99 +285,101 @@ function ClarifyCard({
   };
 
   return (
-    <div className="clarify-card">
-      <div className="clarify-head">
-        <span className="clarify-icon">
-          <QuestionCircleOutlined />
-        </span>
-        <span>需要你的确认</span>
-        {part.total > 1 && (
-          <span className="clarify-step">
-            {part.index}/{part.total}
-          </span>
-        )}
-      </div>
-      <div className="clarify-question">{part.question}</div>
-      {part.choices && part.choices.length > 0 && (
-        <div className="clarify-choices" role="group" aria-label="选项">
-          {part.choices.map((choice, index) => {
-            const isSelected = selected.includes(index);
-            return (
-              <button
-                key={choice}
-                type="button"
-                disabled={busy}
-                className={`clarify-choice ${isSelected ? 'is-selected' : ''} ${
-                  part.multiSelect ? 'is-multi' : 'is-single'
-                }`}
-                onClick={() => {
-                  if (part.multiSelect) {
-                    toggle(index);
-                  } else {
-                    void submit([choice]);
-                  }
-                }}
-              >
-                {part.multiSelect && (
-                  <span className="clarify-checkbox" aria-hidden="true">
-                    {isSelected ? <CheckOutlined /> : null}
-                  </span>
-                )}
-                <span className="clarify-choice-label">{choice}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-      {part.multiSelect && (
-        <Button
-          block
-          type="primary"
-          size="large"
-          className="clarify-submit"
-          loading={busy}
-          disabled={selected.length === 0}
-          onClick={submitSelected}
-        >
-          提交所选{selected.length > 0 ? `（${selected.length}）` : ''}
-        </Button>
-      )}
-      {otherOpen && (
-        <div className="clarify-other">
-          <Input
-            value={otherText}
-            onChange={(event) => setOtherText(event.target.value)}
-            placeholder="输入你的回答…"
-            size="large"
-            autoFocus
-            onPressEnter={submitOther}
-            disabled={busy}
+    <Card size="small" className="clarify-card">
+      <Flex vertical gap={10}>
+        <Flex align="center" gap={6}>
+          <Avatar
+            shape="square"
+            size={24}
+            icon={<QuestionCircleOutlined />}
+            style={{ background: token.colorPrimaryBg, color: token.colorPrimary }}
           />
+          <Typography.Text strong>需要你的确认</Typography.Text>
+          {part.total > 1 && (
+            <Tag style={{ margin: 0 }}>
+              {part.index}/{part.total}
+            </Tag>
+          )}
+        </Flex>
+        <Typography.Text style={{ fontSize: 14 }}>{part.question}</Typography.Text>
+        {part.choices && part.choices.length > 0 &&
+          (part.multiSelect ? (
+            <Flex vertical gap={8} role="group" aria-label="选项">
+              {part.choices.map((choice, index) => (
+                <Checkbox
+                  key={choice}
+                  checked={selected.includes(index)}
+                  disabled={busy}
+                  onChange={() => toggle(index)}
+                >
+                  {choice}
+                </Checkbox>
+              ))}
+            </Flex>
+          ) : (
+            <Radio.Group
+              disabled={busy}
+              style={{ width: '100%' }}
+              onChange={(event) => void submit([String(event.target.value)])}
+            >
+              <Flex vertical gap={8}>
+                {part.choices.map((choice) => (
+                  <Radio key={choice} value={choice}>
+                    {choice}
+                  </Radio>
+                ))}
+              </Flex>
+            </Radio.Group>
+          ))}
+        {part.multiSelect && (
           <Button
+            block
             type="primary"
             size="large"
             loading={busy}
-            disabled={!otherText.trim()}
-            onClick={submitOther}
+            disabled={selected.length === 0}
+            onClick={submitSelected}
           >
-            发送
+            提交所选{selected.length > 0 ? `（${selected.length}）` : ''}
           </Button>
-        </div>
-      )}
-      <div className="clarify-actions">
-        <Button
-          type="text"
-          icon={<EditOutlined />}
-          onClick={() => setOtherOpen((value) => !value)}
-          disabled={busy}
-        >
-          {otherOpen ? '收起' : '其他…'}
-        </Button>
-        <Button type="text" onClick={() => void submit([])} disabled={busy}>
-          跳过
-        </Button>
-      </div>
-    </div>
+        )}
+        {otherOpen && (
+          <Flex gap={8}>
+            <Input
+              value={otherText}
+              onChange={(event) => setOtherText(event.target.value)}
+              placeholder="输入你的回答…"
+              size="large"
+              autoFocus
+              onPressEnter={submitOther}
+              disabled={busy}
+            />
+            <Button
+              type="primary"
+              size="large"
+              loading={busy}
+              disabled={!otherText.trim()}
+              onClick={submitOther}
+            >
+              发送
+            </Button>
+          </Flex>
+        )}
+        <Flex gap={4}>
+          <Button
+            type="text"
+            icon={<EditOutlined />}
+            onClick={() => setOtherOpen((value) => !value)}
+            disabled={busy}
+          >
+            {otherOpen ? '收起' : '其他…'}
+          </Button>
+          <Button type="text" onClick={() => void submit([])} disabled={busy}>
+            跳过
+          </Button>
+        </Flex>
+      </Flex>
+    </Card>
   );
 }
 
@@ -295,24 +404,36 @@ function UsageFooter({ message }: { message: AssistantMessage }) {
     }
   };
 
+  const cachedTokens = usage.cachedTokens ?? 0;
+  const cacheRateLabel = formatCacheHitRate(cachedTokens, usage.promptTokens);
   return (
-    <div className="ai-footer">
-      <span className="ai-usage" title="本回合用量">
-        {formatTokens(usage.promptTokens)} 输入 · {formatTokens(usage.completionTokens)} 输出 ·{' '}
+    <Flex align="center" justify="space-between" gap={8} className="ai-footer">
+      <Typography.Text
+        type="secondary"
+        className="ai-usage"
+        style={{ fontSize: 11.5 }}
+        title={`本回合用量：输入 ${formatTokens(usage.promptTokens)}，缓存命中 ${formatTokens(
+          cachedTokens,
+        )}（${cacheRateLabel}），输出 ${formatTokens(
+          usage.completionTokens,
+        )}，估算 ${formatCost(usage.costUsd)}`}
+      >
+        {formatTokens(usage.promptTokens)} 输入 · 缓存 {formatTokens(cachedTokens)}（
+        {cacheRateLabel}） · {formatTokens(usage.completionTokens)} 输出 ·{' '}
         {formatCost(usage.costUsd)}
-      </span>
+      </Typography.Text>
       {message.state === 'completed' && text.trim() && (
         <Button
           type="text"
           size="small"
           className="ai-copy-btn"
-          icon={copied ? <CheckOutlined /> : <CopyOutlined />}
+          icon={copied ? <CheckCircleFilled /> : <CopyOutlined />}
           onClick={() => void copy()}
         >
           {copied ? '已复制' : '复制'}
         </Button>
       )}
-    </div>
+    </Flex>
   );
 }
 
@@ -324,7 +445,7 @@ export function AssistantTurn({
   onClarifyAnswer: (clarifyId: string, values: string[]) => Promise<void>;
 }) {
   return (
-    <div className={`ai-turn ai-state-${message.state}`}>
+    <Flex vertical gap={8} className={`ai-turn ai-state-${message.state}`}>
       {message.parts.map((part, index) => {
         if (part.kind === 'reasoning') {
           return <ReasoningBlock key={`reasoning-${index}`} part={part} />;
@@ -334,10 +455,12 @@ export function AssistantTurn({
         }
         if (part.kind === 'notice') {
           return (
-            <div key={`notice-${index}`} className={`inline-notice notice-${part.tone}`}>
-              {part.tone === 'info' ? <InfoCircleOutlined /> : <WarningOutlined />}
-              <span>{part.text}</span>
-            </div>
+            <Alert
+              key={`notice-${index}`}
+              type={part.tone === 'info' ? 'info' : 'warning'}
+              showIcon
+              title={part.text}
+            />
           );
         }
         if (part.kind === 'clarify') {
@@ -359,17 +482,13 @@ export function AssistantTurn({
         );
       })}
       {message.state === 'streaming' && message.parts.length === 0 && (
-        <div className="ai-waiting">
-          <span className="typing-dots" aria-hidden="true">
-            <i />
-            <i />
-            <i />
-          </span>
-          <span>正在准备回复…</span>
-        </div>
+        <Flex align="center" gap={8} className="ai-waiting">
+          <Spin size="small" />
+          <Typography.Text type="secondary">正在准备回复…</Typography.Text>
+        </Flex>
       )}
       <AttachmentGrid attachments={message.attachments} />
       <UsageFooter message={message} />
-    </div>
+    </Flex>
   );
 }

@@ -144,6 +144,53 @@ impl AppState {
         self.telegram_health.lock().expect("lock poisoned").clone()
     }
 
+    /// Remove a cron job together with all of its derived state: run sessions
+    /// and their messages/attachments, execution ledger, incidents, notepad,
+    /// notifications, and generated output files.
+    pub(crate) async fn delete_cron_job(&self, job_id: &str) -> Result<()> {
+        if self.cron.is_running(job_id) {
+            self.cron
+                .cancel_and_wait(job_id, std::time::Duration::from_secs(5))
+                .await;
+        }
+        crate::cron::jobs::remove_job(&self.cron.jobs, job_id)?;
+
+        if let Err(err) = self.cron.store.delete_job_ledger(job_id).await {
+            log::warn!("删除 cron 运行台账失败（{job_id}）: {err:#}");
+        }
+        if let Err(err) = self.cron.store.delete_notepad(job_id).await {
+            log::warn!("删除 cron notepad 失败（{job_id}）: {err:#}");
+        }
+        if let Err(err) = self
+            .sessions
+            .store()
+            .delete_notifications_for_job(job_id)
+            .await
+        {
+            log::warn!("删除 cron 通知失败（{job_id}）: {err:#}");
+        }
+        match self.sessions.store().cron_session_ids_for_job(job_id).await {
+            Ok(session_ids) => {
+                for session_id in session_ids {
+                    if let Err(err) = self.delete_session(&session_id).await {
+                        log::warn!("删除 cron 会话 {session_id} 失败: {err:#}");
+                    }
+                }
+            }
+            Err(err) => log::warn!("查询 cron 会话失败（{job_id}）: {err:#}"),
+        }
+        let output_dir = crate::cron::runner::output_root(&self.paths).join(job_id);
+        if let Err(err) = std::fs::remove_dir_all(&output_dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!(
+                "删除 cron 输出目录失败（{}）: {err:#}",
+                output_dir.display()
+            );
+        }
+        Ok(())
+    }
+
     /// Delete one session, stopping its background subagents first. The registry
     /// owns the cancel tokens and child processes, so every frontend must delete
     /// through here: removing the rows underneath a running child loses its work

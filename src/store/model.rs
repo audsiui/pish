@@ -55,6 +55,20 @@ pub struct SessionRow {
     pub cron_run_id: Option<String>,
 }
 
+/// Lightweight row for the WebUI conversation picker. `preview` is a bounded
+/// SQL slice of the latest visible user/assistant message, fetched in the same
+/// query instead of one follow-up query per session.
+#[derive(Debug, Clone, FromRow, serde::Serialize)]
+pub struct ConversationSummaryRow {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub active_turn: Option<String>,
+    pub preview: String,
+}
+
 #[derive(Debug, Clone, FromRow, serde::Serialize)]
 pub struct NotificationRow {
     pub id: String,

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Button } from 'antd';
+import { Button, Flex, Typography } from 'antd';
 import { Prompts, Welcome } from '@ant-design/x';
 import type { PromptsItemType } from '@ant-design/x';
 import {
@@ -51,7 +51,7 @@ export function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void })
   }));
 
   return (
-    <div className="empty-state">
+    <Flex vertical align="center" gap={18} className="empty-state">
       <Welcome
         variant="borderless"
         icon={<BrandMark size={64} />}
@@ -68,14 +68,16 @@ export function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void })
           if (action) onPrompt(action.prompt);
         }}
       />
-      <div className="empty-note">发送「帮我选一个下一步方案」可以体验 Clarify 选择卡片</div>
-    </div>
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        发送「帮我选一个下一步方案」可以体验 Clarify 选择卡片
+      </Typography.Text>
+    </Flex>
   );
 }
 
 export function NoConversation({ onNew }: { onNew: () => void }) {
   return (
-    <div className="empty-state">
+    <Flex vertical align="center" gap={18} className="empty-state">
       <Welcome
         variant="borderless"
         icon={<BrandMark size={64} />}
@@ -87,6 +89,6 @@ export function NoConversation({ onNew }: { onNew: () => void }) {
           </Button>
         }
       />
-    </div>
+    </Flex>
   );
 }

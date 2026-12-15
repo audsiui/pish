@@ -111,25 +111,29 @@ pub(crate) async fn execute(
             }
             // Move each argument tree into its own future: a read-only batch
             // never needs the parsed arguments again after this point.
-            let mut batch: Vec<(String, String, serde_json::Value)> =
+            let mut batch: Vec<(String, String, String, serde_json::Value)> =
                 Vec::with_capacity(end - index);
             for call in &mut calls[index..end] {
+                let arguments =
+                    serde_json::to_string(&call.args).unwrap_or_else(|_| "{}".to_string());
                 batch.push((
                     call.id.clone(),
                     call.name.clone(),
+                    arguments,
                     std::mem::take(&mut call.args),
                 ));
             }
-            for (offset, (call_id, name, _)) in batch.iter().enumerate() {
+            for (offset, (call_id, name, arguments, _)) in batch.iter().enumerate() {
                 let _ = events.send(TurnEvent::ToolStarted {
                     turn_id: turn_id.to_string(),
                     call_id: call_id.clone(),
                     name: name.clone(),
+                    arguments: arguments.clone(),
                     index: index + offset + 1,
                     total,
                 });
             }
-            let futures = batch.into_iter().map(|(_, name, args)| async move {
+            let futures = batch.into_iter().map(|(_, name, _, args)| async move {
                 let budget = tools::timeout_budget(&name, &args, runtime.clarify_timeout);
                 let started = Instant::now();
                 let outcome =
@@ -253,10 +257,12 @@ async fn persist(runtime: &ToolRuntime, record: &ToolResultRecord) -> Result<()>
 }
 
 fn send_started(events: &TurnEvents, turn_id: &str, call: &ValidCall, index: usize, total: usize) {
+    let arguments = serde_json::to_string(&call.args).unwrap_or_else(|_| "{}".to_string());
     let _ = events.send(TurnEvent::ToolStarted {
         turn_id: turn_id.to_string(),
         call_id: call.id.clone(),
         name: call.name.clone(),
+        arguments,
         index,
         total,
     });

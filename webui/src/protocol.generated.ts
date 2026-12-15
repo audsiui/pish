@@ -18,12 +18,12 @@ export type AssistantPart =
       text: string;
     }
   | {
+      arguments: string;
       callId: string;
       durationMs?: number | null;
       index: number;
       kind: "tool";
       name: string;
-      preview?: string | null;
       status: ToolStatus;
       total: number;
     }
@@ -82,6 +82,7 @@ export type ConversationEvent =
       type: "text_delta";
     }
   | {
+      arguments: string;
       callId: string;
       index: number;
       messageId: string;
@@ -94,7 +95,6 @@ export type ConversationEvent =
       durationMs: number;
       messageId: string;
       name: string;
-      preview: string;
       status: ToolStatus;
       type: "tool_completed";
     }
@@ -179,6 +179,7 @@ export interface ProtocolExport {
   conversation_subscribe_result: ConversationSubscribeResult;
   conversations_create: ConversationsCreateResult;
   conversations_list: ConversationsListResult;
+  conversations_list_params: ConversationsListParams;
   conversations_rename: ConversationsRenameParams;
   conversations_rename_result: ConversationsRenameResult;
   conversations_search: ConversationsSearchParams;
@@ -249,6 +250,7 @@ export interface AssistantMessage {
   usage?: UsageInfo | null;
 }
 export interface UsageInfo {
+  cachedTokens: number;
   completionTokens: number;
   costUsd: number;
   promptTokens: number;
@@ -376,6 +378,11 @@ export interface ConversationsCreateResult {
 }
 export interface ConversationsListResult {
   conversations: ConversationMeta[];
+  hasMore: boolean;
+}
+export interface ConversationsListParams {
+  limit?: number | null;
+  offset?: number | null;
 }
 export interface ConversationsRenameParams {
   id: string;

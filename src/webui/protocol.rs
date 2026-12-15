@@ -12,6 +12,7 @@ pub struct UsageInfo {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub cached_tokens: u64,
     pub cost_usd: f64,
 }
 
@@ -104,8 +105,7 @@ pub enum AssistantPart {
         status: ToolStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        preview: Option<String>,
+        arguments: String,
         index: u32,
         total: u32,
     },
@@ -295,6 +295,7 @@ pub enum ConversationEvent {
         message_id: String,
         call_id: String,
         name: String,
+        arguments: String,
         index: u32,
         total: u32,
     },
@@ -304,7 +305,6 @@ pub enum ConversationEvent {
         name: String,
         status: ToolStatus,
         duration_ms: u64,
-        preview: String,
     },
     ClarifyRequested {
         message_id: String,
@@ -495,10 +495,20 @@ pub struct HelloOk {
     pub policy: GatewayPolicy,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationsListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationsListResult {
     pub conversations: Vec<ConversationMeta>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -887,6 +897,7 @@ pub struct ProtocolExport {
     pub settings: ConversationSettings,
     pub usage: UsageInfo,
     pub skills_list: SkillsListResult,
+    pub conversations_list_params: ConversationsListParams,
     pub conversations_list: ConversationsListResult,
     pub conversations_create: ConversationsCreateResult,
     pub conversations_rename: ConversationsRenameParams,

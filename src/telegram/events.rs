@@ -757,6 +757,7 @@ mod tests {
                     turn_id: "t".to_string(),
                     call_id: "c".to_string(),
                     name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
                     index: 1,
                     total: 1,
                 })

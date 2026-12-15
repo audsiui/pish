@@ -110,6 +110,7 @@ export function applyConversationEvent(
           kind: 'tool',
           callId: event.callId,
           name: event.name,
+          arguments: event.arguments,
           status: 'running',
           index: event.index,
           total: event.total,
@@ -127,7 +128,6 @@ export function applyConversationEvent(
                 name: event.name,
                 status: event.status,
                 durationMs: event.durationMs,
-                preview: event.preview,
               }
             : part,
         ),
@@ -202,6 +202,8 @@ export function applyConversationEvent(
           promptTokens: detail.usage.promptTokens + event.usage.promptTokens,
           completionTokens: detail.usage.completionTokens + event.usage.completionTokens,
           totalTokens: detail.usage.totalTokens + event.usage.totalTokens,
+          cachedTokens:
+            (detail.usage.cachedTokens ?? 0) + (event.usage.cachedTokens ?? 0),
           costUsd: Number((detail.usage.costUsd + event.usage.costUsd).toFixed(5)),
         },
       };

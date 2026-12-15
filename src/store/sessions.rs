@@ -134,6 +134,38 @@ impl Store {
         Ok(rows)
     }
 
+    /// One page of channel conversations with a bounded preview, in a single
+    /// SQL query. Callers request `limit + 1` rows to detect `has_more` without
+    /// a second `COUNT(*)` query.
+    pub async fn list_conversation_summaries(
+        &self,
+        limit: i64,
+        offset: i64,
+        channel: &str,
+    ) -> Result<Vec<ConversationSummaryRow>> {
+        let rows = sqlx::query_as::<_, ConversationSummaryRow>(
+            "SELECT s.id, s.title, s.model, s.created_at, s.updated_at, s.active_turn,
+                    COALESCE((
+                        SELECT substr(m.content, 1, 1000)
+                        FROM messages m
+                        WHERE m.session_id = s.id AND m.archived = 0 AND m.is_preset = 0
+                          AND m.role IN ('user', 'assistant')
+                        ORDER BY m.seq DESC
+                        LIMIT 1
+                    ), '') AS preview
+             FROM sessions s
+             WHERE s.kind <> 'subagent' AND s.kind <> 'cron' AND s.channel = ?
+             ORDER BY s.updated_at DESC, s.id DESC
+             LIMIT ? OFFSET ?",
+        )
+        .bind(channel)
+        .bind(limit.max(1))
+        .bind(offset.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn list_sessions_for_channel(
         &self,
         limit: i64,
@@ -208,6 +240,19 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         Ok(content.unwrap_or_default())
+    }
+
+    /// Sessions created by one cron job, oldest first.
+    pub async fn cron_session_ids_for_job(&self, job_id: &str) -> Result<Vec<String>> {
+        let ids = sqlx::query_scalar(
+            "SELECT id FROM sessions
+             WHERE kind = 'cron' AND cron_job_id = ?
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(job_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
     }
 
     /// Cron session ids beyond the retention window, oldest first.

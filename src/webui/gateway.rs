@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,15 +27,15 @@ use crate::webui::protocol::{
     ConversationInterruptResult, ConversationModelSetParams, ConversationModelSetResult,
     ConversationReasoningSetParams, ConversationReasoningSetResult, ConversationSendParams,
     ConversationSendResult, ConversationSubscribeParams, ConversationSubscribeResult,
-    ConversationsCreateResult, ConversationsListResult, ConversationsRenameParams,
-    ConversationsRenameResult, ConversationsSearchParams, ConversationsSearchResult,
-    CronJobActionParams, CronListResult, CronRunDetailResult, CronRunGetParams, CronRunsListParams,
-    CronRunsListResult, EventFrame, EventFrameType, GatewayError, GatewayFeatures, GatewayPolicy,
-    HelloAuth, HelloOk, HelloOkType, HelloSnapshot, ModelsListResult, NoticeTone,
-    NotificationMarkReadParams, NotificationsListParams, NotificationsListResult, OkResult,
-    PROTOCOL_VERSION, PendingClarify, QueueRemoveParams, RequestFrame, ResponseFrame,
-    ResponseFrameType, SearchHit, ServerInfo, SkillsListResult, SystemMessage, ToolStatus,
-    UsageInfo,
+    ConversationsCreateResult, ConversationsListParams, ConversationsListResult,
+    ConversationsRenameParams, ConversationsRenameResult, ConversationsSearchParams,
+    ConversationsSearchResult, CronJobActionParams, CronListResult, CronRunDetailResult,
+    CronRunGetParams, CronRunsListParams, CronRunsListResult, EventFrame, EventFrameType,
+    GatewayError, GatewayFeatures, GatewayPolicy, HelloAuth, HelloOk, HelloOkType, HelloSnapshot,
+    ModelsListResult, NoticeTone, NotificationMarkReadParams, NotificationsListParams,
+    NotificationsListResult, OkResult, PROTOCOL_VERSION, PendingClarify, QueueRemoveParams,
+    RequestFrame, ResponseFrame, ResponseFrameType, SearchHit, ServerInfo, SkillsListResult,
+    SystemMessage, ToolStatus, UsageInfo,
 };
 use crate::webui::view;
 
@@ -342,7 +342,7 @@ async fn handle_connect(state: &AppState, params: Value) -> Result<Value, Gatewa
             retryable: None,
         });
     }
-    let conversations = view::list_conversations(state)
+    let (conversations, _) = view::list_conversations_page(state, 30, 0)
         .await
         .map_err(internal_error)?;
     let skills = view::skills_list(state);
@@ -383,20 +383,30 @@ pub(crate) async fn handle_request(
     match method {
         "ping" => Ok(json!({ "pong": true })),
         "conversations.list" => {
-            let conversations = view::list_conversations(state)
+            let params: ConversationsListParams = if params.is_null() {
+                ConversationsListParams::default()
+            } else {
+                parse_params(params)?
+            };
+            let limit = params.limit.unwrap_or(30);
+            let offset = params.offset.unwrap_or(0);
+            let (conversations, has_more) = view::list_conversations_page(state, limit, offset)
                 .await
                 .map_err(internal_error)?;
-            to_json(ConversationsListResult { conversations })
+            to_json(ConversationsListResult {
+                conversations,
+                has_more,
+            })
         }
         "conversations.create" => create_conversation(state).await,
         "conversations.delete" => delete_conversation(state, params).await,
         "conversations.rename" => rename_conversation(state, params).await,
         "conversation.get" => {
             let params: ConversationIdParams = parse_params(params)?;
-            let session = require_conversation(state, &params.id).await?;
-            let conversation = view::conversation_detail(state, &session)
+            let conversation = view::conversation_detail_by_id(state, &params.id)
                 .await
-                .map_err(internal_error)?;
+                .map_err(internal_error)?
+                .ok_or_else(|| not_found(&params.id))?;
             to_json(ConversationGetResult { conversation })
         }
         "conversation.subscribe" => subscribe_conversation(state, conn, params).await,
@@ -503,13 +513,13 @@ async fn subscribe_conversation(
     params: Value,
 ) -> Result<Value, GatewayError> {
     let params: ConversationSubscribeParams = parse_params(params)?;
-    let session = require_conversation(state, &params.id).await?;
-    let (latest_seq, replay, replay_gap) =
-        state.webui.subscribe_cursor(&session.id, params.since_seq);
-    let snapshot = view::conversation_detail(state, &session)
+    let snapshot = view::conversation_detail_by_id(state, &params.id)
         .await
-        .map_err(internal_error)?;
-    conn.subscriptions.insert(session.id.clone(), latest_seq);
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found(&params.id))?;
+    let (latest_seq, replay, replay_gap) =
+        state.webui.subscribe_cursor(&params.id, params.since_seq);
+    conn.subscriptions.insert(params.id.clone(), latest_seq);
     to_json(ConversationSubscribeResult {
         snapshot,
         latest_seq,
@@ -625,8 +635,28 @@ async fn discard_conversation(state: &Arc<AppState>, params: Value) -> Result<Va
 
 async fn history_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: ConversationHistoryParams = parse_params(params)?;
-    let session = require_conversation(state, &params.id).await?;
-    let page = view::conversation_history(&session, params.before_seq, params.limit);
+    let allowed = if let Some(session) = state.sessions.peek_cached(&params.id) {
+        session.info().channel == "webui"
+    } else {
+        state
+            .sessions
+            .store()
+            .get_session(&params.id)
+            .await
+            .map_err(internal_error)?
+            .is_some_and(|row| row.channel == "webui")
+    };
+    if !allowed {
+        return Err(not_found(&params.id));
+    }
+    let page = view::conversation_history_page(
+        state.sessions.store(),
+        &params.id,
+        params.before_seq,
+        params.limit,
+    )
+    .await
+    .map_err(internal_error)?;
     to_json(ConversationHistoryResult {
         messages: page.messages,
         has_more: page.has_more,
@@ -712,17 +742,10 @@ async fn cron_job_action(
                 .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
         }
         CronAction::Remove => {
-            if state.cron.is_running(&job.id) {
-                state
-                    .cron
-                    .cancel_and_wait(&job.id, Duration::from_secs(5))
-                    .await;
-            }
-            crate::cron::jobs::remove_job(jobs, &job.id)
+            state
+                .delete_cron_job(&job.id)
+                .await
                 .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;
-            if let Err(err) = state.cron.store.delete_notepad(&job.id).await {
-                log::warn!("删除 cron notepad 失败（{}）: {err:#}", job.id);
-            }
         }
     }
     to_json(OkResult { ok: true })
@@ -801,7 +824,8 @@ async fn list_notifications(state: &Arc<AppState>, params: Value) -> Result<Valu
     let limit = params.limit.unwrap_or(50).clamp(1, 200) as i64;
     let offset = params.offset.unwrap_or(0).min(10_000) as i64;
     let store = state.sessions.store();
-    let rows = store
+    let jobs = webui_cron_jobs(state)?;
+    let mut rows = store
         .list_notifications(
             ChannelKind::WebUi.as_str(),
             limit,
@@ -810,6 +834,23 @@ async fn list_notifications(state: &Arc<AppState>, params: Value) -> Result<Valu
         )
         .await
         .map_err(internal_error)?;
+    let mut orphan_jobs = HashSet::new();
+    rows.retain(|row| match row.source_job_id.as_deref() {
+        Some(job_id) if row.kind.starts_with("cron_") => {
+            if jobs.contains_key(job_id) {
+                true
+            } else {
+                orphan_jobs.insert(job_id.to_string());
+                false
+            }
+        }
+        _ => true,
+    });
+    for job_id in orphan_jobs {
+        if let Err(err) = store.delete_notifications_for_job(&job_id).await {
+            log::warn!("清理失效通知失败（{job_id}）: {err:#}");
+        }
+    }
     let notifications = rows.iter().map(view::notification_info).collect();
     let unread_count = store
         .unread_notification_count(ChannelKind::WebUi.as_str())
@@ -1216,6 +1257,7 @@ async fn run_turn_bridge(
                 turn_id,
                 call_id,
                 name,
+                arguments,
                 index,
                 total,
             } if started && name != "clarify" => {
@@ -1228,6 +1270,7 @@ async fn run_turn_bridge(
                         message_id,
                         call_id,
                         name,
+                        arguments,
                         index: index as u32,
                         total: total as u32,
                     },
@@ -1239,7 +1282,7 @@ async fn run_turn_bridge(
                 name,
                 status,
                 duration_ms,
-                preview,
+                preview: _,
             } if started && name != "clarify" => {
                 let message_id = assistant_message_id
                     .clone()
@@ -1257,7 +1300,6 @@ async fn run_turn_bridge(
                         name,
                         status,
                         duration_ms,
-                        preview,
                     },
                 );
             }
@@ -1329,6 +1371,7 @@ async fn run_turn_bridge(
                             prompt_tokens: usage.prompt_tokens,
                             completion_tokens: usage.completion_tokens,
                             total_tokens: usage.total_tokens,
+                            cached_tokens: usage.cached_tokens,
                             cost_usd: estimated_cost_usd,
                         },
                     },

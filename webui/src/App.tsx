@@ -1,12 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   App as AntdApp,
+  Avatar,
   Badge,
   Button,
+  Card,
   Drawer,
+  Flex,
+  Image,
   Input,
+  Layout,
   Modal,
+  Space,
   Spin,
+  Tag,
+  Typography,
   theme as antdTheme,
 } from 'antd';
 import type { ThemeConfig } from 'antd';
@@ -22,7 +31,6 @@ import {
   SendOutlined,
   SettingOutlined,
   StopOutlined,
-  WarningOutlined,
 } from '@ant-design/icons';
 import zhCN from 'antd/locale/zh_CN';
 import zhCNX from '@ant-design/x/locale/zh_CN';
@@ -35,6 +43,7 @@ import { EmptyState, NoConversation } from './EmptyState';
 import { Markdown } from './Markdown';
 import { NotificationsDrawer } from './NotificationsDrawer';
 import { SettingsDrawer } from './SettingsDrawer';
+import { UiLoadingState } from './UiState';
 import { applyConversationEvent } from './conversationState';
 import { GatewayBackend } from './gatewayBackend';
 import { LoginView } from './LoginView';
@@ -50,6 +59,8 @@ import type {
 
 const backend = new GatewayBackend();
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const CONVERSATION_PAGE_SIZE = 30;
+const HISTORY_PAGE_SIZE = 20;
 
 const FONT_FAMILY =
   '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
@@ -66,6 +77,10 @@ function readInitialDark(): boolean {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function isNotFoundError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'not_found';
 }
 
 export default function App() {
@@ -120,6 +135,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [authState, setAuthState] = useState<'checking' | 'login' | 'ready'>('checking');
   const [booted, setBooted] = useState(false);
   const [conversations, setConversations] = useState<ConversationMeta[]>([]);
+  const [conversationsHasMore, setConversationsHasMore] = useState(false);
+  const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [view, setView] = useState<'chat' | 'cron'>('chat');
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
@@ -207,6 +224,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         );
         setUnreadCount((prev) => Math.max(0, prev - 1));
       } catch (error) {
+        if (isNotFoundError(error)) {
+          setNotifications((prev) => prev.filter((entry) => entry.id !== item.id));
+          setNotificationsOpen(false);
+          void refreshNotifications();
+          return;
+        }
         message.error(errorText(error));
       }
     }
@@ -340,16 +363,27 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
 
     void (async () => {
       try {
-        const list = await backend.listConversations();
-        const loadedSkills = await backend.listSkills();
+        const result = await backend.listConversations({
+          limit: CONVERSATION_PAGE_SIZE,
+          offset: 0,
+        });
         if (disposed) return;
-        setConversations(list);
-        setSkills(loadedSkills);
-        setActiveId((current) => current ?? list[0]?.id ?? null);
+        setConversations(result.conversations);
+        setConversationsHasMore(result.hasMore);
+        setActiveId((current) => current ?? result.conversations[0]?.id ?? null);
       } catch (error) {
         if (!disposed) message.error(errorText(error));
       } finally {
         if (!disposed) setBooted(true);
+      }
+    })();
+
+    void (async () => {
+      try {
+        const loadedSkills = await backend.listSkills();
+        if (!disposed) setSkills(loadedSkills);
+      } catch (error) {
+        if (!disposed) message.error(errorText(error));
       }
     })();
 
@@ -434,7 +468,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       focusLoadingRef.current = true;
       void (async () => {
         try {
-          const page = await backend.loadHistory(sessionId, beforeSeq, 40);
+          const page = await backend.loadHistory(sessionId, beforeSeq, HISTORY_PAGE_SIZE);
           setDetail((prev) => {
             if (!prev || prev.meta.id !== sessionId) return prev;
             const existing = new Set(prev.messages.map((item) => item.id));
@@ -492,6 +526,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     setActiveId(null);
     setView('chat');
     setDetail(null);
+    setConversations([]);
+    setConversationsHasMore(false);
     setNotifications([]);
     setUnreadCount(0);
     setAuthState('ready');
@@ -501,8 +537,10 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     return (
       <div className="login-screen">
         <div className="center-state">
-          <Spin size="large" />
-          <span>正在连接 pish daemon…</span>
+          <UiLoadingState
+            title="正在连接 pish daemon…"
+            description="建立本地 WebSocket 安全会话"
+          />
         </div>
       </div>
     );
@@ -536,6 +574,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setSidebarOpen(false);
       setDetail(null);
       setActiveId(meta.id);
+      setBooted(true);
     } catch (error) {
       message.error(errorText(error));
     }
@@ -694,12 +733,36 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
   };
 
+  const loadMoreConversations = async () => {
+    if (loadingMoreConversations || !conversationsHasMore) return;
+    setLoadingMoreConversations(true);
+    try {
+      const result = await backend.listConversations({
+        limit: CONVERSATION_PAGE_SIZE,
+        offset: conversations.length,
+      });
+      setConversations((prev) => {
+        const existing = new Set(prev.map((item) => item.id));
+        return [...prev, ...result.conversations.filter((item) => !existing.has(item.id))];
+      });
+      setConversationsHasMore(result.hasMore);
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setLoadingMoreConversations(false);
+    }
+  };
+
   const handleLoadOlder = async () => {
     if (!activeId || !detail?.hasMore || detail.nextBeforeSeq == null || loadingHistory) return;
     setLoadingHistory(true);
     const conversationId = activeId;
     try {
-      const page = await backend.loadHistory(conversationId, detail.nextBeforeSeq, 40);
+      const page = await backend.loadHistory(
+        conversationId,
+        detail.nextBeforeSeq,
+        HISTORY_PAGE_SIZE,
+      );
       setDetail((prev) => {
         if (!prev || prev.meta.id !== conversationId) return prev;
         const existing = new Set(prev.messages.map((item) => item.id));
@@ -790,10 +853,20 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             key: item.id,
             role: 'user',
             content: (
-              <div className="user-message-content" data-message-id={item.id}>
-                <div className="user-message-text">{item.text}</div>
+              <Flex
+                vertical
+                gap={6}
+                className="user-message-content"
+                data-message-id={item.id}
+              >
+                <Typography.Text
+                  className="user-message-text"
+                  style={{ color: 'inherit', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
+                >
+                  {item.text}
+                </Typography.Text>
                 <AttachmentGrid attachments={item.attachments} compact />
-              </div>
+              </Flex>
             ),
           };
         }
@@ -802,9 +875,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             key: item.id,
             role: 'system',
             content: (
-              <div className="system-message-content" data-message-id={item.id}>
+              <Flex className="system-message-content" data-message-id={item.id}>
                 <Markdown text={item.text} />
-              </div>
+              </Flex>
             ),
           };
         }
@@ -821,8 +894,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     : [];
 
   return (
-    <div className="pish-app">
-      <aside className="desktop-sidebar">
+    <Layout className="pish-app" hasSider>
+      <Layout.Sider
+        className="desktop-sidebar"
+        width={304}
+        theme={dark ? 'dark' : 'light'}
+        style={{ background: 'var(--sidebar-bg)' }}
+      >
         <ConversationSidebar
           conversations={conversations}
           activeId={activeId}
@@ -835,8 +913,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           onToggleDark={onToggleDark}
           onSearch={(query) => backend.search(query)}
           onSelectSearchHit={handleSearchHit}
+          hasMore={conversationsHasMore}
+          loadingMore={loadingMoreConversations}
+          onLoadMore={loadMoreConversations}
         />
-      </aside>
+      </Layout.Sider>
 
       <Drawer
         placement="left"
@@ -863,106 +944,145 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           onClose={() => setSidebarOpen(false)}
           onSearch={(query) => backend.search(query)}
           onSelectSearchHit={handleSearchHit}
+          hasMore={conversationsHasMore}
+          loadingMore={loadingMoreConversations}
+          onLoadMore={loadMoreConversations}
         />
       </Drawer>
 
-      <main className="pish-main">
-        <header className="chat-header">
-          <Button
-            className="menu-btn icon-btn"
-            type="text"
-            shape="circle"
-            icon={<MenuOutlined />}
-            aria-label="打开会话列表"
-            onClick={() => setSidebarOpen(true)}
-          />
-          {view === 'cron' ? (
-            <div className="chat-title-block">
-              <h1 className="chat-title">计划任务</h1>
-              <div className="chat-subtitle">WebUI 独立调度 · 仅 WebUI 任务</div>
-            </div>
-          ) : detail ? (
-            <div className="chat-title-block">
-              <h1 className="chat-title">{detail.meta.title || '新会话'}</h1>
-              <div className="chat-subtitle">
-                <span className="model-label">{detail.meta.model}</span>
-                <span className="dot-sep">·</span>
-                <span>
-                  {detail.paused
-                    ? '队列已暂停'
-                    : detail.running
-                      ? '运行中'
-                      : 'WebUI 独立会话'}
-                </span>
-              </div>
-            </div>
-          ) : (
-            <div className="chat-title-block">
-              <h1 className="chat-title">pish</h1>
-              <div className="chat-subtitle">WebUI</div>
-            </div>
-          )}
-          <div className="chat-header-actions">
-            {view === 'chat' && detail?.running && (
-              <Button
-                className="stop-btn"
-                danger
-                size="small"
-                icon={<StopOutlined />}
-                onClick={() => void handleStop()}
-              >
-                停止
-              </Button>
-            )}
-            <Badge count={unreadCount} size="small" overflowCount={99}>
-              <Button
-                className="icon-btn"
-                type="text"
-                shape="circle"
-                icon={<BellOutlined />}
-                aria-label="通知"
-                onClick={() => setNotificationsOpen(true)}
-              />
-            </Badge>
-            {view === 'chat' && detail && (
-              <Button
-                className="icon-btn"
-                type="text"
-                shape="circle"
-                icon={<SettingOutlined />}
-                aria-label="会话设置"
-                onClick={() => setSettingsOpen(true)}
-              />
-            )}
-          </div>
-        </header>
+      <Layout className="pish-main">
+        <Layout.Header className="chat-header">
+          <Flex align="center" gap={8} style={{ width: '100%', minWidth: 0 }}>
+            <Button
+              className="menu-btn icon-btn"
+              type="text"
+              shape="circle"
+              icon={<MenuOutlined />}
+              aria-label="打开会话列表"
+              onClick={() => setSidebarOpen(true)}
+            />
+            <Flex vertical gap={0} flex={1} style={{ minWidth: 0 }}>
+              {view === 'cron' ? (
+                <>
+                  <Typography.Title
+                    level={5}
+                    className="chat-title"
+                    ellipsis
+                    style={{ margin: 0 }}
+                  >
+                    计划任务
+                  </Typography.Title>
+                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
+                    WebUI 独立调度 · 仅 WebUI 任务
+                  </Typography.Text>
+                </>
+              ) : detail ? (
+                <>
+                  <Typography.Title
+                    level={5}
+                    className="chat-title"
+                    ellipsis
+                    style={{ margin: 0 }}
+                  >
+                    {detail.meta.title || '新会话'}
+                  </Typography.Title>
+                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
+                    {detail.meta.model} ·{' '}
+                    {detail.paused
+                      ? '队列已暂停'
+                      : detail.running
+                        ? '运行中'
+                        : 'WebUI 独立会话'}
+                  </Typography.Text>
+                </>
+              ) : (
+                <>
+                  <Typography.Title
+                    level={5}
+                    className="chat-title"
+                    ellipsis
+                    style={{ margin: 0 }}
+                  >
+                    pish
+                  </Typography.Title>
+                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                    WebUI
+                  </Typography.Text>
+                </>
+              )}
+            </Flex>
+            <Space className="chat-header-actions" size={6} align="center" style={{ flex: 'none' }}>
+              {view === 'chat' && detail?.running && (
+                <Button
+                  className="stop-btn"
+                  danger
+                  size="small"
+                  icon={<StopOutlined />}
+                  onClick={() => void handleStop()}
+                >
+                  停止
+                </Button>
+              )}
+              <Badge count={unreadCount} size="small" overflowCount={99} offset={[-2, 4]}>
+                <Button
+                  className="icon-btn"
+                  type="text"
+                  shape="circle"
+                  icon={<BellOutlined />}
+                  aria-label="通知"
+                  onClick={() => {
+                    setNotificationsOpen(true);
+                    void refreshNotifications();
+                  }}
+                />
+              </Badge>
+              {view === 'chat' && detail && (
+                <Button
+                  className="icon-btn"
+                  type="text"
+                  shape="circle"
+                  icon={<SettingOutlined />}
+                  aria-label="会话设置"
+                  onClick={() => setSettingsOpen(true)}
+                />
+              )}
+            </Space>
+          </Flex>
+        </Layout.Header>
 
-        <section className={view === 'cron' ? 'cron-body' : 'chat-body'}>
+        <Layout.Content className={view === 'cron' ? 'cron-body' : 'chat-body'}>
           {view === 'cron' ? (
             <CronView
               backend={backend}
               openRunId={pendingCronRunId}
               onOpenRunConsumed={() => setPendingCronRunId(null)}
-              onOpenConversation={(id) => selectConversation(id)}
+              onJobRemoved={() => void refreshNotifications()}
+              onRunUnavailable={() => void refreshNotifications()}
+              onOpenChat={() => {
+                setView('chat');
+                setSidebarOpen(false);
+              }}
               onError={(msg) => message.error(msg)}
             />
           ) : !detail ? (
             activeId || !booted ? (
-              <div className="center-state">
-                <Spin size="large" />
-                <span>正在加载会话…</span>
-              </div>
+              <Flex flex={1} align="center" justify="center" className="center-state">
+                <UiLoadingState
+                  title="正在加载会话…"
+                  description="仅加载最新一页消息，更多历史按需加载"
+                />
+              </Flex>
             ) : (
               <NoConversation onNew={() => void handleNewConversation()} />
             )
           ) : detail.messages.length === 0 ? (
-            <div className="empty-wrap">
+            <Flex flex={1} align="center" justify="center" className="empty-wrap">
               <EmptyState onPrompt={(prompt) => void sendText(prompt)} />
-            </div>
+            </Flex>
           ) : (
-            <div className="chat-inner">
+            <Flex vertical flex={1} className="chat-inner">
               {detail.hasMore && (
-                <div className="history-more">
+                <Flex justify="center" className="history-more">
                   <Button
                     size="small"
                     loading={loadingHistory}
@@ -970,7 +1090,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   >
                     加载更早消息
                   </Button>
-                </div>
+                </Flex>
               )}
               <Bubble.List
                 className="pish-bubble-list"
@@ -978,12 +1098,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 items={bubbleItems}
                 role={bubbleRole}
               />
-            </div>
+            </Flex>
           )}
-        </section>
+        </Layout.Content>
 
         {view === 'chat' && detail && (
-          <footer
+          <Layout.Footer
             className="composer-area"
             onDragOver={(event) => {
               if (event.dataTransfer.types.includes('Files')) event.preventDefault();
@@ -996,25 +1116,35 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             }}
           >
             {detail.paused && (
-              <div className="paused-banner" role="alert">
-                <WarningOutlined />
-                <span>上一回合未正常结束，队列已暂停。</span>
-                <Button
-                  size="small"
-                  danger
-                  loading={discarding}
-                  onClick={() => void handleDiscard()}
-                >
-                  丢弃未知回合
-                </Button>
-              </div>
+              <Alert
+                className="paused-banner"
+                type="warning"
+                showIcon
+                title="队列已暂停"
+                description="上一回合未正常结束，请先丢弃未知回合后再继续。"
+                action={
+                  <Button
+                    size="small"
+                    danger
+                    loading={discarding}
+                    onClick={() => void handleDiscard()}
+                  >
+                    丢弃未知回合
+                  </Button>
+                }
+              />
             )}
             {detail.queue.length > 0 && (
-              <div className="queue-strip">
-                <div className="queue-head">
-                  <span className="queue-title">
-                    <ClockCircleOutlined /> 排队中（{detail.queue.length}）
-                  </span>
+              <Card
+                size="small"
+                className="queue-strip"
+                title={
+                  <Space size={6}>
+                    <ClockCircleOutlined />
+                    <span>排队中（{detail.queue.length}）</span>
+                  </Space>
+                }
+                extra={
                   <Button
                     type="link"
                     size="small"
@@ -1022,60 +1152,77 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   >
                     清空
                   </Button>
-                </div>
-                <div className="queue-list">
+                }
+                styles={{ body: { padding: '6px 12px' } }}
+              >
+                <Flex vertical gap={4} className="queue-list">
                   {detail.queue.map((item, index) => (
-                    <div className="queue-item" key={item.id}>
-                      <span className="queue-index">{index + 1}</span>
-                      <span className="queue-text">{item.text}</span>
+                    <Flex align="center" gap={8} className="queue-item" key={item.id}>
+                      <Avatar size={20} shape="square" style={{ fontSize: 11, flex: 'none' }}>
+                        {index + 1}
+                      </Avatar>
+                      <Typography.Text
+                        ellipsis
+                        className="queue-text"
+                        title={item.text}
+                        style={{ flex: 1, minWidth: 0, fontSize: 12.5 }}
+                      >
+                        {item.text}
+                      </Typography.Text>
                       <Button
                         type="text"
                         size="small"
-                        className="queue-remove"
                         icon={<CloseOutlined />}
                         aria-label="取消排队"
                         onClick={() => void handleRemoveQueueItem(item.id)}
                       />
-                    </div>
+                    </Flex>
                   ))}
-                </div>
-              </div>
+                </Flex>
+              </Card>
             )}
             {(stagedAttachments.length > 0 || uploading > 0) && (
-              <div className="composer-attachments">
+              <Flex wrap="wrap" gap={6} className="composer-attachments">
                 {stagedAttachments.map((attachment) => (
-                  <div
-                    className={`attachment-chip ${
-                      attachment.kind === 'image' ? 'is-image' : ''
-                    }`}
+                  <Tag
                     key={attachment.id}
+                    closable
+                    icon={attachment.kind === 'image' ? undefined : <FileOutlined />}
+                    onClose={() =>
+                      setStagedAttachments((prev) =>
+                        prev.filter((item) => item.id !== attachment.id),
+                      )
+                    }
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      margin: 0,
+                      maxWidth: 260,
+                      paddingBlock: 4,
+                    }}
                   >
                     {attachment.kind === 'image' ? (
-                      <img src={attachment.url} alt={attachment.name} />
-                    ) : (
-                      <FileOutlined />
-                    )}
-                    <span className="attachment-chip-name">{attachment.name}</span>
-                    <button
-                      type="button"
-                      className="attachment-chip-remove"
-                      aria-label={`移除 ${attachment.name}`}
-                      onClick={() =>
-                        setStagedAttachments((prev) =>
-                          prev.filter((item) => item.id !== attachment.id),
-                        )
-                      }
-                    >
-                      <CloseOutlined />
-                    </button>
-                  </div>
+                      <Image
+                        src={attachment.url}
+                        alt={attachment.name}
+                        width={22}
+                        height={22}
+                        preview={false}
+                        style={{ objectFit: 'cover', borderRadius: 4 }}
+                      />
+                    ) : null}
+                    <Typography.Text ellipsis style={{ maxWidth: 170, fontSize: 12 }}>
+                      {attachment.name}
+                    </Typography.Text>
+                  </Tag>
                 ))}
                 {uploading > 0 && (
-                  <div className="attachment-chip is-uploading">
-                    <Spin size="small" /> 上传中（{uploading}）
-                  </div>
+                  <Tag icon={<Spin size="small" />} style={{ margin: 0 }}>
+                    上传中（{uploading}）
+                  </Tag>
                 )}
-              </div>
+              </Flex>
             )}
             <div className="composer-inner">
               <input
@@ -1137,7 +1284,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   </>
                 )}
               />
-              <div className="composer-hint">
+              <Typography.Text
+                type="secondary"
+                className="composer-hint"
+                style={{ display: 'block', marginTop: 6, fontSize: 11.5, textAlign: 'center' }}
+              >
                 {detail.pendingClarify
                   ? '请先在上方卡片中回答或跳过'
                   : uploading > 0
@@ -1147,9 +1298,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                       : detail.running
                         ? '回合运行中 · 新消息会进入排队'
                         : 'Enter 发送 · Shift+Enter 换行 · 支持拖拽/粘贴图片和文件'}
-              </div>
+              </Typography.Text>
             </div>
-          </footer>
+          </Layout.Footer>
         )}
 
         <SettingsDrawer
@@ -1171,7 +1322,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             }
           }}
         />
-      </main>
+      </Layout>
 
       <NotificationsDrawer
         open={notificationsOpen}
@@ -1203,6 +1354,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           autoFocus
         />
       </Modal>
-    </div>
+    </Layout>
   );
 }

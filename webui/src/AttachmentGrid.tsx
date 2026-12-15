@@ -1,5 +1,5 @@
 import { DownloadOutlined, FileOutlined, FileImageOutlined } from '@ant-design/icons';
-import { Image } from 'antd';
+import { Avatar, Card, Flex, Image, Typography, theme } from 'antd';
 import type { AttachmentInfo } from './types';
 
 function formatBytes(bytes: number): string {
@@ -16,50 +16,94 @@ export function AttachmentGrid({
   attachments?: AttachmentInfo[];
   compact?: boolean;
 }) {
+  const { token } = theme.useToken();
   if (!attachments || attachments.length === 0) return null;
   return (
-    <div className={`attachment-grid ${compact ? 'attachment-grid-compact' : ''}`}>
+    <Flex
+      wrap="wrap"
+      gap={8}
+      className={`attachment-grid ${compact ? 'attachment-grid-compact' : ''}`}
+    >
       {attachments.map((attachment) => {
         if (attachment.kind === 'image') {
           return (
-            <div className="attachment-image-card" key={attachment.id}>
-              <Image
-                className="attachment-image"
-                src={attachment.url}
-                alt={attachment.name}
-                width={compact ? 96 : 148}
-                preview={{ mask: '查看' }}
-              />
-              <div className="attachment-caption">
-                <span className="attachment-name">{attachment.name}</span>
-                {attachment.size > 0 && (
-                  <span className="attachment-size">{formatBytes(attachment.size)}</span>
-                )}
-              </div>
-            </div>
+            <Card
+              key={attachment.id}
+              size="small"
+              className="attachment-image-card"
+              style={{ width: compact ? 112 : 164 }}
+              styles={{ body: { padding: 6 } }}
+            >
+              <Flex vertical gap={6}>
+                <Image
+                  className="attachment-image"
+                  src={attachment.url}
+                  alt={attachment.name}
+                  width={compact ? 98 : 150}
+                  style={{ borderRadius: token.borderRadius, objectFit: 'cover' }}
+                  preview={{ mask: '查看' }}
+                />
+                <Flex vertical gap={0}>
+                  <Typography.Text ellipsis={{ tooltip: attachment.name }} style={{ fontSize: 12 }}>
+                    {attachment.name}
+                  </Typography.Text>
+                  {attachment.size > 0 && (
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      {formatBytes(attachment.size)}
+                    </Typography.Text>
+                  )}
+                </Flex>
+              </Flex>
+            </Card>
           );
         }
         return (
           <a
-            className="attachment-file-card"
             key={attachment.id}
             href={attachment.url}
             download={attachment.name}
             title={`下载 ${attachment.name}`}
+            style={{ color: 'inherit', textDecoration: 'none' }}
           >
-            <span className="attachment-file-icon">
-              {attachment.mime.startsWith('image/') ? <FileImageOutlined /> : <FileOutlined />}
-            </span>
-            <span className="attachment-file-body">
-              <span className="attachment-name">{attachment.name}</span>
-              <span className="attachment-meta">
-                {attachment.mime} · {formatBytes(attachment.size)}
-              </span>
-            </span>
-            <DownloadOutlined className="attachment-download-icon" />
+            <Card
+              size="small"
+              hoverable
+              className="attachment-file-card"
+              style={{ width: compact ? 220 : 280 }}
+              styles={{ body: { padding: '8px 10px' } }}
+            >
+              <Flex align="center" gap={10}>
+                <Avatar
+                  shape="square"
+                  size={34}
+                  icon={
+                    attachment.mime.startsWith('image/') ? (
+                      <FileImageOutlined />
+                    ) : (
+                      <FileOutlined />
+                    )
+                  }
+                  style={{
+                    background: token.colorFillTertiary,
+                    color: token.colorTextSecondary,
+                    flex: 'none',
+                  }}
+                />
+                <Flex vertical gap={0} flex={1} style={{ minWidth: 0 }}>
+                  <Typography.Text ellipsis={{ tooltip: attachment.name }} style={{ fontSize: 13 }}>
+                    {attachment.name}
+                  </Typography.Text>
+                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11 }}>
+                    {attachment.mime}
+                    {attachment.size > 0 ? ` · ${formatBytes(attachment.size)}` : ''}
+                  </Typography.Text>
+                </Flex>
+                <DownloadOutlined style={{ color: token.colorTextTertiary, flex: 'none' }} />
+              </Flex>
+            </Card>
           </a>
         );
       })}
-    </div>
+    </Flex>
   );
 }

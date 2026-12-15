@@ -9,7 +9,7 @@ use crate::cron::store::ExecutionRow;
 use crate::daemon::AppState;
 use crate::reasoning::ReasoningLevel;
 use crate::session::Session;
-use crate::store::{MessageRow, NotificationRow, SessionListScope};
+use crate::store::{MessageRow, NotificationRow, Store};
 use crate::webui::protocol::{
     AssistantMessage, AssistantPart, AssistantRole, AssistantState, AttachmentInfo, AttachmentKind,
     ChatMessage, ClarifyReason, ClarifyState, ConversationDetail, ConversationMeta,
@@ -19,7 +19,7 @@ use crate::webui::protocol::{
 
 /// Groups of raw rows rendered as one logical chat turn; the initial snapshot
 /// and "load older" both page by groups so a tool-call chain is never split.
-pub const HISTORY_PAGE_GROUPS: usize = 40;
+pub const HISTORY_PAGE_GROUPS: usize = 20;
 const HISTORY_PAGE_MAX_GROUPS: usize = 200;
 
 pub struct HistoryPage {
@@ -201,18 +201,20 @@ fn assistant_attachments(row: &MessageRow) -> Vec<AttachmentInfo> {
         .collect()
 }
 
-pub async fn list_conversations(state: &AppState) -> Result<Vec<ConversationMeta>> {
+pub async fn list_conversations_page(
+    state: &AppState,
+    limit: u32,
+    offset: u32,
+) -> Result<(Vec<ConversationMeta>, bool)> {
+    let limit = limit.clamp(1, 100) as i64;
+    let offset = offset.min(100_000) as i64;
     let store = state.sessions.store();
     let rows = store
-        .list_sessions_for_channel(50, SessionListScope::HideCron, "webui")
+        .list_conversation_summaries(limit + 1, offset, "webui")
         .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let preview = store
-            .last_message_preview(&row.id)
-            .await
-            .map(|content| preview_text(&content))
-            .unwrap_or_default();
+    let has_more = rows.len() as i64 > limit;
+    let mut out = Vec::with_capacity(rows.len().min(limit as usize));
+    for row in rows.into_iter().take(limit as usize) {
         let cached_busy = state
             .sessions
             .peek_cached(&row.id)
@@ -223,11 +225,11 @@ pub async fn list_conversations(state: &AppState) -> Result<Vec<ConversationMeta
             model: row.model,
             created_at: row.created_at,
             updated_at: row.updated_at,
-            preview,
+            preview: preview_text(&row.preview),
             running: cached_busy || row.active_turn.is_some(),
         });
     }
-    Ok(out)
+    Ok((out, has_more))
 }
 
 pub async fn conversation_meta(
@@ -275,15 +277,8 @@ pub fn queue_items(session: &Session) -> Vec<QueueItem> {
         .collect()
 }
 
-pub async fn conversation_detail(
-    state: &AppState,
-    session: &Arc<Session>,
-) -> Result<ConversationDetail> {
-    let meta = conversation_meta(state, session).await?;
-    let rows = session.messages_snapshot();
-    let page = history_page(&rows, None, HISTORY_PAGE_GROUPS);
-    let mut messages = page.messages;
-    if let Some(live) = state.webui.live(&session.id) {
+fn merge_live_messages(state: &AppState, session_id: &str, messages: &mut Vec<ChatMessage>) {
+    if let Some(live) = state.webui.live(session_id) {
         if let Some(position) = messages
             .iter()
             .rposition(|message| matches!(message, ChatMessage::User(_)))
@@ -300,6 +295,22 @@ pub async fn conversation_detail(
         }
         messages.push(ChatMessage::Assistant(live.assistant));
     }
+}
+
+pub async fn conversation_detail(
+    state: &AppState,
+    session: &Arc<Session>,
+) -> Result<ConversationDetail> {
+    let meta = conversation_meta(state, session).await?;
+    let page = history_page_from_store(
+        state.sessions.store(),
+        &session.id,
+        None,
+        HISTORY_PAGE_GROUPS,
+    )
+    .await?;
+    let mut messages = page.messages;
+    merge_live_messages(state, &session.id, &mut messages);
 
     let pending_clarify = session
         .pending_clarify_info()
@@ -322,6 +333,7 @@ pub async fn conversation_detail(
         prompt_tokens: info.prompt_tokens,
         completion_tokens: info.completion_tokens,
         total_tokens: info.total_tokens,
+        cached_tokens: info.cached_tokens,
         cost_usd: info.estimated_cost_usd,
     };
     let running = session.is_busy() || info.active_turn.is_some();
@@ -340,17 +352,155 @@ pub async fn conversation_detail(
     })
 }
 
-pub fn conversation_history(
-    session: &Session,
+/// Load a single conversation detail without resuming the full session when
+/// it is not cached. Viewing a long conversation must only read the latest
+/// page from SQLite, not hydrate its complete transcript into memory.
+pub async fn conversation_detail_by_id(
+    state: &AppState,
+    id: &str,
+) -> Result<Option<ConversationDetail>> {
+    if let Some(session) = state.sessions.peek_cached(id) {
+        if session.info().channel != "webui" {
+            return Ok(None);
+        }
+        return conversation_detail(state, &session).await.map(Some);
+    }
+    let store = state.sessions.store();
+    let Some(row) = store.get_session(id).await? else {
+        return Ok(None);
+    };
+    if row.channel != "webui" {
+        return Ok(None);
+    }
+    let page = history_page_from_store(store, id, None, HISTORY_PAGE_GROUPS).await?;
+    let mut messages = page.messages;
+    merge_live_messages(state, id, &mut messages);
+    let preview = store
+        .last_message_preview(id)
+        .await
+        .map(|content| preview_text(&content))
+        .unwrap_or_default();
+    let running = row.active_turn.is_some()
+        || state
+            .sessions
+            .peek_cached(id)
+            .is_some_and(|session| session.is_busy());
+    let reasoning = row
+        .reasoning_effort
+        .as_deref()
+        .and_then(|value| ReasoningLevel::parse(value).ok())
+        .unwrap_or(ReasoningLevel::Auto);
+    let usage = UsageInfo {
+        prompt_tokens: row.prompt_tokens.max(0) as u64,
+        completion_tokens: row.completion_tokens.max(0) as u64,
+        total_tokens: row.total_tokens.max(0) as u64,
+        cached_tokens: row.cached_tokens.max(0) as u64,
+        cost_usd: row.estimated_cost_usd,
+    };
+    let meta = ConversationMeta {
+        id: row.id,
+        title: row.title,
+        model: row.model,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        preview,
+        running,
+    };
+    Ok(Some(ConversationDetail {
+        meta,
+        messages,
+        queue: Vec::new(),
+        pending_clarify: None,
+        settings: ConversationSettings { reasoning },
+        usage,
+        running,
+        paused: row.queue_paused != 0,
+        has_more: page.has_more,
+        next_before_seq: page.next_before_seq,
+    }))
+}
+
+pub async fn conversation_history_page(
+    store: &Store,
+    session_id: &str,
     before_seq: Option<i64>,
     limit: Option<u32>,
-) -> HistoryPage {
-    let rows = session.messages_snapshot();
+) -> Result<HistoryPage> {
     let limit = limit
         .map(|value| value as usize)
         .unwrap_or(HISTORY_PAGE_GROUPS)
         .clamp(1, HISTORY_PAGE_MAX_GROUPS);
-    history_page(&rows, before_seq, limit)
+    history_page_from_store(store, session_id, before_seq, limit).await
+}
+
+pub async fn history_page_from_store(
+    store: &Store,
+    session_id: &str,
+    before_seq: Option<i64>,
+    limit: usize,
+) -> Result<HistoryPage> {
+    let limit = limit.clamp(1, HISTORY_PAGE_MAX_GROUPS);
+    let starts = store
+        .load_history_group_starts(session_id, before_seq, limit + 1)
+        .await?;
+    if !starts.is_empty() {
+        let has_more_groups = starts.len() > limit;
+        let selected: Vec<i64> = starts.into_iter().take(limit).collect();
+        let oldest = *selected.last().expect("non-empty group starts");
+        let rows = store
+            .load_visible_messages_range(session_id, oldest, before_seq)
+            .await?;
+        let rows: Vec<Arc<MessageRow>> = rows.into_iter().map(Arc::new).collect();
+        let has_more = has_more_groups
+            || store
+                .has_visible_messages_before(session_id, oldest)
+                .await?;
+        let mut messages = Vec::new();
+        for group in history_groups(&rows) {
+            messages.extend(messages_from_rows(&group.rows));
+        }
+        return Ok(HistoryPage {
+            messages,
+            has_more,
+            next_before_seq: if has_more { Some(oldest) } else { None },
+        });
+    }
+
+    // Older sessions may begin with non-user rows; page those by raw row limit
+    // and still group them so a tool chain is never split.
+    let max_rows = (limit * 10).clamp(50, 1000);
+    let rows = store
+        .load_visible_messages_before(session_id, before_seq, max_rows)
+        .await?;
+    let has_older_rows = match rows.first() {
+        Some(first) => {
+            store
+                .has_visible_messages_before(session_id, first.seq)
+                .await?
+        }
+        None => false,
+    };
+    let rows: Vec<Arc<MessageRow>> = rows.into_iter().map(Arc::new).collect();
+    let mut groups = history_groups(&rows);
+    let has_more_groups = groups.len() > limit;
+    if has_more_groups {
+        groups = groups.split_off(groups.len() - limit);
+    }
+    let has_more = has_more_groups || has_older_rows;
+    let next_before_seq = if has_more {
+        groups.first().map(|group| group.min_seq)
+    } else {
+        None
+    };
+    let mut messages = Vec::new();
+    for group in groups {
+        messages.extend(messages_from_rows(&group.rows));
+    }
+    Ok(HistoryPage {
+        messages,
+        has_more,
+        next_before_seq,
+    })
 }
 
 struct HistoryGroup {
@@ -384,6 +534,7 @@ fn history_groups(rows: &[Arc<MessageRow>]) -> Vec<HistoryGroup> {
     groups
 }
 
+#[cfg(test)]
 pub fn history_page(
     rows: &[Arc<MessageRow>],
     before_seq: Option<i64>,
@@ -531,7 +682,7 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                             name: call.name,
                             status: ToolStatus::Error,
                             duration_ms: None,
-                            preview: None,
+                            arguments: call.arguments,
                             index: call_index as u32 + 1,
                             total,
                         });
@@ -578,18 +729,15 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                 } else {
                     ToolStatus::Error
                 };
-                let preview = truncate_chars(&row.content, 4000);
                 if let Some(AssistantPart::Tool {
                     status: part_status,
                     duration_ms,
-                    preview: part_preview,
                     ..
                 }) = message.parts.iter_mut().find(
                     |part| matches!(part, AssistantPart::Tool { call_id: id, .. } if id == call_id),
                 ) {
                     *part_status = status;
                     *duration_ms = row.tool_duration_ms.map(|value| value.max(0) as u64);
-                    *part_preview = Some(preview);
                 }
             }
             _ => {
@@ -720,14 +868,6 @@ fn settle_clarify_parts(message: &mut AssistantMessage, call_id: &str, content: 
         }
     }
     true
-}
-
-fn truncate_chars(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        text.to_string()
-    } else {
-        format!("{}…", text.chars().take(limit).collect::<String>())
-    }
 }
 
 #[allow(dead_code)]

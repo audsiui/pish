@@ -91,6 +91,14 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn delete_notifications_for_job(&self, job_id: &str) -> Result<u64> {
+        let result = sqlx::query("DELETE FROM notifications WHERE source_job_id = ?")
+            .bind(job_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn mark_all_notifications_read(&self, channel: &str) -> Result<u64> {
         let result = sqlx::query(
             "UPDATE notifications SET read_at = ?

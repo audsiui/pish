@@ -67,6 +67,9 @@
     "conversations_list": {
       "$ref": "#/$defs/ConversationsListResult"
     },
+    "conversations_list_params": {
+      "$ref": "#/$defs/ConversationsListParams"
+    },
     "conversations_rename": {
       "$ref": "#/$defs/ConversationsRenameParams"
     },
@@ -197,6 +200,7 @@
     "settings",
     "usage",
     "skills_list",
+    "conversations_list_params",
     "conversations_list",
     "conversations_create",
     "conversations_rename",
@@ -354,6 +358,9 @@
         {
           "type": "object",
           "properties": {
+            "arguments": {
+              "type": "string"
+            },
             "callId": {
               "type": "string"
             },
@@ -377,12 +384,6 @@
             "name": {
               "type": "string"
             },
-            "preview": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "status": {
               "$ref": "#/$defs/ToolStatus"
             },
@@ -397,6 +398,7 @@
             "callId",
             "name",
             "status",
+            "arguments",
             "index",
             "total"
           ]
@@ -859,6 +861,9 @@
         {
           "type": "object",
           "properties": {
+            "arguments": {
+              "type": "string"
+            },
             "callId": {
               "type": "string"
             },
@@ -888,6 +893,7 @@
             "messageId",
             "callId",
             "name",
+            "arguments",
             "index",
             "total"
           ]
@@ -909,9 +915,6 @@
             "name": {
               "type": "string"
             },
-            "preview": {
-              "type": "string"
-            },
             "status": {
               "$ref": "#/$defs/ToolStatus"
             },
@@ -926,8 +929,7 @@
             "callId",
             "name",
             "status",
-            "durationMs",
-            "preview"
+            "durationMs"
           ]
         },
         {
@@ -1488,6 +1490,27 @@
         "conversation"
       ]
     },
+    "ConversationsListParams": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      }
+    },
     "ConversationsListResult": {
       "type": "object",
       "properties": {
@@ -1496,10 +1519,14 @@
           "items": {
             "$ref": "#/$defs/ConversationMeta"
           }
+        },
+        "hasMore": {
+          "type": "boolean"
         }
       },
       "required": [
-        "conversations"
+        "conversations",
+        "hasMore"
       ]
     },
     "ConversationsRenameParams": {
@@ -2468,6 +2495,11 @@
     "UsageInfo": {
       "type": "object",
       "properties": {
+        "cachedTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "completionTokens": {
           "type": "integer",
           "format": "uint64",
@@ -2492,6 +2524,7 @@
         "promptTokens",
         "completionTokens",
         "totalTokens",
+        "cachedTokens",
         "costUsd"
       ]
     },

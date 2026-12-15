@@ -188,7 +188,10 @@ fn history_messages_merge_tool_rows_and_reasoning() {
         id: "a1".to_string(),
         role: "assistant".to_string(),
         content: "running shell".to_string(),
-        tool_calls: Some(r#"[{"id":"call-1","name":"shell","arguments":"{}"}]"#.to_string()),
+        tool_calls: Some(
+            r#"[{"id":"call-1","name":"terminal","arguments":"{\"command\":\"ls -la\"}"}]"#
+                .to_string(),
+        ),
         reasoning_content: Some("thinking".to_string()),
         created_at: "2026-01-01T00:00:01Z".to_string(),
         ..Default::default()
@@ -237,14 +240,14 @@ fn history_messages_merge_tool_rows_and_reasoning() {
             name,
             status,
             duration_ms,
-            preview,
+            arguments,
             ..
         } => {
             assert_eq!(call_id, "call-1");
-            assert_eq!(name, "shell");
+            assert_eq!(name, "terminal");
             assert_eq!(*status, ToolStatus::Ok);
             assert_eq!(*duration_ms, Some(42));
-            assert_eq!(preview.as_deref(), Some("repo contents"));
+            assert_eq!(arguments, r#"{"command":"ls -la"}"#);
         }
         other => panic!("unexpected tool part: {other:?}"),
     }
@@ -1085,6 +1088,46 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
         "cron run detail must include the session transcript"
     );
 
+    let notification = state
+        .sessions
+        .store()
+        .insert_notification(NewNotification {
+            channel: "webui".to_string(),
+            target: "inbox".to_string(),
+            kind: "cron_result".to_string(),
+            title: webui_job.name.clone(),
+            body: "report body".to_string(),
+            source_session_id: Some(session.id.clone()),
+            source_job_id: Some(webui_job.id.clone()),
+            source_run_id: Some(webui_exec.clone()),
+            files: vec![file.clone()],
+        })
+        .await
+        .unwrap();
+    let shell_dir = state.paths.home.join("shell").join(&session.id);
+    std::fs::create_dir_all(&shell_dir).unwrap();
+    let output_dir = state
+        .paths
+        .home
+        .join("cron")
+        .join("output")
+        .join(&webui_job.id);
+    std::fs::create_dir_all(&output_dir).unwrap();
+    std::fs::write(output_dir.join("run.md"), "output").unwrap();
+    assert!(
+        state.paths.attachments.join(&session.id).exists(),
+        "cron session upload directory exists before delete"
+    );
+    assert_eq!(
+        state
+            .sessions
+            .store()
+            .unread_notification_count("webui")
+            .await
+            .unwrap(),
+        1
+    );
+
     gateway::handle_request(
         &state,
         &mut conn,
@@ -1094,6 +1137,57 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
     .await
     .unwrap();
     assert!(state.cron.jobs.get(&webui_job.id).unwrap().is_none());
+    assert!(
+        state
+            .sessions
+            .store()
+            .get_session(&session.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "cron session row and messages are deleted with the job"
+    );
+    assert!(
+        state
+            .sessions
+            .store()
+            .get_notification(&notification.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "job notifications are deleted with the job"
+    );
+    assert_eq!(
+        state
+            .sessions
+            .store()
+            .unread_notification_count("webui")
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        state
+            .cron
+            .store
+            .get_execution(&webui_exec)
+            .await
+            .unwrap()
+            .is_none(),
+        "execution ledger row is deleted with the job"
+    );
+    assert!(
+        state
+            .cron
+            .store
+            .list_executions(Some(&webui_job.id), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!state.paths.attachments.join(&session.id).exists());
+    assert!(!shell_dir.exists());
+    assert!(!output_dir.exists());
     let error = gateway::handle_request(
         &state,
         &mut conn,
@@ -1147,6 +1241,20 @@ async fn webui_gateway_notifications_list_and_mark_read() {
         })
         .await
         .unwrap();
+    let orphan = store
+        .insert_notification(NewNotification {
+            channel: "webui".to_string(),
+            target: "inbox".to_string(),
+            kind: "cron_result".to_string(),
+            title: "deleted job".to_string(),
+            body: "orphan".to_string(),
+            source_session_id: None,
+            source_job_id: Some("deleted-job".to_string()),
+            source_run_id: Some("run".to_string()),
+            files: Vec::new(),
+        })
+        .await
+        .unwrap();
     let mut conn = gateway::ConnState::default();
     let listed = gateway::handle_request(
         &state,
@@ -1158,6 +1266,11 @@ async fn webui_gateway_notifications_list_and_mark_read() {
     .unwrap();
     assert_eq!(listed["notifications"].as_array().unwrap().len(), 3);
     assert_eq!(listed["unreadCount"], 3);
+    assert!(!listed.to_string().contains("orphan"));
+    assert!(
+        store.get_notification(&orphan.id).await.unwrap().is_none(),
+        "orphaned notifications are cleaned up on list"
+    );
     assert!(listed.to_string().contains("job0"));
 
     gateway::handle_request(
@@ -1329,6 +1442,266 @@ async fn webui_attachment_download_allows_cron_session_and_rejects_telegram() {
     drop(cron);
     drop(telegram);
     drop(regular);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_conversation_list_and_history_are_paginated() {
+    let dir = temp_webui_dir("conversation-paging");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let store = state.sessions.store();
+    for index in 0..5 {
+        let id = format!("s{index}");
+        let content = format!("preview-{index}");
+        store
+            .create_session_with_kind_channel(
+                &id,
+                &format!("Title {index}"),
+                "m",
+                "sys",
+                "user",
+                "webui",
+            )
+            .await
+            .unwrap();
+        store
+            .insert_message_with_meta(
+                &format!("msg-{index}"),
+                &id,
+                crate::store::NewMessage {
+                    role: "user",
+                    content: &content,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+                crate::store::MessageMeta::default(),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .create_session_with_kind_channel("tg", "Telegram", "m", "sys", "user", "telegram")
+        .await
+        .unwrap();
+
+    let mut conn = gateway::ConnState::default();
+    let mut seen = Vec::new();
+    for offset in [0, 2] {
+        let page = gateway::handle_request(
+            &state,
+            &mut conn,
+            "conversations.list",
+            serde_json::json!({"limit": 2, "offset": offset}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["hasMore"], true);
+        let conversations = page["conversations"].as_array().unwrap();
+        assert_eq!(conversations.len(), 2);
+        assert!(conversations.iter().all(|row| {
+            row["preview"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("preview-"))
+        }));
+        for row in conversations {
+            seen.push(row["id"].as_str().unwrap().to_string());
+        }
+    }
+    let page = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversations.list",
+        serde_json::json!({"limit": 2, "offset": 4}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["hasMore"], false);
+    assert_eq!(page["conversations"].as_array().unwrap().len(), 1);
+    seen.push(page["conversations"][0]["id"].as_str().unwrap().to_string());
+    assert_eq!(seen.len(), 5);
+    assert!(!seen.iter().any(|id| id == "tg"));
+
+    let sid = "history";
+    store
+        .create_session_with_kind_channel(sid, "History", "m", "sys", "user", "webui")
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "h-u1",
+            sid,
+            crate::store::NewMessage {
+                role: "user",
+                content: "u1",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "h-a1",
+            sid,
+            crate::store::NewMessage {
+                role: "assistant",
+                content: "a1",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "h-u2",
+            sid,
+            crate::store::NewMessage {
+                role: "user",
+                content: "u2",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "h-atool",
+            sid,
+            crate::store::NewMessage {
+                role: "assistant",
+                content: "",
+                tool_calls: Some(
+                    r#"[{"id":"call-1","name":"read_file","arguments":"{\"path\":\"x.txt\"}"}]"#,
+                ),
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "h-t1",
+            sid,
+            crate::store::NewMessage {
+                role: "tool",
+                content: "tool result",
+                tool_calls: None,
+                tool_call_id: Some("call-1"),
+                name: Some("read_file"),
+            },
+            crate::store::MessageMeta {
+                tool_status: Some("ok".to_string()),
+                tool_duration_ms: Some(7),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "h-a2",
+            sid,
+            crate::store::NewMessage {
+                role: "assistant",
+                content: "a2",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "h-u3",
+            sid,
+            crate::store::NewMessage {
+                role: "user",
+                content: "u3",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "h-a3",
+            sid,
+            crate::store::NewMessage {
+                role: "assistant",
+                content: "a3",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+
+    let latest = view::conversation_history_page(store, sid, None, Some(1))
+        .await
+        .unwrap();
+    assert!(latest.has_more);
+    assert_eq!(latest.messages.len(), 2);
+    let before_second = latest.next_before_seq.unwrap();
+    let middle = view::conversation_history_page(store, sid, Some(before_second), Some(1))
+        .await
+        .unwrap();
+    assert!(middle.has_more);
+    assert_eq!(middle.messages.len(), 2);
+    let ChatMessage::Assistant(assistant) = &middle.messages[1] else {
+        panic!("expected assistant message");
+    };
+    let tool_part = assistant
+        .parts
+        .iter()
+        .find(|part| matches!(part, AssistantPart::Tool { .. }))
+        .expect("tool part");
+    match tool_part {
+        AssistantPart::Tool { arguments, .. } => {
+            assert_eq!(arguments, r#"{"path":"x.txt"}"#);
+        }
+        other => panic!("unexpected part: {other:?}"),
+    }
+    let before_first = middle.next_before_seq.unwrap();
+    let first = view::conversation_history_page(store, sid, Some(before_first), Some(1))
+        .await
+        .unwrap();
+    assert!(!first.has_more);
+    assert_eq!(first.messages.len(), 2);
+
+    let got = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.get",
+        serde_json::json!({"id": sid}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got["conversation"]["messages"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        state.sessions.cached_len(),
+        0,
+        "viewing history must not hydrate the full session"
+    );
+
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }

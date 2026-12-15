@@ -74,6 +74,7 @@ pub enum TurnEvent {
         turn_id: String,
         call_id: String,
         name: String,
+        arguments: String,
         index: usize,
         total: usize,
     },

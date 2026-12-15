@@ -29,6 +29,7 @@ fn tool_event() -> TurnEvent {
         turn_id: "t".into(),
         call_id: "c".into(),
         name: "shell".into(),
+        arguments: "{}".into(),
         index: 0,
         total: 1,
     }

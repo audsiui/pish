@@ -349,15 +349,8 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 Ok(job) => job,
                 Err(err) => return tool_error(err),
             };
-            if cron.is_running(&removed.id) {
-                cron.cancel_and_wait(&removed.id, std::time::Duration::from_secs(5))
-                    .await;
-            }
-            match jobs::remove_job(&cron.jobs, &removed.id) {
-                Ok(job) => {
-                    let _ = cron.store.delete_notepad(&job.id).await;
-                    tool_ok(json!({"removed": job.id}))
-                }
+            match runtime.state.delete_cron_job(&removed.id).await {
+                Ok(()) => tool_ok(json!({"removed": removed.id})),
                 Err(err) => tool_error(format!("{err:#}")),
             }
         }

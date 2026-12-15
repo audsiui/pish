@@ -830,6 +830,49 @@ async fn cronjob_tool_create_list_pause_run_cancel() {
     let cancelled: Value = serde_json::from_str(&cancelled).unwrap();
     assert_eq!(cancelled["ok"], false, "{cancelled}");
 
+    let exec_id = state
+        .cron
+        .store
+        .create_execution(&job_id, "test", None)
+        .await
+        .unwrap();
+    let cron_session = state
+        .sessions
+        .create_cron(
+            "m",
+            "system".to_string(),
+            state.config.workspace.clone(),
+            None,
+            "cron: tool cleanup",
+            "local",
+            &job_id,
+            &exec_id,
+        )
+        .await
+        .unwrap();
+    state
+        .cron
+        .store
+        .set_execution_session(&exec_id, &cron_session.id)
+        .await
+        .unwrap();
+    let notification = state
+        .sessions
+        .store()
+        .insert_notification(crate::notifications::NewNotification {
+            channel: "webui".to_string(),
+            target: "inbox".to_string(),
+            kind: "cron_result".to_string(),
+            title: "tool cleanup".to_string(),
+            body: "done".to_string(),
+            source_session_id: Some(cron_session.id.clone()),
+            source_job_id: Some(job_id.clone()),
+            source_run_id: Some(exec_id.clone()),
+            files: Vec::new(),
+        })
+        .await
+        .unwrap();
+
     let removed = tools::execute(
         &runtime,
         "cronjob_manage",
@@ -837,7 +880,35 @@ async fn cronjob_tool_create_list_pause_run_cancel() {
     )
     .await;
     assert!(removed.contains("removed"), "{removed}");
+    assert!(
+        state
+            .sessions
+            .store()
+            .get_session(&cron_session.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .cron
+            .store
+            .get_execution(&exec_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .sessions
+            .store()
+            .get_notification(&notification.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
+    drop(cron_session);
     drop(session);
     drop(state);
     let _ = std::fs::remove_dir_all(dir);

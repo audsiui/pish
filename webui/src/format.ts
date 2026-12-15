@@ -8,6 +8,24 @@ export function formatCost(usd: number): string {
   return `$${usd.toFixed(4)}`;
 }
 
+export function cacheHitRate(cachedTokens: number, promptTokens: number): number {
+  if (
+    !Number.isFinite(cachedTokens) ||
+    !Number.isFinite(promptTokens) ||
+    promptTokens <= 0
+  ) {
+    return 0;
+  }
+  return Math.min(100, Math.max(0, (Math.min(cachedTokens, promptTokens) / promptTokens) * 100));
+}
+
+export function formatCacheHitRate(cachedTokens: number, promptTokens: number): string {
+  const rate = cacheHitRate(cachedTokens, promptTokens);
+  if (rate === 0) return '0%';
+  if (rate === 100) return '100%';
+  return `${rate.toFixed(1)}%`;
+}
+
 export function formatDurationMs(ms: number): string {
   return `${Math.max(0.1, ms / 1000).toFixed(1)} 秒`;
 }

@@ -19,6 +19,7 @@ import type {
   ConversationSubscribeParams,
   ConversationSubscribeResult,
   ConversationsCreateResult,
+  ConversationsListParams,
   ConversationsListResult,
   ConversationsRenameParams,
   ConversationsRenameResult,
@@ -535,9 +536,14 @@ export class GatewayBackend {
     };
   }
 
-  async listConversations(): Promise<ConversationMeta[]> {
-    const result = await this.request<ConversationsListResult>('conversations.list');
-    return result.conversations;
+  async listConversations(params?: {
+    limit?: number;
+    offset?: number;
+  }): Promise<ConversationsListResult> {
+    const payload: ConversationsListParams = {};
+    if (params?.limit != null) payload.limit = params.limit;
+    if (params?.offset != null) payload.offset = params.offset;
+    return this.request<ConversationsListResult>('conversations.list', payload);
   }
 
   async createConversation(): Promise<ConversationMeta> {
@@ -653,7 +659,7 @@ export class GatewayBackend {
   async loadHistory(
     id: string,
     beforeSeq?: number | null,
-    limit = 40,
+    limit = 20,
   ): Promise<ConversationHistoryResult> {
     return this.request<ConversationHistoryResult>(
       'conversation.history',
