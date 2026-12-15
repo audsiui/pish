@@ -31,9 +31,6 @@ pub struct ShellOutput {
     pub total_chars: usize,
 }
 
-/// A Hermes-style terminal backend: every command runs in a fresh shell, and
-/// the shell writes its resulting cwd and exported environment to state files
-/// that the next command starts from. No persistent pipes, markers or sentinels.
 pub struct ShellSession {
     workspace: PathBuf,
     state_dir: PathBuf,

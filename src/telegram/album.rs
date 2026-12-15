@@ -158,9 +158,7 @@ impl Albums {
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ChatId, Arc<ChatAlbum>>> {
-        self.chats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.chats.lock().expect("lock poisoned")
     }
 }
 
@@ -224,9 +222,7 @@ impl ChatAlbum {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Pending>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.pending.lock().expect("lock poisoned")
     }
 }
 

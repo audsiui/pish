@@ -65,9 +65,7 @@ impl Heartbeat {
                 if cancel.is_cancelled() {
                     break;
                 }
-                if let Ok(mut at) = activity.lock() {
-                    *at = Instant::now();
-                }
+                *activity.lock().expect("lock poisoned") = Instant::now();
             }
         }))
     }

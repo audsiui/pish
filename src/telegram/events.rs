@@ -28,12 +28,6 @@ pub(crate) enum DeliveryOutcome {
 
 /// Buffers streamed prose and cuts it into one message per iteration, so a
 /// multi-iteration turn does not arrive as one merged blob.
-///
-/// Dedup is by normalized content, not by a position counter: an event
-/// sequence that repeats a boundary still delivers each distinct segment
-/// exactly once, and nothing assumes a `Step` arrives before the `Text` of
-/// its own iteration. Ported from the interim-message dedup in
-/// `hermes-agent/agent/stream_delivery.py`.
 #[derive(Debug, Default)]
 pub(crate) struct ReplySegments {
     text: String,

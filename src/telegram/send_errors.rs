@@ -1,7 +1,6 @@
 //! What a failed Telegram send means for a resend.
 //!
-//! Ported from `hermes-agent/plugins/platforms/telegram/telegram_send_errors.py`:
-//! the send path must know whether a message *may already be in the chat* before
+//! The send path must know whether a message *may already be in the chat* before
 //! it resends the same text in another shape. A refusal (Telegram parsed and
 //! rejected the formatting) or a local error never left the process, so a plain
 //! resend cannot duplicate; a timeout or an unreadable answer may have been

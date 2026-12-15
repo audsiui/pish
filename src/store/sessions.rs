@@ -86,11 +86,14 @@ impl Store {
         Ok(row)
     }
 
-    /// Newest sessions for the picker. `include_cron` is off by default: a
-    /// periodic job would otherwise push every real conversation out of the
-    /// list. The `system_prompt` column is intentionally not read here — a
-    /// summary row never needs it, and it is by far the largest column.
-    pub async fn list_sessions(&self, limit: i64, include_cron: bool) -> Result<Vec<SessionRow>> {
+    /// Newest sessions for the picker. The `system_prompt` column is
+    /// intentionally not read here: a summary row never needs it, and it is by
+    /// far the largest column.
+    pub async fn list_sessions(
+        &self,
+        limit: i64,
+        scope: SessionListScope,
+    ) -> Result<Vec<SessionRow>> {
         let rows = sqlx::query_as::<_, SessionRow>(
             "SELECT id, title, model, '' AS system_prompt, kind, created_at, updated_at,
                     prompt_tokens, completion_tokens, total_tokens, active_turn, interrupted_at,
@@ -104,7 +107,10 @@ impl Store {
              WHERE kind <> 'subagent' AND (? = 1 OR kind <> 'cron')
              ORDER BY updated_at DESC LIMIT ?",
         )
-        .bind(i64::from(include_cron))
+        .bind(match scope {
+            SessionListScope::HideCron => 0i64,
+            SessionListScope::IncludeCron => 1i64,
+        })
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -235,7 +241,6 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)] // stable API used by message writers and tests
     pub async fn delete_session(&self, id: &str) -> Result<()> {
         sqlx::query("DELETE FROM sessions WHERE id = ?")
             .bind(id)

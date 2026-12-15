@@ -702,9 +702,7 @@ fn with_memory_lock<T>(
     target: MemoryTarget,
     action: impl FnOnce() -> Result<T, MemoryError>,
 ) -> Result<T, MemoryError> {
-    let _guard = MEMORY_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = MEMORY_LOCK.lock().expect("lock poisoned");
     let memory_path = path(paths, target);
     std::fs::create_dir_all(&paths.memories).map_err(|err| {
         MemoryError::new(

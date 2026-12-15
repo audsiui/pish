@@ -4,7 +4,7 @@ use crate::tools::ToolRuntime;
 
 /// Schema-only mirror of the runtime argument struct: the fields are read by
 /// `schemars` to build the tool definition, never by this module.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "schema-only mirror read by schemars")]
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct DelegateTaskArgs {
     /// Tasks to run in parallel, each in its own child conversation. Prefer
@@ -33,7 +33,7 @@ pub struct DelegateTaskArgs {
 
 /// Schema-only mirror of one delegated task; its fields are read by `schemars`,
 /// never by this module.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "schema-only mirror read by schemars")]
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct DelegationTaskArgs {
     /// What the child must accomplish, stated as a complete, self-contained

@@ -242,14 +242,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                     if cancel.is_cancelled() {
                         break;
                     }
-                    let idle = activity
-                        .lock()
-                        .map(|activity| activity.elapsed())
-                        .unwrap_or_default();
+                    let idle = activity.lock().expect("lock poisoned").elapsed();
                     if idle >= timeout {
-                        if let Ok(mut slot) = reason.lock() {
-                            *slot = Some("inactivity_timeout".to_string());
-                        }
+                        *reason.lock().expect("lock poisoned") =
+                            Some("inactivity_timeout".to_string());
                         cancel.cancel();
                         break;
                     }
@@ -450,6 +446,44 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         state.round_reasoning.clear();
         state.round_reasoning_carrier = None;
         state.touch();
+        let rebuild_session = session.clone();
+        let rebuild_paths = ctx.state.paths.clone();
+        let rebuild_origin = ctx.input.origin.clone();
+        let rebuild_hint = hint.clone();
+        let rebuild = move || -> retry::RebuildFuture {
+            let session = rebuild_session.clone();
+            let paths = rebuild_paths.clone();
+            let origin = rebuild_origin.clone();
+            let hint = rebuild_hint.clone();
+            Box::pin(async move {
+                let history = session.messages_snapshot();
+                let prepared = {
+                    let calls = session.tool_call_cache();
+                    transcript::repair_sequence(&history, &calls)
+                };
+                let replay = crate::attachments::ImageReplayPlan::new(
+                    crate::attachments::count_history_images(prepared.as_ref()),
+                    replay_recent,
+                );
+                let images = session
+                    .load_replay_images(&paths, prepared.as_ref(), replay)
+                    .await;
+                let system_prompt = crate::prompt::request_system_prompt(
+                    session.system_prompt(),
+                    origin.as_deref(),
+                    session.cron(),
+                );
+                let calls = session.tool_call_cache();
+                transcript::build_api_messages(
+                    &system_prompt,
+                    prepared.as_ref(),
+                    hint.as_deref(),
+                    &images,
+                    replay,
+                    &calls,
+                )
+            })
+        };
         let result = retry::stream_with_retry(
             &ctx,
             &mut state,
@@ -462,31 +496,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 .reasoning_level(ctx.state.config.reasoning_effort)
                 .and_then(|level| level.to_effort()),
             &ctx.cancel,
-            || {
-                let history = session.messages_snapshot();
-                let calls = session.tool_call_cache();
-                let prepared = transcript::repair_sequence(&history, &calls);
-                let replay = crate::attachments::ImageReplayPlan::new(
-                    crate::attachments::count_history_images(prepared.as_ref()),
-                    replay_recent,
-                );
-                // A forced compaction inside the retry rebuilt the persisted
-                // prompt; resend against the current one, not the round-start
-                // snapshot, so the bytes match the retry budget.
-                let system_prompt = crate::prompt::request_system_prompt(
-                    session.system_prompt(),
-                    ctx.input.origin.as_deref(),
-                    session.cron(),
-                );
-                transcript::build_api_messages(
-                    &system_prompt,
-                    prepared.as_ref(),
-                    hint.as_deref(),
-                    &images,
-                    replay,
-                    &calls,
-                )
-            },
+            rebuild,
             |delta| {
                 emit(
                     &ctx,

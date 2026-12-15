@@ -5,13 +5,6 @@ use std::path::{Path, PathBuf};
 use crate::paths::PishPaths;
 use crate::turn::ImageData;
 
-/// Where an image the model was shown lives on disk, so a restored session can
-/// replay the same pixels instead of a dead `[image attached]` marker.
-///
-/// New rows are content addressed (`sha256`); `path` survives only so rows
-/// written by older builds still replay. Storing bytes under their hash means
-/// two messages that attached the same picture share one file and deleting one
-/// message can never blank the other's image.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct StoredImage {
     pub mime: String,

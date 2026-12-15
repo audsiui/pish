@@ -237,8 +237,12 @@ pub(crate) async fn handle_assistant_turn(
         state.touch();
         let _ = store.touch_session(&session.id).await;
 
-        let tool_tokens =
-            daemon::tool_payload_for(&ctx.state, session.toolsets().as_deref(), &[]).tokens;
+        let tool_tokens = daemon::tool_payload_for(
+            &ctx.state,
+            session.toolsets().as_deref(),
+            &ctx.options.excluded_tools,
+        )
+        .tokens;
         let system_prompt = session.system_prompt();
         let mut history = session.messages_snapshot();
         let mut tokens = state.budget(&history, &system_prompt, tool_tokens);

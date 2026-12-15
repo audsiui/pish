@@ -328,7 +328,12 @@ fn script_timeout(cfg: &crate::config::CronConfig) -> Option<std::time::Duration
 async fn preflight(state: &Arc<AppState>, job: &CronJob) -> Result<()> {
     let cron = &state.cron;
     let all = cron.jobs.all()?;
-    jobs::validate_job(job, &all, cron.telegram.enabled(), cron.jobs.scripts_dir())?;
+    jobs::validate_job(
+        job,
+        &all,
+        jobs::TelegramChannel::from_enabled(cron.telegram.enabled()),
+        cron.jobs.scripts_dir(),
+    )?;
     match &job.schedule {
         crate::cron::schedule::Schedule::Once { run_at, .. } => {
             crate::cron::schedule::parse_instant(Some(run_at))

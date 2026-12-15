@@ -81,7 +81,6 @@ impl Session {
                     events: current.events,
                     running: true,
                     turn_id: current.turn_id,
-                    admission_id: current.admission_id,
                 };
             }
         }
@@ -97,7 +96,6 @@ impl Session {
                     events: queued.events.clone(),
                     running: false,
                     turn_id: queued.turn_id.clone(),
-                    admission_id: Some(queued.admission_id.clone()),
                 };
             }
         }

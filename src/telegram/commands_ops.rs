@@ -174,9 +174,7 @@ pub(crate) async fn cmd_update(
         }
     };
     // 与后台检查共享同一份内存状态，否则 /status 会一直显示旧结论（最长 24 小时）。
-    if let Ok(mut guard) = state.update.lock() {
-        *guard = info.clone();
-    }
+    *state.update.lock().expect("lock poisoned") = info.clone();
     let busy = state.sessions.busy_sessions();
     match update_gate(&info, &busy, force) {
         UpdateGate::Latest => {

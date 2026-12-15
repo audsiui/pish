@@ -40,7 +40,7 @@ pub(super) fn seeded_counters(
 }
 
 /// How long a foreground turn lets a running review acknowledge cancellation
-/// before proceeding anyway (Hermes uses the same bounded handshake).
+/// before proceeding anyway.
 pub(crate) const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owned inputs captured before the review is detached. Nothing here borrows

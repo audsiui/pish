@@ -8,7 +8,6 @@ pub struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
-#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// 在前台运行守护进程
     Daemon,

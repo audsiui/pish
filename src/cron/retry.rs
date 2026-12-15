@@ -111,6 +111,7 @@ pub fn quota_hold_seconds(error: &str) -> Option<u64> {
         .captures(error)
         .and_then(|captures| captures.get(1))
         .and_then(|value| value.as_str().parse::<u64>().ok())
+        .map(|seconds| seconds.clamp(30, 3600))
 }
 
 /// Where to schedule a job once the provider's usage window reopens.
@@ -119,7 +120,9 @@ pub fn quota_hold_plan(
     seconds: u64,
     zone: JobZone,
 ) -> Option<(String, String)> {
-    let until = Utc::now() + ChronoDuration::seconds(seconds as i64 + 60);
+    let seconds = seconds.clamp(30, 3600);
+    let delta = i64::try_from(seconds).ok()?.checked_add(60)?;
+    let until = Utc::now() + ChronoDuration::try_seconds(delta)?;
     let next = match schedule {
         Schedule::Once { .. } => return None,
         Schedule::Interval { .. } => zone.render(until),
@@ -262,7 +265,15 @@ mod tests {
         assert!(plan_retry(&soon, cause, 1, zone).is_none());
 
         assert_eq!(quota_hold_seconds("429 retry after 120s"), Some(120));
+        assert_eq!(quota_hold_seconds("429 retry after 1s"), Some(30));
+        assert_eq!(
+            quota_hold_seconds("429 retry after 18446744073709551615s"),
+            Some(3600)
+        );
         assert_eq!(quota_hold_seconds("no limit here"), None);
+        let (huge_until, _) = quota_hold_plan(&interval_job.schedule, u64::MAX, zone).unwrap();
+        let huge_until = crate::cron::schedule::parse_instant(Some(&huge_until)).unwrap();
+        assert!(huge_until <= Utc::now() + ChronoDuration::seconds(3700));
         let (until, next) = quota_hold_plan(&interval_job.schedule, 120, zone).unwrap();
         let until_instant = crate::cron::schedule::parse_instant(Some(&until)).unwrap();
         assert!(until_instant >= Utc::now() + ChronoDuration::seconds(170));

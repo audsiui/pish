@@ -12,10 +12,6 @@ const CONTEXT_CAP: usize = 20_000;
 const TRUNCATED_MARKER: &str = "\n\n[...truncated...]\n\n";
 const MEMORY_RULE: &str = "══════════════════════════════════════════════";
 
-/// The system prompt is assembled once per session and stored with the session,
-/// mirroring Hermes' stable -> context -> volatile layering: stable parts stay
-/// byte-identical whenever the same profile is in play, volatile parts change as
-/// memory and the clock move.
 pub fn build_system_prompt(
     paths: &PishPaths,
     config: &Config,

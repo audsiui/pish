@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 
 use crate::tools::toolsets;
 
+use super::lifecycle::TelegramChannel;
 use super::record::CronJob;
 
 pub(crate) fn validate_job(
     job: &CronJob,
     all: &[CronJob],
-    telegram_enabled: bool,
+    telegram: TelegramChannel,
     scripts_dir: &Path,
 ) -> Result<()> {
     if job.payload_is_empty() {
@@ -65,7 +66,7 @@ pub(crate) fn validate_job(
         if !matches!(value, "telegram" | "local") {
             bail!("{label} 只能是 telegram 或 local: {value}");
         }
-        if value == "telegram" && !telegram_enabled {
+        if value == "telegram" && !telegram.is_configured() {
             bail!("{label}=telegram 需要先配置 Telegram bot token 与白名单用户");
         }
     }

@@ -32,10 +32,6 @@ pub(crate) fn window_budget(state: &AppState, max_tokens: Option<u32>) -> usize 
     usize::try_from(state.config.context_window.saturating_sub(reserved)).unwrap_or(usize::MAX)
 }
 
-/// Another summary pass is only worth a provider call when the last one cut the
-/// prompt by more than 5% and the request is still over the trigger. Mirrors
-/// `hermes-agent/agent/turn_context.py`
-/// (`_compression_warrants_another_preflight_pass`).
 pub(crate) fn warrants_another_pass(before: usize, after: usize, threshold: usize) -> bool {
     after > threshold && before > 0 && (after as u128) * 100 < (before as u128) * 95
 }
@@ -76,15 +72,6 @@ pub(crate) fn system_prompt_hash(prompt: &str) -> u64 {
     hasher.finish()
 }
 
-/// The provider's reported prompt size, anchored at a known history position.
-///
-/// Summing a rough estimate over a 10k-message history on every request is the
-/// expensive part of budgeting; remembering the last authoritative count and
-/// adding only the rows appended since turns the steady state into one cheap
-/// delta. The anchor is invalidated by *any* mutation that changes the prompt
-/// before `base_len`: a system-prompt rewrite, a tool-schema change, a prune,
-/// or a compaction. Request-only hints are subtracted before reuse so they do
-/// not get baked into the history baseline across turns.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct UsageAnchor {
     pub prompt_tokens: u64,

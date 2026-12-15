@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use super::{ToolRuntime, parse_args, result_json, tool_error, tool_ok};
-use crate::store::{SearchOptions, SearchSort, Store};
+use crate::store::{SearchOptions, SearchSort, SessionListScope, Store};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SessionSearchArgs {
@@ -175,7 +175,7 @@ async fn session_search_inner(store: &Store, args: Value) -> Result<Value> {
         }
         (None, None) => {
             let sessions = store
-                .list_sessions(limit as i64, false)
+                .list_sessions(limit as i64, SessionListScope::HideCron)
                 .await?
                 .into_iter()
                 .map(|row| {

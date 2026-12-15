@@ -4,6 +4,19 @@ use sqlx::FromRow;
 use sqlx::SqlitePool;
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionListScope {
+    HideCron,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the production picker hides cron; tests use this variant"
+        )
+    )]
+    IncludeCron,
+}
+
 #[derive(Debug, Clone, FromRow, serde::Serialize)]
 pub struct SessionRow {
     pub id: String,
@@ -111,7 +124,7 @@ pub struct SearchRow {
     pub created_at: String,
 }
 
-/// Hit order, mirroring hermes: FTS relevance unless the caller asks for time.
+/// Hit order: FTS relevance unless the caller asks for time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchSort {
     #[default]

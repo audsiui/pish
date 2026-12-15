@@ -112,7 +112,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
         Err(err) => return tool_error(err),
     };
     let cron = runtime.cron.clone();
-    let telegram_enabled = cron.telegram.enabled();
+    let telegram = jobs::TelegramChannel::from_enabled(cron.telegram.enabled());
     match args.action.as_str() {
         "create" => {
             let Some(schedule) = args
@@ -148,7 +148,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 paused_reason: args.paused_reason.clone().or_else(|| args.reason.clone()),
                 interpreter: None,
             };
-            match jobs::create_job(&cron.jobs, telegram_enabled, new) {
+            match jobs::create_job(&cron.jobs, telegram, new) {
                 Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
                 Err(err) => tool_error(format!("{err:#}")),
             }
@@ -203,7 +203,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 paused_reason: args.paused_reason.clone().or_else(|| args.reason.clone()),
                 run_at: args.run_at.clone(),
             };
-            match jobs::update_job(&cron.jobs, telegram_enabled, &target, patch) {
+            match jobs::update_job(&cron.jobs, telegram, &target, patch) {
                 Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
                 Err(err) => tool_error(format!("{err:#}")),
             }
@@ -225,7 +225,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             let resumed = if let Some(run_at) = args.run_at.clone() {
                 jobs::update_job(
                     &cron.jobs,
-                    telegram_enabled,
+                    telegram,
                     &target,
                     JobPatch {
                         run_at: Some(run_at),
@@ -384,7 +384,7 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 let issues = crate::cron::scheduler::doctor_report(
                     &all,
                     &cron.cfg,
-                    cron.telegram.enabled(),
+                    telegram,
                     cron.jobs.scripts_dir(),
                 );
                 tool_ok(json!({"issues": issues, "jobs": all.len()}))

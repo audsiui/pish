@@ -288,6 +288,112 @@ async fn turn_images_are_persisted_and_replayed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_compaction_retry_reloads_replayed_images() {
+    let overflow = r#"{"error":{"message":"This model's maximum context length is 128000 tokens. Please reduce the length of the messages.","code":"context_length_exceeded"}}"#;
+    let mut server = spawn(vec![
+        (
+            "400 Bad Request".to_string(),
+            "application/json".to_string(),
+            overflow.to_string(),
+        ),
+        stop_stream(&text_stream("summary")),
+        stop_stream(&text_stream("done")),
+    ])
+    .await;
+    let harness = harness(server.port, |config| {
+        config.context_window = 400_000;
+        config.compression_threshold = 0.10;
+        config.compression_keep_last_messages = 1;
+        config.vision.replay_recent_images = 3;
+    })
+    .await;
+    let png = test_png_bytes();
+    let stored = crate::attachments::store_images(
+        &harness.state.paths,
+        &harness.session.id,
+        &[crate::turn::ImageData {
+            mime: "image/png".to_string(),
+            data: png,
+        }],
+    )
+    .unwrap();
+    let attachments_json = serde_json::to_string(&stored).unwrap();
+    let store = harness.state.sessions.store();
+    harness
+        .session
+        .push_message_meta(
+            store,
+            "user",
+            "first image",
+            None,
+            None,
+            None,
+            crate::store::MessageMeta {
+                attachments_json: Some(attachments_json.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for index in 0..4 {
+        let body = if index == 3 {
+            format!("{index}-{}", "x".repeat(40_000))
+        } else {
+            format!("old assistant {index}")
+        };
+        harness
+            .session
+            .push_message(store, "assistant", &body)
+            .await
+            .unwrap();
+        harness
+            .session
+            .push_message_meta(
+                store,
+                "user",
+                &format!("old image {index}"),
+                None,
+                None,
+                None,
+                crate::store::MessageMeta {
+                    attachments_json: Some(attachments_json.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let input = crate::turn::TurnInput {
+        text: "look at this".to_string(),
+        images: vec![crate::turn::ImageData {
+            mime: "image/png".to_string(),
+            data: test_png_bytes(),
+        }],
+        origin: None,
+        origin_message_id: None,
+        clarify: false,
+    };
+    let (outcome, _events) = harness.run(input, None, TurnOptions::default()).await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+
+    let first = server.requests.recv().await.expect("first request");
+    assert!(first.contains("look at this"), "{first}");
+    let summary = server.requests.recv().await.expect("summary request");
+    assert!(summary.contains("TURNS TO SUMMARIZE:"), "{summary}");
+    let retried = server.requests.recv().await.expect("retried request");
+    assert!(
+        !retried.contains("image attachment unavailable"),
+        "replayed image was not reloaded: {retried}"
+    );
+    assert_eq!(
+        retried.matches("data:image/png;base64,").count(),
+        3,
+        "expected the protected head image and the tail images: {retried}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_reasoning_effort_reaches_the_request() {
     let mut server = spawn(vec![stop_stream(&text_stream("ok"))]).await;
     let harness = harness(server.port, |config| {

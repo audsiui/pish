@@ -125,7 +125,7 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)] // operational/debug lookup
+    #[cfg(test)]
     pub async fn get_admission(&self, id: &str) -> Result<Option<AdmissionRow>> {
         let row = sqlx::query_as::<_, AdmissionRow>(
             "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
@@ -140,7 +140,7 @@ impl Store {
         Ok(row)
     }
 
-    #[allow(dead_code)] // used by recovery tests and queue inspection
+    #[cfg(test)]
     pub async fn queued_admissions(&self, session_id: &str) -> Result<Vec<AdmissionRow>> {
         let rows = sqlx::query_as::<_, AdmissionRow>(
             "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,

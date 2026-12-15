@@ -149,20 +149,21 @@ pub struct QueueItem {
     pub created_at: String,
 }
 
-#[allow(dead_code)] // Attach bookkeeping read by restored-queue recovery and tests.
 pub enum AttachResult {
     Attached {
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "attach tests read these fields")
+        )]
         events: TurnEvents,
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "attach tests read these fields")
+        )]
         running: bool,
         turn_id: String,
-        admission_id: Option<String>,
         receiver_count: usize,
     },
-    Finished {
-        status: String,
-        turn_id: Option<String>,
-    },
-    Paused,
     NotFound,
 }
 

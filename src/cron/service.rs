@@ -286,7 +286,7 @@ mod tests {
 
         let job = crate::cron::jobs::create_job(
             &cron.jobs,
-            false,
+            crate::cron::jobs::TelegramChannel::Unconfigured,
             crate::cron::jobs::NewJob {
                 schedule: "every 5m".to_string(),
                 prompt: Some("hi".to_string()),
@@ -312,7 +312,7 @@ mod tests {
                 .unwrap();
         let job = crate::cron::jobs::create_job(
             &cron.jobs,
-            true,
+            crate::cron::jobs::TelegramChannel::Configured,
             crate::cron::jobs::NewJob {
                 schedule: "every 5m".to_string(),
                 prompt: Some("hi".to_string()),

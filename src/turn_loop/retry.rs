@@ -1,5 +1,7 @@
 use openai_dive::v1::resources::chat::ChatMessage;
 use openai_dive::v1::resources::shared::ReasoningEffort;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -128,7 +130,7 @@ pub(crate) async fn sleep_or_cancel(cancel: &CancellationToken, delay_ms: u64) -
 }
 
 pub(crate) fn retry_after_seconds(message: &str) -> Option<u64> {
-    let lower = message.to_lowercase();
+    let lower = message.to_ascii_lowercase();
     let position = lower.find("retry after")?;
     let rest = message[position + "retry after".len()..].trim_start();
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -162,6 +164,9 @@ pub(crate) fn is_context_overflow(message: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+pub(crate) type RebuildFuture =
+    Pin<Box<dyn Future<Output = anyhow::Result<Vec<ChatMessage>>> + Send>>;
+
 /// One retrying stream request. The caller supplies `rebuild` so a forced
 /// compression can rebuild the message list from the new history.
 #[expect(
@@ -179,14 +184,14 @@ pub(crate) async fn stream_with_retry<F, G, R>(
     hint_tokens: usize,
     reasoning: Option<ReasoningEffort>,
     cancel: &CancellationToken,
-    rebuild: R,
+    mut rebuild: R,
     mut on_text: F,
     mut on_reasoning: G,
 ) -> Result<AssistantTurn, ChatError>
 where
     F: FnMut(&str),
     G: FnMut(&str, crate::reasoning::ReasoningCarrier),
-    R: Fn() -> anyhow::Result<Vec<ChatMessage>>,
+    R: FnMut() -> RebuildFuture,
 {
     let mut messages = messages;
     let tool_tokens = tools.as_ref().map(|payload| payload.tokens).unwrap_or(0);
@@ -218,7 +223,7 @@ where
                     cancel,
                     move |delta| {
                         round_text.push_str(delta);
-                        *text_activity.lock().unwrap() = std::time::Instant::now();
+                        *text_activity.lock().expect("lock poisoned") = std::time::Instant::now();
                         on_text_ref(delta);
                     },
                     move |delta, carrier| {
@@ -226,7 +231,8 @@ where
                         if round_reasoning_carrier.is_none() {
                             *round_reasoning_carrier = Some(carrier);
                         }
-                        *reasoning_activity.lock().unwrap() = std::time::Instant::now();
+                        *reasoning_activity.lock().expect("lock poisoned") =
+                            std::time::Instant::now();
                         on_reasoning_ref(delta, carrier);
                     },
                 )
@@ -259,7 +265,7 @@ where
                 false
             };
             if rejection {
-                match rebuild() {
+                match rebuild().await {
                     Ok(fresh) => messages = fresh,
                     Err(rebuild_err) => {
                         log::warn!("参数被拒后重建消息失败: {rebuild_err:#}");
@@ -290,7 +296,7 @@ where
                 if !sleep_or_cancel(cancel, delay_ms).await {
                     return Err(ChatError::interrupted());
                 }
-                match rebuild() {
+                match rebuild().await {
                     Ok(fresh) => messages = fresh,
                     Err(rebuild_err) => {
                         log::warn!("重试前重建消息失败: {rebuild_err:#}");
@@ -358,7 +364,7 @@ where
                             );
                             return Err(err);
                         }
-                        match rebuild() {
+                        match rebuild().await {
                             Ok(fresh) => messages = fresh,
                             Err(rebuild_err) => {
                                 log::warn!("压缩后重建消息失败: {rebuild_err:#}");
@@ -554,6 +560,13 @@ mod tests {
         assert_eq!(retry_after_seconds("retry after 30 s"), Some(30));
         assert_eq!(retry_after_seconds("retry after soon"), None);
         assert_eq!(retry_after_seconds("no hint"), None);
+    }
+
+    #[test]
+    fn retry_after_parser_handles_unicode_before_keyword() {
+        assert_eq!(retry_after_seconds("İ retry after 5s"), Some(5));
+        assert_eq!(retry_after_seconds("İİ retry after 30s"), Some(30));
+        assert_eq!(retry_after_seconds("İ retry after中"), None);
     }
 
     #[test]

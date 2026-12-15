@@ -8,7 +8,9 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use lifecycle::{create_job, normalize_deliver, pause_job, remove_job, resume_job, update_job};
+pub use lifecycle::{
+    TelegramChannel, create_job, normalize_deliver, pause_job, remove_job, resume_job, update_job,
+};
 pub use record::{
     CronJob, CronJobsFile, JobPatch, MonitorState, NewJob, Repeat, RetryState, job_zone, new_id,
     normalize_record,

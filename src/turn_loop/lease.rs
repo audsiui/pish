@@ -115,7 +115,5 @@ impl Drop for TurnLeaseGuard {
 }
 
 fn set_reason(reason: &Arc<Mutex<Option<String>>>, value: &str) {
-    if let Ok(mut slot) = reason.lock() {
-        *slot = Some(value.to_string());
-    }
+    *reason.lock().expect("lock poisoned") = Some(value.to_string());
 }

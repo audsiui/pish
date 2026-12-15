@@ -117,9 +117,6 @@ pub fn compression_threshold(
     ((effective as f64 * fraction) as usize).max(1)
 }
 
-/// Lean tail budget from `hermes-agent/agent/context_compressor.py`: 2.5% of
-/// the window, clamped to 10K/25K, never more than half the threshold and never
-/// more than 20% of the window.
 pub fn tail_token_budget(context_window: u64, threshold_tokens: usize) -> usize {
     let half_threshold = (threshold_tokens / 2).max(1);
     let floor = TAIL_TOKEN_FLOOR.min(half_threshold);

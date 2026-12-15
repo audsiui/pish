@@ -1,17 +1,7 @@
 //! GFM pipe tables rewritten into Telegram-friendly bullet groups.
 //!
 //! MarkdownV2 has no table syntax: Telegram either refuses a `| a | b |` block
-//! (`can't parse entities`) or shows escaped pipes. Ported from
-//! `hermes-agent/gateway/platforms/helpers.py` (`convert_table_to_bullets`) and
-//! `hermes-agent/agent/markdown_tables.py` (`split_table_row`), so a table
-//! becomes
-//!
-//! ```text
-//! **heading**
-//! • column: value
-//! ```
-//!
-//! Fenced code keeps its pipes verbatim.
+//! (`can't parse entities`) or shows escaped pipes.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -22,8 +12,9 @@ use regex::Regex;
 
 /// Optional outer pipes, dash cells with optional alignment colons, and at
 /// least one internal `|` so a lone `---` rule is not a separator.
-static SEPARATOR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*){1,}\|?\s*$").unwrap());
+static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*){1,}\|?\s*$").expect("static regex is valid")
+});
 
 pub(crate) fn is_separator(line: &str) -> bool {
     SEPARATOR.is_match(line)

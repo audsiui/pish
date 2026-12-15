@@ -1,10 +1,3 @@
-//! System-prompt text blocks.
-//!
-//! Ported from `hermes-agent/agent/prompt_builder.py`, with the surface
-//! references rewritten for pish: no web tools, no `execute_code`, and no
-//! bundled hermes-agent skill or docs site. Keeping the text in one module makes
-//! it diffable against the source and testable on its own.
-
 /// Universal honesty rule. Tool-independent: a run with no tools still reports.
 pub const RESULT_HONESTY_GUIDANCE: &str = "\
 # Honest results

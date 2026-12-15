@@ -31,9 +31,7 @@ struct PipeCapture {
 type SharedCapture = Arc<Mutex<PipeCapture>>;
 
 fn capture_text(capture: &SharedCapture) -> String {
-    let capture = capture
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let capture = capture.lock().expect("lock poisoned");
     let mut text = String::from_utf8_lossy(&capture.bytes).into_owned();
     if capture.truncated {
         text.push_str("\n[output truncated]");
@@ -58,9 +56,7 @@ where
         match pipe.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let mut capture = capture
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut capture = capture.lock().expect("lock poisoned");
                 let remaining = MAX_SCRIPT_OUTPUT_BYTES.saturating_sub(capture.bytes.len());
                 let keep = read.min(remaining);
                 capture.bytes.extend_from_slice(&chunk[..keep]);

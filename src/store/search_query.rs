@@ -1,13 +1,3 @@
-//! Compile a user search string into the expressions pish's search routes consume.
-//!
-//! Ported from `hermes-agent/persistence/sqlite/conversation/_store/search.py`
-//! (`_sanitize_fts5_query` / `_or_relaxed_query`): balanced quoted phrases
-//! survive, FTS5 syntax characters are neutralised, dotted and hyphenated words
-//! stay whole phrases, uppercase `AND` / `OR` / `NOT` keep their meaning and a
-//! trailing `*` stays a prefix query. One compile result feeds the
-//! FTS5 exact query, the any-term retry, the trigram gate and the LIKE fallback,
-//! so every route agrees on what the user asked for.
-
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -27,7 +17,7 @@ static FTS_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// `chat-send`, `P2.2`, `my-app.config.ts`: unicode61 splits these, so they are
-/// quoted to match as one phrase (the same rule hermes applies).
+/// quoted to match as one phrase.
 static DOTTED_TERM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\w+(?:[._-]\w+)+)\b").expect("static regex is valid"));
 
@@ -40,7 +30,7 @@ static SEARCH_TOKEN: LazyLock<Regex> =
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct SearchQuery {
     /// FTS5 expression with explicit operators preserved; plain terms are
-    /// implicitly ANDed, as in hermes.
+    /// implicitly ANDed.
     pub exact: String,
     /// Non-operator units with quotes and a trailing `*` stripped; these drive
     /// the trigram gate and the LIKE fallback.
@@ -114,8 +104,7 @@ fn trigram_expression(tokens: &[&str]) -> String {
         .join(" ")
 }
 
-/// Neutralise FTS5 syntax while keeping the query's meaning. Steps mirror
-/// hermes so both agents interpret a pasted query the same way.
+/// Neutralise FTS5 syntax while keeping the query's meaning.
 fn sanitize(input: &str) -> String {
     let mut text: String = input.chars().take(MAX_QUERY_CHARS).collect();
     if text.trim().is_empty() {
@@ -229,7 +218,7 @@ fn normalize_token(token: &str) -> Option<String> {
     Some(format!("\"{}\"{star}", body.replace('"', "\"\"")))
 }
 
-/// `units` ORed when relaxation applies (hermes `_or_relaxed_query`).
+/// `units` ORed when relaxation applies.
 fn any_term_expression(tokens: &[&str]) -> Option<String> {
     let mut units = Vec::with_capacity(tokens.len());
     for token in tokens {

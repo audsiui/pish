@@ -607,8 +607,7 @@ fn relative_dir(paths: &PishPaths, dir: &Path) -> String {
 }
 
 /// Parse YAML frontmatter into name, description and toolset conditions.
-/// Malformed YAML falls back to simple `key: value` lines, matching Hermes'
-/// tolerant parser.
+/// Malformed YAML falls back to simple `key: value` lines.
 pub fn parse_frontmatter(text: &str) -> SkillFront {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines();

@@ -11,7 +11,7 @@ the current fix set.
 |---|---|
 | `cargo fmt --check` | passed |
 | `cargo check --all-targets` | passed (only the future-incompat notice for `proc-macro-error2`) |
-| `cargo test` | 693 passed, 0 failed |
+| `cargo test` | 700 passed, 0 failed |
 | `cargo clippy --all-targets -- -D warnings` | passed |
 
 ## Regression tests added for this fix set
@@ -36,6 +36,24 @@ the current fix set.
   `turn_loop::tests::zero_usage_response_does_not_persist_anchor`.
 - Merging legacy image rows recomputes `image_count` from attachments:
   `transcript::tests::merged_user_rows_recompute_legacy_image_counts`.
+
+## Regression tests added for the review fix set
+
+- Retry-after parsing survives Unicode before the keyword:
+  `turn_loop::retry::tests::retry_after_parser_handles_unicode_before_keyword`.
+- Skill support-file paths reject Windows prefix/root forms and symlinked parents:
+  `tools::skills_manage::tests::support_file_rejects_windows_prefix_and_root_forms`,
+  `tools::skills_manage::tests::support_file_rejects_symlinked_parent_dir`.
+- Search result paging keeps files separate:
+  `tools::search::tests::content_offset_does_not_leak_previous_file_context`.
+- Forced compaction retry reloads replayed images:
+  `turn_loop::tests::forced_compaction_retry_reloads_replayed_images`.
+- Cron repeat rejects values beyond `u32`:
+  `cron::jobs::tests::repeat_beyond_u32_is_rejected`.
+- Absurd streamed tool-call indexes are ignored:
+  `provider::types::tests::absurd_tool_call_index_is_ignored`.
+- Binary file content is refused for reads:
+  `tools::fs::tests::binary_content_is_refused_for_read`.
 
 ## Formal verification
 

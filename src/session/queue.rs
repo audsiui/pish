@@ -5,10 +5,10 @@ use crate::store::Store;
 use anyhow::Result;
 
 impl Session {
-    pub fn set_queue_paused(&self, paused: bool) {
+    pub fn resume_queue(&self) {
         let mut state = self.state.lock().expect("lock poisoned");
-        state.paused = paused;
-        self.info.lock().expect("lock poisoned").queue_paused = paused;
+        state.paused = false;
+        self.info.lock().expect("lock poisoned").queue_paused = false;
     }
 
     pub fn is_queue_paused(&self) -> bool {

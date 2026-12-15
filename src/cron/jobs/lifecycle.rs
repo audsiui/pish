@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::path::Path;
 
 use crate::cron::schedule::{JobZone, compute_next_run, parse_instant, parse_schedule};
@@ -10,8 +10,28 @@ use super::record::{
 use super::store::Jobs;
 use super::validate::validate_job;
 
-pub fn default_deliver(telegram_enabled: bool) -> String {
-    if telegram_enabled {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramChannel {
+    Configured,
+    Unconfigured,
+}
+
+impl TelegramChannel {
+    pub fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Configured
+        } else {
+            Self::Unconfigured
+        }
+    }
+
+    pub fn is_configured(self) -> bool {
+        self == Self::Configured
+    }
+}
+
+pub fn default_deliver(telegram: TelegramChannel) -> String {
+    if telegram.is_configured() {
         "telegram".to_string()
     } else {
         "local".to_string()
@@ -33,7 +53,7 @@ pub fn normalize_deliver(value: &str) -> String {
     value.to_string()
 }
 
-pub fn create_job(jobs: &Jobs, telegram_enabled: bool, new: NewJob) -> Result<CronJob> {
+pub fn create_job(jobs: &Jobs, telegram: TelegramChannel, new: NewJob) -> Result<CronJob> {
     let zone = match new
         .timezone
         .as_deref()
@@ -68,19 +88,19 @@ pub fn create_job(jobs: &Jobs, telegram_enabled: bool, new: NewJob) -> Result<Cr
     skills.retain(|skill| !skill.trim().is_empty());
     let repeat_times = if schedule.is_once() {
         match new.repeat {
-            Some(times) if times > 0 => Some(times as u32),
+            Some(times) if times > 0 => Some(repeat_count(times)?),
             Some(_) => Some(1),
             None => Some(1),
         }
     } else {
         match new.repeat {
-            Some(times) if times > 0 => Some(times as u32),
+            Some(times) if times > 0 => Some(repeat_count(times)?),
             _ => None,
         }
     };
     let deliver = match new.deliver.as_deref() {
         Some(value) if !value.trim().is_empty() => normalize_deliver(value),
-        _ => default_deliver(telegram_enabled),
+        _ => default_deliver(telegram),
     };
     let failure_deliver = new
         .failure_deliver
@@ -145,7 +165,7 @@ pub fn create_job(jobs: &Jobs, telegram_enabled: bool, new: NewJob) -> Result<Cr
     }
 
     jobs.update(|all| {
-        validate_job(&job, all, telegram_enabled, jobs.scripts_dir())?;
+        validate_job(&job, all, telegram, jobs.scripts_dir())?;
         if all.iter().any(|other| other.id == job.id) {
             bail!("cron job id 冲突: {}", job.id);
         }
@@ -157,7 +177,7 @@ pub fn create_job(jobs: &Jobs, telegram_enabled: bool, new: NewJob) -> Result<Cr
 
 pub fn update_job(
     jobs: &Jobs,
-    telegram_enabled: bool,
+    telegram: TelegramChannel,
     id_or_name: &str,
     patch: JobPatch,
 ) -> Result<CronJob> {
@@ -203,7 +223,7 @@ pub fn update_job(
         }
         if let Some(deliver) = patch.deliver.as_deref() {
             job.deliver = if deliver.trim().is_empty() {
-                default_deliver(telegram_enabled)
+                default_deliver(telegram)
             } else {
                 normalize_deliver(deliver)
             };
@@ -213,7 +233,7 @@ pub fn update_job(
         }
         if let Some(repeat) = patch.repeat {
             job.repeat.times = if repeat > 0 {
-                Some(repeat as u32)
+                Some(repeat_count(repeat)?)
             } else {
                 None
             };
@@ -269,7 +289,6 @@ pub fn update_job(
             }
         }
 
-        // Hermes: switching schedule kind adjusts a one-shot repeat counter.
         let new_kind = job.schedule.kind();
         if old_kind != new_kind {
             if new_kind == "once" {
@@ -302,11 +321,15 @@ pub fn update_job(
             }
         }
 
-        validate_job(&job, all, telegram_enabled, jobs.scripts_dir())?;
+        validate_job(&job, all, telegram, jobs.scripts_dir())?;
         normalize_record(&mut job, jobs.default_zone());
         all[index] = job.clone();
         Ok(job)
     })
+}
+
+fn repeat_count(times: i64) -> Result<u32> {
+    u32::try_from(times).map_err(|_| anyhow!("repeat 不能超过 {}", u32::MAX))
 }
 
 pub fn pause_job(jobs: &Jobs, id_or_name: &str, reason: Option<String>) -> Result<CronJob> {

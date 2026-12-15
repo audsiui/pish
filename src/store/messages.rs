@@ -2,7 +2,7 @@ use super::*;
 use anyhow::Result;
 
 impl Store {
-    #[allow(dead_code)] // stable API used by tests and message writers
+    #[cfg(test)]
     pub async fn insert_message(
         &self,
         id: &str,

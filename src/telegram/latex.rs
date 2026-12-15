@@ -1,20 +1,8 @@
-//! LaTeX macros in prose become the Unicode symbols they name.
-//!
-//! Models write `A \rightarrow B` or `$x \leq y$` in ordinary chat replies.
-//! MarkdownV2 has no math, so Telegram showed the raw backslash macro; the rich
-//! message endpoint typesets math itself, so there only the macros outside a
-//! math span are mapped. Ported from
-//! `hermes-agent/plugins/platforms/telegram/telegram_latex.py`: unknown macros,
-//! code, paths (`C:\in`, `a/\to`, `.\to\x`, `%APPDATA%\top`) and URLs stay as
-//! written.
-
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Known macro names and the symbol each one names. Ported verbatim from
-/// `hermes-agent/plugins/platforms/telegram/telegram_latex.py` (`_MACROS`).
 fn macro_symbol(name: &str) -> Option<&'static str> {
     Some(match name {
         "to" | "rightarrow" => "→",
@@ -143,12 +131,12 @@ static URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\]\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)|\]\([^)\n]*\)|(?:https?|ftp)://[^\s<>]+|www\.[^\s<>]+",
     )
-    .unwrap()
+    .expect("static regex is valid")
 });
 
 /// Literal code and fenced blocks: their backslashes are not prose either.
 static CODE_REGION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)```.*?(?:```|$)|`[^`\n]*`").unwrap());
+    LazyLock::new(|| Regex::new(r"(?s)```.*?(?:```|$)|`[^`\n]*`").expect("static regex is valid"));
 
 pub(crate) fn normalize_latex_mdv2(text: &str) -> Cow<'_, str> {
     normalize(text, false)

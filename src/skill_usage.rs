@@ -53,9 +53,7 @@ fn update(paths: &PishPaths, name: &str, mutate: impl FnOnce(&mut UsageEntry)) {
     if name.is_empty() {
         return;
     }
-    let _guard = USAGE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = USAGE_LOCK.lock().expect("lock poisoned");
     let path = usage_path(paths);
     let mut usage = match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<UsageFile>(&text) {

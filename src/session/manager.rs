@@ -5,7 +5,7 @@ use super::cache::DEFAULT_MAX_CACHED_SESSION_BYTES;
 use super::cache::DEFAULT_MAX_CACHED_SESSIONS;
 use super::cache::SessionCache;
 use super::*;
-use crate::store::Store;
+use crate::store::{SessionListScope, Store};
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
@@ -271,10 +271,10 @@ impl SessionManager {
         self.resume(id).await
     }
 
-    pub async fn list(&self, limit: i64, include_cron: bool) -> Result<Vec<SessionInfo>> {
+    pub async fn list(&self, limit: i64, scope: SessionListScope) -> Result<Vec<SessionInfo>> {
         Ok(self
             .store
-            .list_sessions(limit, include_cron)
+            .list_sessions(limit, scope)
             .await?
             .iter()
             .map(SessionInfo::from)
@@ -412,7 +412,7 @@ impl SessionManager {
     pub async fn resolve_unknown(&self, session_id: &str) -> Result<usize> {
         let resolved = self.store.resolve_unknown(session_id).await?;
         let session = self.resume(session_id).await?;
-        session.set_queue_paused(false);
+        session.resume_queue();
         Ok(resolved)
     }
 
@@ -472,9 +472,8 @@ impl SessionManager {
             }
             return Err(err);
         }
-        // The rows are already committed: cache and file cleanup are best-effort,
-        // like Hermes' post-delete retention work. A failure must not resurrect
-        // the session.
+        // The rows are already committed: cache and file cleanup are best-effort.
+        // A failure must not resurrect the session.
         {
             let mut cache = self.sessions.lock().expect("lock poisoned");
             cache.remove(id);

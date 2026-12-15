@@ -1,15 +1,3 @@
-//! Answering a pending `clarify` question from typed text.
-//!
-//! One implementation for typed answers on the Telegram surface: the same
-//! tokens, the same `(Recommended)` handling, the same three outcomes. Telegram
-//! only renders the question; what a typed reply means is decided here.
-//!
-//! Mirrors `hermes-agent/approval/clarify_gateway.py`
-//! (`attempt_text_response`): a selection-shaped reply that does not resolve is
-//! *rejected* (the question stays armed so the user can retry), while anything
-//! else is prose — the caller cancels the question and routes the message
-//! normally, because a redirect cannot drain while the tool is blocked.
-
 /// What a typed line means for the pending question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextAnswer {

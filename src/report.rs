@@ -70,11 +70,7 @@ impl RuntimeReport {
             pid: std::process::id(),
             sessions: store.session_count().await?,
             usage: store.usage_totals().await?,
-            update: state
-                .update
-                .lock()
-                .map(|info| info.clone())
-                .unwrap_or_default(),
+            update: state.update.lock().expect("lock poisoned").clone(),
         })
     }
 }

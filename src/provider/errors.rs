@@ -59,7 +59,7 @@ impl ChatError {
         }
     }
 
-    #[allow(dead_code)] // Contract helper; the turn policy matches kinds explicitly.
+    #[cfg(test)]
     pub fn is_retryable(&self) -> bool {
         match self.kind {
             ChatErrorKind::Interrupted => false,
@@ -166,7 +166,7 @@ fn api_body(raw: &str) -> String {
     raw.to_string()
 }
 
-#[allow(dead_code)] // Shared retry contract; read by `is_retryable` and the provider tests.
+#[cfg(test)]
 pub fn is_retryable_status(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)
 }

@@ -195,7 +195,6 @@ pub fn parse_schedule(input: &str, zone: JobZone) -> Result<Schedule> {
         lower.as_str()
     };
 
-    // Hermes 风格自然语言："every monday 9am" / "weekdays at 9am" / "monday, wednesday at 9am".
     if let Some(expression) = natural_to_cron(rest) {
         let display = expression.clone();
         return Ok(Schedule::Cron {
@@ -224,7 +223,6 @@ pub fn parse_schedule(input: &str, zone: JobZone) -> Result<Schedule> {
         return once_schedule(time, zone);
     }
 
-    // Hermes 的 "in 30m" 是一次性延时（按绝对时间加）。
     if let Some(rest) = lower.strip_prefix("in ") {
         let duration =
             parse_duration(rest.trim()).with_context(|| format!("无法解析延时: {rest}"))?;

@@ -68,7 +68,7 @@ async fn dispatch_returns_immediately_and_delivers_once() {
         .state
         .sessions
         .store()
-        .list_sessions(50, true)
+        .list_sessions(50, crate::store::SessionListScope::IncludeCron)
         .await
         .unwrap();
     assert!(
@@ -802,7 +802,10 @@ async fn children_are_hidden_from_list_and_search() {
         .push_message(&store, "user", "unique-subagent-keyword")
         .await
         .unwrap();
-    let listed = store.list_sessions(50, true).await.unwrap();
+    let listed = store
+        .list_sessions(50, crate::store::SessionListScope::IncludeCron)
+        .await
+        .unwrap();
     assert!(
         listed.iter().all(|row| row.id != child.id),
         "{} sessions listed",

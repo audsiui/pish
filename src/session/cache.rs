@@ -52,7 +52,6 @@ impl ImageCache {
 #[cfg(test)]
 pub(super) const DEFAULT_MAX_CACHED_SESSIONS: usize = 32;
 #[cfg(test)]
-#[cfg(test)]
 pub(super) const DEFAULT_MAX_CACHED_SESSION_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]

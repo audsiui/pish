@@ -674,7 +674,7 @@ pub async fn status(state: &Arc<AppState>) -> Result<Value> {
 pub fn doctor_report(
     state_jobs: &[CronJob],
     cfg: &CronConfig,
-    telegram_enabled: bool,
+    telegram: jobs::TelegramChannel,
     scripts_dir: &Path,
 ) -> Vec<String> {
     let mut issues = Vec::new();
@@ -705,10 +705,10 @@ pub fn doctor_report(
         {
             issues.push(format!("{label}: workdir 不可用 ({workdir})"));
         }
-        if job.deliver_target() == "telegram" && !telegram_enabled {
+        if job.deliver_target() == "telegram" && !telegram.is_configured() {
             issues.push(format!("{label}: deliver=telegram 但 Telegram 未配置"));
         }
-        if job.failure_target() == "telegram" && !telegram_enabled {
+        if job.failure_target() == "telegram" && !telegram.is_configured() {
             issues.push(format!(
                 "{label}: failure_deliver=telegram 但 Telegram 未配置"
             ));
@@ -895,7 +895,12 @@ mod tests {
         broken.workdir = Some("relative/path".to_string());
         let root = std::env::temp_dir().join(format!("pish-doctor-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let issues = doctor_report(&[broken], &CronConfig::default(), false, &root);
+        let issues = doctor_report(
+            &[broken],
+            &CronConfig::default(),
+            jobs::TelegramChannel::Unconfigured,
+            &root,
+        );
         assert!(
             issues.iter().any(|issue| issue.contains("没有 prompt")),
             "{issues:?}"
@@ -931,7 +936,7 @@ mod tests {
         let jobs = Jobs::new(&paths(&root), zone());
         let created = jobs::create_job(
             &jobs,
-            false,
+            jobs::TelegramChannel::Unconfigured,
             NewJob {
                 schedule: "every 5m".to_string(),
                 prompt: Some("hi".to_string()),

@@ -1,14 +1,3 @@
-//! Bot API 10.1 rich messages: native tables, task lists, `<details>` and math.
-//!
-//! MarkdownV2 has no table syntax, so pish rewrites tables into bullet groups.
-//! Rich messages keep the markdown as-is instead, which is what the reader wants
-//! for a wide table. Only constructs MarkdownV2 degrades are sent this way:
-//! ordinary replies stay on MarkdownV2 for consistent font weight and spacing.
-//!
-//! Ported from `hermes-agent/plugins/platforms/telegram/adapter.py`
-//! (`_needs_rich_rendering`, `_rich_message_payload`, `_try_send_rich`) and
-//! `hermes-agent/plugins/platforms/telegram/rich_parts.py`.
-
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -39,13 +28,16 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 static TASK_LIST: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*[-*]\s+\[[ xX]\]\s+").unwrap());
+    LazyLock::new(|| Regex::new(r"(?m)^\s*[-*]\s+\[[ xX]\]\s+").expect("static regex is valid"));
 
-static DETAILS_TAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^<details\b|^</details>|^<summary\b|^</summary>").unwrap());
+static DETAILS_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^<details\b|^</details>|^<summary\b|^</summary>")
+        .expect("static regex is valid")
+});
 
-static DETAILS_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<details\b[^>]*>.*?</details>").unwrap());
+static DETAILS_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<details\b[^>]*>.*?</details>").expect("static regex is valid")
+});
 
 /// Telegram Desktop 6.9.1 crashes rendering math inside `<details>`; the Bot API
 /// accepts the payload, so rich delivery has to skip it up front.
@@ -53,12 +45,15 @@ static DETAILS_MATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?is)\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)|\\(?:sum|frac|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|int|prod|sqrt|lim|infty|begin\{(?:equation|align|matrix|cases)\})",
     )
-    .unwrap()
+    .expect("static regex is valid")
 });
 
-static DETAILS_OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<details\b").unwrap());
-static DETAILS_CLOSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</details\s*>").unwrap());
-static SUMMARY_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</summary\s*>").unwrap());
+static DETAILS_OPEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<details\b").expect("static regex is valid"));
+static DETAILS_CLOSE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</details\s*>").expect("static regex is valid"));
+static SUMMARY_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</summary\s*>").expect("static regex is valid"));
 
 /// True for the constructs MarkdownV2 degrades: pipe tables, task lists,
 /// `<details>` and block math.

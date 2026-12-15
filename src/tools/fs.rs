@@ -194,18 +194,18 @@ fn sniff_utf16(bytes: &[u8]) -> Option<bool> {
     None
 }
 
-#[allow(clippy::chunks_exact_to_as_chunks)]
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
-    if !bytes.len().is_multiple_of(2) {
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
         bail!("UTF-16 内容长度为奇数，文件可能已损坏");
     }
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
+    let units: Vec<u16> = pairs
+        .iter()
         .map(|pair| {
             if little_endian {
-                u16::from_le_bytes([pair[0], pair[1]])
+                u16::from_le_bytes(*pair)
             } else {
-                u16::from_be_bytes([pair[0], pair[1]])
+                u16::from_be_bytes(*pair)
             }
         })
         .collect();
@@ -533,8 +533,7 @@ fn has_lone_lf(content: &str) -> bool {
 }
 
 /// Dominant line ending of the first 4 KiB: CRLF if any, else LF; None for an
-/// empty or single-line file. Matches hermes' heuristic and keeps writes from
-/// silently converting a CRLF checkout to LF.
+/// empty or single-line file.
 fn file_line_ending(bytes: &[u8]) -> Option<&'static str> {
     file_line_ending_text(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]))
 }
@@ -673,6 +672,14 @@ mod tests {
         assert_eq!(guard_regular_file_with_limit(&file, 10).unwrap(), 10);
         assert_eq!(guard_regular_file(&file).unwrap(), 10);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn binary_content_is_refused_for_read() {
+        let err = TextEncoding::decode_for_read(b"a\0b").unwrap_err();
+        assert!(err.to_string().contains("二进制"), "{err}");
+        assert!(TextEncoding::decode(b"a\0b").is_err());
+        assert!(TextEncoding::decode(&[0xff, 0xfe, 0x41]).is_err());
     }
 
     #[test]

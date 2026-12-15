@@ -324,6 +324,7 @@ fn search_files_blocking(
                 && start > 0
                 && start < content_blocks.len()
                 && !content_blocks[start].has_before
+                && content_blocks[start - 1].file == content_blocks[start].file
             {
                 let (before_page, page) = content_blocks.split_at_mut(start);
                 let previous = &before_page[start - 1];
@@ -390,6 +391,7 @@ fn search_files_blocking(
 /// One match plus its context rows. `match_index` locates the match row so a
 /// later page can borrow before-context from the block it skipped.
 struct ContentBlock {
+    file: String,
     rows: Vec<String>,
     match_index: usize,
     has_before: bool,
@@ -442,6 +444,7 @@ impl Sink for ContentSink<'_> {
             line
         ));
         self.blocks.push(ContentBlock {
+            file: self.display.to_string(),
             rows,
             match_index,
             has_before,
@@ -908,6 +911,38 @@ mod tests {
         assert_eq!(found["total_count"], 2, "{found}");
         assert_eq!(found["truncated"], false, "{found}");
 
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn content_offset_does_not_leak_previous_file_context() {
+        let workspace = temp_workspace("search-cross-file-context");
+        fs::write(workspace.join("a.txt"), "hit\nA1\nA2\n").unwrap();
+        fs::write(workspace.join("b.txt"), "hit\nB1\nB2\n").unwrap();
+
+        let found = search_files_blocking(
+            &workspace,
+            &workspace,
+            "hit",
+            None,
+            10,
+            SearchOutput::Content,
+            2,
+            1,
+        )
+        .unwrap();
+        let rows = found["matches"].as_array().unwrap();
+        let match_row = rows
+            .iter()
+            .find(|row| row.as_str().unwrap().contains(":1:"))
+            .unwrap();
+        let prefix = match_row.as_str().unwrap().split(":1:").next().unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row.as_str().unwrap().starts_with(prefix)),
+            "previous file context leaked into the page: {found}"
+        );
+        assert_eq!(found["total_count"], 2, "{found}");
         let _ = fs::remove_dir_all(workspace);
     }
 

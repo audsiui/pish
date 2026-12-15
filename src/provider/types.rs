@@ -47,11 +47,8 @@ pub(super) fn apply_delta(
     on_text: &mut dyn FnMut(&str),
     on_reasoning: &mut dyn FnMut(&str, ReasoningCarrier),
 ) {
-    // Providers disagree on the wire field: DeepSeek streams
-    // `delta.reasoning_content`, OpenRouter-style gateways stream
-    // `delta.reasoning` (often alongside `reasoning_details`). Some mirror one
-    // into the other, so prefer the DeepSeek field to avoid counting twice and
-    // remember which field the text actually came from.
+    // Some providers mirror reasoning into both wire fields; prefer
+    // reasoning_content to avoid counting the text twice.
     let piece = reasoning_content
         .filter(|text| !text.is_empty())
         .map(|text| (text, ReasoningCarrier::Content))
@@ -78,8 +75,12 @@ pub(super) fn apply_delta(
     }
     if let Some(tool_calls) = tool_calls {
         for tool_call in tool_calls {
-            *emitted = true;
             let index = tool_call.index.unwrap_or(0) as usize;
+            if index >= MAX_STREAMED_TOOL_CALLS {
+                log::warn!("忽略异常 tool_call index: {index}");
+                continue;
+            }
+            *emitted = true;
             while calls.len() <= index {
                 calls.push(PartialCall::default());
             }
@@ -154,6 +155,8 @@ pub(super) fn tool_arguments_valid(arguments: &str) -> bool {
             .unwrap_or(false)
 }
 
+const MAX_STREAMED_TOOL_CALLS: usize = 128;
+
 /// Models whose request shape uses `max_completion_tokens` instead of the
 /// deprecated `max_tokens`.
 pub(super) fn uses_max_completion_tokens(model: &str) -> bool {
@@ -161,4 +164,65 @@ pub(super) fn uses_max_completion_tokens(model: &str) -> bool {
     ["o1", "o3", "o4", "gpt-5", "gpt-6"]
         .iter()
         .any(|family| model.contains(family))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openai_dive::v1::resources::chat::{DeltaFunction, DeltaToolCall};
+
+    fn delta(index: Option<u32>, name: &str) -> DeltaToolCall {
+        DeltaToolCall {
+            index,
+            id: Some(format!("call-{index:?}")),
+            r#type: None,
+            function: DeltaFunction {
+                name: Some(name.to_string()),
+                arguments: Some("{}".to_string()),
+            },
+        }
+    }
+
+    #[test]
+    fn absurd_tool_call_index_is_ignored() {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut carrier = None;
+        let mut calls = Vec::new();
+        let mut emitted = false;
+        let mut on_text = |_: &str| {};
+        let mut on_reasoning = |_: &str, _: ReasoningCarrier| {};
+        apply_delta(
+            None,
+            None,
+            None,
+            Some(vec![delta(None, "terminal")]),
+            &mut text,
+            &mut reasoning,
+            &mut carrier,
+            &mut calls,
+            &mut emitted,
+            &mut on_text,
+            &mut on_reasoning,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "terminal");
+
+        emitted = false;
+        apply_delta(
+            None,
+            None,
+            None,
+            Some(vec![delta(Some(u32::MAX), "terminal")]),
+            &mut text,
+            &mut reasoning,
+            &mut carrier,
+            &mut calls,
+            &mut emitted,
+            &mut on_text,
+            &mut on_reasoning,
+        );
+        assert_eq!(calls.len(), 1);
+        assert!(!emitted);
+    }
 }

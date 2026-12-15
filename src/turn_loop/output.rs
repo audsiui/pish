@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 const MIN_OVERLAP_CHARS: usize = 8;
 const MAX_OVERLAP_CHARS: usize = 4_096;
 
-/// Hermes' conservative repetition thresholds: only long verbatim repeats that
-/// cover a majority of the fragment trip the guard.
+/// Conservative repetition thresholds: only long verbatim repeats that cover a
+/// majority of the fragment trip the guard.
 const MIN_FRAGMENT_CHARS: usize = 400;
 const REPEAT_WINDOW_CHARS: usize = 60;
 const MIN_REPEAT_COUNT: usize = 5;

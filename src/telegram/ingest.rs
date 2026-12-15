@@ -156,8 +156,8 @@ pub(crate) async fn handle_message(
         flush_album(&state, &bot, chat_id, batch).await?;
     }
 
-    // Commands are dispatched before session creation, matching Hermes: /help and friends
-    // must not create an empty conversation.
+    // Commands are dispatched before session creation so /help never creates
+    // an empty conversation.
     if text.starts_with('/') {
         return handle_command(state, &bot, chat_id, &route, &text, msg.id).await;
     }

@@ -72,7 +72,7 @@ pub(crate) fn bump_history_content_copy() {
 /// perf fixture, even though the counters are now per-thread.
 pub(crate) fn guard() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    LOCK.lock().expect("lock poisoned")
 }
 
 pub(crate) fn reset() {

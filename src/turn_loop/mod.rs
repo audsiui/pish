@@ -156,9 +156,7 @@ impl TurnState {
     }
 
     fn touch(&self) {
-        if let Ok(mut activity) = self.activity.lock() {
-            *activity = Instant::now();
-        }
+        *self.activity.lock().expect("lock poisoned") = Instant::now();
     }
 
     fn budget(
@@ -220,14 +218,11 @@ impl TurnExitReason {
 pub(crate) struct TurnOutcome {
     pub status: TurnStatus,
     pub exit_reason: TurnExitReason,
-    /// Read by the turn-loop tests; the daemon persists the same values
-    /// through the session, so no production code consumes them.
-    #[allow(dead_code)]
     pub final_response: Option<String>,
     pub message_id: Option<String>,
-    #[allow(dead_code)] // Reported by the subagent accounting tests.
+    #[allow(dead_code)] // Read by turn-loop tests; persisted session totals hold the real values.
     pub usage: TokenUsage,
-    #[allow(dead_code)] // Reported by the subagent accounting tests.
+    #[allow(dead_code)] // Read by turn-loop tests; persisted session totals hold the real values.
     pub estimated_cost_usd: f64,
     /// Model round-trips spent this turn (a subagent reports it as `api_calls`).
     pub iterations: u32,
@@ -254,11 +249,7 @@ pub(crate) fn combine_text(truncated: &mut String, text: &str) -> String {
 }
 
 pub(crate) fn interruption_reason(ctx: &TurnContext) -> TurnExitReason {
-    let reason = ctx
-        .cancel_reason
-        .lock()
-        .ok()
-        .and_then(|value| value.clone());
+    let reason = ctx.cancel_reason.lock().expect("lock poisoned").clone();
     match reason.as_deref() {
         Some("lease_lost") => TurnExitReason::LeaseLost,
         Some("inactivity_timeout") => TurnExitReason::InactivityTimeout,
@@ -269,8 +260,8 @@ pub(crate) fn interruption_reason(ctx: &TurnContext) -> TurnExitReason {
 pub(crate) fn cancellation_reason(ctx: &TurnContext) -> String {
     ctx.cancel_reason
         .lock()
-        .ok()
-        .and_then(|value| value.clone())
+        .expect("lock poisoned")
+        .clone()
         .unwrap_or_else(|| "user_stop".to_string())
 }
 

@@ -28,7 +28,14 @@ exist).
 | B15 | `/stop` with a stale turn id must not kill the new turn | `src/session/` | `session::tests::interrupt_stale_turn_does_not_cancel_current` | tested |
 | B16 | CJK search uses trigram/LIKE and keeps results in one session | `src/store/` | `store::tests::chinese_search_uses_trigram_and_like` | tested |
 | B17 | `write_file` preserves CRLF and rewrites line endings consistently | `src/tools/fs.rs` | `tools::fs::tests::align_line_endings_only_changes_mismatched_content`, `tools::fs::tests::patch_matches_crlf_needle_in_lf_file` | tested |
-| B18 | A binary file must be refused by `read_file` | plan assumption | — | not-a-bug: `src/tools/fs.rs` has no binary/NUL guard; `read_file` caps returned size instead (`read_file_caps_returned_content`). Recorded rather than invented. |
+| B18 | A binary file must be refused by `read_file` | `src/tools/fs.rs` | `tools::fs::tests::binary_content_is_refused_for_read` | tested |
+| B21 | `retry after Ns` parsing must not panic on Unicode text before the keyword | `src/turn_loop/retry.rs` | `turn_loop::retry::tests::retry_after_parser_handles_unicode_before_keyword` | tested |
+| B22 | Skill support-file paths must reject Windows prefix/root forms and symlinked parents | `src/tools/skills_manage.rs` | `tools::skills_manage::tests::support_file_rejects_windows_prefix_and_root_forms`, `tools::skills_manage::tests::support_file_rejects_symlinked_parent_dir` | tested |
+| B23 | Search result paging must not mix the previous file's context rows into the next file | `src/tools/search.rs` | `tools::search::tests::content_offset_does_not_leak_previous_file_context` | tested |
+| B24 | A forced compaction retry must reload images for the rebuilt request | `src/turn_loop/driver.rs` | `turn_loop::tests::forced_compaction_retry_reloads_replayed_images` | tested |
+| B25 | Provider `retry-after` must not overflow or park a cron job indefinitely | `src/cron/retry.rs` | `cron::retry::tests::retry_ladder_and_quota_hold` | tested |
+| B26 | Cron `repeat` must reject values beyond `u32` instead of truncating | `src/cron/jobs/lifecycle.rs` | `cron::jobs::tests::repeat_beyond_u32_is_rejected` | tested |
+| B27 | Streamed tool-call fragments with an absurd index must be ignored | `src/provider/types.rs` | `provider::types::tests::absurd_tool_call_index_is_ignored` | tested |
 
 ## Bugs found by this work
 

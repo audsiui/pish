@@ -300,11 +300,14 @@ async fn cron_retention_trims_rows_and_directories() {
 
     let removed = harness.state.prune_cron_sessions(2).await.unwrap();
     assert_eq!(removed, 3);
-    let rows = manager.list(50, true).await.unwrap();
+    let rows = manager
+        .list(50, crate::store::SessionListScope::IncludeCron)
+        .await
+        .unwrap();
     assert_eq!(rows.iter().filter(|row| row.kind == "cron").count(), 2);
     assert!(
         manager
-            .list(50, false)
+            .list(50, crate::store::SessionListScope::HideCron)
             .await
             .unwrap()
             .iter()
@@ -418,7 +421,10 @@ async fn list_rows_omit_the_system_prompt_and_filter_cron() {
         .await
         .unwrap();
 
-    let rows = store.list_sessions(50, false).await.unwrap();
+    let rows = store
+        .list_sessions(50, crate::store::SessionListScope::HideCron)
+        .await
+        .unwrap();
     assert!(!rows.iter().any(|row| row.kind == "cron"));
     let user_row = rows
         .iter()
@@ -429,7 +435,10 @@ async fn list_rows_omit_the_system_prompt_and_filter_cron() {
         "the summary query must not read the largest column"
     );
 
-    let all = store.list_sessions(50, true).await.unwrap();
+    let all = store
+        .list_sessions(50, crate::store::SessionListScope::IncludeCron)
+        .await
+        .unwrap();
     assert!(all.iter().any(|row| row.kind == "cron"));
     assert_eq!(all.len(), rows.len() + 1);
 }

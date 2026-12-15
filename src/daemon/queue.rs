@@ -52,11 +52,6 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
     state.sessions.enforce_limits();
 }
 
-/// Type-erased spawn for `run_queue`.
-///
-/// `run_queue -> start_notice_turn -> submit_turn -> run_queue` is a real
-/// cycle; erasing the future at this boundary keeps the auto-trait/opaque-type
-/// computation finite without changing behavior.
 pub(crate) fn spawn_run_queue(state: Arc<AppState>, session: Arc<Session>, prompt: QueuedPrompt) {
     let future: futures::future::BoxFuture<'static, ()> =
         Box::pin(run_queue(state, session, prompt));

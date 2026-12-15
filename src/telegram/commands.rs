@@ -6,6 +6,7 @@ use teloxide::types::{ChatId, MessageId};
 
 use crate::daemon::AppState;
 use crate::prompt::build_system_prompt;
+use crate::store::SessionListScope;
 use crate::tools::skills;
 use crate::turn::TurnInput;
 
@@ -77,7 +78,7 @@ pub(crate) async fn handle_command(
         }
         "/resume" => {
             if arg.is_empty() {
-                let sessions = state.sessions.list(20, false).await?;
+                let sessions = state.sessions.list(20, SessionListScope::HideCron).await?;
                 if sessions.is_empty() {
                     reply(bot, chat_id, "没有会话。", Some(trigger)).await?;
                 } else {
@@ -94,7 +95,7 @@ pub(crate) async fn handle_command(
                 }
             } else {
                 let target = if let Ok(index) = arg.parse::<usize>() {
-                    let sessions = state.sessions.list(20, false).await?;
+                    let sessions = state.sessions.list(20, SessionListScope::HideCron).await?;
                     sessions
                         .get(index.saturating_sub(1))
                         .map(|item| item.id.clone())

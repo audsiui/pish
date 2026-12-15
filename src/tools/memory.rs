@@ -95,8 +95,5 @@ pub async fn memory_tool(runtime: &ToolRuntime, args: Value) -> String {
 }
 
 fn failures(runtime: &ToolRuntime) -> std::sync::MutexGuard<'_, u32> {
-    runtime
-        .memory_failures
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    runtime.memory_failures.lock().expect("lock poisoned")
 }

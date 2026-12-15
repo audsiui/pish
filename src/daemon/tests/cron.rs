@@ -275,7 +275,7 @@ async fn cron_tick_runs_agent_job() {
         test_state(&dir, port, CronConfig::default(), TelegramConfig::default()).await;
     let job = jobs::create_job(
         &state.cron.jobs,
-        false,
+        jobs::TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("say hi".to_string()),
@@ -307,7 +307,11 @@ async fn cron_tick_runs_agent_job() {
         "recurring job stays scheduled"
     );
 
-    let sessions = state.sessions.list(50, true).await.unwrap();
+    let sessions = state
+        .sessions
+        .list(50, crate::store::SessionListScope::IncludeCron)
+        .await
+        .unwrap();
     let session = sessions
         .iter()
         .find(|info| info.title == format!("cron: {}", job.name))
@@ -360,7 +364,7 @@ async fn cron_no_agent_script_delivers_stdout() {
     );
     let job = jobs::create_job(
         &state.cron.jobs,
-        true,
+        jobs::TelegramChannel::Configured,
         NewJob {
             schedule: "every 5m".to_string(),
             script: Some(script),
@@ -390,7 +394,7 @@ async fn cron_no_agent_script_delivers_stdout() {
     let quiet = write_script(&dir, "quiet", "#!/usr/bin/env bash\nexit 0\n", "exit 0\n");
     let quiet_job = jobs::create_job(
         &state.cron.jobs,
-        true,
+        jobs::TelegramChannel::Configured,
         NewJob {
             schedule: "every 5m".to_string(),
             script: Some(quiet),
@@ -429,7 +433,7 @@ async fn due_scan_skips_inflight_and_respects_parallel() {
         test_state(&dir, port, cron, TelegramConfig::default()).await;
     let first = jobs::create_job(
         &state.cron.jobs,
-        false,
+        jobs::TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("first".to_string()),
@@ -439,7 +443,7 @@ async fn due_scan_skips_inflight_and_respects_parallel() {
     .unwrap();
     let second = jobs::create_job(
         &state.cron.jobs,
-        false,
+        jobs::TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("second".to_string()),
@@ -504,7 +508,7 @@ async fn cron_monitor_unchanged_suppresses_second_run() {
     };
     let job = jobs::create_job(
         &state.cron.jobs,
-        false,
+        jobs::TelegramChannel::Unconfigured,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("report".to_string()),
@@ -549,7 +553,11 @@ async fn cron_monitor_unchanged_suppresses_second_run() {
         2,
         "changed output runs again"
     );
-    let sessions = state.sessions.list(50, true).await.unwrap();
+    let sessions = state
+        .sessions
+        .list(50, crate::store::SessionListScope::IncludeCron)
+        .await
+        .unwrap();
     let session = sessions
         .iter()
         .find(|info| info.title == format!("cron: {}", job.name))

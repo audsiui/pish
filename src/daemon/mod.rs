@@ -135,16 +135,11 @@ impl AppState {
     }
 
     pub(crate) fn set_telegram_health(&self, state: &str, error: Option<String>) {
-        if let Ok(mut health) = self.telegram_health.lock() {
-            *health = AdapterHealth::new(state, error);
-        }
+        *self.telegram_health.lock().expect("lock poisoned") = AdapterHealth::new(state, error);
     }
 
     pub(crate) fn telegram_health(&self) -> AdapterHealth {
-        self.telegram_health
-            .lock()
-            .map(|health| health.clone())
-            .unwrap_or_else(|_| AdapterHealth::new("error", Some("健康状态锁已损坏".to_string())))
+        self.telegram_health.lock().expect("lock poisoned").clone()
     }
 
     /// Delete one session, stopping its background subagents first. The registry
@@ -225,9 +220,7 @@ pub(crate) fn tool_payload_for(
     excluded: &[&'static str],
 ) -> Arc<ToolPayload> {
     let key = format!("{toolsets:?}|{}", excluded.join(","));
-    if let Ok(cache) = state.tool_payloads.lock()
-        && let Some(payload) = cache.get(&key)
-    {
+    if let Some(payload) = state.tool_payloads.lock().expect("lock poisoned").get(&key) {
         return payload.clone();
     }
     #[cfg(test)]
@@ -249,9 +242,11 @@ pub(crate) fn tool_payload_for(
         catalog,
         tokens,
     });
-    if let Ok(mut cache) = state.tool_payloads.lock() {
-        cache.insert(key, payload.clone());
-    }
+    state
+        .tool_payloads
+        .lock()
+        .expect("lock poisoned")
+        .insert(key, payload.clone());
     payload
 }
 
@@ -548,9 +543,7 @@ fn start_update_check(state: Arc<AppState>) {
                                 info.current_version
                             );
                         }
-                        if let Ok(mut guard) = state.update.lock() {
-                            *guard = info;
-                        }
+                        *state.update.lock().expect("lock poisoned") = info;
                     }
                     Ok(Err(err)) => log::warn!("检查更新失败: {err:#}"),
                     Err(err) => log::warn!("检查更新任务失败: {err}"),

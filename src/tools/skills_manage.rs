@@ -79,9 +79,7 @@ struct Done {
 }
 
 fn manage(paths: &PishPaths, args: &SkillManageArgs) -> Result<Done> {
-    let _guard = SKILL_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = SKILL_WRITE_LOCK.lock().expect("lock poisoned");
     let action = args.action.trim().to_ascii_lowercase();
     match action.as_str() {
         "create" => {
@@ -354,20 +352,17 @@ fn target_file(base: &Path, file_path: &str) -> Result<PathBuf> {
         bail!("file_path 不能为空");
     }
     let relative = Path::new(file_path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-    {
+    if relative.is_absolute() {
         bail!("file_path 必须相对于技能目录且不能包含 ..");
     }
-    let segments = relative
-        .components()
-        .filter_map(|part| match part {
-            Component::Normal(name) => Some(name.to_string_lossy().to_string()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let mut segments = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => segments.push(name.to_string_lossy().to_string()),
+            Component::CurDir => {}
+            _ => bail!("file_path 必须相对于技能目录且不能包含 .."),
+        }
+    }
     let Some(first) = segments.first() else {
         bail!("file_path 不能为空");
     };
@@ -377,24 +372,34 @@ fn target_file(base: &Path, file_path: &str) -> Result<PathBuf> {
             ALLOWED_SUBDIRS.join(" / ")
         );
     }
-    let target = base.join(relative);
+    let mut target = base.to_path_buf();
+    for segment in &segments {
+        target.push(segment);
+    }
+    let base = base
+        .canonicalize()
+        .with_context(|| format!("技能目录不存在: {}", base.display()))?;
     if target.exists() {
-        let base = base
-            .canonicalize()
-            .with_context(|| format!("技能目录不存在: {}", base.display()))?;
         let target = target
             .canonicalize()
-            .with_context(|| format!("技能文件不存在: {}", file_path))?;
+            .with_context(|| format!("技能文件不存在: {file_path}"))?;
         if !target.starts_with(&base) {
             bail!("技能文件路径不能跳出技能目录");
         }
         return Ok(target);
     }
-    if target
-        .parent()
-        .is_some_and(|parent| parent.exists() && !parent.starts_with(base))
-    {
-        bail!("技能文件路径不能跳出技能目录");
+    let mut ancestor = target.parent();
+    while let Some(dir) = ancestor {
+        if dir.exists() {
+            let canonical = dir
+                .canonicalize()
+                .with_context(|| format!("技能目录不存在: {}", dir.display()))?;
+            if !canonical.starts_with(&base) {
+                bail!("技能文件路径不能跳出技能目录");
+            }
+            break;
+        }
+        ancestor = dir.parent();
     }
     Ok(target)
 }
@@ -526,6 +531,49 @@ mod tests {
             create_skill(&paths, "mismatch", None, &skill_md("rust-review", "x")).is_err(),
             "frontmatter name must match the skill name"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn support_file_rejects_windows_prefix_and_root_forms() {
+        let root = std::env::temp_dir().join(format!("pish-manage-paths-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        std::fs::create_dir_all(&paths.skills).unwrap();
+        create_skill(&paths, "guard", None, &skill_md("guard", "Guards paths.")).unwrap();
+
+        for bad in [
+            r"\references\x.md",
+            r"C:references\x.md",
+            "references/../x.md",
+        ] {
+            assert!(
+                write_skill_file(&paths, "guard", bad, "body").is_err(),
+                "path must be rejected: {bad}"
+            );
+        }
+        assert!(write_skill_file(&paths, "guard", "./references/ok.md", "body").is_ok());
+        assert!(paths.skills.join("guard/references/ok.md").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn support_file_rejects_symlinked_parent_dir() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("pish-manage-link-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        std::fs::create_dir_all(&paths.skills).unwrap();
+        create_skill(&paths, "guard", None, &skill_md("guard", "Guards paths.")).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, paths.skills.join("guard/references")).unwrap();
+
+        let err = write_skill_file(&paths, "guard", "references/escape.md", "body")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("跳出技能目录"), "{err}");
+        assert!(!outside.join("escape.md").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
