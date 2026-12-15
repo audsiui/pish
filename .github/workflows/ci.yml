@@ -54,13 +54,15 @@ jobs:
         run: cargo check --all-targets
       - name: Clippy
         shell: bash
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
           if cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log; then
             exit 0
           fi
-          grep -E '^(error|warning)(\[|:)|^  -->' clippy.log | head -120 | while IFS= read -r line; do
-            echo "::error::$line"
+          grep -E '^(error|warning)|-->' clippy.log | head -120 | while IFS= read -r line; do
+            echo "::error::${line# }"
           done
           exit 1
       - name: Test
