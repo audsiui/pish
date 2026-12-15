@@ -17,9 +17,20 @@ pub(crate) fn config_cmd(paths: &PishPaths, cmd: ConfigCmd) -> Result<()> {
             println!("已更新 {key}");
         }
         ConfigCmd::Complete => {
-            let config = Config::load_raw(paths)?;
-            config.save(paths)?;
-            println!("已补全配置文件: {}", paths.config.display());
+            let added = Config::complete(paths)?;
+            if added.is_empty() {
+                println!(
+                    "配置文件已包含当前版本全部配置项: {}",
+                    paths.config.display()
+                );
+            } else {
+                println!(
+                    "已补全 {} 项配置（保留已有值）: {}",
+                    added.len(),
+                    added.join(", ")
+                );
+                println!("配置文件: {}", paths.config.display());
+            }
         }
     }
     Ok(())

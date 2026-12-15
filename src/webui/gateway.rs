@@ -1218,7 +1218,17 @@ async fn refresh_update_with_repo(
     }
 }
 
+fn complete_config_for_update(state: &Arc<AppState>) -> Result<(), GatewayError> {
+    let added = crate::config::Config::complete(&state.paths)
+        .map_err(|err| gateway_error("config_failed", format!("读取配置失败：{err:#}")))?;
+    if !added.is_empty() {
+        log::info!("已自动补全配置项: {}", added.join(", "));
+    }
+    Ok(())
+}
+
 async fn runtime_update_check(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    complete_config_for_update(state)?;
     let update = refresh_update(state).await?;
     to_json(RuntimeUpdateCheckResult { update })
 }
@@ -1285,6 +1295,7 @@ async fn runtime_update(state: &Arc<AppState>, params: Value) -> Result<Value, G
     } else {
         parse_params(params)?
     };
+    complete_config_for_update(state)?;
     // Disk config, not the startup snapshot: the settings page may have just
     // written a new update_repo.
     let config = crate::config::Config::load(&state.paths)

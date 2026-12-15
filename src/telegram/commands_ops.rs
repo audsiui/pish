@@ -102,6 +102,23 @@ pub(crate) async fn cmd_update(
             return Ok(());
         }
     };
+    // 更新前先按当前版本补全磁盘配置，避免新版本新增配置项缺失；已有值不改。
+    match crate::config::Config::complete(&state.paths) {
+        Ok(added) if !added.is_empty() => {
+            log::info!("已自动补全配置项: {}", added.join(", "));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            reply(
+                bot,
+                chat_id,
+                &format!("读取配置失败：{err:#}"),
+                Some(trigger),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
     // 用磁盘上的配置而不是启动快照：`pish config set update_repo` 之后
     // daemon 不会重载配置，拿快照会让用户按提示改完仍然无效。
     let repo = match crate::config::Config::load(&state.paths) {

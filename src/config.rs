@@ -612,6 +612,35 @@ impl Config {
         Ok(config)
     }
 
+    /// Fill in config keys missing from the user's config.json with current
+    /// defaults. Existing values (including explicit nulls) and unknown keys
+    /// are left untouched. Returns the dotted paths that were added.
+    pub fn complete(paths: &PishPaths) -> Result<Vec<String>> {
+        let raw = std::fs::read_to_string(&paths.config).with_context(|| {
+            format!(
+                "未找到配置文件 {}。请先运行 `pish setup`。",
+                paths.config.display()
+            )
+        })?;
+        let mut existing: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("解析配置文件失败: {}", paths.config.display()))?;
+        let serde_json::Value::Object(root) = &mut existing else {
+            bail!("配置文件必须是 JSON 对象: {}", paths.config.display());
+        };
+        let defaults = serde_json::to_value(Self::default())?;
+        let serde_json::Value::Object(default_map) = defaults else {
+            bail!("无法生成默认配置");
+        };
+        let mut added = Vec::new();
+        merge_missing_config(root, default_map, "", &mut added);
+        if !added.is_empty() {
+            let rendered = serde_json::to_string_pretty(&existing)?;
+            crate::paths::write_private(&paths.config, rendered.as_bytes())
+                .with_context(|| format!("写入配置文件失败: {}", paths.config.display()))?;
+        }
+        Ok(added)
+    }
+
     /// Validate a candidate the way startup would without persisting env
     /// overrides. Returns the candidate normalized for disk (env values are
     /// applied only to the validation clone).
@@ -1389,6 +1418,31 @@ impl Config {
     }
 }
 
+fn merge_missing_config(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    defaults: serde_json::Map<String, serde_json::Value>,
+    prefix: &str,
+    added: &mut Vec<String>,
+) {
+    for (key, default) in defaults {
+        let full_key = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        if !target.contains_key(&key) {
+            target.insert(key.clone(), default);
+            added.push(full_key);
+            continue;
+        }
+        if let (Some(serde_json::Value::Object(existing)), serde_json::Value::Object(default_obj)) =
+            (target.get_mut(&key), default)
+        {
+            merge_missing_config(existing, default_obj, &full_key, added);
+        }
+    }
+}
+
 pub fn validate_repo(value: &str) -> Result<()> {
     let parts = value.trim().split('/').collect::<Vec<_>>();
     if parts.len() != 2 || parts.iter().any(|part| part.trim().is_empty()) {
@@ -1415,6 +1469,90 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_paths(dir: &Path) -> PishPaths {
+        PishPaths {
+            home: dir.to_path_buf(),
+            config: dir.join("config.json"),
+            db: dir.join("state.db"),
+            lock: dir.join("pish.lock"),
+            socket: dir.join("pish.sock"),
+            logs: dir.join("logs"),
+            memories: dir.join("memories"),
+            skills: dir.join("skills"),
+            attachments: dir.join("attachments"),
+        }
+    }
+
+    #[test]
+    fn complete_preserves_existing_values_and_unknown_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("pish-config-complete-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        let initial = serde_json::json!({
+            "api_base": "https://example.test/v1",
+            "api_key": "secret-key",
+            "model": "my-model",
+            "workspace": "~/custom-workspace",
+            "context_window": 64000,
+            "vision_model": null,
+            "update_repo": "me/pish",
+            "telegram": {
+                "bot_token": "tg-token",
+                "allowed_user_id": 42,
+                "reactions": false
+            },
+            "cron": {
+                "catch_up_missed": false
+            },
+            "custom_unknown_key": {
+                "keep": true
+            }
+        });
+        std::fs::write(
+            &paths.config,
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+
+        let added = Config::complete(&paths).unwrap();
+        let contains = |key: &str| added.iter().any(|item| item == key);
+        assert!(!contains("update_repo"));
+        assert!(!contains("context_window"));
+        assert!(!contains("telegram.reactions"));
+        assert!(contains("telegram.album_debounce_ms"));
+        assert!(contains("cron.failure_repeat_alert_hours"));
+        assert!(contains("webui"));
+        assert!(contains("preset"));
+        assert!(!contains("vision_model"));
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap();
+        assert_eq!(saved["api_base"], "https://example.test/v1");
+        assert_eq!(saved["api_key"], "secret-key");
+        assert_eq!(saved["model"], "my-model");
+        assert_eq!(saved["workspace"], "~/custom-workspace");
+        assert_eq!(saved["context_window"], 64000);
+        assert_eq!(saved["vision_model"], serde_json::Value::Null);
+        assert_eq!(saved["update_repo"], "me/pish");
+        assert_eq!(saved["telegram"]["bot_token"], "tg-token");
+        assert_eq!(saved["telegram"]["allowed_user_id"], 42);
+        assert_eq!(saved["telegram"]["reactions"], false);
+        assert_eq!(saved["telegram"]["album_debounce_ms"], 800);
+        assert_eq!(saved["cron"]["catch_up_missed"], false);
+        assert_eq!(saved["cron"]["failure_repeat_alert_hours"], 6.0);
+        assert_eq!(saved["webui"]["enabled"], false);
+        assert_eq!(saved["webui"]["port"], 8787);
+        assert_eq!(saved["custom_unknown_key"]["keep"], true);
+
+        let second = Config::complete(&paths).unwrap();
+        assert!(
+            second.is_empty(),
+            "second pass should be a no-op: {second:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn legacy_agent_scheduling_key_is_ignored() {

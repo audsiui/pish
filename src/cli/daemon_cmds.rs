@@ -136,6 +136,10 @@ pub(crate) fn restart(paths: &PishPaths, rt: &Runtime) -> Result<()> {
 }
 
 pub(crate) fn update(paths: &PishPaths, rt: &Runtime, check_only: bool, force: bool) -> Result<()> {
+    let added = Config::complete(paths)?;
+    if !added.is_empty() {
+        println!("已自动补全配置项: {}", added.join(", "));
+    }
     let config = Config::load(paths)?;
     let repo = config.update_repo.as_deref().context(
         "未配置 update_repo；运行 `pish setup` 或 `pish config set update_repo owner/name`",

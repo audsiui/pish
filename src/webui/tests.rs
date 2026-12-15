@@ -1128,6 +1128,17 @@ async fn webui_runtime_status_logs_and_update_guards() {
     let mut without_repo = state.config.clone();
     without_repo.update_repo = None;
     without_repo.save(&state.paths).unwrap();
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state.paths.config).unwrap()).unwrap();
+    raw.as_object_mut()
+        .unwrap()
+        .remove("clarify_timeout_seconds");
+    raw.as_object_mut().unwrap().remove("webui");
+    std::fs::write(
+        &state.paths.config,
+        serde_json::to_string_pretty(&raw).unwrap(),
+    )
+    .unwrap();
     let error = gateway::handle_request(
         &state,
         &mut conn,
@@ -1137,6 +1148,24 @@ async fn webui_runtime_status_logs_and_update_guards() {
     .await
     .unwrap_err();
     assert_eq!(error.code, "update_unavailable");
+    let completed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state.paths.config).unwrap()).unwrap();
+    assert!(
+        completed.get("clarify_timeout_seconds").is_some(),
+        "update.check must complete missing config keys"
+    );
+    assert!(
+        completed.get("webui").is_some(),
+        "update.check must complete missing nested config"
+    );
+
+    raw = completed;
+    raw.as_object_mut().unwrap().remove("preset");
+    std::fs::write(
+        &state.paths.config,
+        serde_json::to_string_pretty(&raw).unwrap(),
+    )
+    .unwrap();
     let error = gateway::handle_request(
         &state,
         &mut conn,
@@ -1146,6 +1175,17 @@ async fn webui_runtime_status_logs_and_update_guards() {
     .await
     .unwrap_err();
     assert_eq!(error.code, "update_unavailable");
+    let completed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state.paths.config).unwrap()).unwrap();
+    assert!(
+        completed.get("preset").is_some(),
+        "update must complete missing config keys"
+    );
+    assert_eq!(
+        completed.get("update_repo"),
+        Some(&serde_json::Value::Null),
+        "explicit null update_repo must be preserved"
+    );
 
     assert!(state.begin_handoff());
     let restarted = gateway::handle_request(
