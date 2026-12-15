@@ -132,12 +132,13 @@ fn pause_resume_update_and_repeat() {
 }
 
 #[test]
-fn updating_a_consumed_one_shot_marks_it_completed() {
+fn updating_after_a_manual_run_keeps_the_one_shot_scheduled() {
     let root = temp_root("once-update");
     let paths = test_paths(&root);
     let jobs = Jobs::new(&paths, zone());
 
     let job = create_job(&jobs, false, new_prompt_job("in 1h", "once")).unwrap();
+    let original_next = job.next_run_at.clone();
     let stamp = RunStamp {
         success: true,
         manual: true,
@@ -148,8 +149,8 @@ fn updating_a_consumed_one_shot_marks_it_completed() {
     };
     mark_job_run(&jobs, &job.id, stamp).unwrap();
 
-    // A manual run leaves the old next_run_at in place; updating the job must
-    // notice that the one-shot is spent instead of parking it forever.
+    // A manual run does not consume the one-shot; editing the prompt must
+    // leave the original scheduled run in place.
     let updated = update_job(
         &jobs,
         false,
@@ -160,9 +161,89 @@ fn updating_a_consumed_one_shot_marks_it_completed() {
         },
     )
     .unwrap();
-    assert_eq!(updated.state, "completed");
-    assert!(!updated.enabled);
-    assert!(updated.next_run_at.is_none());
+    assert_eq!(updated.state, "scheduled");
+    assert!(updated.enabled);
+    assert_eq!(updated.next_run_at, original_next);
+    assert_eq!(updated.repeat.completed, 0);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn pausing_and_resuming_after_a_manual_run_keeps_the_one_shot_scheduled() {
+    let root = temp_root("once-pause-resume");
+    let paths = test_paths(&root);
+    let jobs = Jobs::new(&paths, zone());
+
+    let job = create_job(&jobs, false, new_prompt_job("in 1h", "once")).unwrap();
+    let original_next = job.next_run_at.clone();
+    mark_job_run(
+        &jobs,
+        &job.id,
+        RunStamp {
+            success: true,
+            manual: true,
+            ladder_rung: false,
+            cancelled: false,
+            error: None,
+            delivery_error: None,
+        },
+    )
+    .unwrap();
+    pause_job(&jobs, &job.id, Some("maintenance".to_string())).unwrap();
+    let resumed = resume_job(&jobs, &job.id).unwrap();
+    assert_eq!(resumed.state, "scheduled");
+    assert!(resumed.enabled);
+    assert_eq!(resumed.next_run_at, original_next);
+    assert_eq!(resumed.repeat.completed, 0);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn normalize_reports_a_schedule_error_instead_of_completing() {
+    let root = temp_root("once-normalize-error");
+    let paths = test_paths(&root);
+    let jobs = Jobs::new(&paths, zone());
+
+    let mut job = create_job(&jobs, false, new_prompt_job("every 5m", "check")).unwrap();
+    job.schedule = crate::cron::schedule::Schedule::Interval {
+        seconds: u64::MAX,
+        display: "every huge".to_string(),
+    };
+    job.next_run_at = None;
+    job.state = "scheduled".to_string();
+    job.enabled = true;
+    normalize_record(&mut job, zone());
+    assert_eq!(job.state, "error");
+    assert!(!job.enabled);
+    assert!(
+        job.last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("间隔")),
+        "{:?}",
+        job.last_error
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn normalize_restores_a_manual_run_one_shot() {
+    let root = temp_root("once-normalize");
+    let paths = test_paths(&root);
+    let jobs = Jobs::new(&paths, zone());
+
+    let mut job = create_job(&jobs, false, new_prompt_job("in 1h", "once")).unwrap();
+    job.next_run_at = None;
+    job.last_run_at = Some(chrono::Utc::now().to_rfc3339());
+    job.state = "scheduled".to_string();
+    job.enabled = true;
+    normalize_record(&mut job, zone());
+
+    assert!(job.next_run_at.is_some());
+    assert_eq!(job.state, "scheduled");
+    assert!(job.enabled);
 
     let _ = std::fs::remove_dir_all(root);
 }

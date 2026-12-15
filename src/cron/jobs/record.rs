@@ -270,18 +270,35 @@ pub fn normalize_record(job: &mut CronJob, zone: JobZone) {
         .flatten();
     }
     if job.next_run_at.is_none() && job.is_runnable() {
-        job.next_run_at = compute_next_run(
-            &job.schedule,
-            job.last_run_at.as_deref(),
-            job_zone(job, zone),
-        )
-        .ok()
-        .flatten();
-        if job.next_run_at.is_none() {
-            job.state = "completed".to_string();
-            job.enabled = false;
+        match next_run_for_update(job, job_zone(job, zone)) {
+            Ok(Some(next)) => job.next_run_at = Some(next),
+            Ok(None) => {
+                job.state = "completed".to_string();
+                job.enabled = false;
+            }
+            Err(err) => {
+                // A broken schedule must stay visible as an error instead of
+                // silently turning into a completed job.
+                job.state = "error".to_string();
+                job.enabled = false;
+                job.last_error = Some(format!("{err:#}"));
+            }
         }
     }
+}
+
+/// Compute the next run when a job is edited or loaded.
+///
+/// A manual run records `last_run_at` but deliberately does not consume a
+/// one-shot. Recompute a not-yet-exhausted one-shot from its scheduled time so
+/// editing the job cannot silently cancel the original run.
+pub(super) fn next_run_for_update(job: &CronJob, zone: JobZone) -> anyhow::Result<Option<String>> {
+    let last_run_at = if job.schedule.is_once() && !job.repeat.exhausted() {
+        None
+    } else {
+        job.last_run_at.as_deref()
+    };
+    compute_next_run(&job.schedule, last_run_at, zone)
 }
 
 /// The zone a job runs in: job timezone, else the configured default.

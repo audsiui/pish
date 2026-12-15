@@ -128,12 +128,17 @@ pub(crate) async fn record_response_usage(
     state.usage_anchor = state
         .request_anchor
         .as_ref()
+        .filter(|_| usage.prompt_tokens > 0)
         .map(|anchor| compression::UsageAnchor {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             base_len: anchor.base_len,
             base_last_id: anchor.base_last_id.clone(),
             base_last_seq: anchor.base_last_seq,
+            revision: compression::ANCHOR_REVISION,
+            system_prompt_hash: anchor.system_prompt_hash,
+            tool_tokens: anchor.tool_tokens,
+            hint_tokens: anchor.hint_tokens,
         });
     if let Some(anchor) = state.usage_anchor.as_ref() {
         let store = ctx.state.sessions.store();

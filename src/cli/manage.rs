@@ -12,7 +12,7 @@ pub(crate) fn config_cmd(paths: &PishPaths, cmd: ConfigCmd) -> Result<()> {
         }
         ConfigCmd::Set { key, value } => {
             let mut config = Config::load_raw(paths)?;
-            config.set(&key, &value)?;
+            config.set_with_paths(paths, &key, &value)?;
             config.save(paths)?;
             println!("已更新 {key}");
         }

@@ -556,14 +556,7 @@ impl Config {
     pub fn load(paths: &PishPaths) -> Result<Self> {
         let mut config = Self::load_raw(paths)?;
         config.apply_env();
-        let workspace = expand_tilde(&config.workspace);
-        config.workspace = if workspace.is_absolute() {
-            workspace
-        } else {
-            // Resolve against PISH_HOME, not the ambient CWD: the daemon may
-            // be started by a service manager with a different working dir.
-            paths.home.join(workspace)
-        };
+        config.workspace = Self::resolve_workspace(paths, &config.workspace);
         if config.max_output_tokens == Some(0) {
             config.max_output_tokens = None;
         }
@@ -617,6 +610,26 @@ impl Config {
         }
 
         Ok(config)
+    }
+
+    /// Relative workspaces resolve against PISH_HOME, not the ambient CWD: the
+    /// daemon may be started by a service manager with a different working dir.
+    pub(crate) fn resolve_workspace(paths: &PishPaths, workspace: &Path) -> PathBuf {
+        let workspace = expand_tilde(workspace);
+        if workspace.is_absolute() {
+            workspace
+        } else {
+            paths.home.join(workspace)
+        }
+    }
+
+    pub fn set_with_paths(&mut self, paths: &PishPaths, key: &str, value: &str) -> Result<()> {
+        if key == "workspace" {
+            self.workspace = Self::resolve_workspace(paths, Path::new(value));
+            Ok(())
+        } else {
+            self.set(key, value)
+        }
     }
 
     pub fn save(&self, paths: &PishPaths) -> Result<()> {
@@ -855,9 +868,8 @@ impl Config {
                 }
             }
             "workspace" => {
-                let workspace = expand_tilde(Path::new(value));
-                self.workspace = std::path::absolute(&workspace)
-                    .with_context(|| format!("无法解析工作区路径: {}", workspace.display()))?;
+                let paths = PishPaths::resolve()?;
+                self.workspace = Self::resolve_workspace(&paths, Path::new(value));
             }
             "preset" => {
                 let name = value.trim();

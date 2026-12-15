@@ -38,23 +38,37 @@ pub(crate) enum DeliveryOutcome {
 pub(crate) struct ReplySegments {
     text: String,
     sent: std::collections::HashSet<String>,
+    sent_raw: Vec<String>,
     lagged: bool,
 }
 
 impl ReplySegments {
-    /// Record that at least one streamed delta was dropped. The completion
-    /// handler replaces the partial buffer with the persisted message.
+    /// Record that at least one streamed delta was dropped. Anything buffered
+    /// now may have a hole in it, so discard it and wait for the persisted row.
     pub(crate) fn set_lagged(&mut self) {
         self.lagged = true;
+        self.text.clear();
+    }
+
+    pub(crate) fn clear_text(&mut self) {
+        self.text.clear();
     }
 
     pub(crate) fn lagged(&self) -> bool {
         self.lagged
     }
 
-    /// Replace the partial buffer with the authoritative persisted text.
+    /// Replace the partial buffer with the authoritative persisted text,
+    /// dropping any prefix already delivered at a step boundary.
     pub(crate) fn replace_text(&mut self, text: String) {
-        self.text = text;
+        let mut remainder = text.as_str();
+        for sent in &self.sent_raw {
+            let candidate = remainder.trim_start();
+            if let Some(rest) = candidate.strip_prefix(sent.as_str()) {
+                remainder = rest;
+            }
+        }
+        self.text = remainder.trim_start().to_string();
         self.lagged = false;
     }
     /// Fold one event, returning the text to deliver now, if any.
@@ -65,9 +79,9 @@ impl ReplySegments {
                 None
             }
             // A new iteration means the prose buffered so far is complete.
-            TurnEvent::Step { .. } => self.take(),
+            TurnEvent::Step { .. } => self.take_unless_lagged(),
             // A tool call follows completed prose: same boundary, same rule.
-            TurnEvent::ToolStarted { .. } => self.take(),
+            TurnEvent::ToolStarted { .. } => self.take_unless_lagged(),
             TurnEvent::Completed { .. } => self.on_completed(),
             _ => None,
         }
@@ -84,6 +98,17 @@ impl ReplySegments {
         }
     }
 
+    /// Boundary take: a lagged buffer is known-corrupt and must be dropped
+    /// instead of sent; only the terminal Completed path recovers it.
+    pub(crate) fn take_unless_lagged(&mut self) -> Option<String> {
+        if self.lagged {
+            self.text.clear();
+            None
+        } else {
+            self.take()
+        }
+    }
+
     /// Take the buffered prose as one message, unless it is blank or an
     /// identical segment already went out.
     fn take(&mut self) -> Option<String> {
@@ -92,10 +117,12 @@ impl ReplySegments {
         if trimmed.is_empty() {
             return None;
         }
-        if !self.sent.insert(normalize_segment(trimmed)) {
+        let text = trimmed.to_string();
+        if !self.sent.insert(normalize_segment(&text)) {
             return None;
         }
-        Some(trimmed.to_string())
+        self.sent_raw.push(text.clone());
+        Some(text)
     }
 }
 
@@ -103,6 +130,39 @@ impl ReplySegments {
 /// regardless of how the stream split it.
 pub(crate) fn normalize_segment(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strip the suffix `persist_partial` appends to an interrupted/failed row.
+pub(crate) fn strip_partial_marker(text: &str) -> String {
+    for suffix in ["\n\n[failed]", "\n\n[interrupted]"] {
+        if let Some(stripped) = text.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// Recover a persisted assistant reply after dropped deltas. Prefer the exact
+/// completed message id; fall back to the newest assistant row created after
+/// `base_seq` (partial failure/interruption rows, or an empty completed id).
+pub(crate) fn recover_assistant_text(
+    session: &Session,
+    message_id: &str,
+    base_seq: i64,
+) -> Option<String> {
+    let messages = session.messages_snapshot();
+    if !message_id.is_empty()
+        && let Some(message) = messages
+            .iter()
+            .find(|message| message.id == message_id && message.role == "assistant")
+    {
+        return Some(message.content.clone());
+    }
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant" && message.seq > base_seq)
+        .map(|message| message.content.clone())
 }
 
 /// One-line account of a context-compaction event. The boolean marks a warning
@@ -149,6 +209,14 @@ pub(crate) async fn telegram_events(
 ) {
     let mut segments = ReplySegments::default();
     let mut started = false;
+    // Messages appended after this sequence belong to this turn and can be
+    // used to recover an interrupted/failed reply after a lagged event stream.
+    let turn_base_seq = session
+        .messages_snapshot()
+        .iter()
+        .map(|message| message.seq)
+        .max()
+        .unwrap_or(0);
     // Cards still on screen, keyed by question id: (message, question text).
     let mut clarify_cards: std::collections::HashMap<String, (MessageId, String)> =
         std::collections::HashMap::new();
@@ -219,6 +287,14 @@ pub(crate) async fn telegram_events(
                             Some(start_progress(&state, &bot, chat_id, trigger, &session).await);
                     }
                     TurnEvent::Interrupted { reason, .. } => {
+                        if segments.lagged() {
+                            match recover_assistant_text(&session, "", turn_base_seq) {
+                                Some(text) => {
+                                    segments.replace_text(strip_partial_marker(&text))
+                                }
+                                None => segments.clear_text(),
+                            }
+                        }
                         if let Some(text) = segments.take() {
                             deliver_text(&state, chat_id, &text, trigger).await;
                         }
@@ -231,6 +307,14 @@ pub(crate) async fn telegram_events(
                         break;
                     }
                     TurnEvent::Failed { error, .. } => {
+                        if segments.lagged() {
+                            match recover_assistant_text(&session, "", turn_base_seq) {
+                                Some(text) => {
+                                    segments.replace_text(strip_partial_marker(&text))
+                                }
+                                None => segments.clear_text(),
+                            }
+                        }
                         if let Some(text) = segments.take() {
                             deliver_text(&state, chat_id, &text, trigger).await;
                         }
@@ -359,7 +443,7 @@ pub(crate) async fn telegram_events(
                         {
                             // Flush the prose that preceded the notice so the
                             // chat keeps chronological order.
-                            if let Some(text) = segments.take() {
+                            if let Some(text) = segments.take_unless_lagged() {
                                 delivery = delivery
                                     .max(deliver_text(&state, chat_id, &text, trigger).await);
                             }
@@ -385,23 +469,11 @@ pub(crate) async fn telegram_events(
                         if let TurnEvent::Completed { message_id, .. } = &settled
                             && segments.lagged()
                         {
-                            let messages = session.messages_snapshot();
-                            let full = messages
-                                .iter()
-                                .find(|message| {
-                                    message.id.as_str() == message_id.as_str()
-                                        && message.role == "assistant"
-                                })
-                                .or_else(|| {
-                                    messages.iter().rev().find(|message| {
-                                        message.role == "assistant"
-                                            && !message.content.trim().is_empty()
-                                    })
-                                });
-                            if let Some(message) = full {
-                                segments.replace_text(message.content.clone());
-                            } else {
-                                log::warn!("telegram 事件流落后，无法从消息表恢复完整回复");
+                            match recover_assistant_text(&session, message_id, turn_base_seq) {
+                                Some(text) => segments.replace_text(text),
+                                None => {
+                                    log::warn!("telegram 事件流落后，无法从消息表恢复完整回复");
+                                }
                             }
                         }
                         let outcome = match segments.apply(&settled) {
@@ -661,5 +733,86 @@ mod tests {
             estimated_cost_usd: 0.0,
         });
         assert_eq!(delivered.as_deref(), Some("complete"));
+    }
+
+    #[test]
+    fn lagged_boundaries_discard_the_dirty_buffer() {
+        let mut segments = ReplySegments::default();
+        segments.apply(&TurnEvent::Text {
+            turn_id: "t".to_string(),
+            text: "half".to_string(),
+        });
+        segments.set_lagged();
+        assert!(
+            segments
+                .apply(&TurnEvent::Step {
+                    turn_id: "t".to_string(),
+                    iteration: 1,
+                    max_iterations: 2,
+                })
+                .is_none(),
+            "a lagged Step must not flush partial text"
+        );
+        segments.apply(&TurnEvent::Text {
+            turn_id: "t".to_string(),
+            text: "tail".to_string(),
+        });
+        assert!(
+            segments
+                .apply(&TurnEvent::ToolStarted {
+                    turn_id: "t".to_string(),
+                    call_id: "c".to_string(),
+                    name: "read_file".to_string(),
+                    index: 1,
+                    total: 1,
+                })
+                .is_none(),
+            "a lagged ToolStarted must not flush partial text"
+        );
+        segments.replace_text("complete".to_string());
+        let delivered = segments.apply(&TurnEvent::Completed {
+            turn_id: "t".to_string(),
+            message_id: "m".to_string(),
+            exit_reason: "completed".to_string(),
+            usage: crate::usage::TokenUsage::default(),
+            estimated_cost_usd: 0.0,
+        });
+        assert_eq!(delivered.as_deref(), Some("complete"));
+    }
+
+    #[test]
+    fn stripped_partial_markers_keep_the_body() {
+        assert_eq!(strip_partial_marker("hello\n\n[failed]"), "hello");
+        assert_eq!(strip_partial_marker("hello\n\n[interrupted]"), "hello");
+        assert_eq!(strip_partial_marker("hello"), "hello");
+    }
+
+    #[test]
+    fn lagged_replacement_does_not_resend_a_delivered_prefix() {
+        let mut segments = ReplySegments::default();
+        segments.apply(&TurnEvent::Text {
+            turn_id: "t".to_string(),
+            text: "first".to_string(),
+        });
+        assert_eq!(
+            segments
+                .apply(&TurnEvent::Step {
+                    turn_id: "t".to_string(),
+                    iteration: 1,
+                    max_iterations: 3,
+                })
+                .as_deref(),
+            Some("first")
+        );
+        segments.set_lagged();
+        segments.replace_text("first\n\nsecond".to_string());
+        let delivered = segments.apply(&TurnEvent::Completed {
+            turn_id: "t".to_string(),
+            message_id: "m".to_string(),
+            exit_reason: "completed".to_string(),
+            usage: crate::usage::TokenUsage::default(),
+            estimated_cost_usd: 0.0,
+        });
+        assert_eq!(delivered.as_deref(), Some("second"));
     }
 }

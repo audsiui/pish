@@ -314,7 +314,50 @@ impl CronStore {
         suppress: bool,
     ) -> Result<IncidentAction> {
         let signature = error_signature(error);
-        let id = incident_id(job_id, &signature);
+        self.upsert_incident_with(
+            job_id,
+            &signature,
+            error,
+            "run_failure",
+            repeat_after,
+            suppress,
+        )
+        .await
+    }
+
+    /// Record a failed result delivery. Uses a stable signature so changing
+    /// transport error text does not defeat repeat-alert deduplication.
+    pub async fn upsert_delivery_incident(
+        &self,
+        job_id: &str,
+        error: &str,
+        repeat_after: Option<Duration>,
+    ) -> Result<IncidentAction> {
+        let signature = format!(
+            "delivery_failed:{}",
+            error_signature("result delivery failed")
+        );
+        self.upsert_incident_with(
+            job_id,
+            &signature,
+            error,
+            "delivery_failed",
+            repeat_after,
+            false,
+        )
+        .await
+    }
+
+    async fn upsert_incident_with(
+        &self,
+        job_id: &str,
+        signature: &str,
+        detail: &str,
+        failure_type: &str,
+        repeat_after: Option<Duration>,
+        suppress: bool,
+    ) -> Result<IncidentAction> {
+        let id = incident_id(job_id, signature);
         let at = now();
         let existing = sqlx::query_as::<_, IncidentRow>(
             "SELECT id, job_id, error_sig, failure_type, state, detail, occurrences,
@@ -322,7 +365,7 @@ impl CronStore {
              FROM cron_incidents WHERE job_id = ? AND error_sig = ?",
         )
         .bind(job_id)
-        .bind(&signature)
+        .bind(signature)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -336,13 +379,14 @@ impl CronStore {
                 "INSERT INTO cron_incidents
                  (id, job_id, error_sig, failure_type, state, detail, occurrences,
                   first_at, last_at, alerted_at)
-                 VALUES (?, ?, ?, 'run_failure', ?, ?, 1, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
             )
             .bind(&id)
             .bind(job_id)
-            .bind(&signature)
+            .bind(signature)
+            .bind(failure_type)
             .bind(state)
-            .bind(error.trim())
+            .bind(detail.trim())
             .bind(&at)
             .bind(&at)
             .bind(alerted_at)
@@ -391,7 +435,7 @@ impl CronStore {
              WHERE id = ?",
         )
         .bind(&at)
-        .bind(error.trim())
+        .bind(detail.trim())
         .bind(state)
         .bind(action == IncidentAction::Alert)
         .bind(&at)
@@ -438,16 +482,41 @@ impl CronStore {
     }
 
     pub async fn close_incidents_for_job(&self, job_id: &str) -> Result<usize> {
+        self.close_incidents_for_job_type(job_id, None).await
+    }
+
+    /// Resolve incidents for one job, optionally restricted to one failure type.
+    pub async fn close_incidents_for_job_type(
+        &self,
+        job_id: &str,
+        failure_type: Option<&str>,
+    ) -> Result<usize> {
         let at = now();
-        let result = sqlx::query(
-            "UPDATE cron_incidents
-             SET state = 'resolved', resolved_at = ?
-             WHERE job_id = ? AND state IN ('detected', 'alerted')",
-        )
-        .bind(&at)
-        .bind(job_id)
-        .execute(&self.pool)
-        .await?;
+        let result = match failure_type {
+            Some(failure_type) => {
+                sqlx::query(
+                    "UPDATE cron_incidents
+                 SET state = 'resolved', resolved_at = ?
+                 WHERE job_id = ? AND failure_type = ? AND state IN ('detected', 'alerted')",
+                )
+                .bind(&at)
+                .bind(job_id)
+                .bind(failure_type)
+                .execute(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE cron_incidents
+                 SET state = 'resolved', resolved_at = ?
+                 WHERE job_id = ? AND state IN ('detected', 'alerted')",
+                )
+                .bind(&at)
+                .bind(job_id)
+                .execute(&self.pool)
+                .await?
+            }
+        };
         Ok(result.rows_affected() as usize)
     }
 
@@ -718,6 +787,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(final_failure, IncidentAction::Alert);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn delivery_failure_incidents_dedupe_separately_from_run_failures() {
+        let (store, root) = store().await;
+        let run = store
+            .upsert_incident("job-1", "provider timeout after 30s", None, false)
+            .await
+            .unwrap();
+        assert_eq!(run, IncidentAction::Alert);
+        let first = store
+            .upsert_delivery_incident(
+                "job-1",
+                "network error for url (redacted)",
+                Some(Duration::from_secs(3600)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first, IncidentAction::Alert);
+        let second = store
+            .upsert_delivery_incident(
+                "job-1",
+                "different transport failure",
+                Some(Duration::from_secs(3600)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second, IncidentAction::Silent, "stable signature dedupes");
+        let incidents = store.list_incidents(None).await.unwrap();
+        assert_eq!(incidents.len(), 2);
+        assert!(
+            incidents
+                .iter()
+                .any(|incident| incident.failure_type == "delivery_failed"),
+            "{incidents:?}"
+        );
+
+        // Closing only run failures leaves the delivery incident open.
+        let closed = store
+            .close_incidents_for_job_type("job-1", Some("run_failure"))
+            .await
+            .unwrap();
+        assert_eq!(closed, 1);
+        let incidents = store.list_incidents(None).await.unwrap();
+        assert_eq!(
+            incidents
+                .iter()
+                .find(|incident| incident.failure_type == "delivery_failed")
+                .map(|incident| incident.state.as_str()),
+            Some("alerted")
+        );
+        // A later successful delivery closes everything.
+        store.close_incidents_for_job("job-1").await.unwrap();
+        let incidents = store.list_incidents(None).await.unwrap();
+        assert!(
+            incidents
+                .iter()
+                .all(|incident| incident.state == "resolved"),
+            "{incidents:?}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

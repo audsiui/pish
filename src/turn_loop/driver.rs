@@ -59,7 +59,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         )
         .await
         {
-            Ok(guard) => {
+            Ok(mut guard) => {
                 let start_state = async {
                     if let Some(admission_id) = ctx.admission_id.as_deref() {
                         store.mark_admission_started(admission_id, &turn_id).await?;
@@ -88,6 +88,9 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                             )
                             .await;
                     }
+                    // The lease is already durable; release it before returning
+                    // or it blocks this session for its TTL.
+                    guard.release().await;
                     ctx.session.finish_turn_state(&turn_id);
                     return TurnOutcome {
                         status: TurnStatus::Failed,
@@ -345,11 +348,6 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             ));
             checkpoint_injected = true;
         }
-        state.request_anchor = history.last().map(|row| compression::RequestAnchor {
-            base_len: history.len(),
-            base_last_id: row.id.clone(),
-            base_last_seq: row.seq,
-        });
         let mut hints: Vec<String> = Vec::new();
         let todo_visible = {
             let calls = session.tool_call_cache();
@@ -380,6 +378,15 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             hints.push(note);
         }
         let hint = (!hints.is_empty()).then(|| hints.join("\n\n"));
+        let hint_tokens = hint.as_deref().map_or(0, compress::estimate_tokens_rough);
+        state.request_anchor = history.last().map(|row| compression::RequestAnchor {
+            base_len: history.len(),
+            base_last_id: row.id.clone(),
+            base_last_seq: row.seq,
+            system_prompt_hash: compression::system_prompt_hash(&system_prompt),
+            tool_tokens: tool_tokens as u64,
+            hint_tokens: hint_tokens as u64,
+        });
         let replay_recent = ctx.state.config.vision.replay_recent_images;
         // Repair before counting: a merged user row carries both attachment
         // lists, so the replay plan must see the repaired slot order. The
@@ -423,7 +430,6 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         let max_tokens = state
             .max_tokens_override
             .or(ctx.state.config.max_output_tokens);
-        let hint_tokens = hint.as_deref().map_or(0, compress::estimate_tokens_rough);
         let request_tokens = tokens.saturating_add(hint_tokens);
         let window = compression::window_budget(&ctx.state, max_tokens);
         if request_tokens > window {

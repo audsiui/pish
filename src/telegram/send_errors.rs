@@ -52,6 +52,13 @@ impl SendError {
         };
         let message = match err {
             RequestError::RetryAfter(_) => "Too Many Requests".to_string(),
+            RequestError::Network(err) => {
+                format!("A network error: {}", strip_url_suffix(&err.to_string()))
+            }
+            RequestError::Io(err) => format!("An I/O error: {err}"),
+            RequestError::InvalidJson { source, .. } => {
+                format!("An error while parsing JSON: {source}")
+            }
             other => other.to_string(),
         };
         Self {
@@ -81,6 +88,15 @@ pub(crate) fn fallback_allowed(kind: SendErrorKind) -> bool {
         kind,
         SendErrorKind::Refused | SendErrorKind::Local | SendErrorKind::Unsupported
     )
+}
+
+/// reqwest's Display appends ` for url (<url>)`; Telegram bot URLs contain
+/// the bot token, so never let that suffix reach logs, chat text, or disk.
+fn strip_url_suffix(text: &str) -> String {
+    match text.find(" for url (") {
+        Some(index) => text[..index].to_string(),
+        None => text.to_string(),
+    }
 }
 
 const REFUSAL_MARKERS: [&str; 5] = [
@@ -124,6 +140,17 @@ pub(crate) fn classify_teloxide(err: &RequestError) -> SendErrorKind {
 mod tests {
     use super::*;
     use teloxide::types::Seconds;
+
+    #[test]
+    fn url_suffix_is_stripped_from_network_errors() {
+        assert_eq!(
+            strip_url_suffix(
+                "error sending request for url (https://api.telegram.org/botSECRET/sendMessage)"
+            ),
+            "error sending request"
+        );
+        assert_eq!(strip_url_suffix("simple failure"), "simple failure");
+    }
 
     #[test]
     fn parse_errors_are_refusals() {

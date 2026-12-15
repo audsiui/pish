@@ -212,8 +212,13 @@ pub(crate) fn patch_skill(
     } else {
         text.replacen(old, new, 1)
     };
-    if updated.chars().count() > MAX_SKILL_CONTENT_CHARS {
-        bail!("技能文件超过 {} 字符", MAX_SKILL_CONTENT_CHARS);
+    let is_skill_md = relative.is_none() || relative == Some("SKILL.md");
+    if is_skill_md {
+        if updated.chars().count() > MAX_SKILL_CONTENT_CHARS {
+            bail!("技能内容超过 {MAX_SKILL_CONTENT_CHARS} 字符");
+        }
+    } else if updated.len() > skills::MAX_SKILL_BYTES {
+        bail!("技能文件超过 {} 字节", skills::MAX_SKILL_BYTES);
     }
     pish_paths::write_private(&target, updated.as_bytes())
         .with_context(|| format!("写入技能文件失败: {}", target.display()))?;
@@ -473,6 +478,30 @@ mod tests {
 
         delete_skill(&paths, "rust-review").unwrap();
         assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn patch_support_file_uses_the_byte_limit_not_the_skill_char_limit() {
+        let root = std::env::temp_dir().join(format!("pish-manage-big-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        std::fs::create_dir_all(&paths.skills).unwrap();
+        create_skill(&paths, "big", None, &skill_md("big", "Big refs.")).unwrap();
+        let content = format!("{}UNIQUE{}", "a".repeat(60_000), "b".repeat(60_000));
+        write_skill_file(&paths, "big", "references/big.md", &content).unwrap();
+        patch_skill(
+            &paths,
+            "big",
+            "UNIQUE",
+            "PATCHED",
+            Some("references/big.md"),
+            false,
+        )
+        .unwrap();
+        let updated =
+            std::fs::read_to_string(paths.skills.join("big").join("references/big.md")).unwrap();
+        assert!(updated.contains("PATCHED"));
+        assert!(updated.len() > 100_000);
         let _ = std::fs::remove_dir_all(root);
     }
 

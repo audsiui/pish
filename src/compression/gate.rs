@@ -63,13 +63,28 @@ pub(crate) fn emit_blocked(
     );
 }
 
+/// Bump when the context-validation fields below change meaning. Anchors
+/// written before the revision field existed deserialize as 0 and are ignored.
+pub(crate) const ANCHOR_REVISION: u8 = 1;
+
+/// Stable-in-process fingerprint of the request system prompt (including the
+/// Telegram platform note). A changed prompt invalidates the anchor.
+pub(crate) fn system_prompt_hash(prompt: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    prompt.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The provider's reported prompt size, anchored at a known history position.
 ///
 /// Summing a rough estimate over a 10k-message history on every request is the
 /// expensive part of budgeting; remembering the last authoritative count and
 /// adding only the rows appended since turns the steady state into one cheap
 /// delta. The anchor is invalidated by *any* mutation that changes the prompt
-/// before `base_len`: a system-prompt rewrite, a prune, or a compaction.
+/// before `base_len`: a system-prompt rewrite, a tool-schema change, a prune,
+/// or a compaction. Request-only hints are subtracted before reuse so they do
+/// not get baked into the history baseline across turns.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct UsageAnchor {
     pub prompt_tokens: u64,
@@ -77,6 +92,14 @@ pub(crate) struct UsageAnchor {
     pub base_len: usize,
     pub base_last_id: String,
     pub base_last_seq: i64,
+    #[serde(default)]
+    pub revision: u8,
+    #[serde(default)]
+    pub system_prompt_hash: u64,
+    #[serde(default)]
+    pub tool_tokens: u64,
+    #[serde(default)]
+    pub hint_tokens: u64,
 }
 
 /// Where the request being sent sits in the history, so the response's usage can
@@ -86,15 +109,23 @@ pub(crate) struct RequestAnchor {
     pub base_len: usize,
     pub base_last_id: String,
     pub base_last_seq: i64,
+    pub system_prompt_hash: u64,
+    pub tool_tokens: u64,
+    pub hint_tokens: u64,
 }
 
 impl UsageAnchor {
     fn matches<M: crate::store::MessageRef>(&self, history: &[M]) -> bool {
-        if self.base_len == 0 || history.len() < self.base_len {
+        if self.revision != ANCHOR_REVISION || self.base_len == 0 || history.len() < self.base_len {
             return false;
         }
         let last = history[self.base_len - 1].message();
         last.id == self.base_last_id && last.seq == self.base_last_seq
+    }
+
+    fn matches_context(&self, system_prompt: &str, tool_tokens: usize) -> bool {
+        self.system_prompt_hash == system_prompt_hash(system_prompt)
+            && self.tool_tokens == tool_tokens as u64
     }
 }
 
@@ -109,9 +140,12 @@ pub(crate) fn budget_tokens<M: crate::store::MessageRef>(
     system_prompt: &str,
     tool_tokens: usize,
 ) -> usize {
-    if let Some(anchor) = anchor.filter(|anchor| anchor.matches(history)) {
+    if let Some(anchor) = anchor.filter(|anchor| {
+        anchor.matches(history) && anchor.matches_context(system_prompt, tool_tokens)
+    }) {
         let mut tokens = anchor
             .prompt_tokens
+            .saturating_sub(anchor.hint_tokens)
             .saturating_add(anchor.completion_tokens) as usize;
         let mut appended = &history[anchor.base_len..];
         // The response that produced the anchor is itself the first appended

@@ -701,16 +701,38 @@ async fn finish_run(state: &Arc<AppState>, job: &CronJob, stamp: RunStamp<'_>) {
     }
     if stamp.success {
         if let Some(error) = stamp.delivery_error {
-            // The run succeeded but the report never reached the user. Try the
-            // job's failure target once; a silent success is worse than a
-            // duplicate notice.
-            let text = format!("cron 任务「{}」结果投递失败：{error}", job.name);
-            let outcome = cron.deliver_failure(job, &text).await;
-            if let Some(error) = outcome.error() {
-                log::warn!("cron 投递失败告警也失败（{}）: {error}", job.id);
+            // The run itself succeeded; only the delivery is failing. Keep
+            // run-failure incidents resolved but dedupe delivery-failure alerts
+            // through their own incident type.
+            if let Err(err) = cron
+                .store
+                .close_incidents_for_job_type(&job.id, Some("run_failure"))
+                .await
+            {
+                log::warn!("关闭 cron 运行 incident 失败（{}）: {err:#}", job.id);
             }
-        }
-        if let Err(err) = cron.store.close_incidents_for_job(&job.id).await {
+            let action = cron
+                .store
+                .upsert_delivery_incident(&job.id, error, cron.repeat_alert_after())
+                .await
+                .unwrap_or(IncidentAction::Silent);
+            if action == IncidentAction::Alert {
+                // Never echo raw transport errors into chat: they can contain
+                // the Telegram bot token URL. Details stay in logs/output.
+                log::warn!("cron 结果投递失败（{}）: {error}", job.id);
+                let text = format!(
+                    "cron 任务「{}」结果投递失败，请检查投递配置或网络后重试。",
+                    job.name
+                );
+                if let Err(err) = save_output(state, job, "delivery_failure", "", &text) {
+                    log::warn!("保存 cron 投递失败记录失败（{}）: {err:#}", job.id);
+                }
+                let outcome = cron.deliver_failure(job, &text).await;
+                if let Some(error) = outcome.error() {
+                    log::warn!("cron 投递失败告警也失败（{}）: {error}", job.id);
+                }
+            }
+        } else if let Err(err) = cron.store.close_incidents_for_job(&job.id).await {
             log::warn!("关闭 cron incident 失败（{}）: {err:#}", job.id);
         }
     }

@@ -438,7 +438,7 @@ mod tests {
 #[cfg(test)]
 mod properties {
     use super::*;
-    use crate::compression::{UsageAnchor, budget_tokens};
+    use crate::compression::{ANCHOR_REVISION, UsageAnchor, budget_tokens, system_prompt_hash};
     use proptest::prelude::*;
 
     fn spec() -> impl Strategy<Value = (usize, usize, bool)> {
@@ -561,6 +561,10 @@ mod properties {
                 base_len: base.len(),
                 base_last_id: base.last().unwrap().id.clone(),
                 base_last_seq: base.last().unwrap().seq,
+                revision: ANCHOR_REVISION,
+                system_prompt_hash: system_prompt_hash("sys"),
+                tool_tokens: 500,
+                hint_tokens: 0,
             };
             let got = budget_tokens(Some(&anchor), &history, "sys", 500);
             let mut delta = &history[base.len()..];
@@ -588,6 +592,10 @@ mod properties {
                 base_len: base.len(),
                 base_last_id: "gone".to_string(),
                 base_last_seq: -1,
+                revision: ANCHOR_REVISION,
+                system_prompt_hash: system_prompt_hash("sys"),
+                tool_tokens: 500,
+                hint_tokens: 0,
             };
             let got = budget_tokens(Some(&anchor), &history, "sys", 500);
             let expected = estimate_request_tokens("sys", &history, 500);
@@ -611,6 +619,10 @@ mod properties {
                 base_len: base.len(),
                 base_last_id: base.last().unwrap().id.clone(),
                 base_last_seq: base.last().unwrap().seq,
+                revision: ANCHOR_REVISION,
+                system_prompt_hash: system_prompt_hash("sys"),
+                tool_tokens: 0,
+                hint_tokens: 0,
             };
             let mut history = base.clone();
             let mut previous = budget_tokens(Some(&anchor), &history, "sys", 0);

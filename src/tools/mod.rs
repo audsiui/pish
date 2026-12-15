@@ -182,7 +182,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
     let tools = vec![
         tool(
             "read_file",
-            "Read a text file with line numbers. offset is 1-based; limit pages large files. Output caps at 100,000 characters. Reading consecutive pages that cover the whole file lets write_file overwrite it.",
+            "Read a text file with line numbers. offset is 1-based; limit pages large files. Output caps at 100,000 characters; files over 32 MiB are refused. Reading consecutive pages that cover the whole file lets write_file overwrite it.",
             schema::<fs::ReadFileArgs>(),
         ),
         tool(
@@ -267,7 +267,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "skill_view",
-            "Load a skill's SKILL.md or one linked file. The first call returns SKILL.md plus linked_files; call again with file_path to read one.",
+            "Load a skill's SKILL.md or one linked file. The first call returns SKILL.md plus linked_files; call again with file_path to read one. Returns at most 100,000 characters per call; when truncated=true, call again with offset=next_offset.",
             schema::<skills::SkillViewArgs>(),
         ),
         tool(

@@ -11,10 +11,11 @@ use crate::session::Session;
 /// is far more than 100k bytes, so a byte cap that low truncated real skills.
 /// `MAX_SKILL_CONTENT_CHARS * 4` must stay below this value.
 pub(crate) const MAX_SKILL_BYTES: usize = 1_048_576;
-/// Prompt-injected skill bodies are capped separately from the on-disk file
-/// limit: a large reference is legitimate, but it must not arrive as one
-/// unbounded system-prompt or cron block.
+/// Prompt-injected skill bodies and one `skill_view` page are capped
+/// separately from the on-disk file limit: a large reference is legitimate,
+/// but it must not arrive as one unbounded prompt or tool result.
 pub(crate) const MAX_SKILL_PROMPT_CHARS: usize = 100_000;
+pub(crate) const MAX_SKILL_VIEW_CHARS: usize = MAX_SKILL_PROMPT_CHARS;
 const LINKED_GROUP_LIMIT: usize = 100;
 const LINKED_TOTAL_LIMIT: usize = 200;
 /// Default description budget for the skills index (`skills.index_desc_limit`).
@@ -68,6 +69,12 @@ pub struct SkillViewArgs {
     /// Optional linked file inside the skill; defaults to SKILL.md.
     #[serde(default)]
     pub file_path: Option<String>,
+    /// Character offset to start reading from (default 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Maximum characters to return (default and max 100,000).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -84,16 +91,58 @@ pub async fn skill_view(runtime: &ToolRuntime, args: Value) -> String {
 fn skill_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     let args: SkillViewArgs = parse_args(args).map_err(anyhow::Error::msg)?;
     let meta = resolve_skill(&runtime.paths, &args.name)?;
-    let content = read_skill(&runtime.paths, &args.name, args.file_path.as_deref())?;
+    let full = read_skill(&runtime.paths, &args.name, args.file_path.as_deref())?;
     crate::skill_usage::record_view(&runtime.paths, &meta.name);
+    let (content, total_chars, offset, returned_chars, truncated, next_offset) =
+        paginate_skill_content(&full, args.offset, args.limit);
     Ok(json!({
         "name": meta.name,
         "description": meta.description,
         "category": meta.category,
         "path": relative_dir(&runtime.paths, &meta.dir),
         "content": content,
+        "total_chars": total_chars,
+        "offset": offset,
+        "returned_chars": returned_chars,
+        "truncated": truncated,
+        "next_offset": next_offset,
         "linked_files": linked_files(&meta.dir),
     }))
+}
+
+fn char_byte_index(content: &str, char_offset: usize) -> usize {
+    content
+        .char_indices()
+        .nth(char_offset)
+        .map(|(index, _)| index)
+        .unwrap_or(content.len())
+}
+
+/// Slice `content` by character offsets, bounded by [`MAX_SKILL_VIEW_CHARS`].
+/// Returns `(slice, total_chars, offset, returned_chars, truncated, next_offset)`.
+pub(crate) fn paginate_skill_content(
+    content: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> (String, usize, usize, usize, bool, Option<usize>) {
+    let total_chars = content.chars().count();
+    let offset = offset.unwrap_or(0).min(total_chars);
+    let limit = limit
+        .unwrap_or(MAX_SKILL_VIEW_CHARS)
+        .clamp(1, MAX_SKILL_VIEW_CHARS);
+    let take = limit.min(total_chars.saturating_sub(offset));
+    let start = char_byte_index(content, offset);
+    let end = char_byte_index(content, offset + take);
+    let truncated = offset + take < total_chars;
+    let next_offset = truncated.then_some(offset + take);
+    (
+        content[start..end].to_string(),
+        total_chars,
+        offset,
+        take,
+        truncated,
+        next_offset,
+    )
 }
 
 pub async fn skills_list(runtime: &ToolRuntime, args: Value) -> String {
@@ -139,8 +188,15 @@ pub(crate) fn read_skill_for_prompt(
             .map(|(index, _)| index)
             .unwrap_or(content.len());
         content.truncate(cut);
+        let file = file.map(str::trim).filter(|value| !value.is_empty());
+        let call = match file {
+            Some(file) => format!(
+                "skill_view(name={name:?}, file_path={file:?}, offset={MAX_SKILL_PROMPT_CHARS})"
+            ),
+            None => format!("skill_view(name={name:?}, offset={MAX_SKILL_PROMPT_CHARS})"),
+        };
         content.push_str(&format!(
-            "\n\n[skill truncated: {} characters omitted; read the rest in parts with skill_view(name, file_path=...)]",
+            "\n\n[skill truncated: {} characters omitted; read the rest with {call}]",
             chars - MAX_SKILL_PROMPT_CHARS
         ));
     }
@@ -695,10 +751,53 @@ mod tests {
         );
         assert!(prompt.contains("[skill truncated:"), "{prompt}");
         assert!(
+            prompt.contains("offset=100000"),
+            "the marker must explain how to page: {prompt}"
+        );
+        assert!(
             prompt.chars().count() <= MAX_SKILL_PROMPT_CHARS + 200,
             "the marker must not defeat the budget"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skill_view_pagination_slices_by_chars() {
+        let content = "甲乙丙丁戊己庚辛壬癸";
+        let (first, total, offset, returned, truncated, next) =
+            paginate_skill_content(content, None, Some(4));
+        assert_eq!(first, "甲乙丙丁");
+        assert_eq!(total, 10);
+        assert_eq!(offset, 0);
+        assert_eq!(returned, 4);
+        assert!(truncated);
+        assert_eq!(next, Some(4));
+
+        let (second, _, offset, returned, truncated, next) =
+            paginate_skill_content(content, next, Some(4));
+        assert_eq!(second, "戊己庚辛");
+        assert_eq!(offset, 4);
+        assert_eq!(returned, 4);
+        assert!(truncated);
+        assert_eq!(next, Some(8));
+
+        let (tail, _, _, _, truncated, next) = paginate_skill_content(content, next, Some(4));
+        assert_eq!(tail, "壬癸");
+        assert!(!truncated);
+        assert!(next.is_none());
+
+        // Default cap bounds a large body; offset past EOF is empty.
+        let huge = "x".repeat(MAX_SKILL_VIEW_CHARS + 5);
+        let (page, total, _, returned, truncated, next) = paginate_skill_content(&huge, None, None);
+        assert_eq!(total, MAX_SKILL_VIEW_CHARS + 5);
+        assert_eq!(returned, MAX_SKILL_VIEW_CHARS);
+        assert_eq!(page.chars().count(), MAX_SKILL_VIEW_CHARS);
+        assert!(truncated);
+        assert_eq!(next, Some(MAX_SKILL_VIEW_CHARS));
+        let (empty, _, offset, returned, truncated, next) =
+            paginate_skill_content("abc", Some(99), None);
+        assert!(empty.is_empty());
+        assert_eq!((offset, returned, truncated, next), (3, 0, false, None));
     }
 
     #[test]

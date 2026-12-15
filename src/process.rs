@@ -86,10 +86,10 @@ struct ProcessState {
     session_id: String,
     info: ProcessInfo,
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    /// Serializes stdin writers without holding the process-state lock across
-    /// a full pipe; kill must never wait for a blocked write.
-    stdin_lock: Arc<Mutex<()>>,
+    /// Shared stdin pipe. The inner mutex serializes writers without holding
+    /// the process-state lock across a full pipe; a cancelled write leaves the
+    /// handle in place instead of closing the child's stdin.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     /// The last `MAX_OUTPUT` characters the process produced.
     output: String,
     /// Characters produced so far; monotonic, never clamped, so a poll that
@@ -181,8 +181,7 @@ impl ProcessRegistry {
             session_id,
             info: info.clone(),
             child: Some(child),
-            stdin,
-            stdin_lock: Arc::new(Mutex::new(())),
+            stdin: Arc::new(Mutex::new(stdin)),
             output: String::new(),
             output_chars: 0,
             buffer_chars: 0,
@@ -346,65 +345,38 @@ impl ProcessRegistry {
     /// Write raw text to the process stdin; `submit` appends a newline.
     pub async fn write(&self, id: &str, data: &str, submit: bool) -> Result<()> {
         let state = self.state(id).await?;
-        let write_lock = {
+        let stdin = {
             let state = state.lock().await;
-            state.stdin_lock.clone()
+            state.stdin.clone()
         };
-        let _write_guard = write_lock.lock().await;
-        let mut stdin = {
-            let mut state = state.lock().await;
-            state
-                .stdin
-                .take()
-                .with_context(|| format!("进程 stdin 已关闭或不可用: {id}"))?
-        };
-        let result = async {
-            stdin.write_all(data.as_bytes()).await?;
-            if submit {
-                stdin.write_all(b"\n").await?;
-            }
-            stdin.flush().await?;
-            Ok::<(), anyhow::Error>(())
+        let mut guard = stdin.lock().await;
+        let stdin = guard
+            .as_mut()
+            .with_context(|| format!("进程 stdin 已关闭或不可用: {id}"))?;
+        stdin.write_all(data.as_bytes()).await?;
+        if submit {
+            stdin.write_all(b"\n").await?;
         }
-        .await;
-        if result.is_ok() {
-            let mut state = state.lock().await;
-            // A kill may have landed while the write was in flight; do not
-            // reattach a pipe whose child is gone.
-            if state.info.status == ProcessStatus::Running {
-                state.stdin = Some(stdin);
-            }
-        }
-        result
+        stdin.flush().await?;
+        Ok(())
     }
 
     /// Close the process stdin (EOF) without killing the process.
     pub async fn close(&self, id: &str) -> Result<()> {
         let state = self.state(id).await?;
-        let write_lock = {
+        let stdin = {
             let state = state.lock().await;
-            state.stdin_lock.clone()
+            state.stdin.clone()
         };
-        let _write_guard = write_lock.lock().await;
-        let mut state = state.lock().await;
-        state.stdin.take();
+        let mut guard = stdin.lock().await;
+        *guard = None;
         Ok(())
     }
 
     pub async fn kill(&self, id: &str) -> Result<ProcessInfo> {
         let state = self.state(id).await?;
         let mut state = state.lock().await;
-        if state.info.status != ProcessStatus::Running {
-            return Ok(state.info.clone());
-        }
-        if let Some(mut child) = state.child.take() {
-            crate::shell::kill_process_tree(&mut child).await;
-        }
-        state.stdin.take();
-        state.info.status = ProcessStatus::Killed;
-        if let Some(path) = state.script_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
+        kill_state_locked(&mut state).await;
         Ok(state.info.clone())
     }
 
@@ -535,11 +507,16 @@ async fn kill_state_locked(state: &mut ProcessState) -> bool {
     if let Some(mut child) = state.child.take() {
         crate::shell::kill_process_tree(&mut child).await;
     }
-    state.stdin.take();
     state.info.status = ProcessStatus::Killed;
     state.info.exit_code = None;
     if let Some(path) = state.script_path.take() {
         let _ = std::fs::remove_file(path);
+    }
+    let stdin = state.stdin.clone();
+    // Kill must not wait for a blocked writer; if the writer is still in
+    // flight the killed child closes the read end and the write fails shortly.
+    if let Ok(mut guard) = tokio::time::timeout(Duration::from_millis(500), stdin.lock()).await {
+        *guard = None;
     }
     true
 }
@@ -614,6 +591,7 @@ async fn watch_process(
 ) {
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut stdin_to_close = None;
         let finished = {
             let mut state = state.lock().await;
             if state.info.status != ProcessStatus::Running {
@@ -634,12 +612,16 @@ async fn watch_process(
                 state.info.status = status;
                 state.info.exit_code = code;
                 state.child = None;
-                state.stdin.take();
+                stdin_to_close = Some(state.stdin.clone());
                 Some((state.info.clone(), state.script_path.take()))
             } else {
                 None
             }
         };
+        if let Some(stdin) = stdin_to_close {
+            let mut guard = stdin.lock().await;
+            *guard = None;
+        }
 
         if let Some((info, script_path)) = finished {
             if let Some(path) = script_path {
@@ -719,8 +701,7 @@ mod tests {
                 started_at: String::new(),
             },
             child: None,
-            stdin: None,
-            stdin_lock: Arc::new(Mutex::new(())),
+            stdin: Arc::new(Mutex::new(None)),
             output: String::new(),
             output_chars: 0,
             buffer_chars: 0,

@@ -281,6 +281,7 @@ pub(crate) async fn restore_queued_admissions_with(
         {
             tokio::spawn(telegram_queue_delivery_owned(
                 state.clone(),
+                session.clone(),
                 chat_id,
                 rx,
                 sender.clone(),

@@ -1178,9 +1178,10 @@ async fn restored_queue_delivers_final_only_once() {
     let sender = Arc::new(RecordingSender::default());
     let handle = {
         let state = state.clone();
+        let session = session.clone();
         let sender = sender.clone();
         tokio::spawn(async move {
-            telegram_queue_delivery_with(state, 42, rx, &*sender).await;
+            telegram_queue_delivery_with(state, session, 42, rx, &*sender).await;
         })
     };
     let _ = events.send(TurnEvent::Text {
@@ -1223,9 +1224,10 @@ async fn restored_queue_interrupted_delivers_status() {
     let sender = Arc::new(RecordingSender::default());
     let handle = {
         let state = state.clone();
+        let session = session.clone();
         let sender = sender.clone();
         tokio::spawn(async move {
-            telegram_queue_delivery_with(state, 7, rx, &*sender).await;
+            telegram_queue_delivery_with(state, session, 7, rx, &*sender).await;
         })
     };
     let _ = events.send(TurnEvent::Text {

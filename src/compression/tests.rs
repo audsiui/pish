@@ -985,6 +985,10 @@ async fn prune_updates_rough_tokens_and_clears_anchor() {
         base_len: 1,
         base_last_id: "first".to_string(),
         base_last_seq: 1,
+        revision: ANCHOR_REVISION,
+        system_prompt_hash: system_prompt_hash(&harness.session.system_prompt()),
+        tool_tokens: 0,
+        hint_tokens: 0,
     };
     harness
         .session
@@ -1051,6 +1055,10 @@ async fn prune_archives_original_and_updates_fts() {
         base_len: 1,
         base_last_id: "first".to_string(),
         base_last_seq: 1,
+        revision: ANCHOR_REVISION,
+        system_prompt_hash: system_prompt_hash(&harness.session.system_prompt()),
+        tool_tokens: 0,
+        hint_tokens: 0,
     };
     harness
         .session

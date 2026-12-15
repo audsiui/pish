@@ -24,7 +24,7 @@ use tokio::runtime::Runtime;
 
 use dialoguer::Select;
 
-use crate::config::{Config, expand_tilde};
+use crate::config::Config;
 use crate::ipc::IpcClient;
 use crate::paths::PishPaths;
 use crate::reasoning::ReasoningLevel;

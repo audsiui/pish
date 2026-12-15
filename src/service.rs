@@ -43,7 +43,7 @@ pub fn start(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     if is_running(paths, rt) {
         return Ok(());
     }
-    if let Some(pid) = pid_file(paths).filter(|pid| process_is_pish(*pid)) {
+    if let Some(pid) = pid_file(paths).filter(|pid| process_is_our_daemon(*pid, paths)) {
         bail!("pish daemon 进程 {pid} 存在但不响应；请先运行 `pish stop`");
     }
     if installed(paths) {
@@ -69,7 +69,7 @@ pub fn stop(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     // Give a healthy daemon its drain window before the service manager (or
     // Windows taskkill) gets involved. A wedged daemon then takes the fallback.
     if wait_stopped_for(paths, rt, Duration::from_secs(3), pid) {
-        let still_alive = pid.is_some_and(process_is_pish);
+        let still_alive = pid.is_some_and(|pid| process_is_our_daemon(pid, paths));
         if !still_alive {
             return Ok(());
         }
@@ -209,7 +209,57 @@ fn daemon_pid(paths: &PishPaths, rt: &Runtime) -> Option<u32> {
     probe(paths, rt)
         .and_then(|info| info.get("pid").and_then(Value::as_u64))
         .and_then(|pid| u32::try_from(pid).ok())
-        .or_else(|| pid_file(paths).filter(|pid| process_is_pish(*pid)))
+        .or_else(|| pid_file(paths).filter(|pid| process_is_our_daemon(*pid, paths)))
+}
+
+/// Stronger than [`process_is_pish`]: a stale pid file may be reused by a
+/// `pish` CLI or another profile's daemon. On Linux require the `daemon` argv
+/// and, when the environment is readable, a matching `PISH_HOME`.
+fn process_is_our_daemon(pid: u32, paths: &PishPaths) -> bool {
+    if !process_is_pish(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        if !cmdline.split(|byte| *byte == 0).any(|arg| arg == b"daemon") {
+            return false;
+        }
+        if let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) {
+            let mut expected = b"PISH_HOME=".to_vec();
+            expected.extend_from_slice(paths.home.as_os_str().as_bytes());
+            let mut mismatched_absolute = false;
+            let mut matches_home = false;
+            for entry in environ.split(|byte| *byte == 0) {
+                if let Some(value) = entry.strip_prefix(b"PISH_HOME=") {
+                    if entry == expected.as_slice() {
+                        matches_home = true;
+                    } else if !value.is_empty()
+                        && std::path::Path::new(std::ffi::OsStr::from_bytes(value)).is_absolute()
+                    {
+                        mismatched_absolute = true;
+                    }
+                }
+            }
+            if mismatched_absolute && !matches_home {
+                return false;
+            }
+        }
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let _ = paths;
+        true
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = paths;
+        false
+    }
 }
 
 fn process_is_pish(pid: u32) -> bool {
@@ -265,7 +315,7 @@ fn wait_ready(paths: &PishPaths, rt: &Runtime) -> Result<()> {
 fn wait_stopped_for(paths: &PishPaths, rt: &Runtime, timeout: Duration, pid: Option<u32>) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if !is_running(paths, rt) && !pid.is_some_and(process_is_pish) {
+        if !is_running(paths, rt) && !pid.is_some_and(|pid| process_is_our_daemon(pid, paths)) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -333,12 +383,12 @@ fn platform_start(paths: &PishPaths) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn platform_stop(_paths: &PishPaths, pid: Option<u32>) -> Result<()> {
+fn platform_stop(paths: &PishPaths, pid: Option<u32>) -> Result<()> {
     let Some(pid) = pid else {
         log::warn!("IPC 失联且没有 daemon PID，无法执行 Windows taskkill 兜底");
         return Ok(());
     };
-    if !process_is_pish(pid) {
+    if !process_is_our_daemon(pid, paths) {
         log::warn!("PID {pid} 已不是 pish daemon，跳过 taskkill");
         return Ok(());
     }
@@ -471,7 +521,7 @@ fn platform_start(_paths: &PishPaths) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_stop(_paths: &PishPaths, pid: Option<u32>) -> Result<()> {
+fn platform_stop(paths: &PishPaths, pid: Option<u32>) -> Result<()> {
     let _ = Command::new("systemctl")
         .args(["stop", "pish.service"])
         .output();
@@ -480,22 +530,22 @@ fn platform_stop(_paths: &PishPaths, pid: Option<u32>) -> Result<()> {
     let Some(pid) = pid else {
         return Ok(());
     };
-    if !process_is_pish(pid) {
+    if !process_is_our_daemon(pid, paths) {
         return Ok(());
     }
-    terminate_pish(pid);
+    terminate_pish(pid, paths);
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn terminate_pish(pid: u32) {
+fn terminate_pish(pid: u32, paths: &PishPaths) {
     // SAFETY: `pid` came from `runtime.describe` or the pid file, and
-    // `process_is_pish` confirmed it is still a pish process. `kill` only
-    // sends a signal to that process.
+    // `process_is_our_daemon` confirmed it is still this profile's daemon.
+    // `kill` only sends a signal to that process.
     let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if !process_is_pish(pid) {
+        if !process_is_our_daemon(pid, paths) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));

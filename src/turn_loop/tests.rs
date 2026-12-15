@@ -99,6 +99,28 @@ async fn response_without_usage_does_not_persist_anchor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_usage_response_does_not_persist_anchor() {
+    // Some compatible endpoints report an all-zero usage object; that must not
+    // become a prompt anchor (it would make the next budget skip the system
+    // prompt, tool schema and history prefix).
+    let delta = serde_json::json!({ "content": "ok" }).to_string();
+    let body = sse(&[
+        &chunk(&delta, "null"),
+        &chunk("{}", "\"stop\""),
+        &usage_chunk(0, 0, 0, 0),
+    ]);
+    let server = spawn(vec![stop_stream(&body)]).await;
+    let harness = harness(server.port, |_| {}).await;
+    let (outcome, _events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert!(
+        harness.session.usage_anchor().is_none(),
+        "zero prompt usage must not become a persisted anchor"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_turn_closes_history_with_assistant_boundary() {
     let server = spawn(vec![unauthorized()]).await;
     let harness = harness(server.port, |_| {}).await;

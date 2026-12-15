@@ -69,7 +69,7 @@ fn guard_regular_file_with_limit(path: &Path, limit: u64) -> Result<u64> {
     }
     if metadata.len() > limit {
         bail!(
-            "文件超过 {limit} 字节上限，请用 terminal 或 patch 处理: {}",
+            "文件超过 {limit} 字节上限，请用 terminal 分段处理: {}",
             path.display()
         );
     }

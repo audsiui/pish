@@ -3,8 +3,10 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -15,27 +17,78 @@ pub struct ScriptOutput {
     pub combined: String,
 }
 
-const MAX_SCRIPT_OUTPUT_BYTES: u64 = 1_000_000;
+const MAX_SCRIPT_OUTPUT_BYTES: usize = 1_000_000;
+/// After the child exits or is killed, give descendants that inherited the
+/// pipe this long to close it before dropping the reader task.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Read a child pipe without losing output to a non-UTF-8 byte sequence.
-/// Invalid bytes become replacement characters; an oversized stream is capped.
-async fn read_pipe_lossy<R>(pipe: Option<R>) -> String
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let Some(pipe) = pipe else {
-        return String::new();
-    };
-    let mut bytes = Vec::new();
-    let _ = pipe
-        .take(MAX_SCRIPT_OUTPUT_BYTES)
-        .read_to_end(&mut bytes)
-        .await;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if bytes.len() as u64 >= MAX_SCRIPT_OUTPUT_BYTES {
+#[derive(Default)]
+struct PipeCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+type SharedCapture = Arc<Mutex<PipeCapture>>;
+
+fn capture_text(capture: &SharedCapture) -> String {
+    let capture = capture
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut text = String::from_utf8_lossy(&capture.bytes).into_owned();
+    if capture.truncated {
         text.push_str("\n[output truncated]");
     }
     text
+}
+
+/// Read a child pipe without losing output to a non-UTF-8 byte sequence.
+/// Invalid bytes become replacement characters; an oversized stream is capped
+/// while the remainder is still drained so the child never blocks on a full
+/// pipe. The task itself never limits how long run_script waits: the caller
+/// joins it with a bounded grace period after the child exits.
+async fn read_pipe_lossy<R>(pipe: Option<R>, capture: SharedCapture)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut capture = capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let remaining = MAX_SCRIPT_OUTPUT_BYTES.saturating_sub(capture.bytes.len());
+                let keep = read.min(remaining);
+                capture.bytes.extend_from_slice(&chunk[..keep]);
+                if keep < read {
+                    capture.truncated = true;
+                }
+            }
+        }
+    }
+}
+
+async fn finish_pipe(task: JoinHandle<()>, capture: SharedCapture, grace: Duration) -> String {
+    let mut task = task;
+    if tokio::time::timeout(grace, &mut task).await.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+    capture_text(&capture)
+}
+
+#[cfg(test)]
+async fn read_pipe_with_grace<R>(pipe: Option<R>, grace: Duration) -> String
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let capture: SharedCapture = Arc::default();
+    let task = tokio::spawn(read_pipe_lossy(pipe, capture.clone()));
+    finish_pipe(task, capture, grace).await
 }
 impl ScriptOutput {
     fn new(success: bool, stdout: String, stderr: String) -> Self {
@@ -124,8 +177,10 @@ pub async fn run_script(
     };
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(read_pipe_lossy(stdout_pipe));
-    let stderr_task = tokio::spawn(read_pipe_lossy(stderr_pipe));
+    let stdout_capture: SharedCapture = Arc::default();
+    let stderr_capture: SharedCapture = Arc::default();
+    let stdout_task = tokio::spawn(read_pipe_lossy(stdout_pipe, stdout_capture.clone()));
+    let stderr_task = tokio::spawn(read_pipe_lossy(stderr_pipe, stderr_capture.clone()));
 
     let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     enum Stop {
@@ -146,11 +201,13 @@ pub async fn run_script(
 
     let killed_reason = match stop {
         Stop::Exit(Ok(status)) => {
-            let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
+            let stdout = finish_pipe(stdout_task, stdout_capture, PIPE_DRAIN_GRACE).await;
+            let stderr = finish_pipe(stderr_task, stderr_capture, PIPE_DRAIN_GRACE).await;
             return Ok(ScriptOutput::new(status.success(), stdout, stderr));
         }
         Stop::Exit(Err(err)) => {
+            stdout_task.abort();
+            stderr_task.abort();
             return Ok(ScriptOutput::failure(format!("等待脚本失败: {err}")));
         }
         Stop::Timeout => {
@@ -166,8 +223,8 @@ pub async fn run_script(
         }
     };
 
-    let stdout = stdout_task.await.unwrap_or_default();
-    let stderr = stderr_task.await.unwrap_or_default();
+    let stdout = finish_pipe(stdout_task, stdout_capture, PIPE_DRAIN_GRACE).await;
+    let stderr = finish_pipe(stderr_task, stderr_capture, PIPE_DRAIN_GRACE).await;
     let mut output = ScriptOutput::new(false, stdout, stderr);
     if !output.stderr.trim().is_empty() {
         output.stderr.push('\n');
@@ -190,6 +247,10 @@ fn configure(command: &mut tokio::process::Command, workdir: Option<&Path>) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
     #[cfg(windows)]
     {
         command.creation_flags(0x08000000);
@@ -396,8 +457,50 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(16);
         writer.write_all(&[0xff, 0xfe, b'o', b'k']).await.unwrap();
         drop(writer);
-        let text = read_pipe_lossy(Some(reader)).await;
+        let text = read_pipe_with_grace(Some(reader), Duration::from_secs(1)).await;
         assert!(text.contains('\u{FFFD}'), "{text:?}");
         assert!(text.contains("ok"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn oversized_output_is_truncated_but_drained_to_eof() {
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let payload = vec![b'x'; MAX_SCRIPT_OUTPUT_BYTES + 4096];
+        let (mut writer, reader) = duplex(8 * 1024);
+        let writer = tokio::spawn(async move {
+            writer.write_all(&payload).await?;
+            writer.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        });
+
+        let text = read_pipe_with_grace(Some(reader), Duration::from_secs(1)).await;
+        assert!(text.ends_with("[output truncated]"), "{text:?}");
+        assert_eq!(
+            text.len(),
+            MAX_SCRIPT_OUTPUT_BYTES + "\n[output truncated]".len()
+        );
+        writer.await.unwrap().expect("the reader must drain to EOF");
+    }
+
+    #[tokio::test]
+    async fn open_descendant_pipe_does_not_hang_after_cap() {
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let payload = vec![b'x'; MAX_SCRIPT_OUTPUT_BYTES + 4096];
+        let (mut writer, reader) = duplex(8 * 1024);
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&payload).await.unwrap();
+            // Keep the write end open, like a descendant that inherited it.
+            writer
+        });
+        let started = std::time::Instant::now();
+        let text = read_pipe_with_grace(Some(reader), Duration::from_millis(200)).await;
+        assert!(text.ends_with("[output truncated]"), "{text:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded drain must not wait for inherited pipe EOF"
+        );
+        writer_task.abort();
     }
 }

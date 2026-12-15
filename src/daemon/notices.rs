@@ -148,7 +148,13 @@ pub(crate) async fn start_notice_turn(
     }
     // Start the wire consumer only after the admission is durable; otherwise a
     // cancelled or failed enqueue still sends the fallback to the user.
-    tokio::spawn(deliver_notice_events(state.clone(), origin, text, rx));
+    tokio::spawn(deliver_notice_events(
+        state.clone(),
+        session,
+        origin,
+        text,
+        rx,
+    ));
     Ok(delivery_ids)
 }
 
@@ -172,6 +178,7 @@ pub(crate) fn format_notice_batch(notices: &[SessionNotice]) -> String {
 /// final text is buffered from the same stream the outbox receives.
 pub(crate) async fn telegram_queue_delivery(
     state: Arc<AppState>,
+    session: Arc<Session>,
     chat_id: i64,
     rx: tokio::sync::broadcast::Receiver<TurnEvent>,
 ) {
@@ -186,40 +193,57 @@ pub(crate) async fn telegram_queue_delivery(
         client,
         config: state.config.telegram.clone(),
     };
-    telegram_queue_delivery_with(state, chat_id, rx, &sender).await
+    telegram_queue_delivery_with(state, session, chat_id, rx, &sender).await
 }
 
 pub(crate) async fn telegram_queue_delivery_owned(
     state: Arc<AppState>,
+    session: Arc<Session>,
     chat_id: i64,
     rx: tokio::sync::broadcast::Receiver<TurnEvent>,
     sender: Option<Arc<dyn outbox::TelegramSender>>,
 ) {
     match sender {
-        Some(sender) => telegram_queue_delivery_with(state, chat_id, rx, &*sender).await,
-        None => telegram_queue_delivery(state, chat_id, rx).await,
+        Some(sender) => telegram_queue_delivery_with(state, session, chat_id, rx, &*sender).await,
+        None => telegram_queue_delivery(state, session, chat_id, rx).await,
     }
 }
 
 pub(crate) async fn telegram_queue_delivery_with(
     state: Arc<AppState>,
+    session: Arc<Session>,
     chat_id: i64,
     mut rx: tokio::sync::broadcast::Receiver<TurnEvent>,
     sender: &dyn outbox::TelegramSender,
 ) {
+    let base_seq = session
+        .messages_snapshot()
+        .iter()
+        .map(|message| message.seq)
+        .max()
+        .unwrap_or(0);
     let mut text = String::new();
+    let mut lagged = false;
     loop {
         let event = match rx.recv().await {
             Ok(event) => event,
             Err(RecvError::Lagged(missed)) => {
-                log::warn!("Telegram 队列投递落后，丢弃 {missed} 条增量");
+                log::warn!("Telegram 队列投递落后，丢弃 {missed} 条增量；完成时回读完整消息");
+                lagged = true;
+                text.clear();
                 continue;
             }
             Err(RecvError::Closed) => return,
         };
         match event {
             TurnEvent::Text { text: delta, .. } => text.push_str(&delta),
-            TurnEvent::Completed { .. } => {
+            TurnEvent::Completed { message_id, .. } => {
+                if lagged {
+                    match crate::telegram::recover_assistant_text(&session, &message_id, base_seq) {
+                        Some(full) => text = full,
+                        None => log::warn!("Telegram 队列投递落后，无法从消息表恢复完整回复"),
+                    }
+                }
                 let answer = if text.trim().is_empty() {
                     "完成".to_string()
                 } else {
@@ -233,6 +257,14 @@ pub(crate) async fn telegram_queue_delivery_with(
                 return;
             }
             TurnEvent::Interrupted { reason, .. } => {
+                if lagged {
+                    match crate::telegram::recover_assistant_text(&session, "", base_seq) {
+                        Some(full) => {
+                            text = crate::telegram::strip_partial_marker(&full);
+                        }
+                        None => text.clear(),
+                    }
+                }
                 let answer = if text.trim().is_empty() {
                     format!("[已中断: {reason}]")
                 } else {
@@ -246,7 +278,19 @@ pub(crate) async fn telegram_queue_delivery_with(
                 return;
             }
             TurnEvent::Failed { error, .. } => {
-                let answer = format!("失败: {error}");
+                if lagged {
+                    match crate::telegram::recover_assistant_text(&session, "", base_seq) {
+                        Some(full) => {
+                            text = crate::telegram::strip_partial_marker(&full);
+                        }
+                        None => text.clear(),
+                    }
+                }
+                let answer = if text.trim().is_empty() {
+                    format!("失败: {error}")
+                } else {
+                    format!("{}\n\n失败: {error}", text.trim())
+                };
                 if let Err(err) =
                     outbox::enqueue_and_send_with(&state, chat_id, &answer, None, sender).await
                 {
@@ -261,6 +305,7 @@ pub(crate) async fn telegram_queue_delivery_with(
 
 pub(crate) async fn deliver_notice_events(
     state: Arc<AppState>,
+    session: Arc<Session>,
     origin: Option<String>,
     fallback: String,
     mut rx: tokio::sync::broadcast::Receiver<TurnEvent>,
@@ -274,20 +319,38 @@ pub(crate) async fn deliver_notice_events(
         log::info!("后台进程通知（无 Telegram 投递）: {fallback}");
         return;
     };
+    let base_seq = session
+        .messages_snapshot()
+        .iter()
+        .map(|message| message.seq)
+        .max()
+        .unwrap_or(0);
 
     let mut text = String::new();
+    let mut lagged = false;
     loop {
         let event = match rx.recv().await {
             Ok(event) => event,
             Err(RecvError::Lagged(missed)) => {
-                log::warn!("通知事件流落后，丢弃 {missed} 条增量");
+                log::warn!("通知事件流落后，丢弃 {missed} 条增量；完成时回读完整消息");
+                lagged = true;
+                text.clear();
                 continue;
             }
             Err(RecvError::Closed) => break,
         };
         match event {
             TurnEvent::Text { text: delta, .. } => text.push_str(&delta),
-            TurnEvent::Completed { .. } => {
+            TurnEvent::Completed { message_id, .. } => {
+                if lagged {
+                    match crate::telegram::recover_assistant_text(&session, &message_id, base_seq) {
+                        Some(full) => text = full,
+                        None => {
+                            log::warn!("通知事件流落后，无法从消息表恢复完整回复");
+                            text.clear();
+                        }
+                    }
+                }
                 let answer = if text.trim().is_empty() {
                     fallback.as_str()
                 } else {

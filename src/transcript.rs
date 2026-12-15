@@ -438,7 +438,8 @@ fn merge_alternating_roles(rows: Vec<Arc<MessageRow>>, session_id: &str) -> Vec<
                     merged.attachments_json.as_deref(),
                     row.attachments_json.as_deref(),
                 );
-                merged.image_count = merged.image_count.saturating_add(row.image_count);
+                merged.image_count =
+                    crate::attachments::count_images(merged.attachments_json.as_deref()) as i64;
                 merged.rough_text_tokens = Some(crate::compress::estimate_message_rough(
                     "user",
                     &merged.content,
@@ -882,6 +883,20 @@ mod tests {
                 _ => 0,
             })
             .sum()
+    }
+
+    #[test]
+    fn merged_user_rows_recompute_legacy_image_counts() {
+        let mut first = image_row(1, 1);
+        Arc::make_mut(&mut first).image_count = 0; // rows migrated before 0015 have a zero count
+        let second = image_row(2, 1);
+        let history = vec![first, second, message(3, "assistant", "ok")];
+        let prepared = repair_sequence(&history, &cache());
+        assert_eq!(prepared.len(), 2, "two adjacent user rows merge");
+        assert_eq!(
+            prepared[0].image_count, 2,
+            "the merged row recounts its attachments instead of trusting legacy zeros"
+        );
     }
 
     #[test]

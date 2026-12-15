@@ -83,6 +83,10 @@ fn perf_compression_budget_is_a_delta() {
         base_len: history.len(),
         base_last_id: history.last().unwrap().id.clone(),
         base_last_seq: history.last().unwrap().seq,
+        revision: crate::compression::ANCHOR_REVISION,
+        system_prompt_hash: crate::compression::system_prompt_hash(system_prompt),
+        tool_tokens: 1_000,
+        hint_tokens: 0,
     };
     // One appended row: the steady state of a long conversation.
     let mut extended = history.clone();

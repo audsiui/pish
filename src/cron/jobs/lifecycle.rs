@@ -4,7 +4,9 @@ use std::path::Path;
 use crate::cron::schedule::{JobZone, compute_next_run, parse_instant, parse_schedule};
 use crate::tools::toolsets;
 
-use super::record::{CronJob, JobPatch, NewJob, Repeat, job_zone, new_id, normalize_record};
+use super::record::{
+    CronJob, JobPatch, NewJob, Repeat, job_zone, new_id, next_run_for_update, normalize_record,
+};
 use super::store::Jobs;
 use super::validate::validate_job;
 
@@ -291,10 +293,10 @@ pub fn update_job(
             job.paused_at = None;
             job.paused_reason = None;
         } else if job.is_runnable() {
-            job.next_run_at = compute_next_run(&job.schedule, job.last_run_at.as_deref(), zone)?;
+            job.next_run_at = next_run_for_update(&job, zone)?;
             if job.next_run_at.is_none() {
-                // A one-shot that already ran has no next occurrence; without
-                // this it would stay scheduled forever with no next_run_at.
+                // A one-shot whose scheduled time has passed has no next
+                // occurrence; without this it would stay scheduled forever.
                 job.state = "completed".to_string();
                 job.enabled = false;
             }
@@ -354,7 +356,7 @@ fn resume_record(job: &mut CronJob, default_zone: JobZone) -> Result<()> {
         job.schedule_display = job.schedule.display().to_string();
         job.legacy_schedule = None;
     }
-    job.next_run_at = compute_next_run(&job.schedule, job.last_run_at.as_deref(), zone)?;
+    job.next_run_at = super::record::next_run_for_update(job, zone)?;
     if job.next_run_at.is_none() {
         if job.schedule.is_once() {
             job.enabled = false;

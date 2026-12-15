@@ -66,7 +66,9 @@ pub(crate) async fn send_document(
     if let Some(message_id) = reply_to {
         request = request.reply_parameters(reply_parameters(message_id));
     }
-    let message = request.await?;
+    let message = request
+        .await
+        .map_err(|err| anyhow::Error::new(SendError::from_teloxide(&err)))?;
     Ok(Some(message.id.0))
 }
 
@@ -326,8 +328,9 @@ pub async fn send_file(
         }
     };
     if let Err(err) = result {
+        let err = SendError::from_teloxide(&err);
         if kind == TelegramMediaKind::Document {
-            return Err(err.into());
+            return Err(anyhow::Error::new(err));
         }
         log::warn!(
             "Telegram {kind:?} 发送失败，降级为 document: {err} ({})",
@@ -337,7 +340,9 @@ pub async fn send_file(
         if let Some(message_id) = anchor {
             request = request.reply_parameters(reply_parameters(message_id));
         }
-        request.await?;
+        request
+            .await
+            .map_err(|err| anyhow::Error::new(SendError::from_teloxide(&err)))?;
     }
     Ok(())
 }
@@ -383,7 +388,9 @@ pub(crate) async fn reply(
     if let Some(message_id) = reply_to {
         request = request.reply_parameters(reply_parameters(message_id));
     }
-    request.await?;
+    request
+        .await
+        .map_err(|err| anyhow::Error::new(SendError::from_teloxide(&err)))?;
     Ok(())
 }
 

@@ -348,10 +348,15 @@ pub(super) async fn review_call(
         }
     };
     if name == "skill_view" {
-        let succeeded = serde_json::from_str::<Value>(&content)
-            .map(|value| value.get("error").is_none())
-            .unwrap_or(false);
-        if succeeded {
+        let parsed = serde_json::from_str::<Value>(&content).ok();
+        let succeeded = parsed
+            .as_ref()
+            .is_some_and(|value| value.get("error").is_none());
+        let complete = parsed.as_ref().is_some_and(|value| {
+            value.get("error").is_none()
+                && value.get("truncated").and_then(Value::as_bool) != Some(true)
+        });
+        if complete {
             let skill = args.get("name").and_then(Value::as_str).unwrap_or("");
             let file = args
                 .get("file_path")
@@ -360,6 +365,8 @@ pub(super) async fn review_call(
                 .filter(|value| !value.is_empty())
                 .unwrap_or("SKILL.md");
             viewed.insert((skill.to_string(), file.to_string()));
+        } else if succeeded {
+            log::debug!("review skill_view returned a partial page; waiting for the final page");
         }
     }
     if name == "memory_view" {
