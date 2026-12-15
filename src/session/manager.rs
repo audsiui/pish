@@ -577,15 +577,17 @@ impl SessionManager {
         Ok(child_ids)
     }
 
-    pub async fn get_or_create_route(
+    pub async fn get_or_create_route_filtered(
         &self,
         route: &str,
         model: &str,
         system_prompt: String,
         preset: Option<&crate::preset::Preset>,
+        accept: impl Fn(&Session) -> bool,
     ) -> Result<Arc<Session>> {
         if let Some(session_id) = self.store.get_route(route).await?
             && let Ok(session) = self.resume(&session_id).await
+            && accept(&session)
         {
             return Ok(session);
         }

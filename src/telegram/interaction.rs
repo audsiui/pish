@@ -8,11 +8,12 @@
 //! silently acting on the wrong row. Telegram caps callback data at 64 bytes;
 //! a session id is 36, so the prefixes below stay well inside it.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 
+use super::session_route::is_telegram_conversation;
 use crate::config::TelegramConfig;
 use crate::daemon::AppState;
 use crate::session::{PendingClarifyInfo, Session, SessionInfo};
@@ -108,6 +109,9 @@ pub fn resume_prompt(sessions: &[SessionInfo]) -> String {
 /// command shows. The route write is the point of no return, so the caller
 /// can treat its error as the user-visible failure.
 pub async fn switch_session(state: &AppState, route: &str, target: Arc<Session>) -> Result<String> {
+    if !is_telegram_conversation(&target) {
+        bail!("该会话不属于 Telegram 或不可恢复");
+    }
     state.sessions.set_route(route, &target.id).await?;
     let info = target.info();
     let mut message = format!("已恢复会话: {}", info.id);
@@ -160,6 +164,16 @@ pub async fn handle_callback(
 
     match action {
         PickerAction::Resume(session_id) => match state.sessions.resume(&session_id).await {
+            Ok(target) if !is_telegram_conversation(&target) => {
+                expired(
+                    &bot,
+                    &query,
+                    chat_id,
+                    message_id,
+                    "这个会话不可恢复，请重新 /resume",
+                )
+                .await;
+            }
             Ok(target) => match switch_session(&state, &route, target).await {
                 Ok(text) => {
                     edit_card(&bot, chat_id, message_id, &text, None).await;

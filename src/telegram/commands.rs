@@ -18,7 +18,7 @@ use super::dispatch::HELP;
 use super::events::interrupt_message;
 use super::ingest::telegram_submission_id;
 use super::sending::{MAX_MESSAGE_UTF16, reply, reply_parameters, truncate};
-use super::session_route::{current_route_session, ensure_route_session};
+use super::session_route::{current_route_session, ensure_route_session, is_telegram_conversation};
 use super::turn_start::start_turn;
 
 pub(crate) async fn handle_command(
@@ -111,7 +111,7 @@ pub(crate) async fn handle_command(
                     arg.to_string()
                 };
                 let target = state.sessions.resume(&target).await?;
-                if target.info().channel != "telegram" {
+                if !is_telegram_conversation(&target) {
                     reply(bot, chat_id, "会话不存在。", Some(trigger)).await?;
                     return Ok(());
                 }
