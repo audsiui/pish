@@ -66,4 +66,15 @@ jobs:
           done
           exit 1
       - name: Test
-        run: cargo test
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -o pipefail
+          if cargo test 2>&1 | tee test.log; then
+            exit 0
+          fi
+          grep -E '^(error|failures:|---- |test result:)|panicked at|FAILED' test.log | head -120 | while IFS= read -r line; do
+            echo "::error::${line# }"
+          done
+          exit 1
