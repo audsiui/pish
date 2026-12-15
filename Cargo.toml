@@ -58,7 +58,6 @@ tokio = { version = "1.54.1", features = ["full", "test-util"] }
 # `unsafe` blocks must state why their invariants hold; see the `// SAFETY:`
 # comments at each unsafe operation.
 unsafe_op_in_unsafe_fn = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [lints.clippy]
 # Lints stay warnings (a crate-level `#![deny(warnings)]` would break on new

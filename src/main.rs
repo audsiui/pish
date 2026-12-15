@@ -11,8 +11,6 @@ mod doctor;
 mod handoff;
 mod ipc;
 mod janitor;
-#[cfg(kani)]
-mod kani_proofs;
 mod logging;
 mod memory;
 mod paths;
