@@ -422,6 +422,15 @@ pub(crate) async fn telegram_events(
                             );
                         }
                     }
+                    TurnEvent::MemoryRecalled { entries, .. } if !entries.is_empty() => {
+                        let message = format!(
+                            "自动召回记忆\n\n{}",
+                            crate::memory_bank::format_recall_entries(&entries)
+                        );
+                        // Display-only notice: its delivery must not decide the
+                        // final reply's DeliveryOutcome.
+                        let _ = deliver_text(&state, chat_id, &message, trigger).await;
+                    }
                     TurnEvent::Retrying { .. } => {
                         let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
                     }

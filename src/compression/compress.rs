@@ -4,14 +4,14 @@ use super::gate::CompactionGate;
 use super::gate::is_summary_refusal;
 use super::gate::summary_budget;
 use super::gate::threshold_for;
-use super::model::ARCHIVE_NOTE;
 use super::model::CompressionRequest;
 use super::model::REFUSED_COOLDOWN_SECONDS;
 use super::model::SUMMARY_SYSTEM_PROMPT;
+use super::model::archive_note;
 use super::*;
 use crate::compress;
 use crate::daemon::provider_for;
-use crate::prompt::build_system_prompt;
+use crate::prompt::{build_cron_system_prompt, build_system_prompt};
 use crate::provider::ChatErrorKind;
 use crate::provider::FinishReason;
 use crate::provider::system_message;
@@ -416,7 +416,10 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
         return Ok(CompressionOutcome::skipped(tokens));
     }
 
-    let stored_summary = format!("{summary}\n\n{ARCHIVE_NOTE}");
+    let stored_summary = format!(
+        "{summary}\n\n{}",
+        archive_note(session.toolsets().as_deref(), session.cron())
+    );
     store
         .replace_range_with_summary(&session.id, start_seq, end_seq, &stored_summary)
         .await?;
@@ -451,6 +454,15 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
             &session.workspace(),
             &session.model(),
             session.toolsets().as_deref(),
+        )
+    } else if session.cron() {
+        build_cron_system_prompt(
+            &state.paths,
+            &state.config,
+            &session.workspace(),
+            &session.model(),
+            session.toolsets().as_deref(),
+            Some(&session.info().created_at),
         )
     } else {
         build_system_prompt(

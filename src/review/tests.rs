@@ -882,12 +882,19 @@ fn review_prompt_selection_is_combined_when_both_due() {
     assert_eq!(review_kind(false, false), None);
 
     let combined = prompt_for(ReviewKind::Combined);
+    let skill = prompt_for(ReviewKind::Skill);
     assert!(combined.contains("USER.md"), "{combined}");
     assert!(combined.contains("skill_manage"), "{combined}");
     assert!(combined.contains("Memory") && combined.contains("Skills"));
     let memory = prompt_for(ReviewKind::Memory);
     assert!(combined.contains("memory_manage"), "{combined}");
     assert!(memory.contains("memory_manage"), "{memory}");
+    assert!(memory.contains("memory_list"), "{memory}");
+    for prompt in [combined, skill] {
+        assert!(prompt.contains("assets/"), "{prompt}");
+        assert!(prompt.contains("Telegram `/skill <name>`"), "{prompt}");
+        assert!(!prompt.contains("/skill-name"), "{prompt}");
+    }
     // The skills block legitimately cites repo AGENTS.md as something a skill
     // must not duplicate; the memory routing must not send facts there.
     let combined_memory = combined.split("**Skills**").next().unwrap_or_default();

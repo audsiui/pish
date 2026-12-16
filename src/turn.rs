@@ -57,6 +57,11 @@ pub enum TurnEvent {
         turn_id: String,
         admission_id: Option<String>,
     },
+    /// Automatic recall selected these memory-bank entries for this turn.
+    MemoryRecalled {
+        turn_id: String,
+        entries: Vec<crate::memory_bank::RecallEntry>,
+    },
     Step {
         turn_id: String,
         iteration: u32,

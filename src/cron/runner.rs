@@ -13,7 +13,7 @@ use crate::cron::script;
 use crate::cron::store::IncidentAction;
 use crate::daemon::AppState;
 use crate::notifications::{self, DeliveryOutcome};
-use crate::prompt::build_system_prompt;
+use crate::prompt::build_cron_system_prompt;
 use crate::session::Session;
 use crate::tools::toolsets;
 use crate::turn::{TurnEvent, TurnInput};
@@ -180,7 +180,7 @@ pub async fn execute(
         .map(PathBuf::from)
         .unwrap_or_else(|| state.config.workspace.clone());
     let job_toolsets = resolve_job_toolsets(job);
-    let system_prompt = build_system_prompt(
+    let system_prompt = build_cron_system_prompt(
         &state.paths,
         &state.config,
         &workspace,

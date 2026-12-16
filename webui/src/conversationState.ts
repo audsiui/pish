@@ -222,8 +222,23 @@ export function applyConversationEvent(
       };
     }
 
-    case 'system_message':
-      return { ...detail, messages: [...detail.messages, event.message] };
+    case 'system_message': {
+      const messages = detail.messages.slice();
+      const last = messages[messages.length - 1];
+      if (
+        last &&
+        last.role === 'assistant' &&
+        last.state === 'streaming' &&
+        last.parts.length === 0
+      ) {
+        // Keep an in-turn notice (for example automatic memory recall) above
+        // the assistant bubble that has only just been created.
+        messages.splice(messages.length - 1, 0, event.message);
+      } else {
+        messages.push(event.message);
+      }
+      return { ...detail, messages };
+    }
 
     case 'completed': {
       const updated = updateAssistant(detail, event.messageId, (message) => ({

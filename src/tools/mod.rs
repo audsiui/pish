@@ -212,12 +212,12 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "list_files",
-            "List files under a directory, honoring .gitignore and hidden-file rules. Optional glob filters paths; order=modified sorts newest-first (full scan). Returns files with total_count/truncated.",
+            "List files under a directory, honoring .gitignore and hidden-file rules. Optional glob filters paths; order=modified sorts newest-first (full scan). Returns files with total_count/truncated; when the discovery walk stopped early or some paths could not be scanned, total_count_is_lower_bound is true, so total_count is only a lower bound.",
             schema::<search::ListFilesArgs>(),
         ),
         tool(
             "search_files",
-            "Regex-search file contents, honoring .gitignore and hidden-file rules. output_mode=content returns path:line:match plus context rows when context>0; count returns per-file hit counts. Returns total_count/truncated.",
+            "Regex-search file contents, honoring .gitignore and hidden-file rules. output_mode=content returns path:line:match plus context rows when context>0; count returns per-file hit counts. Returns total_count/truncated; when truncated or some files could not be scanned, total_count_is_lower_bound is true, so total_count is only a lower bound.",
             schema::<search::SearchFilesArgs>(),
         ),
         tool(
@@ -262,7 +262,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "memory_search",
-            "Search the memory bank (SQLite: semantic embedding + keyword hybrid) for stored exact details, decisions, commands, paths and error strings. Returns name, description, short snippet and score. Use before saving a detail to check for duplicates, or when the current task needs stored specifics.",
+            "Search the memory bank (SQLite; keyword search, plus embedding and optional rerank when configured) for stored exact details, decisions, commands, paths and error strings. Returns name, description, short snippet, final score, and lane signals keyword_rank/vector_rank/rerank_score. Use before saving a detail to check for duplicates, or when the current task needs stored specifics.",
             schema::<memory_bank::MemorySearchArgs>(),
         ),
         tool(
@@ -277,7 +277,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "memory_manage",
-            "Create, edit, patch, append or delete one memory-bank entry: the exact-detail layer stored in SQLite and recalled automatically by semantic search. create requires name, description, content (body only); edit replaces content and optionally description; patch replaces old_string; append adds to content; delete removes it. Description: one line, <=200 chars, put the most important Chinese/English aliases first. Search first (memory_search) to avoid duplicates.",
+            "Create, edit, patch, append or delete one memory-bank entry: the exact-detail layer stored in SQLite and recalled automatically on real user turns (keyword plus optional embedding/rerank). create requires name, description, content (body only); edit replaces content and optionally description; patch replaces old_string; append adds to content; delete removes it. Description: one line, <=200 chars, put the most important Chinese/English aliases first. Search first (memory_search) to avoid duplicates.",
             schema::<memory_bank::MemoryManageArgs>(),
         ),
         tool(
@@ -297,7 +297,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "delegate_task",
-            "Spawn background subagents with their own conversation, terminal and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. Results arrive after your turn; do not poll. Use action=list for live progress and action=result to read partial or finished results by delegation_id/subagent_id. Pass every path and constraint; verify external side effects yourself.",
+            "Spawn background subagents with their own conversation, terminal and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. Results arrive as a notice after your turn; use action=list/result to inspect progress or finished results on demand instead of busy-polling. Pass every path and constraint; verify external side effects yourself.",
             schema::<delegation::DelegateTaskArgs>(),
         ),
         tool(
@@ -784,6 +784,26 @@ mod schema_tests {
             );
         }
         assert!(skill_manage.contains("1024"), "{skill_manage}");
+
+        for name in ["list_files", "search_files"] {
+            let listing = description(name);
+            assert!(
+                listing.contains("total_count_is_lower_bound"),
+                "{name} must explain the lower-bound flag: {listing}"
+            );
+        }
+        let memory_search = description("memory_search");
+        assert!(memory_search.contains("keyword_rank"), "{memory_search}");
+        assert!(memory_search.contains("rerank_score"), "{memory_search}");
+        assert!(
+            !memory_search.contains("semantic embedding + keyword hybrid"),
+            "{memory_search}"
+        );
+        let memory_manage = description("memory_manage");
+        assert!(
+            !memory_manage.contains("by semantic search"),
+            "{memory_manage}"
+        );
 
         let clarify = description("clarify");
         assert!(

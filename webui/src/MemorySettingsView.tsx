@@ -351,9 +351,9 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
       <Flex align="center" justify="space-between" gap={10} wrap="wrap">
         <Flex vertical gap={2} style={{ minWidth: 0 }}>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            记忆条目存于本地 SQLite，模型每轮按语义自动召回；
+            记忆条目存于本地 SQLite，普通用户回合会自动召回相关条目；
             {snapshot.embeddingEnabled
-              ? '已配置 embedding，语义检索已启用。'
+              ? '已配置 embedding，关键词与语义检索已启用。'
               : '未配置 embedding，当前仅关键词检索。'}
           </Typography.Text>
           <Typography.Text code copyable style={{ fontSize: 11, wordBreak: 'break-all' }}>

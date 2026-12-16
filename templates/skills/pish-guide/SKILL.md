@@ -25,7 +25,7 @@ pish 是单 daemon + 运维 CLI + Telegram/WebUI 的个人 AI agent。日常对�
 
 会话管理：Telegram 用 `/new`、`/resume`，WebUI 在侧栏新建和切换；历史检索与会话删除交给 AI（`session_search` / `session_delete` 工具）。定时任务由 AI 用 `cronjob_manage` 创建、暂停、查询或删除，WebUI 也提供定时任务面板；CLI 和 Telegram 都没有 `/cron`、`/history`、`/search`、`/read`、`/delete` 命令。
 
-记忆和技能完全由 AI 通过 `memory`、`memory_manage`、`memory_search`、`skill_manage` 等工具自主管理；Telegram 没有 `/memory` 和 `/learn` 命令。直接说“记住这件事”“忘掉那条”或“把这套流程存成技能”，AI 会在当前回合完成对应操作；后台 self-review 也会按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 定期复盘。
+记忆和技能由 AI 通过 `memory`、`memory_manage`、`memory_search`、`memory_view`、`memory_list`、`skill_manage` 等工具管理；Telegram 没有 `/memory` 和 `/learn` 命令。记忆库会在普通用户回合自动召回相关条目，cron、子代理和寒暄/确认消息不自动查。直接说“记住这件事”“忘掉那条”或“把这套流程存成技能”，AI 会在当前回合完成对应操作；后台 self-review 也会按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 定期复盘。
 
 安装和更新位置：
 
@@ -106,11 +106,17 @@ pish restart
 | 配置项 | 含义 |
 |---|---|
 | `memory.nudge_interval` | 每 N 个完成回合提醒复盘记忆，0 关闭 |
+| `memory.embedding.api_base` / `api_key` / `model` | 记忆库语义检索的独立 OpenAI 兼容 embedding 端点；三项齐全才启用，否则只用关键词检索 |
+| `memory.embedding.dimensions` | 可选输出维度（1–16384）；填写后随请求发送并校验返回维度，留空由模型决定；同模型维度变化会自动重嵌入 |
+| `memory.rerank.api_base` / `api_key` / `model` | 可选的 rerank 端点（兼容 `/rerank` 且请求体为 `query` + `documents` + `top_n` 的 Cohere/Jina 风格）；三项齐全才启用，失败或超时回退融合排序 |
 | `skills.index_desc_limit` | 技能索引描述字符上限 |
 | `skills.auto_load` | 启用 skills 工具集的会话自动全文注入的技能名列表 |
 | `skills.creation_nudge_interval` | 每 N 次工具迭代提醒沉淀技能，0 关闭 |
 | `review.enabled` | 是否启用后台自我复盘 |
 | `review.max_seconds` | 单次后台自审总时限，0 不限制 |
+| `delegation.enabled` | 是否启用后台子代理 |
+| `delegation.max_concurrent_children` / `max_tasks` / `max_iterations` / `max_summary_chars` / `child_timeout_seconds` | 子代理并发、单次任务数、每回合往返上限、回传摘要字符上限和子代理空闲超时（0 沿用全局） |
+| `vision.replay_recent_images` | 重放最近几张历史图片给模型（默认 3，0 关闭） |
 | `cron.catch_up_missed` | 停机后是否补跑错过的周期任务（只补最近一次），默认 true |
 | `cron.retry_unreachable` | 模型或数据库不可达导致本次未执行时是否重试，默认 true |
 | `cron.preflight` | 是否在每次运行前预检脚本和配置，默认 true |
@@ -150,6 +156,7 @@ pish restart
 - `state.db`：会话、消息、用量、TODO
 - `logs/`：日志
 - `memories/MEMORY.md`、`memories/USER.md`：记忆与用户画像
+- `memories/memory.db`：记忆库（SQLite；旧 `refs/` 首次启动会自动迁移进来）
 - `skills/<name>/SKILL.md`：技能；本指南位于 `skills/pish-guide/SKILL.md`
 - `presets/<name>.json`：人格预设，默认 `default.json`
 - `attachments/<session-id>/`：图片和附件

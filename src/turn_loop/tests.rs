@@ -63,14 +63,28 @@ async fn memory_bank_recall_is_injected_once_and_skipped_for_trivial_prompts() {
         )
         .await
         .unwrap();
-    let (outcome, _) = harness.run_text("发布流程怎么走").await;
+    let (outcome, events) = harness.run_text("发布流程怎么走").await;
     assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::MemoryRecalled { entries, .. }
+                if entries.iter().any(|entry| entry.name == "deploy-prod")
+        )),
+        "recall event missing: {events:?}"
+    );
     let request = server.requests.recv().await.expect("recall request");
     assert!(request.contains("Memory bank recall"), "{request}");
     assert!(request.contains("deploy-prod"), "{request}");
 
-    let (outcome, _) = harness.run_text("好的").await;
+    let (outcome, events) = harness.run_text("好的").await;
     assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::MemoryRecalled { .. })),
+        "trivial prompt must not emit recall event: {events:?}"
+    );
     let request = server.requests.recv().await.expect("trivial request");
     assert!(!request.contains("Memory bank recall"), "{request}");
     harness.cleanup();

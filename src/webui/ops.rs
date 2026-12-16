@@ -559,7 +559,7 @@ const FIELDS: &[FieldSpec] = &[
         "memory.rerank.api_base",
         "memory",
         "Rerank API Base URL",
-        "兼容 /rerank 的重排序接口地址（Cohere/Jina/TEI 风格）；三项齐全才启用重排序。"
+        "兼容 /rerank 且请求体为 query + documents + top_n 的重排序接口地址（Cohere/Jina 风格）；三项齐全才启用重排序。"
     ),
     field!(
         Secret,

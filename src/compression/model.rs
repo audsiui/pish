@@ -51,6 +51,19 @@ pub(super) const COOLDOWN_SECONDS: [i64; 3] = [60, 300, 900];
 pub(super) const REFUSED_COOLDOWN_SECONDS: i64 = 600;
 pub(super) const PRUNED_MARKER: &str = "[pish pruned output";
 pub(super) const ARCHIVE_NOTE: &str = "[Earlier messages were archived and remain available to the assistant via the session_search tool.]";
+pub(super) const ARCHIVE_NOTE_NO_SEARCH: &str =
+    "[Earlier messages were archived and removed from the active context.]";
+
+/// The archive note shown in a compacted summary depends on whether this
+/// session actually exposes session_search; cron sessions are excluded from
+/// session_search, so they get the plain note even when the toolset is listed.
+pub(super) fn archive_note(toolsets: Option<&[String]>, cron: bool) -> &'static str {
+    if !cron && crate::tools::toolsets::allows(toolsets, "session_search") {
+        ARCHIVE_NOTE
+    } else {
+        ARCHIVE_NOTE_NO_SEARCH
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionPhase {
@@ -138,4 +151,22 @@ pub(crate) struct CompressionRequest<'a> {
     pub tool_tokens: usize,
     pub events: &'a TurnEvents,
     pub turn_id: Option<&'a str>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_note_mentions_session_search_only_when_available() {
+        let with_search = archive_note(None, false);
+        assert!(with_search.contains("session_search"), "{with_search}");
+        let file_only = vec!["file".to_string()];
+        let without = archive_note(Some(&file_only), false);
+        assert!(!without.contains("session_search"), "{without}");
+        assert!(without.contains("archived"), "{without}");
+        let cron_toolsets = vec!["session".to_string()];
+        let cron = archive_note(Some(&cron_toolsets), true);
+        assert!(!cron.contains("session_search"), "{cron}");
+    }
 }

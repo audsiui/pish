@@ -2163,6 +2163,19 @@ async fn run_turn_bridge(
                     .await;
                 publish_upsert(&state, &session).await;
             }
+            TurnEvent::MemoryRecalled { entries, .. } if started && !entries.is_empty() => {
+                let message = view::system_message(
+                    format!(
+                        "自动召回记忆\n\n{}",
+                        crate::memory_bank::format_recall_entries(&entries)
+                    ),
+                    NoticeTone::Info,
+                );
+                state
+                    .webui
+                    .publish_event(&session.id, ConversationEvent::SystemMessage { message })
+                    .await;
+            }
             TurnEvent::ToolStarted {
                 turn_id,
                 call_id,

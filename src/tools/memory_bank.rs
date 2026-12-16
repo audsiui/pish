@@ -7,7 +7,7 @@ use crate::tools::skills_manage;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct MemorySearchArgs {
-    /// Query text (semantic and keyword search over the memory bank).
+    /// Query text (keyword search; embedding and rerank used when configured).
     pub query: String,
     /// Maximum results (default 5, max 20).
     #[serde(default)]

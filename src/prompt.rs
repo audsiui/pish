@@ -21,6 +21,32 @@ pub fn build_system_prompt(
     toolsets: Option<&[String]>,
     started_at: Option<&str>,
 ) -> String {
+    build_prompt(paths, config, workspace, model, toolsets, started_at, false)
+}
+
+/// System prompt for a scheduled cron run: it keeps memory/skill context and
+/// tool access, but drops the proactive save/curate guidance that would
+/// conflict with CRON_HINT's no-user autonomy rules.
+pub fn build_cron_system_prompt(
+    paths: &PishPaths,
+    config: &Config,
+    workspace: &Path,
+    model: &str,
+    toolsets: Option<&[String]>,
+    started_at: Option<&str>,
+) -> String {
+    build_prompt(paths, config, workspace, model, toolsets, started_at, true)
+}
+
+fn build_prompt(
+    paths: &PishPaths,
+    config: &Config,
+    workspace: &Path,
+    model: &str,
+    toolsets: Option<&[String]>,
+    started_at: Option<&str>,
+    cron: bool,
+) -> String {
     let mut stable: Vec<String> = Vec::new();
     let mut context: Vec<String> = Vec::new();
     let mut volatile: Vec<String> = Vec::new();
@@ -42,14 +68,16 @@ pub fn build_system_prompt(
         stable.push(text::TASK_COMPLETION_GUIDANCE.to_string());
         stable.push(text::PARALLEL_TOOL_CALL_GUIDANCE.to_string());
     }
-    if toolsets::allows(toolsets, "memory") {
+    if !cron && toolsets::allows(toolsets, "memory") {
         stable.push(text::MEMORY_GUIDANCE.to_string());
     }
     if toolsets::allows(toolsets, "session_search") {
         stable.push(text::SESSION_SEARCH_GUIDANCE.to_string());
     }
     if toolsets::allows(toolsets, "skill_view") {
-        stable.push(text::SKILLS_GUIDANCE.to_string());
+        if !cron {
+            stable.push(text::SKILLS_GUIDANCE.to_string());
+        }
         stable.extend(auto_load_blocks(paths, config));
     }
     if has_tools {
@@ -64,7 +92,7 @@ pub fn build_system_prompt(
         context.push(block);
     }
 
-    if let Some(block) = skills_block(paths, config, toolsets) {
+    if let Some(block) = skills_block(paths, config, toolsets, cron) {
         volatile.push(block);
     }
     if toolsets::allows(toolsets, "memory") {
@@ -227,7 +255,12 @@ fn auto_load_blocks(paths: &PishPaths, config: &Config) -> Vec<String> {
     blocks
 }
 
-fn skills_block(paths: &PishPaths, config: &Config, toolsets: Option<&[String]>) -> Option<String> {
+fn skills_block(
+    paths: &PishPaths,
+    config: &Config,
+    toolsets: Option<&[String]>,
+    cron: bool,
+) -> Option<String> {
     if !toolsets::allows(toolsets, "skill_view") {
         return None;
     }
@@ -265,9 +298,13 @@ fn skills_block(paths: &PishPaths, config: &Config, toolsets: Option<&[String]>)
             }
         }
     }
+    let guidance = if cron {
+        text::SKILLS_INDEX_CRON_GUIDANCE
+    } else {
+        text::SKILLS_INDEX_GUIDANCE
+    };
     Some(format!(
-        "## Skills\n\n{}\n\n<available_skills>\n{}\n</available_skills>",
-        text::SKILLS_INDEX_GUIDANCE,
+        "## Skills\n\n{guidance}\n\n<available_skills>\n{}\n</available_skills>",
         lines.join("\n")
     ))
 }
@@ -416,7 +453,7 @@ mod tests {
             None,
         );
         assert!(
-            terminal.contains("- File contents, sizes, line counts → use terminal"),
+            terminal.contains("- File contents → use terminal"),
             "{terminal}"
         );
         assert!(!terminal.contains("read_file"), "{terminal}");
@@ -454,6 +491,40 @@ mod tests {
         assert!(!prompt.contains("# Pinned body"), "{prompt}");
         assert!(prompt.contains("# Honest results"), "{prompt}");
         assert!(prompt.contains("# Execution discipline"), "{prompt}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cron_prompt_keeps_context_but_drops_proactive_save_guidance() {
+        let root = std::env::temp_dir().join(format!("pish-prompt-cron-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&paths.memories).unwrap();
+        std::fs::write(paths.memories.join("MEMORY.md"), "cron memory context").unwrap();
+        let skill = paths.skills.join("digest");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: digest\ndescription: digest skill\n---\n\n# Digest body\n",
+        )
+        .unwrap();
+
+        let prompt =
+            build_cron_system_prompt(&paths, &Config::default(), &workspace, "m", None, None);
+
+        assert!(prompt.contains("cron memory context"), "{prompt}");
+        assert!(prompt.contains("## Skills"), "{prompt}");
+        assert!(
+            prompt.contains("When the task matches an entry below"),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("When the user explicitly asks you to remember"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Skill frontmatter"), "{prompt}");
+        assert!(!prompt.contains("fix it with skill_manage"), "{prompt}");
         let _ = std::fs::remove_dir_all(root);
     }
 
