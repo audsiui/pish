@@ -238,7 +238,11 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     } else {
         ctx.state
             .memory_bank
-            .recall(&stored_text, &ctx.state.config.memory.embedding)
+            .recall(
+                &stored_text,
+                &ctx.state.config.memory.embedding,
+                &ctx.state.config.memory.rerank,
+            )
             .await
     };
 

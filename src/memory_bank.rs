@@ -38,6 +38,9 @@ const QUERY_EMBED_TIMEOUT: Duration = Duration::from_secs(2);
 const EMBED_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const EMBED_BATCH: i64 = 16;
 const RRF_K: f64 = 60.0;
+const RERANK_CANDIDATES: usize = 20;
+const RERANK_TIMEOUT: Duration = Duration::from_secs(2);
+const RERANK_DOC_MAX_CHARS: usize = 2_000;
 const LEGACY_REF_MAX_BYTES: u64 = 100_000;
 
 const SCHEMA: &str = "\
@@ -98,9 +101,37 @@ pub struct EmbeddingSettings {
     pub api_key: String,
     #[serde(default)]
     pub model: String,
+    /// Optional output dimension. Sent as `dimensions` and validated against
+    /// the returned vectors; `None` lets the model decide.
+    #[serde(default)]
+    pub dimensions: Option<usize>,
 }
 
 impl EmbeddingSettings {
+    pub fn enabled(&self) -> bool {
+        !self.api_base.trim().is_empty()
+            && !self.api_key.trim().is_empty()
+            && !self.model.trim().is_empty()
+    }
+
+    fn configured_dimensions(&self) -> Option<usize> {
+        self.dimensions.filter(|dimensions| *dimensions > 0)
+    }
+}
+
+/// Optional OpenAI/Jina/Cohere-compatible `/rerank` endpoint used to reorder
+/// hybrid candidates before they reach the prompt or tool result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RerankSettings {
+    #[serde(default)]
+    pub api_base: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+impl RerankSettings {
     pub fn enabled(&self) -> bool {
         !self.api_base.trim().is_empty()
             && !self.api_key.trim().is_empty()
@@ -486,6 +517,7 @@ impl MemoryBank {
         query: &str,
         limit: usize,
         embedding: &EmbeddingSettings,
+        rerank: &RerankSettings,
     ) -> Result<Vec<MemoryHit>> {
         let query = query.trim();
         if query.is_empty() || limit == 0 {
@@ -528,8 +560,15 @@ impl MemoryBank {
             {
                 Ok(Ok(vectors)) => {
                     if let Some(query_vector) = vectors.into_iter().next() {
+                        let model = embedding.model.trim();
+                        if let Err(err) = self
+                            .reconcile_embedding_dim(pool, model, query_vector.len())
+                            .await
+                        {
+                            log::warn!("记忆库向量维度检查失败: {err:#}");
+                        }
                         match self
-                            .search_vector(pool, &query_vector, embedding.model.trim(), fetch_limit)
+                            .search_vector(pool, &query_vector, model, fetch_limit)
                             .await
                         {
                             Ok(hits) => vector = hits,
@@ -543,7 +582,59 @@ impl MemoryBank {
                 Err(_) => log::warn!("记忆查询 embedding 超时，退回关键词检索"),
             }
         }
-        Ok(fuse_hits(vector, fts, limit))
+        let candidate_limit = if rerank.enabled() {
+            limit.max(RERANK_CANDIDATES)
+        } else {
+            limit
+        };
+        let candidates = fuse_hits(vector, fts, candidate_limit);
+        Ok(apply_rerank(rerank, query, candidates, limit).await)
+    }
+
+    /// Detect a model whose returned vector dimension changed (same model name,
+    /// new endpoint behavior): clear vectors of the old dimension and record
+    /// the new one so the background worker re-embeds them.
+    async fn reconcile_embedding_dim(
+        &self,
+        pool: &SqlitePool,
+        model: &str,
+        observed_dim: usize,
+    ) -> Result<()> {
+        let key = embedding_dim_key(model);
+        let stored: Option<String> = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+            .bind(&key)
+            .fetch_optional(pool)
+            .await?;
+        if stored
+            .as_deref()
+            .and_then(|value| value.parse::<usize>().ok())
+            == Some(observed_dim)
+        {
+            return Ok(());
+        }
+        let _guard = self.inner.write_lock.lock().await;
+        let stored: Option<String> = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+            .bind(&key)
+            .fetch_optional(pool)
+            .await?;
+        if stored
+            .as_deref()
+            .and_then(|value| value.parse::<usize>().ok())
+            == Some(observed_dim)
+        {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE memory_entries
+             SET embedding = NULL, embed_model = NULL, embed_dim = NULL, embed_hash = NULL
+             WHERE embed_model = ? AND (embed_dim IS NULL OR embed_dim != ?)",
+        )
+        .bind(model)
+        .bind(observed_dim as i64)
+        .execute(pool)
+        .await?;
+        set_embedding_dim(pool, &key, observed_dim).await?;
+        Ok(())
     }
 
     async fn search_fts(&self, pool: &SqlitePool, query: &str, limit: i64) -> Result<Vec<Ranked>> {
@@ -658,7 +749,12 @@ impl MemoryBank {
 
     /// Automatic per-turn recall block, or `None` when the prompt is trivial,
     /// the bank is empty, or nothing matches.
-    pub async fn recall(&self, query: &str, embedding: &EmbeddingSettings) -> Option<String> {
+    pub async fn recall(
+        &self,
+        query: &str,
+        embedding: &EmbeddingSettings,
+        rerank: &RerankSettings,
+    ) -> Option<String> {
         let query = query.trim();
         if is_trivial_prompt(query) {
             return None;
@@ -671,7 +767,7 @@ impl MemoryBank {
         if count == 0 {
             return None;
         }
-        let hits = match self.search(query, RECALL_TOP_K, embedding).await {
+        let hits = match self.search(query, RECALL_TOP_K, embedding, rerank).await {
             Ok(hits) => hits,
             Err(err) => {
                 log::warn!("记忆库自动召回失败: {err:#}");
@@ -731,12 +827,39 @@ impl MemoryBank {
                     vectors.len()
                 );
             }
+            let dim = vectors.first().map_or(0, Vec::len);
+            let dim_key = embedding_dim_key(model);
             let mut progressed = 0usize;
+            let mut dimension_changed = false;
             {
                 // Serialize with writers and re-verify the text hash under the
                 // lock: an edit that landed during the HTTP call must leave the
                 // row pending rather than receive a stale vector.
                 let _write_guard = self.inner.write_lock.lock().await;
+                let stored_dim: Option<String> =
+                    sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+                        .bind(&dim_key)
+                        .fetch_optional(pool)
+                        .await?;
+                if stored_dim
+                    .as_deref()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    != Some(dim)
+                {
+                    let cleared = sqlx::query(
+                        "UPDATE memory_entries
+                         SET embedding = NULL, embed_model = NULL, embed_dim = NULL, embed_hash = NULL
+                         WHERE embed_model = ? AND (embed_dim IS NULL OR embed_dim != ?)",
+                    )
+                    .bind(model)
+                    .bind(dim as i64)
+                    .execute(pool)
+                    .await?;
+                    if cleared.rows_affected() > 0 {
+                        dimension_changed = true;
+                    }
+                    set_embedding_dim(pool, &dim_key, dim).await?;
+                }
                 for ((id, hash), vector) in meta.into_iter().zip(vectors) {
                     let current = sqlx::query(
                         "SELECT name, description, content FROM memory_entries WHERE id = ?",
@@ -772,7 +895,7 @@ impl MemoryBank {
                     }
                 }
             }
-            if progressed == 0 || rows.len() < EMBED_BATCH as usize {
+            if progressed == 0 || (rows.len() < EMBED_BATCH as usize && !dimension_changed) {
                 break;
             }
         }
@@ -924,6 +1047,147 @@ fn fuse_hits(vector: Vec<Ranked>, fts: Vec<Ranked>, limit: usize) -> Vec<MemoryH
             score,
         })
         .collect()
+}
+
+fn embedding_dim_key(model: &str) -> String {
+    format!("embedding_dim:{model}")
+}
+
+async fn set_embedding_dim(pool: &SqlitePool, key: &str, dim: usize) -> Result<()> {
+    sqlx::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+        .bind(key)
+        .bind(dim.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Optional second-stage rerank over the fused candidate list. Any failure,
+/// timeout, or empty response keeps the original fused order.
+async fn apply_rerank(
+    settings: &RerankSettings,
+    query: &str,
+    hits: Vec<MemoryHit>,
+    limit: usize,
+) -> Vec<MemoryHit> {
+    if !settings.enabled() || hits.len() <= 1 || limit == 0 {
+        return hits.into_iter().take(limit).collect();
+    }
+    let top_n = limit.min(hits.len());
+    let documents: Vec<String> = hits
+        .iter()
+        .map(|hit| {
+            clip_chars(
+                &format!("{}: {}\n{}", hit.name, hit.description, hit.content),
+                RERANK_DOC_MAX_CHARS,
+            )
+        })
+        .collect();
+    match tokio::time::timeout(
+        RERANK_TIMEOUT,
+        rerank_request(settings, query, &documents, top_n),
+    )
+    .await
+    {
+        Ok(Ok(scores)) if !scores.is_empty() => {
+            let mut ordered = scores;
+            ordered.sort_by(|left, right| {
+                right
+                    .1
+                    .partial_cmp(&left.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut seen = HashSet::new();
+            let mut reranked = Vec::with_capacity(top_n);
+            for (index, score) in ordered {
+                if reranked.len() >= top_n {
+                    break;
+                }
+                if let Some(hit) = hits.get(index)
+                    && seen.insert(index)
+                {
+                    let mut hit = hit.clone();
+                    hit.score = score;
+                    reranked.push(hit);
+                }
+            }
+            if reranked.is_empty() {
+                hits.into_iter().take(limit).collect()
+            } else {
+                reranked
+            }
+        }
+        Ok(Ok(_)) => {
+            log::warn!("rerank 响应为空，回退融合排序");
+            hits.into_iter().take(limit).collect()
+        }
+        Ok(Err(err)) => {
+            log::warn!("记忆重排序失败，回退融合排序: {err:#}");
+            hits.into_iter().take(limit).collect()
+        }
+        Err(_) => {
+            log::warn!("记忆重排序超时，回退融合排序");
+            hits.into_iter().take(limit).collect()
+        }
+    }
+}
+
+async fn rerank_request(
+    settings: &RerankSettings,
+    query: &str,
+    documents: &[String],
+    top_n: usize,
+) -> Result<Vec<(usize, f64)>> {
+    let url = format!("{}/rerank", settings.api_base.trim().trim_end_matches('/'));
+    let body = json!({
+        "model": settings.model.trim(),
+        "query": query,
+        "documents": documents,
+        "top_n": top_n,
+    });
+    let response = EMBED_CLIENT
+        .post(&url)
+        .bearer_auth(settings.api_key.trim())
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("调用 rerank 接口失败: {url}"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!(
+            "rerank 接口返回 {status}: {}",
+            clip_chars(&single_line(&text), 300)
+        );
+    }
+    let value: Value = serde_json::from_str(&text).context("解析 rerank 响应失败")?;
+    parse_rerank_scores(&value, documents.len())
+}
+
+fn parse_rerank_scores(value: &Value, documents_len: usize) -> Result<Vec<(usize, f64)>> {
+    let items = value
+        .get("results")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("data").and_then(Value::as_array))
+        .or_else(|| value.as_array())
+        .context("rerank 响应缺少 results")?;
+    let mut scores = Vec::with_capacity(items.len());
+    for item in items {
+        let index = item
+            .get("index")
+            .and_then(Value::as_u64)
+            .context("rerank 响应项缺少 index")? as usize;
+        if index >= documents_len {
+            bail!("rerank 响应 index 越界: {index}");
+        }
+        let score = item
+            .get("relevance_score")
+            .or_else(|| item.get("score"))
+            .and_then(Value::as_f64)
+            .context("rerank 响应项缺少 score")?;
+        scores.push((index, score));
+    }
+    Ok(scores)
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -1230,10 +1494,13 @@ async fn embed_texts(settings: &EmbeddingSettings, inputs: &[String]) -> Result<
         "{}/embeddings",
         settings.api_base.trim().trim_end_matches('/')
     );
-    let body = json!({
+    let mut body = json!({
         "model": settings.model.trim(),
         "input": inputs,
     });
+    if let Some(dimensions) = settings.configured_dimensions() {
+        body["dimensions"] = json!(dimensions);
+    }
     let response = EMBED_CLIENT
         .post(&url)
         .timeout(EMBED_REQUEST_TIMEOUT)
@@ -1289,6 +1556,15 @@ async fn embed_texts(settings: &EmbeddingSettings, inputs: &[String]) -> Result<
     if vectors.iter().any(Vec::is_empty) {
         bail!("embedding 响应缺少部分向量");
     }
+    let dim = vectors[0].len();
+    if vectors.iter().any(|vector| vector.len() != dim) {
+        bail!("embedding 响应向量维度不一致");
+    }
+    if let Some(expected) = settings.configured_dimensions()
+        && dim != expected
+    {
+        bail!("embedding 向量维度不匹配: 期望 {expected}，实际 {dim}");
+    }
     Ok(vectors)
 }
 
@@ -1329,7 +1605,12 @@ mod tests {
         );
 
         let hits = bank
-            .search("cargo", 5, &EmbeddingSettings::default())
+            .search(
+                "cargo",
+                5,
+                &EmbeddingSettings::default(),
+                &RerankSettings::default(),
+            )
             .await
             .unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
@@ -1374,13 +1655,23 @@ mod tests {
         .await
         .unwrap();
         let hits = bank
-            .search("DPI 感知", 5, &EmbeddingSettings::default())
+            .search(
+                "DPI 感知",
+                5,
+                &EmbeddingSettings::default(),
+                &RerankSettings::default(),
+            )
             .await
             .unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         // Short (<3 chars) query falls back to LIKE.
         let hits = bank
-            .search("截屏", 5, &EmbeddingSettings::default())
+            .search(
+                "截屏",
+                5,
+                &EmbeddingSettings::default(),
+                &RerankSettings::default(),
+            )
             .await
             .unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
@@ -1426,9 +1717,13 @@ mod tests {
             .unwrap();
         }
         let embedding = EmbeddingSettings::default();
-        assert!(bank.recall("好的", &embedding).await.is_none());
-        assert!(bank.recall("/help", &embedding).await.is_none());
-        let block = bank.recall("部署流程", &embedding).await.expect("recall");
+        let rerank = RerankSettings::default();
+        assert!(bank.recall("好的", &embedding, &rerank).await.is_none());
+        assert!(bank.recall("/help", &embedding, &rerank).await.is_none());
+        let block = bank
+            .recall("部署流程", &embedding, &rerank)
+            .await
+            .expect("recall");
         assert!(block.chars().count() <= RECALL_MAX_CHARS, "{block}");
         assert!(block.contains("entry-"), "{block}");
         assert!(block.contains("memory_search"), "{block}");
@@ -1505,16 +1800,23 @@ mod tests {
             api_base: format!("http://127.0.0.1:{port}/v1"),
             api_key: "test".to_string(),
             model: "fake-embed".to_string(),
+            dimensions: None,
         };
         // Without embeddings the query has no keyword match at all.
-        let keyword_only = bank.search("编译", 5, &settings).await.unwrap();
+        let keyword_only = bank
+            .search("编译", 5, &settings, &RerankSettings::default())
+            .await
+            .unwrap();
         assert!(keyword_only.is_empty(), "{keyword_only:?}");
         let updated = bank.embed_pending(&settings).await.unwrap();
         assert_eq!(updated, 2);
 
         // Query shares no literal keyword with the stored entry, so the hit
         // must come from the vector lane.
-        let hits = bank.search("编译", 5, &settings).await.unwrap();
+        let hits = bank
+            .search("编译", 5, &settings, &RerankSettings::default())
+            .await
+            .unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].name, "rust-build");
 
@@ -1524,6 +1826,283 @@ mod tests {
             .unwrap();
         let pending = bank.embed_pending(&settings).await.unwrap();
         assert!(pending >= 1, "{pending}");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn mock_memory_server(
+        dim: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let dim = dim.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let read = socket.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..read]);
+                        if header_end.is_none()
+                            && let Some(pos) =
+                                buf.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos);
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                            content_length = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                        }
+                        if let Some(pos) = header_end
+                            && buf.len() >= pos + 4 + content_length
+                        {
+                            break;
+                        }
+                    }
+                    let Some(pos) = header_end else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let body = String::from_utf8_lossy(&buf[pos + 4..]).to_string();
+                    let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let (status, payload) = if path.ends_with("/rerank") {
+                        if value.get("model").and_then(Value::as_str) == Some("fail-rerank") {
+                            ("500 Internal Server Error", "rerank failed".to_string())
+                        } else {
+                            let documents = value
+                                .get("documents")
+                                .and_then(Value::as_array)
+                                .map(Vec::len)
+                                .unwrap_or(0);
+                            let top_n = value
+                                .get("top_n")
+                                .and_then(Value::as_u64)
+                                .map(|value| value as usize)
+                                .unwrap_or(documents)
+                                .min(documents);
+                            let results: Vec<Value> = (0..documents)
+                                .map(|index| {
+                                    let score = if index == 0 { 0.1 } else { 0.2 * index as f64 };
+                                    json!({"index": index, "relevance_score": score})
+                                })
+                                .take(top_n)
+                                .collect();
+                            ("200 OK", json!({"results": results}).to_string())
+                        }
+                    } else {
+                        let inputs: Vec<String> = match value.get("input") {
+                            Some(Value::String(text)) => vec![text.clone()],
+                            Some(Value::Array(items)) => items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        let requested = value
+                            .get("dimensions")
+                            .and_then(Value::as_u64)
+                            .map(|value| value as usize);
+                        let dimensions = if value.get("model").and_then(Value::as_str)
+                            == Some("bad-dim-model")
+                        {
+                            3
+                        } else {
+                            requested.unwrap_or_else(|| dim.load(Ordering::SeqCst))
+                        };
+                        let data: Vec<Value> = inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, text)| {
+                                let first = text.contains("rust")
+                                    || text.contains("编译")
+                                    || text.contains("first")
+                                    || text.contains("querymark");
+                                let mut vector = vec![0.0f32; dimensions];
+                                if dimensions >= 2 {
+                                    vector[0] = if first { 1.0 } else { 0.0 };
+                                    vector[1] = if first { 0.0 } else { 1.0 };
+                                } else if dimensions == 1 {
+                                    vector[0] = 1.0;
+                                }
+                                json!({"index": index, "embedding": vector})
+                            })
+                            .collect();
+                        ("200 OK", json!({"data": data}).to_string())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn embedding_dimension_validation_and_change_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dim = std::sync::Arc::new(AtomicUsize::new(3));
+        let (port, server) = mock_memory_server(dim.clone()).await;
+        let dir = temp_dir("dim");
+        let bank = bank_in(&dir);
+        bank.create("first-entry", "第一条", "内容 alpha", None)
+            .await
+            .unwrap();
+        bank.create("second-entry", "第二条", "内容 beta", None)
+            .await
+            .unwrap();
+        let mut settings = EmbeddingSettings {
+            api_base: format!("http://127.0.0.1:{port}/v1"),
+            api_key: "test".to_string(),
+            model: "fake-embed".to_string(),
+            dimensions: Some(4),
+        };
+        // Configured dimensions are sent to the endpoint and stored.
+        assert_eq!(bank.embed_pending(&settings).await.unwrap(), 2);
+        let hits = bank
+            .search("querymark", 5, &settings, &RerankSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+
+        // Endpoint returning a different dimension than configured fails the
+        // pass instead of storing an unusable vector.
+        bank.edit("first-entry", None, "内容 alpha 更新")
+            .await
+            .unwrap();
+        settings.model = "bad-dim-model".to_string();
+        let error = bank.embed_pending(&settings).await.unwrap_err();
+        assert!(format!("{error:#}").contains("维度"), "{error:#}");
+        settings.model = "fake-embed".to_string();
+        settings.dimensions = None;
+        assert_eq!(bank.embed_pending(&settings).await.unwrap(), 2);
+
+        // Same model name returning a new dimension (3 -> 2) clears old
+        // vectors and re-embeds every row in the same pass.
+        dim.store(2, Ordering::SeqCst);
+        bank.edit("first-entry", None, "内容 alpha 更新")
+            .await
+            .unwrap();
+        assert_eq!(bank.embed_pending(&settings).await.unwrap(), 2);
+        let hits = bank
+            .search("querymark", 5, &settings, &RerankSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].name, "first-entry");
+
+        // A query observing a new dimension clears stale vectors even when no
+        // write made a row pending; the next pass re-embeds them.
+        dim.store(3, Ordering::SeqCst);
+        let stale = bank
+            .search("querymark", 5, &settings, &RerankSettings::default())
+            .await
+            .unwrap();
+        assert!(stale.is_empty(), "{stale:?}");
+        assert_eq!(bank.embed_pending(&settings).await.unwrap(), 2);
+        let hits = bank
+            .search("querymark", 5, &settings, &RerankSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].name, "first-entry");
+
+        // Upgrade path: a DB embedded before the dimension meta key existed
+        // must still clear old-dimension vectors when the endpoint changes dim.
+        let pool = bank.pool().await.unwrap();
+        sqlx::query("DELETE FROM meta WHERE key = ?")
+            .bind(embedding_dim_key("fake-embed"))
+            .execute(pool)
+            .await
+            .unwrap();
+        dim.store(2, Ordering::SeqCst);
+        bank.edit("first-entry", None, "内容 alpha 最终版")
+            .await
+            .unwrap();
+        assert_eq!(bank.embed_pending(&settings).await.unwrap(), 2);
+        let hits = bank
+            .search("querymark", 5, &settings, &RerankSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].name, "first-entry");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rerank_reorders_candidates_and_falls_back_on_failure() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dim = std::sync::Arc::new(AtomicUsize::new(3));
+        let (port, server) = mock_memory_server(dim).await;
+        let dir = temp_dir("rerank");
+        let bank = bank_in(&dir);
+        bank.create("deploy-a", "部署 A", "deploy alpha pipeline", None)
+            .await
+            .unwrap();
+        bank.create("deploy-b", "部署 B", "deploy beta pipeline", None)
+            .await
+            .unwrap();
+        let embedding = EmbeddingSettings::default();
+        let mut rerank = RerankSettings {
+            api_base: format!("http://127.0.0.1:{port}/v1"),
+            api_key: "test".to_string(),
+            model: "fake-rerank".to_string(),
+        };
+        let baseline = bank
+            .search("deploy pipeline", 5, &embedding, &RerankSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(baseline.len(), 2, "{baseline:?}");
+        let reranked = bank
+            .search("deploy pipeline", 5, &embedding, &rerank)
+            .await
+            .unwrap();
+        assert_eq!(reranked.len(), 2, "{reranked:?}");
+        assert_eq!(reranked[0].name, baseline[1].name, "{reranked:?}");
+        assert_eq!(reranked[1].name, baseline[0].name, "{reranked:?}");
+        assert!(reranked[0].score > reranked[1].score, "{reranked:?}");
+
+        rerank.model = "fail-rerank".to_string();
+        let fallback = bank
+            .search("deploy pipeline", 5, &embedding, &rerank)
+            .await
+            .unwrap();
+        let fallback_names: Vec<&str> = fallback.iter().map(|hit| hit.name.as_str()).collect();
+        let baseline_names: Vec<&str> = baseline.iter().map(|hit| hit.name.as_str()).collect();
+        assert_eq!(fallback_names, baseline_names, "{fallback:?}");
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

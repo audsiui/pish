@@ -189,6 +189,9 @@ pub struct MemorySettings {
     /// 记忆库语义检索使用的独立 embedding 端点；三项留空则只用关键词检索。
     #[serde(default)]
     pub embedding: crate::memory_bank::EmbeddingSettings,
+    /// 记忆库可选的 rerank 端点；三项留空则只用融合排序。
+    #[serde(default)]
+    pub rerank: crate::memory_bank::RerankSettings,
 }
 
 fn default_memory_nudge_interval() -> u32 {
@@ -200,6 +203,7 @@ impl Default for MemorySettings {
         Self {
             nudge_interval: default_memory_nudge_interval(),
             embedding: crate::memory_bank::EmbeddingSettings::default(),
+            rerank: crate::memory_bank::RerankSettings::default(),
         }
     }
 }
@@ -986,6 +990,16 @@ impl Config {
             "memory.embedding.api_base" => Some(self.memory.embedding.api_base.clone()),
             "memory.embedding.api_key" => Some(self.memory.embedding.api_key.clone()),
             "memory.embedding.model" => Some(self.memory.embedding.model.clone()),
+            "memory.embedding.dimensions" => Some(
+                self.memory
+                    .embedding
+                    .dimensions
+                    .map(|dimensions| dimensions.to_string())
+                    .unwrap_or_default(),
+            ),
+            "memory.rerank.api_base" => Some(self.memory.rerank.api_base.clone()),
+            "memory.rerank.api_key" => Some(self.memory.rerank.api_key.clone()),
+            "memory.rerank.model" => Some(self.memory.rerank.model.clone()),
             "skills.index_desc_limit" => Some(self.skills.index_desc_limit.to_string()),
             "skills.creation_nudge_interval" => {
                 Some(self.skills.creation_nudge_interval.to_string())
@@ -1303,6 +1317,29 @@ impl Config {
             }
             "memory.embedding.model" => {
                 self.memory.embedding.model = value.trim().to_string();
+            }
+            "memory.embedding.dimensions" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    self.memory.embedding.dimensions = None;
+                } else {
+                    let parsed = trimmed.parse::<usize>().with_context(|| {
+                        format!("memory.embedding.dimensions 必须是整数: {value}")
+                    })?;
+                    if parsed > 16_384 {
+                        bail!("memory.embedding.dimensions 不能超过 16384");
+                    }
+                    self.memory.embedding.dimensions = (parsed > 0).then_some(parsed);
+                }
+            }
+            "memory.rerank.api_base" => {
+                self.memory.rerank.api_base = value.trim().to_string();
+            }
+            "memory.rerank.api_key" => {
+                self.memory.rerank.api_key = value.trim().to_string();
+            }
+            "memory.rerank.model" => {
+                self.memory.rerank.model = value.trim().to_string();
             }
             "skills.index_desc_limit" => {
                 let parsed = value
@@ -1651,6 +1688,29 @@ mod tests {
         assert_eq!(config.get("memory.embedding.api_key").unwrap(), "secret");
         config.set("memory.embedding.model", "bge-m3").unwrap();
         assert_eq!(config.get("memory.embedding.model").unwrap(), "bge-m3");
+        assert_eq!(config.get("memory.embedding.dimensions").unwrap(), "");
+        config.set("memory.embedding.dimensions", "1024").unwrap();
+        assert_eq!(config.get("memory.embedding.dimensions").unwrap(), "1024");
+        config.set("memory.embedding.dimensions", "0").unwrap();
+        assert_eq!(config.get("memory.embedding.dimensions").unwrap(), "");
+        assert!(config.set("memory.embedding.dimensions", "20000").is_err());
+        assert!(config.set("memory.embedding.dimensions", "many").is_err());
+        config
+            .set("memory.rerank.api_base", "http://127.0.0.1:9997/v1")
+            .unwrap();
+        assert_eq!(
+            config.get("memory.rerank.api_base").unwrap(),
+            "http://127.0.0.1:9997/v1"
+        );
+        config.set("memory.rerank.api_key", " rk ").unwrap();
+        assert_eq!(config.get("memory.rerank.api_key").unwrap(), "rk");
+        config
+            .set("memory.rerank.model", "bge-reranker-v2")
+            .unwrap();
+        assert_eq!(
+            config.get("memory.rerank.model").unwrap(),
+            "bge-reranker-v2"
+        );
         assert!(config.set("skills.index_desc_limit", "59").is_err());
         config.set("skills.index_desc_limit", "120").unwrap();
         config.set("skills.creation_nudge_interval", "5").unwrap();

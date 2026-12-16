@@ -67,7 +67,7 @@ const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         id: "memory",
         title: "记忆",
-        description: "记忆复盘节奏与记忆库 embedding 端点。",
+        description: "记忆复盘节奏、记忆库 embedding 维度与重排序端点。",
     },
     GroupSpec {
         id: "skills",
@@ -543,6 +543,37 @@ const FIELDS: &[FieldSpec] = &[
         "memory",
         "Embedding 模型",
         "记忆库向量检索使用的模型名；留空则仅用 FTS 关键词检索。"
+    ),
+    field!(
+        Int,
+        "memory.embedding.dimensions",
+        "memory",
+        "Embedding 向量维度",
+        "请求时携带 dimensions 并校验返回向量长度；留空由模型决定，模型切换维度会自动重嵌。范围 1-16384。",
+        nullable = true,
+        min = Some(1.0),
+        max = Some(16_384.0)
+    ),
+    field!(
+        Text,
+        "memory.rerank.api_base",
+        "memory",
+        "Rerank API Base URL",
+        "兼容 /rerank 的重排序接口地址（Cohere/Jina/TEI 风格）；三项齐全才启用重排序。"
+    ),
+    field!(
+        Secret,
+        "memory.rerank.api_key",
+        "memory",
+        "Rerank API Key",
+        "留空表示不启用重排序；保存后不回显。"
+    ),
+    field!(
+        Text,
+        "memory.rerank.model",
+        "memory",
+        "Rerank 模型",
+        "重排序使用的模型名；留空则只按关键词+向量融合排序。"
     ),
     // ---- skills ----
     field!(

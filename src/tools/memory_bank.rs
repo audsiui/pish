@@ -53,7 +53,12 @@ pub async fn memory_search(runtime: &ToolRuntime, args: Value) -> String {
     let result = runtime
         .state
         .memory_bank
-        .search(query, limit, &runtime.state.config.memory.embedding)
+        .search(
+            query,
+            limit,
+            &runtime.state.config.memory.embedding,
+            &runtime.state.config.memory.rerank,
+        )
         .await;
     result_json(result.map(|hits| {
         let results = hits
