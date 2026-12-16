@@ -2082,7 +2082,9 @@ mod tests {
                         .to_string();
                     let body = String::from_utf8_lossy(&buf[pos + 4..]).to_string();
                     let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                    let (status, payload) = if path.ends_with("/rerank") {
+                    let (status, payload) = if path.ends_with("/rerank")
+                        || path.ends_with("/reranks")
+                    {
                         if value.get("model").and_then(Value::as_str) == Some("fail-rerank") {
                             ("500 Internal Server Error", "rerank failed".to_string())
                         } else {
