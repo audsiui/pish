@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -27,16 +27,21 @@ const REVIEW_TOOLS: [&str; 8] = [
     "memory_view",
     "memory_list",
     "memory_manage",
-    "skill_manage",
     "skill_view",
     "skills_list",
+    "skill_manage",
 ];
 
 /// The wire carries the session's full toolset so the provider can reuse the
 /// parent turn's warm prefix; `review_call` still denies anything outside
-/// `REVIEW_TOOLS`, so this note keeps the model from spending a round on a
-/// call that will be rejected.
-const REVIEW_TOOLS_NOTE: &str = "[Review note: only the memory, memory-bank and skill tools are usable in this review; any other tool call is denied.]";
+/// `REVIEW_TOOLS`, so this note names the exact allow-list and keeps the model
+/// from spending a round on a call that will be rejected.
+pub(super) static REVIEW_TOOLS_NOTE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "[Review note: only these tools are usable in this review: {}. Any other tool call is denied.]",
+        REVIEW_TOOLS.join(", ")
+    )
+});
 
 /// The exact payload a normal user turn would send for this session: the same
 /// `(toolsets, excluded)` key, so the provider sees the parent's tool array.
@@ -183,7 +188,7 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
     messages.push(provider::user_message(format!(
         "{}\n\n{}",
         prompt_for(input.kind),
-        REVIEW_TOOLS_NOTE
+        REVIEW_TOOLS_NOTE.as_str()
     )));
     let payload = review_tool_payload(&input.state, &input.session);
     if payload.definitions.is_empty() {
@@ -332,21 +337,31 @@ pub(super) async fn review_call(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let skill = args.get("name").and_then(Value::as_str).unwrap_or("");
-        let file_path = args.get("file_path").and_then(Value::as_str);
-        if matches!(
-            action.as_str(),
-            "patch" | "edit" | "write_file" | "remove_file" | "delete"
-        ) && target_exists(runtime, skill, file_path)
+        let skill = args
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let file_path = args
+            .get("file_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let target = match action.as_str() {
+            "edit" | "delete" => Some("SKILL.md"),
+            "patch" => Some(file_path.unwrap_or("SKILL.md")),
+            "write_file" | "remove_file" => file_path,
+            _ => None,
+        };
+        if let Some(target) = target
+            && let Some(dir) = resolve_skill_dir(runtime, skill)
+            && dir.join(target).is_file()
         {
-            let target = file_path
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("SKILL.md");
-            if !viewed.contains(&(skill.to_string(), target.to_string())) {
+            let key = dir.to_string_lossy().into_owned();
+            if !viewed.contains(&(key, target.to_string())) {
                 return json!({
                     "error": format!(
-                        "Refusing background review {action} for skill '{skill}': the current {target} content has not been loaded in this review turn. Call skill_view(name) for SKILL.md, or skill_view(name, file_path=...) for a supporting file, then retry."
+                        "Refusing background review {action} for skill '{skill}': the current {target} content has not been loaded in this review turn. Read it completely with skill_view(name) for SKILL.md, or skill_view(name, file_path=...) for a supporting file; if the result has truncated=true, keep calling with offset=next_offset until truncated=false, then retry."
                     )
                 })
                 .to_string();
@@ -398,14 +413,21 @@ pub(super) async fn review_call(
                 && value.get("truncated").and_then(Value::as_bool) != Some(true)
         });
         if complete {
-            let skill = args.get("name").and_then(Value::as_str).unwrap_or("");
+            let skill = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             let file = args
                 .get("file_path")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .unwrap_or("SKILL.md");
-            viewed.insert((skill.to_string(), file.to_string()));
+            if let Some(dir) = resolve_skill_dir(runtime, skill) {
+                let key = dir.to_string_lossy().into_owned();
+                viewed.insert((key, file.to_string()));
+            }
         } else if succeeded {
             log::debug!("review skill_view returned a partial page; waiting for the final page");
         }
@@ -430,12 +452,8 @@ pub(super) async fn review_call(
     content
 }
 
-fn target_exists(runtime: &ToolRuntime, skill: &str, file_path: Option<&str>) -> bool {
-    let Ok(meta) = tools::skills::resolve_skill(&runtime.paths, skill) else {
-        return false;
-    };
-    match file_path.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(relative) => meta.dir.join(relative).is_file(),
-        None => meta.dir.join("SKILL.md").is_file(),
-    }
+fn resolve_skill_dir(runtime: &ToolRuntime, skill: &str) -> Option<std::path::PathBuf> {
+    tools::skills::resolve_skill(&runtime.paths, skill.trim())
+        .ok()
+        .map(|meta| meta.dir)
 }

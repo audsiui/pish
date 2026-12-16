@@ -528,7 +528,7 @@ const FIELDS: &[FieldSpec] = &[
         "memory.recall_interval",
         "memory",
         "自动召回刷新间隔（回合）",
-        "首次非寒暄用户消息自动召回，之后每 N 个用户回合刷新一次并复用缓存；0 关闭自动召回。",
+        "0 关闭自动召回（默认 0）；大于 0 时首次非寒暄用户消息自动召回，之后每 N 个用户回合刷新一次并复用缓存。",
         min = Some(0.0),
         max = Some(10_000.0)
     ),
@@ -577,7 +577,7 @@ const FIELDS: &[FieldSpec] = &[
         "memory.rerank.api_base",
         "memory",
         "Rerank API Base URL",
-        "完整 POST 地址（兼容 /rerank 或 /reranks 响应的 Cohere/Jina 风格接口，如 https://host/v1/reranks，不会自动补路径）；三项齐全才启用重排序。"
+        "完整 POST 地址（如 https://host/v1/reranks，不会自动补路径）；响应兼容 Cohere/Jina 风格的 results/data 数组（项含 index 与 relevance_score 或 score）；三项齐全才启用重排序。"
     ),
     field!(
         Secret,

@@ -16,26 +16,38 @@ const MAX_INJECTION_DEPTH: usize = 8;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TodoItem {
-    /// Stable id; required when another item points at this one via parent.
+    /// Stable id. In merge mode required (items without an id are ignored with a
+    /// notice); in replace mode optional (missing ids are auto-generated and
+    /// repaired, reported in notice).
     #[serde(default)]
     pub id: Option<String>,
-    /// Task text. Required for a new item; optional when merging an existing id.
+    /// Task text; required and non-empty for new items, optional when merge
+    /// updates an existing id. Over 4000 chars is truncated with a notice.
     #[serde(default)]
     pub content: Option<String>,
     /// One of: pending, in_progress, completed, cancelled (default pending).
+    /// Unknown values are coerced to pending with a notice in replace mode and
+    /// ignored with a notice in merge mode. Only one in_progress is kept: in
+    /// merge mode the item activated in this call wins (last activation wins),
+    /// otherwise the first one is kept; the rest become pending with a notice.
     #[serde(default)]
     pub status: Option<String>,
-    /// Id of the parent task for nested lists. In merge mode an empty string clears it.
+    /// Id of the parent task for nested lists. In merge mode an empty string
+    /// clears it. References to missing ids are removed and cycles are cut,
+    /// reported in notice.
     #[serde(default)]
     pub parent: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TodoArgs {
-    /// Full task list (replace) or only the items to change (merge).
+    /// Full task list (when merge=false) or only the items to change
+    /// (merge=true). Omit to read the current list.
     #[serde(default)]
     pub todos: Option<Vec<TodoItem>>,
-    /// true: update existing items by id and append new ones; false: replace the whole list.
+    /// true: update existing items by id and append new ones (each new item needs
+    /// its own id); false (default): replace the whole list. Lists over 256 items
+    /// are truncated and content over 4000 chars is capped, reported in notice.
     #[serde(default)]
     pub merge: bool,
 }

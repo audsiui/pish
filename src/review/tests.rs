@@ -803,6 +803,200 @@ async fn skill_delete_requires_a_view_in_review() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_skill_guard_checks_the_real_target_and_requires_a_complete_read() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let runtime = harness.runtime();
+    let content = "---\nname: guard-bypass\ndescription: test\n---\n\n# Body\n";
+    let created = crate::tools::skills_manage::skill_manage(
+        &runtime,
+        json!({"action": "create", "name": "guard-bypass", "content": content}),
+    )
+    .await;
+    assert!(created.contains("\"success\":true"), "{created}");
+    let note = "note body";
+    let wrote = crate::tools::skills_manage::skill_manage(
+        &runtime,
+        json!({
+            "action": "write_file",
+            "name": "guard-bypass",
+            "file_path": "references/note.md",
+            "file_content": note
+        }),
+    )
+    .await;
+    assert!(wrote.contains("\"success\":true"), "{wrote}");
+    let large = "a".repeat(100_050);
+    let wrote_large = crate::tools::skills_manage::skill_manage(
+        &runtime,
+        json!({
+            "action": "write_file",
+            "name": "guard-bypass",
+            "file_path": "references/big.md",
+            "file_content": large
+        }),
+    )
+    .await;
+    assert!(wrote_large.contains("\"success\":true"), "{wrote_large}");
+
+    let mut viewed = HashSet::new();
+    let mut viewed_entries = HashSet::new();
+
+    // Viewing a supporting file must not unlock edit/delete of SKILL.md even
+    // when the write call names that supporting file in file_path.
+    let viewed_note = review_call(
+        &runtime,
+        "skill_view",
+        &json!({"name": "guard-bypass", "file_path": "references/note.md"}),
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    assert!(!viewed_note.contains("\"error\""), "{viewed_note}");
+
+    let spoofed_edit = json!({
+        "action": "edit",
+        "name": "guard-bypass",
+        "file_path": "references/note.md",
+        "content": content
+    });
+    let refused_edit = review_call(
+        &runtime,
+        "skill_manage",
+        &spoofed_edit,
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    assert!(
+        refused_edit.contains("Refusing background review edit"),
+        "{refused_edit}"
+    );
+    assert!(refused_edit.contains("SKILL.md"), "{refused_edit}");
+    assert!(
+        refused_edit.contains("offset=next_offset") && refused_edit.contains("truncated=false"),
+        "{refused_edit}"
+    );
+
+    let spoofed_delete = json!({
+        "action": "delete",
+        "name": "guard-bypass",
+        "file_path": "references/note.md"
+    });
+    let refused_delete = review_call(
+        &runtime,
+        "skill_manage",
+        &spoofed_delete,
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    assert!(
+        refused_delete.contains("Refusing background review delete"),
+        "{refused_delete}"
+    );
+    assert!(refused_delete.contains("SKILL.md"), "{refused_delete}");
+
+    let patched_note = review_call(
+        &runtime,
+        "skill_manage",
+        &json!({
+            "action": "patch",
+            "name": "guard-bypass",
+            "file_path": "references/note.md",
+            "old_string": note,
+            "new_string": "updated note"
+        }),
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    assert!(patched_note.contains("\"success\":true"), "{patched_note}");
+
+    // A truncated page is not a complete read and must not satisfy the guard.
+    let partial = review_call(
+        &runtime,
+        "skill_view",
+        &json!({"name": "guard-bypass", "file_path": "references/big.md"}),
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    let parsed: serde_json::Value = serde_json::from_str(&partial).unwrap();
+    assert_eq!(parsed["truncated"], true, "{partial}");
+    let next = parsed["next_offset"].as_u64().expect("next_offset");
+    let patch_big = json!({
+        "action": "patch",
+        "name": "guard-bypass",
+        "file_path": "references/big.md",
+        "old_string": "aaaa",
+        "new_string": "bbbb",
+        "replace_all": true
+    });
+    let refused_partial = review_call(
+        &runtime,
+        "skill_manage",
+        &patch_big,
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    assert!(
+        refused_partial.contains("Refusing background review patch"),
+        "{refused_partial}"
+    );
+    assert!(
+        refused_partial.contains("offset=next_offset")
+            && refused_partial.contains("truncated=false"),
+        "{refused_partial}"
+    );
+    let rest = review_call(
+        &runtime,
+        "skill_view",
+        &json!({
+            "name": "guard-bypass",
+            "file_path": "references/big.md",
+            "offset": next
+        }),
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    let parsed: serde_json::Value = serde_json::from_str(&rest).unwrap();
+    assert_eq!(parsed["truncated"], false, "{rest}");
+    let patched_big = review_call(
+        &runtime,
+        "skill_manage",
+        &patch_big,
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    assert!(patched_big.contains("\"success\":true"), "{patched_big}");
+
+    // Skill names are trimmed consistently for viewing and managing.
+    let viewed_skill = review_call(
+        &runtime,
+        "skill_view",
+        &json!({"name": "  guard-bypass  "}),
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    assert!(!viewed_skill.contains("\"error\""), "{viewed_skill}");
+    let edited = review_call(
+        &runtime,
+        "skill_manage",
+        &json!({"action": "edit", "name": "guard-bypass", "content": content}),
+        &mut viewed,
+        &mut viewed_entries,
+    )
+    .await;
+    assert!(edited.contains("\"success\":true"), "{edited}");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_requires_memory_view_before_bank_write() {
     let server = spawn(Vec::new()).await;
     let harness = harness(server.port, |_| {}).await;
@@ -892,9 +1086,28 @@ fn review_prompt_selection_is_combined_when_both_due() {
     assert!(memory.contains("memory_list"), "{memory}");
     for prompt in [combined, skill] {
         assert!(prompt.contains("assets/"), "{prompt}");
-        assert!(prompt.contains("Telegram `/skill <name>`"), "{prompt}");
+        assert!(
+            prompt.contains("already loaded in this conversation"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Telegram `/skill <name>`"), "{prompt}");
+        assert!(!prompt.contains("skills.auto_load"), "{prompt}");
+        assert!(!prompt.contains("local SQLite"), "{prompt}");
+        assert!(!prompt.contains("system prompt"), "{prompt}");
+        assert!(!prompt.contains("search the skill"), "{prompt}");
         assert!(!prompt.contains("/skill-name"), "{prompt}");
     }
+    assert!(
+        !skill.contains("USER.md"),
+        "the skill-only review must not route preferences to USER.md: {skill}"
+    );
+    for prompt in [memory, skill, combined] {
+        assert!(
+            prompt.contains("GROUNDED in this conversation"),
+            "every review kind must carry the grounding bar: {prompt}"
+        );
+    }
+    assert!(!memory.contains("80%"), "{memory}");
     // The skills block legitimately cites repo AGENTS.md as something a skill
     // must not duplicate; the memory routing must not send facts there.
     let combined_memory = combined.split("**Skills**").next().unwrap_or_default();
@@ -927,8 +1140,31 @@ fn review_prompt_omits_curator_references() {
             );
         }
     }
-    assert!(prompt_for(ReviewKind::Skill).contains("load it with skill_view"));
+    let skill = prompt_for(ReviewKind::Skill);
+    assert!(skill.contains("load it with skill_view"));
+    assert!(skill.contains("offset=next_offset"));
+    assert!(skill.contains("truncated=false"));
+    assert!(skill.contains("delete"));
+    assert!(skill.contains("skill_view(name, file_path=...)"));
     assert!(prompt_for(ReviewKind::Combined).contains("Do NOT capture as skills"));
+}
+
+#[test]
+fn review_tools_note_names_the_allowlist() {
+    let note = super::run::REVIEW_TOOLS_NOTE.as_str();
+    for tool in [
+        "memory",
+        "memory_search",
+        "memory_view",
+        "memory_list",
+        "memory_manage",
+        "skill_view",
+        "skills_list",
+        "skill_manage",
+    ] {
+        assert!(note.contains(tool), "review note omits {tool}: {note}");
+    }
+    assert!(!note.contains("memory-bank"), "{note}");
 }
 
 #[test]

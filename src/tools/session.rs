@@ -6,31 +6,37 @@ use crate::store::{SearchOptions, SearchSort, SessionListScope, Store};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SessionSearchArgs {
-    /// Search query (FTS5): keywords, "quoted phrases", uppercase AND/OR/NOT,
-    /// prefix*. Omit to browse recent sessions or read one session.
+    /// Optional search query: plain terms (implicit AND), "quoted phrases",
+    /// AND/OR/NOT, prefix*. Multi-term plain queries retry as any-term when the
+    /// AND search has no hits. Omit to list sessions or read one session.
     #[serde(default)]
     pub query: Option<String>,
-    /// Read this session's recent messages, or restrict the query to it.
+    /// Session id: restricts a search, or selects the session to read when query
+    /// is omitted. Search/list exclude cron and subagent sessions;
+    /// Telegram/WebUI turns only see sessions in the same channel; single-session
+    /// reads reject cron sessions and channel mismatches.
     #[serde(default)]
     pub session_id: Option<String>,
-    /// Scroll the conversation around this message id (a search hit).
+    /// With session_id and no query: return messages around this message id (for
+    /// example a search hit).
     #[serde(default)]
     pub around_message_id: Option<String>,
-    /// Read messages older than this sequence number in `session_id`.
+    /// With session_id and no query: return messages with seq older than this
+    /// value.
     #[serde(default)]
     pub before_seq: Option<i64>,
-    /// Messages kept on each side of `around_message_id` (default 5, max 20).
+    /// Messages on each side of `around_message_id` (default 5, clamped 1-20).
     #[serde(default)]
     pub window: Option<usize>,
-    /// Search shape only: hit order — relevance (default; FTS rank where
-    /// available, newest-first on the CJK LIKE fallback), newest or oldest
-    /// first.
+    /// Search only: hit order, `relevance` (default), `newest`, or `oldest`
+    /// (case-insensitive).
     #[serde(default)]
     pub sort: Option<String>,
-    /// Search shape only: hits to skip before applying `limit` (default 0).
+    /// Search only: hits to skip before applying `limit` (default 0, capped at
+    /// 1000).
     #[serde(default)]
     pub offset: Option<usize>,
-    /// Max results/messages (default 20, max 100).
+    /// Max search results/messages/sessions (default 20, clamped 1-100).
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -43,7 +49,8 @@ pub async fn session_search(runtime: &ToolRuntime, args: Value) -> String {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SessionDeleteArgs {
-    /// Exact session id to delete; find it with session_search.
+    /// Exact session id to delete; find it with session_search. Must belong to
+    /// the current channel; cron and subagent sessions cannot be deleted.
     pub session_id: String,
 }
 

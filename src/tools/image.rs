@@ -11,7 +11,8 @@ const VISION_PROMPT: &str = "Describe this image for another agent. Include visi
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ViewImageArgs {
-    /// Image path, absolute or relative to the workspace.
+    /// Image path, absolute or relative to the workspace; must be a regular
+    /// file with extension png/jpg/jpeg/webp/gif and at most 10 MiB.
     pub path: String,
 }
 

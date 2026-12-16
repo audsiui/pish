@@ -36,18 +36,20 @@ pub struct ClarifyArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ClarifyQuestionArgs {
-    /// The question itself. Markdown is rendered by rich surfaces; put options
-    /// in `choices`, never enumerated in this text: options written here are
-    /// prose the user cannot tap.
+    /// The question text (non-empty after trimming). Markdown is rendered by
+    /// rich surfaces; put selectable options in `choices` rather than only in
+    /// this text, since options written here are prose the user cannot tap.
     pub question: String,
     /// Up to four options, best first: the UI marks the first as Recommended.
     /// Each option is either a plain label or `{ "label", "description"?,
-    /// "preview"? }`. `description` and `preview` (Markdown, may embed images)
-    /// are optional hints shown by rich surfaces such as the WebUI. Omit for
-    /// an open-ended question.
+    /// "preview"? }`. Labels are trimmed and must be <=8,000 chars (blank labels
+    /// are dropped; all-blank is an error). `description` (<=2,000 chars) and
+    /// `preview` (<=8,000 chars) are optional Markdown hints shown by rich
+    /// surfaces such as the WebUI. Omit or pass `[]` for an open-ended question.
     #[serde(default)]
     pub choices: Option<Vec<ClarifyChoiceArgs>>,
-    /// Allow more than one option (surfaces show toggles plus Send).
+    /// Allow more than one option; only applies when `choices` are present
+    /// (surfaces show toggles plus Send).
     #[serde(default)]
     pub multi_select: Option<bool>,
 }
@@ -61,12 +63,15 @@ pub enum ClarifyChoiceArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ClarifyChoiceRich {
+    /// Choice label shown by the surface; required, trimmed, non-empty after
+    /// trimming (blank labels are dropped), <=8,000 chars.
     pub label: String,
-    /// Optional short Markdown explanation shown under the label.
+    /// Optional short Markdown explanation shown under the label (trimmed, blank
+    /// omitted, <=2,000 chars).
     #[serde(default)]
     pub description: Option<String>,
     /// Optional Markdown preview (snippet, table, or image link) shown when
-    /// choosing this option.
+    /// choosing this option (trimmed, blank omitted, <=8,000 chars).
     #[serde(default)]
     pub preview: Option<String>,
 }

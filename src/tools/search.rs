@@ -15,11 +15,16 @@ use super::{ToolRuntime, parse_args, result_json};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ListFilesArgs {
-    /// Directory or file path; defaults to the workspace.
+    /// Directory or file path, absolute or relative to the workspace; defaults
+    /// to the workspace. An explicit file path is returned even when hidden or
+    /// ignored; directory walks skip hidden entries and ignored paths
+    /// (.gitignore/.ignore/Git excludes).
     pub path: Option<String>,
-    /// Optional glob such as `*.rs` or `src/**`.
+    /// Optional glob such as `*.rs` or `src/**`, matched against
+    /// workspace-relative and absolute paths; invalid globs error. Filters
+    /// directory walks; an explicit file path bypasses it.
     pub glob: Option<String>,
-    /// Maximum number of files to return (default 1000, max 5000).
+    /// Maximum number of files to return (default 1000, clamped 1-5000).
     pub limit: Option<usize>,
     /// `discovery` (default) is fast traversal order; `modified` sorts newest
     /// first and scans the whole tree.
@@ -28,22 +33,29 @@ pub struct ListFilesArgs {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SearchFilesArgs {
-    /// Regular expression to search for.
+    /// Rust regular expression to search for; line-based (no multi-line matches,
+    /// look-around, or backreferences).
     pub pattern: String,
-    /// Directory or file path; defaults to the workspace.
+    /// Directory or file path, absolute or relative to the workspace; defaults
+    /// to the workspace. An explicit file path is searched even when hidden or
+    /// ignored; directory walks skip hidden entries and ignored paths
+    /// (.gitignore/.ignore/Git excludes).
     pub path: Option<String>,
-    /// Optional glob such as `*.rs` or `src/**`.
+    /// Optional glob such as `*.rs` or `src/**`, matched against
+    /// workspace-relative and absolute paths; invalid globs error. Applies to
+    /// directory walks and explicit file paths.
     pub glob: Option<String>,
     /// Maximum matches in content mode, or files in count mode (default 200,
-    /// max 1000).
+    /// clamped 1-1000).
     pub limit: Option<usize>,
-    /// `content` (default) returns matching lines; `count` returns per-file
-    /// hit counts.
+    /// `content` (default) returns matching lines; `count` returns per-file hit
+    /// counts and the total hits counted.
     pub output_mode: Option<String>,
-    /// Content mode only: lines of context before and after each match
-    /// (default 0, max 10). Context rows use `path-line-text`.
+    /// Content mode only: lines of context before and after each match (default
+    /// 0, capped at 10). Context rows use `path-line-text`.
     pub context: Option<usize>,
-    /// Results (matches or files, per mode) to skip before applying `limit`.
+    /// Results to skip before applying `limit`: matches in content mode, files in
+    /// count mode (default 0, capped at 100000).
     pub offset: Option<usize>,
 }
 

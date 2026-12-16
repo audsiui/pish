@@ -67,20 +67,23 @@ pub struct SkillFront {
 pub struct SkillViewArgs {
     /// Skill name, or `category/name` when the name alone is ambiguous.
     pub name: String,
-    /// Optional linked file inside the skill; defaults to SKILL.md.
+    /// Optional linked file path inside the skill directory; defaults to
+    /// SKILL.md. Must stay within the skill directory.
     #[serde(default)]
     pub file_path: Option<String>,
-    /// Character offset to start reading from (default 0).
+    /// Character offset to start reading from (default 0; clamped to the content
+    /// length).
     #[serde(default)]
     pub offset: Option<usize>,
-    /// Maximum characters to return (default and max 100,000).
+    /// Maximum characters to return (default and max 100,000; clamped 1-100,000).
     #[serde(default)]
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SkillsListArgs {
-    /// Optional category prefix, e.g. `devops` (includes `devops/ci`).
+    /// Optional category prefix, e.g. `devops` (matches `devops` and nested
+    /// categories such as `devops/ci`).
     #[serde(default)]
     pub category: Option<String>,
 }

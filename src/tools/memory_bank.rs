@@ -7,16 +7,17 @@ use crate::tools::skills_manage;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct MemorySearchArgs {
-    /// Query text (keyword search; embedding and rerank used when configured).
+    /// Search query; must be non-empty after trimming.
     pub query: String,
-    /// Maximum results (default 5, max 20).
+    /// Maximum results to return (default 5, clamped 1-20).
     #[serde(default)]
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct MemoryViewArgs {
-    /// Entry name.
+    /// Entry name: 1-64 chars, starts with a lowercase letter or digit, then
+    /// only lowercase letters, digits, '.', '_' or '-'.
     pub name: String,
 }
 
@@ -25,17 +26,34 @@ pub struct MemoryListArgs {}
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct MemoryManageArgs {
-    /// create | edit | patch | append | delete
+    /// create | edit | patch | append | delete (case-insensitive). create needs
+    /// description and content; edit needs content (description optional);
+    /// patch needs old_string; append needs content; delete needs only name.
     pub action: String,
+    /// Entry name: 1-64 chars, starts with a lowercase letter or digit, then
+    /// only lowercase letters, digits, '.', '_' or '-'.
     pub name: String,
+    /// Single-line summary, max 200 chars. Required for create; edit replaces
+    /// it when non-empty and keeps the existing description when omitted/blank.
     #[serde(default)]
     pub description: Option<String>,
+    /// Body content, max 20,000 chars, non-empty. Required for create, edit and
+    /// append; append adds a blank line before the new text and checks the
+    /// combined size.
     #[serde(default)]
     pub content: Option<String>,
+    /// patch only: exact text to replace (outer whitespace is trimmed; must be
+    /// non-empty and occur in the current content). Fails if missing; must be
+    /// unique unless replace_all=true.
     #[serde(default)]
     pub old_string: Option<String>,
+    /// patch only: replacement text; defaults to an empty string, which deletes
+    /// the matched text. The resulting content must stay non-empty and <=20,000
+    /// chars.
     #[serde(default)]
     pub new_string: Option<String>,
+    /// patch only: replace every occurrence of old_string instead of failing
+    /// when it matches more than once (default false).
     #[serde(default)]
     pub replace_all: Option<bool>,
 }

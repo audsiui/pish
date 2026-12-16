@@ -25,7 +25,7 @@ pish 是单 daemon + 运维 CLI + Telegram/WebUI 的个人 AI agent。日常对�
 
 会话管理：Telegram 用 `/new`、`/resume`，WebUI 在侧栏新建和切换；历史检索与会话删除交给 AI（`session_search` / `session_delete` 工具）。定时任务由 AI 用 `cronjob_manage` 创建、暂停、查询或删除，WebUI 也提供定时任务面板；CLI 和 Telegram 都没有 `/cron`、`/history`、`/search`、`/read`、`/delete` 命令。
 
-记忆和技能由 AI 通过 `memory`、`memory_manage`、`memory_search`、`memory_view`、`memory_list`、`skill_manage` 等工具管理；Telegram 没有 `/memory` 和 `/learn` 命令。记忆库会在普通用户回合自动召回相关条目（首次非寒暄消息查询，之后每 `memory.recall_interval` 轮刷新并在中间复用缓存；重排分数低于 `memory.recall_min_rerank_score` 的不注入），cron、子代理和寒暄/确认消息不自动查。直接说“记住这件事”“忘掉那条”或“把这套流程存成技能”，AI 会在当前回合完成对应操作；写记忆时会保持每条简短，先搜索已有条目，相似的就 patch/append 而不是新建。后台 self-review 也会按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 定期复盘。
+记忆和技能由 AI 通过 `memory`、`memory_manage`、`memory_search`、`memory_view`、`memory_list`、`skill_manage` 等工具管理；Telegram 没有 `/memory` 和 `/learn` 命令。记忆库通过 `memory_search` / `memory_list` / `memory_view` 按需检索；`memory.recall_interval` 大于 0 且会话启用 memory 工具集时，普通用户回合会额外自动召回相关条目（首次非寒暄消息查询，之后每 N 轮刷新并在中间复用缓存；记忆库写入或向量补全后会立即刷新；重排分数低于 `memory.recall_min_rerank_score` 的不注入），cron、子代理、后台通知和寒暄/确认消息不自动查。用户明确说“记住这件事”“忘掉那条”或“把这套流程存成技能”时，AI 会在当前回合完成对应操作。后台 self-review 受 `review.enabled` 控制，按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 触发，不替代当前回合操作。
 
 安装和更新位置：
 
@@ -34,10 +34,17 @@ pish 是单 daemon + 运维 CLI + Telegram/WebUI 的个人 AI agent。日常对�
 - 设置 `PISH_HOME` 时，二进制和状态都跟着 `PISH_HOME` 走。
 - `pish start` / `pish stop` 只管理 daemon；`pish setup` 负责写入配置和注册开机启动。
 
+## 记忆与技能
+
+- 记忆库通过 `memory_search` / `memory_list` 查找，用 `memory_view` 读取完整条目，用 `memory_manage` 创建或维护；写入规范与去重规则以系统提示和工具描述为准。
+- 技能由 `skill_manage` 维护：frontmatter 的 `name` 必须与技能目录名一致，`description` 非空（建议一句话 60 字符以内，硬上限 1024）；正文建议顺序：标题与简介、When to Use、Prerequisites、How to Run、Quick Reference、Procedure、Pitfalls、Verification（空节可省）；简单技能约 100 行，复杂技能约 200 行；脚本放 `scripts/`、模板放 `templates/`、数据放 `assets/`，按需加载的长文放 `references/`；不要写只指向其他技能的 router 技能。访问已有技能用 `skills_list` / `skill_view`，不要绕过 `skill_manage` 直接改技能目录。
+
 ## 配置文件
 
 默认路径：`~/.pish/config.json`，也可以用 `PISH_HOME` 改变根目录。  
 API key 明文保存；环境变量优先于文件。
+
+下表列出常见的默认值和取值范围，不代表当前配置；回答当前配置前，请读取 `$PISH_HOME/config.json`（默认 `~/.pish/config.json`）或运行 `pish config get <key>`。
 
 ### 核心配置
 
@@ -106,11 +113,11 @@ pish restart
 | 配置项 | 含义 |
 |---|---|
 | `memory.nudge_interval` | 每 N 个完成回合提醒复盘记忆，0 关闭 |
-| `memory.recall_interval` | 自动召回刷新间隔（非寒暄用户回合）；首次消息查询，之后每 N 个用户回合刷新并复用缓存，0 关闭（默认 5） |
-| `memory.recall_min_rerank_score` | 自动召回启用 rerank 时的最低分数门槛（0-1）；重排成功且分数不达标不注入，0 关闭（默认 0.45） |
+| `memory.recall_interval` | 自动召回刷新间隔（非寒暄用户回合）；0 关闭自动召回（默认 0）；大于 0 时首次消息查询，之后每 N 个用户回合刷新并复用缓存 |
+| `memory.recall_min_rerank_score` | 自动召回启用 rerank 时的最低分数门槛（0-1）；重排成功且分数低于门槛的结果不注入；0 表示不设门槛（默认 0.45） |
 | `memory.embedding.api_base` / `api_key` / `model` | 记忆库语义检索的独立 embedding 端点；`api_base` 必须填完整 POST 地址（如 `https://host/v1/embeddings`，不会自动补路径）；三项齐全才启用，否则只用关键词检索 |
 | `memory.embedding.dimensions` | 可选输出维度（1–16384）；填写后随请求发送并校验返回维度，留空由模型决定；同模型维度变化会自动重嵌入 |
-| `memory.rerank.api_base` / `api_key` / `model` | 可选的 rerank 端点（兼容 `/rerank` 或 `/reranks` 响应的 Cohere/Jina 风格）；`api_base` 必须填完整 POST 地址（如 `https://host/v1/reranks`，不会自动补路径）；三项齐全才启用，失败或超时回退融合排序 |
+| `memory.rerank.api_base` / `api_key` / `model` | 可选的 rerank 端点；`api_base` 必须填完整 POST 地址（如 `https://host/v1/reranks`，不会自动补路径）；响应兼容 Cohere/Jina 风格的 `results`/`data` 数组（项含 `index` 与 `relevance_score` 或 `score`）；三项齐全才启用，失败或超时保持原检索顺序 |
 | `skills.index_desc_limit` | 技能索引描述字符上限 |
 | `skills.auto_load` | 启用 skills 工具集的会话自动全文注入的技能名列表 |
 | `skills.creation_nudge_interval` | 每 N 次工具迭代提醒沉淀技能，0 关闭 |
@@ -147,7 +154,7 @@ pish restart
 
 ## 人格与项目上下文
 
-- `~/.pish/presets/<name>.json`：人格预设。顶层是消息数组，每条只有 `role`（`user`/`assistant`）、`content` 和可选 `reasoning`；`reasoning` 只能写在 assistant 消息上，新建会话时会同时回放到 `reasoning_content` 和 `reasoning` 两个字段。新建会话时，这些模拟消息会作为聊天记录的前几条写入；读不到预设文件时就不注入人格。首次运行或 `pish setup` 生成 `default.json`，不覆盖已有文件。如果目标 endpoint 不接受注入的 assistant reasoning，删掉该字段即可。
+- `~/.pish/presets/<name>.json`：人格预设。顶层是 JSON 数组，≤64 条，以 `user` 开头、`user`/`assistant` 交替并以 `assistant` 结尾；每条只有 `role`、`content` 和可选 `reasoning`（只能写在 assistant 上）；`content` 非空，单字段 ≤12000 字符，总字段 ≤40000 字符，文件 ≤256KiB，未知字段会被拒绝。`reasoning` 会回放到 `reasoning_content` 和 `reasoning` 两个字段；如果目标 endpoint 不接受，删掉该字段。新建会话时，这些模拟消息会作为聊天记录的前几条写入；读不到预设文件时就不注入人格。首次运行或 `pish setup` 生成 `default.json`，不覆盖已有文件。
 - 工作区 `AGENTS.md`：项目上下文。`pish setup` 在文件不存在时生成默认模板；系统提示词只自动注入这个工作区文件，不会自动读取仓库里的其他文件。
 
 ## 目录与状态
@@ -158,7 +165,7 @@ pish restart
 - `state.db`：会话、消息、用量、TODO
 - `logs/`：日志
 - `memories/MEMORY.md`、`memories/USER.md`：记忆与用户画像
-- `memories/memory.db`：记忆库（SQLite；旧 `refs/` 首次启动会自动迁移进来）
+- `memories/memory.db`：记忆库数据文件（通过 `memory_search` / `memory_view` / `memory_manage` 工具访问）
 - `skills/<name>/SKILL.md`：技能；本指南位于 `skills/pish-guide/SKILL.md`
 - `presets/<name>.json`：人格预设，默认 `default.json`
 - `attachments/<session-id>/`：图片和附件

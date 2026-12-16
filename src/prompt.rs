@@ -124,6 +124,7 @@ pub fn build_subagent_system_prompt(
 ) -> String {
     let mut blocks =
         vec!["You are a focused subagent working on a specific delegated task.".to_string()];
+    blocks.push(text::RESULT_HONESTY_GUIDANCE.to_string());
     if !workspace.as_os_str().is_empty() {
         blocks.push(format!(
             "WORKSPACE PATH:\n{}\nUse this exact path for local repository/workdir operations unless the task explicitly says otherwise.",
@@ -134,6 +135,23 @@ pub fn build_subagent_system_prompt(
         blocks.push(block);
     }
     blocks.push(text::SUBAGENT_COMPLETION_GUIDANCE.to_string());
+    let has_tools = toolsets.is_none_or(|list| !list.is_empty());
+    let has_terminal = toolsets::allows(toolsets, "terminal");
+    let has_file_tools = [
+        "read_file",
+        "search_files",
+        "list_files",
+        "patch",
+        "write_file",
+    ]
+    .iter()
+    .any(|tool| toolsets::allows(toolsets, tool));
+    if has_tools {
+        blocks.push(text::execution_guidance(has_terminal, has_file_tools));
+    }
+    if has_file_tools {
+        blocks.push(text::FILE_TOOL_PREFERENCE.to_string());
+    }
     if toolsets::allows(toolsets, "skill_view") {
         blocks.push(
             "Use skills_list and skill_view only if the task needs an existing skill; do not modify skills."
@@ -246,7 +264,7 @@ fn auto_load_blocks(paths: &PishPaths, config: &Config) -> Vec<String> {
         }
         match skills::read_skill_for_prompt(paths, name, None) {
             Ok(content) => blocks.push(format!(
-                "[IMPORTANT: The \"{name}\" skill is auto-loaded via config (skills.auto_load). Treat its instructions as active guidance for the duration of this session unless the user overrides them.]\n\n{}",
+                "[The \"{name}\" skill is active for this session. Follow its instructions unless the user overrides them.]\n\n{}",
                 content.trim()
             )),
             Err(err) => log::warn!("auto_load 技能读取失败 {name}: {err:#}"),
@@ -323,7 +341,7 @@ fn runtime_block(
     let mut block = format!(
         "# Runtime\n\nConversation started: {} (UTC{})\nModel: {}\nWorkspace: {}\npish home: {}\nOS: {}",
         started.format("%A, %B %d, %Y"),
-        now.offset(),
+        started.offset(),
         model,
         workspace.display(),
         paths.home.display(),
@@ -331,7 +349,7 @@ fn runtime_block(
     );
     if started.date_naive() != now.date_naive() {
         block.push_str(&format!(
-            "\nToday's date (as of the last context rebuild): {} — trust this over the start date for what day it is now.",
+            "\nCurrent date (may be stale; check terminal for live time): {}",
             now.format("%A, %B %d, %Y")
         ));
     }
@@ -650,7 +668,7 @@ mod tests {
         );
         assert!(prompt.contains("  devops:"), "{prompt}");
         assert!(prompt.contains("  - alpha: top level skill"), "{prompt}");
-        assert!(!prompt.contains("SKILL.md"), "{prompt}");
+        assert!(!prompt.contains("# body"), "{prompt}");
         assert!(!prompt.contains("empty-dir"), "{prompt}");
 
         let beta_line = prompt
@@ -689,10 +707,8 @@ mod tests {
 
         let prompt = build(&paths, &config, &workspace);
         assert_eq!(prompt.matches("# Pinned body").count(), 1, "{prompt}");
-        assert!(
-            prompt.contains("auto-loaded via config (skills.auto_load)"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("is active for this session"), "{prompt}");
+        assert!(!prompt.contains("skills.auto_load"), "{prompt}");
 
         let file_only = vec!["file".to_string()];
         let prompt = build_system_prompt(&paths, &config, &workspace, "m", Some(&file_only), None);
@@ -761,7 +777,7 @@ mod tests {
         );
         assert!(prompt.contains("Conversation started:"), "{prompt}");
         assert!(
-            prompt.contains("Today's date (as of the last context rebuild)"),
+            prompt.contains("Current date (may be stale; check terminal for live time)"),
             "{prompt}"
         );
         assert!(prompt.contains("OS: "), "{prompt}");
@@ -776,7 +792,7 @@ mod tests {
             Some(&today),
         );
         assert!(
-            !prompt.contains("Today's date (as of the last context rebuild)"),
+            !prompt.contains("Current date (may be stale; check terminal for live time)"),
             "{prompt}"
         );
         let _ = std::fs::remove_dir_all(root);

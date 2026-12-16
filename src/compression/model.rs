@@ -55,10 +55,15 @@ pub(super) const ARCHIVE_NOTE_NO_SEARCH: &str =
     "[Earlier messages were archived and removed from the active context.]";
 
 /// The archive note shown in a compacted summary depends on whether this
-/// session actually exposes session_search; cron sessions are excluded from
-/// session_search, so they get the plain note even when the toolset is listed.
-pub(super) fn archive_note(toolsets: Option<&[String]>, cron: bool) -> &'static str {
-    if !cron && crate::tools::toolsets::allows(toolsets, "session_search") {
+/// session can actually find archived messages with session_search: cron and
+/// subagent sessions are excluded from its results, so they get the plain note
+/// even when the toolset is listed.
+pub(super) fn archive_note(
+    toolsets: Option<&[String]>,
+    cron: bool,
+    subagent: bool,
+) -> &'static str {
+    if !cron && !subagent && crate::tools::toolsets::allows(toolsets, "session_search") {
         ARCHIVE_NOTE
     } else {
         ARCHIVE_NOTE_NO_SEARCH
@@ -159,14 +164,17 @@ mod tests {
 
     #[test]
     fn archive_note_mentions_session_search_only_when_available() {
-        let with_search = archive_note(None, false);
+        let with_search = archive_note(None, false, false);
         assert!(with_search.contains("session_search"), "{with_search}");
         let file_only = vec!["file".to_string()];
-        let without = archive_note(Some(&file_only), false);
+        let without = archive_note(Some(&file_only), false, false);
         assert!(!without.contains("session_search"), "{without}");
         assert!(without.contains("archived"), "{without}");
-        let cron_toolsets = vec!["session".to_string()];
-        let cron = archive_note(Some(&cron_toolsets), true);
+        let session_toolsets = vec!["session".to_string()];
+        let cron = archive_note(Some(&session_toolsets), true, false);
         assert!(!cron.contains("session_search"), "{cron}");
+        let subagent = archive_note(Some(&session_toolsets), false, true);
+        assert!(!subagent.contains("session_search"), "{subagent}");
+        assert!(subagent.contains("archived"), "{subagent}");
     }
 }

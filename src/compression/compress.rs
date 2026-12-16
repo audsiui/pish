@@ -212,20 +212,7 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     let bounded_previous = previous_summary
         .as_deref()
         .map(compress::bound_summary_input);
-    let mut source = String::new();
-    if let Some(previous) = bounded_previous.as_deref() {
-        source.push_str("PREVIOUS SUMMARY:\n");
-        source.push_str(previous);
-        source.push_str("\n\nNEW TURNS TO INCORPORATE:\n");
-    } else {
-        source.push_str("TURNS TO SUMMARIZE:\n");
-    }
-    source.push_str(&transcript);
-    source.push_str(&format!(
-        "\n\nPreserve all still-relevant information from the previous summary, continue numbered \
-         actions, move answered questions to Resolved Questions, and update Active Task to the \
-         user's most recent unfulfilled request. Target ~{budget} tokens."
-    ));
+    let source = summary_source(bounded_previous.as_deref(), &transcript, budget);
     let model = state
         .config
         .compression_model
@@ -418,7 +405,11 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
 
     let stored_summary = format!(
         "{summary}\n\n{}",
-        archive_note(session.toolsets().as_deref(), session.cron())
+        archive_note(
+            session.toolsets().as_deref(),
+            session.cron(),
+            session.is_subagent()
+        )
     );
     store
         .replace_range_with_summary(&session.id, start_seq, end_seq, &stored_summary)
@@ -523,6 +514,37 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
         timed_out: false,
         restated_user: plan.restate_user.is_some(),
     })
+}
+
+/// Build the user message for one summarization call. A first compaction
+/// starts fresh; only a follow-up has a previous summary to preserve and
+/// continue.
+pub(super) fn summary_source(previous: Option<&str>, transcript: &str, budget: usize) -> String {
+    let mut source = String::new();
+    match previous {
+        Some(previous) => {
+            source.push_str("PREVIOUS SUMMARY:\n");
+            source.push_str(previous);
+            source.push_str("\n\nNEW TURNS TO INCORPORATE:\n");
+            source.push_str(transcript);
+            source.push_str(&format!(
+                "\n\nPreserve all still-relevant information from the previous summary, continue \
+                 numbered actions, move answered questions to Resolved Questions, and update Active \
+                 Task to the user's most recent unfulfilled request. Target ~{budget} tokens."
+            ));
+        }
+        None => {
+            source.push_str("TURNS TO SUMMARIZE:\n");
+            source.push_str(transcript);
+            source.push_str(&format!(
+                "\n\nSummarize these turns fresh: number Completed Actions starting at 1, move \
+                 answered questions to Resolved Questions, and update Active Task to the user's \
+                 most recent unfulfilled request (or write \"None\" if it was fully resolved). \
+                 Target ~{budget} tokens."
+            ));
+        }
+    }
+    source
 }
 
 #[expect(

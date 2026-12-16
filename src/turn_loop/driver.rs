@@ -386,17 +386,18 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 interruption_reason(&ctx),
             );
         }
-        if !checkpoint_injected
+        let checkpoint_hint = if !checkpoint_injected
             && state.iteration.saturating_mul(10) >= state.max_iterations.saturating_mul(9)
-            && let Some(last) = history.last_mut()
-            && last.role == "tool"
+            && history.last().is_some_and(|last| last.role == "tool")
         {
-            Arc::make_mut(last).content.push_str(&format!(
-                "\n\n[SYSTEM NOTICE — iteration budget checkpoint] You have used {} of {} iterations. Checkpoint durable progress now, then continue; do not stop solely because of this warning.",
-                state.iteration, state.max_iterations
-            ));
             checkpoint_injected = true;
-        }
+            Some(format!(
+                "[SYSTEM NOTICE — iteration budget checkpoint] You have used {} of {} iterations. Call todo_list with your updated checklist now (mark verified items completed, keep one in_progress), then continue until the task is complete.",
+                state.iteration, state.max_iterations
+            ))
+        } else {
+            None
+        };
         let mut hints: Vec<String> = Vec::new();
         let todo_visible = {
             let calls = session.tool_call_cache();
@@ -413,6 +414,9 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             }
         }
         if let Some(hint) = state.request_hint.take() {
+            hints.push(hint);
+        }
+        if let Some(hint) = checkpoint_hint {
             hints.push(hint);
         }
         if let Some(note) = crate::tools::skills::index_delta_note(&session, &ctx.state.paths) {

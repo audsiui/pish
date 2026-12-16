@@ -192,67 +192,67 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
     let tools = vec![
         tool(
             "read_file",
-            "Read a text file with line numbers. offset is 1-based; limit pages large files. Output caps at 100,000 characters; files over 32 MiB are refused. Reading consecutive pages that cover the whole file lets write_file overwrite it.",
+            "Read a text file with line numbers. offset is 1-based (default 1); limit pages large files (default 2000, max 5000). Output caps at 100,000 characters; truncated=true when more lines remain beyond the page, the cap is hit, or a long line is clipped. Files over 32 MiB and binary content are refused. Decodes UTF-8, UTF-8 BOM and UTF-16 LE/BE; legacy 8-bit files are returned lossily with encoding='legacy' and cannot be rewritten. Returns path, content, total_lines, truncated, full_read and encoding. Reading consecutive pages that cover the whole file sets full_read=true and lets write_file overwrite it.",
             schema::<fs::ReadFileArgs>(),
         ),
         tool(
             "view_image",
-            "View a local image (png/jpg/webp/gif). With vision_model configured it is described out-of-band; otherwise it is attached to this conversation.",
+            "View a local image file (png/jpg/jpeg/webp/gif by extension; must be a regular file <=10 MiB). Large dimensions or bytes may be downscaled/re-encoded to fit. Returns either {ok, path, mode:'aux', description} with a text description, or {ok, path, mode:'main', attachment, image, note} which attaches the image to the next message. Fails on unsupported extension, missing/non-regular/oversized/broken image, or an empty description.",
             schema::<image::ViewImageArgs>(),
         ),
         tool(
             "write_file",
-            "Write a text file, creating parent directories. An existing file must have been fully read and not modified since, else the write is refused. JSON/YAML syntax errors are reported after writing.",
+            "Write a text file, creating parent directories. New files are UTF-8; an existing file must have been fully read (consecutive read_file pages covering the whole file) and unmodified since, else the write is refused. Existing encoding (UTF-8/UTF-8 BOM/UTF-16) and line-ending style are preserved; legacy 8-bit and binary files are refused. Content is limited to 32 MiB after encoding. For .json/.yaml/.yml files, syntax_error is returned only when this write introduces a new parse error (null otherwise). Returns {path, bytes, syntax_error}.",
             schema::<fs::WriteFileArgs>(),
         ),
         tool(
             "patch",
-            "Replace an exact string in a file. Fails if the old string is missing or ambiguous unless replace_all is true.",
+            "Replace an exact string in a file; no prior read is required. old must be non-empty and must exist (even with replace_all=true); fails when old matches more than once unless replace_all=true. LF/CRLF differences are normalized to the file's line-ending style; new text adopts that style. Only UTF-8/UTF-16 text files are supported (binary and legacy 8-bit encodings are refused); resulting size must be <=32 MiB. Clears the read baseline, so write_file requires a fresh full read. Returns {path, replacements}.",
             schema::<fs::PatchArgs>(),
         ),
         tool(
             "list_files",
-            "List files under a directory, honoring .gitignore and hidden-file rules. Optional glob filters paths; order=modified sorts newest-first (full scan). Returns files with total_count/truncated; when the discovery walk stopped early or some paths could not be scanned, total_count_is_lower_bound is true, so total_count is only a lower bound.",
+            "List files under a directory, honoring hidden-file and ignore rules (.gitignore/.ignore/Git excludes); an explicit file path is returned even if hidden or ignored and bypasses glob filtering. Optional glob matches workspace-relative or absolute paths for directory walks; order=discovery is fast traversal order, order=modified sorts newest-first after a full scan. limit defaults to 1000, max 5000. Returns files, total_count, truncated, optional limit_reason; when the discovery walk stopped at the limit or some paths could not be scanned, total_count_is_lower_bound is true, so total_count is only a lower bound, and warning lists failed paths.",
             schema::<search::ListFilesArgs>(),
         ),
         tool(
             "search_files",
-            "Regex-search file contents, honoring .gitignore and hidden-file rules. output_mode=content returns path:line:match plus context rows when context>0; count returns per-file hit counts. Returns total_count/truncated; when truncated or some files could not be scanned, total_count_is_lower_bound is true, so total_count is only a lower bound.",
+            "Regex-search file contents (Rust regex, line-based; no multi-line, look-around, or backreferences), honoring hidden-file and ignore rules (.gitignore/.ignore/Git excludes); an explicit file path is searched even if hidden or ignored. Optional glob matches workspace-relative or absolute paths. output_mode=content returns path:line:match rows plus path-line-text context rows when context>0; count returns per-file hit counts. limit defaults to 200, max 1000 (matches in content mode, files in count mode); context is capped at 10 and offset at 100,000; long lines are clipped at 4000 chars with a line-truncated marker. Returns matches/counts, total_count, truncated; when truncated or some files/paths could not be scanned, total_count_is_lower_bound is true, so total_count is only a lower bound, and warning lists failures.",
             schema::<search::SearchFilesArgs>(),
         ),
         tool(
             "session_search",
-            "Search or read past conversations (FTS5). Queries: keywords, \"quoted phrases\", AND/OR/NOT, prefix*. When plain terms miss, hits widen to any term. Query mode returns hits with neighbours; session_id + around_message_id reads around a hit; + before_seq pages back; session_id alone returns latest messages; no arguments lists recent sessions. Returns DB rows, no LLM.",
+            "Search or read past conversations. Visible scope: Telegram/WebUI turns only see sessions in the same channel; local/unbound turns see all channels. Search and session lists exclude cron and subagent sessions, and internal preset messages are not searchable; single-session reads reject cron sessions and channel mismatches. Modes: query returns hits with before/after previews and a hint (optional session_id restricts the search); session_id + around_message_id returns a scroll window around a message; session_id with before_seq pages older messages; session_id alone returns the latest messages; no arguments lists recent sessions. Query syntax: keywords (implicit AND), \"quoted phrases\", AND/OR/NOT, prefix*; multi-term plain queries retry any term when the AND search misses. sort=relevance|newest|oldest; limit default 20 max 100; message and preview content is truncated with *_truncated flags.",
             schema::<session::SessionSearchArgs>(),
         ),
         tool(
             "session_delete",
-            "Delete a past conversation by exact session id, including transcript, attachments and chat routes. Cannot be undone; find the id with session_search. Refuses a session with a running turn or live subagents.",
+            "Delete a past conversation by exact session id (find it with session_search), including its transcript, delegated child sessions, attachments, per-session files, background processes and notification/cron references. Cancels the session's running subagents and waits up to 5 seconds for them to stop; refuses without deleting when the session has a running turn or subagents do not stop in time. Only sessions in the current channel can be deleted; cron and subagent sessions cannot, and subagent/cron turns cannot call this tool. Cannot be undone. Returns {deleted, session_id}.",
             schema::<session::SessionDeleteArgs>(),
         ),
         tool(
             "terminal",
-            "Run a shell command (PowerShell on Windows, bash on Linux). cwd and env persist. timeout bounds the call in seconds; workdir applies to this call only; background=true starts a managed process (notify controls its completion notice).",
+            "Run a shell command (PowerShell on Windows, bash on Linux). By default cwd and env changes persist across calls; passing workdir overrides the directory for this call only and disables cwd/env persistence for this call. timeout is seconds (default 180, clamped 1-3600). Output is capped at 100,000 chars; when truncated=true, full_output_path points to a spill file. background=true starts a managed process and returns its process info; notify (default true) requests a completion notice when it exits (suppressed for subagent turns).",
             schema::<TerminalArgs>(),
         ),
         tool(
             "process",
-            "Manage background processes started with terminal background=true. Actions: list, poll (status + new output), log (paged), wait (until exit/timeout), kill, write raw stdin, submit (stdin + newline), close stdin.",
+            "Manage background processes started with terminal background=true. Actions: list (lists this session's processes); poll (status + new output since last poll); log (paged output; offset default 0, limit default 200 max 5000); wait (until exit or timeout, default 30s; returns timed_out); kill; write (raw stdin data); submit (stdin data + newline); close (stdin EOF, process keeps running). id is required for all actions except list; data is required for write/submit. Errors when the id is missing or belongs to another session.",
             schema::<ProcessArgs>(),
         ),
         tool(
             "send_file",
-            "Send a file to the current chat as a downloadable attachment (Telegram or WebUI).",
+            "Send a file to the current chat as a downloadable attachment. Supported only on Telegram and WebUI turns; errors on Local, missing origin, or Telegram without a sender. path is absolute or workspace-relative and must be an existing regular file (WebUI max 25 MiB; Telegram max 50 MiB). WebUI returns {ok, sent, name, size, mime}; Telegram returns the delivery result.",
             schema::<SendFileArgs>(),
         ),
         tool(
             "clarify",
-            "Ask the user 1-5 structured questions when a decision blocks progress and tools cannot resolve it. Each question offers up to 4 choices or free text; each choice is a label or {label, description, preview} where description/preview are Markdown shown by rich surfaces such as the WebUI. multi_select allows several picks. Telegram adds an 'Other' free-text option, and every surface can skip. The result lists each question's answered/skipped/unanswered status plus timeout/cancel. Needs a live chat; not for background or cron work.",
+            "Ask the user 1-5 structured questions when a decision blocks progress and tools cannot resolve it. Each question offers up to 4 choices or is open-ended/free text; each choice is a plain label or {label, description, preview}, where description/preview are Markdown shown by rich surfaces such as the WebUI (limits: label 8,000, description 2,000, preview 8,000 chars; blank choices are dropped and all-blank choices are an error). multi_select allows several picks when choices exist. Telegram supports free-text/Other answers; every surface can skip. Needs a live chat; returns {responses:[{question, choices_offered, status, user_response}], outcome} where status is answered/skipped/unanswered and outcome is submitted/timed_out/cancelled/unavailable, or {error, outcome:'error'} if another question is still pending; the timeout is shared across questions, so unanswered questions remain unanswered. Not for background or cron work.",
             schema::<clarify::ClarifyArgs>(),
         ),
         tool(
             "todo_list",
-            "Track multi-step work (3+ steps) or several user tasks. For 'all N items' tasks, list every instance separately. No arguments reads the list. todos with merge=false replaces the list; merge=true updates by id and appends new items (each appended item needs its own id). Order is priority; keep one in_progress; mark completed only after verification; if something fails, cancel it and add a revised item. Re-injected as '[Current task list]' after compaction. Returns the full list. Content caps at 4000 characters and 256 items.",
+            "Track multi-step work (3+ steps) or several user tasks; for 'all N items' tasks, list every instance separately. No todos argument reads the current list. With todos: merge=false (default) replaces the whole list (missing ids are auto-generated; duplicate ids keep the last one); merge=true updates existing items by id and appends new items (each new item needs its own id; items without an id are ignored). Status must be pending/in_progress/completed/cancelled (default pending); repairs are applied and reported in notice (unknown statuses, duplicate ids, one in_progress max, missing or cyclic parent references). Content caps at 4000 chars and lists at 256 items (tail dropped), reported in notice. Order is preserved except an in_progress item is moved ahead of earlier pending items in a flat list. Keep one in_progress; mark completed only after verification; if something fails, cancel it and add a revised item. Returns {todos, summary, notice?}. When todo_list has no visible result in the conversation, active (pending/in_progress) items are re-injected as '[Current task list]' (up to 4000 chars).",
             schema::<todo::TodoArgs>(),
         ),
         tool(
@@ -262,47 +262,47 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "memory_search",
-            "Search the memory bank (SQLite; keyword search, plus embedding and optional rerank when configured) for stored exact details, decisions, commands, paths and error strings. Returns name, description, short snippet, final score, and lane signals keyword_rank/vector_rank/rerank_score. Use before saving a detail to check for duplicates, or when the current task needs stored specifics.",
+            "Search the memory bank for stored exact details, decisions, commands, paths and error strings. Returns name, description, short snippet, final score, and per-lane signals keyword_rank/vector_rank/rerank_score (null when that lane did not contribute). Use before saving a detail to check for duplicates, or when the user references or the task needs previously saved exact specifics.",
             schema::<memory_bank::MemorySearchArgs>(),
         ),
         tool(
             "memory_view",
-            "Load one memory-bank entry by name. Returns description and full content. Use when a recalled snippet or search result is insufficient.",
+            "Load one memory-bank entry by name. Returns name, description, full content, created_at and updated_at. Use when a recalled snippet or search result is insufficient.",
             schema::<memory_bank::MemoryViewArgs>(),
         ),
         tool(
             "memory_list",
-            "List all memory-bank entries (name + description). Use to see what is stored or resolve an ambiguous name.",
+            "List memory-bank entries (name, description, bytes, updated_at). Use to see what is stored or resolve an ambiguous name.",
             schema::<memory_bank::MemoryListArgs>(),
         ),
         tool(
             "memory_manage",
-            "Create, edit, patch, append or delete one memory-bank entry: the exact-detail layer stored in SQLite and recalled automatically on real user turns (keyword plus optional embedding/rerank). create requires name, description, content (body only); edit replaces content and optionally description; patch replaces old_string; append adds to content; delete removes it. Description: one line, <=200 chars, put the most important Chinese/English aliases first. Keep entries short and focused; search first (memory_search) and patch/append a similar entry instead of creating a duplicate.",
+            "Create, edit, patch, append or delete one memory-bank entry: the durable store for exact details too precise for core memory. Use when the user or task produces paths, commands, IDs, dates, error strings or decisions worth reusing; search first (memory_search) and patch/append an existing entry instead of creating a duplicate. create requires description and content; edit requires content and optionally replaces description; patch requires non-empty old_string and optionally new_string (default empty deletes the match) and replace_all (default false requires a unique match); append adds content; delete removes the entry. name follows the skill-name rule (1-64 chars, starts lowercase letter/digit, then lowercase letters/digits/._-). description: single line, <=200 chars, put the most important Chinese/English aliases first. content <=20,000 chars; keep entries short and focused. Returns {success, action, name}.",
             schema::<memory_bank::MemoryManageArgs>(),
         ),
         tool(
             "skill_view",
-            "Load a skill's SKILL.md or one linked file. The first call returns SKILL.md plus linked_files; call again with file_path to read one. Returns at most 100,000 characters per call; when truncated=true, call again with offset=next_offset.",
+            "Load a skill's SKILL.md or one linked file by name (category/name when ambiguous). By default reads SKILL.md; pass file_path to read a linked file. Every call returns linked_files scanned from references/ (.md only, non-recursive), templates/ (.md/.py/.yaml/.yml/.json/.tex/.sh, recursive), assets/ (all files, recursive) and scripts/ (.py/.sh/.bash/.js/.ts/.rb, non-recursive), capped at 100 per group and 200 total. Names resolve to files inside the skill directory; files over 1 MiB are rejected. Returns name, description, category, path, content, total_chars, offset, returned_chars, truncated, next_offset and linked_files. Each call returns at most 100,000 chars (limit default/max 100,000); when truncated=true, call again with offset=next_offset.",
             schema::<skills::SkillViewArgs>(),
         ),
         tool(
             "skills_list",
-            "List available skills (name + description, optionally filtered by category). Use skill_view(name) to load full content.",
+            "List available skills usable in this session (name, description, category), optionally filtered by category prefix (e.g. devops matches devops and devops/ci). Use skill_view(name) to load full content and linked files.",
             schema::<skills::SkillsListArgs>(),
         ),
         tool(
             "skill_manage",
-            "Create, update or delete one skill per call: procedural memory for recurring tasks. Ops: create, patch (targeted old_string/new_string, preferred), edit, write_file/remove_file (references/, templates/, scripts/, assets/), delete. Description: one sentence under 60 characters (index default; hard cap 1024). Write rules, not logs: rule + why, one lesson per rule, references named by topic.",
+            "Create, update, patch or delete one skill per call: procedural memory for recurring tasks, plus support files. Actions: create (needs name and content; optional category; fails if the skill exists); edit (needs name and content; replaces SKILL.md); patch (needs name and non-empty old_string; optional new_string defaults to empty deletion, replace_all default false, file_path defaults to SKILL.md); write_file (needs name, file_path and file_content); remove_file (needs name and file_path); delete (removes the skill directory). create/edit validate that SKILL.md frontmatter sets name equal to the skill name and a non-empty description (hard cap 1024 chars; keep <=60). SKILL.md is limited to 100,000 chars; support files to 1,048,576 bytes. file_path must be relative and under references/, templates/, scripts/ or assets/ (no absolute paths or '..'). Create name: 1-64 chars, starts lowercase letter/digit, then lowercase letters/digits/./_/-. Description: one sentence. Write rules, not logs: rule + why, one lesson per rule, references named by topic. Returns success, action, name and path.",
             schema::<skills_manage::SkillManageArgs>(),
         ),
         tool(
             "delegate_task",
-            "Spawn background subagents with their own conversation, terminal and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. Results arrive as a notice after your turn; use action=list/result to inspect progress or finished results on demand instead of busy-polling. Pass every path and constraint; verify external side effects yourself.",
+            "Spawn background subagents with their own conversation, terminal and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. spawn (default) needs tasks or goal; each goal must be non-empty and <=16,000 chars, context <=32,000 chars; a batch must fit free child slots (caps 1-32) and a subagent cannot delegate further. Actions: spawn, list (live children of this session), result (exactly one of delegation_id or subagent_id; own session's children only), steer (subagent_id + non-empty message), stop (subagent_id). Spawned results are delivered automatically as a notice after your turn; you may use action=list or action=result once on demand to inspect progress or finished results, but do not poll in a loop. Pass every path and constraint; verify external side effects yourself.",
             schema::<delegation::DelegateTaskArgs>(),
         ),
         tool(
             "cronjob_manage",
-            "Manage scheduled jobs in this daemon. Actions: create/list/update/pause/resume/remove/run/cancel/status/runs/incidents/notepad/doctor/tick. Final responses are delivered automatically; never schedule work you could do now.",
+            "Manage scheduled jobs for the current channel. Use for work that must run later, repeatedly, on a schedule, or only when a script/URL monitor changes; do not schedule work you can complete now in this turn. Actions: create (requires schedule and at least one of prompt/script/skills), list, update (requires job_id), pause/resume/remove/run/cancel (require job_id), status, runs (optional job_id), incidents, notepad (requires job_id), doctor, tick. deliver/failure_deliver must be webui/telegram/local and match the caller channel. update: omitted fields stay unchanged; paused=false resumes; enabled_toolsets omitted stays unchanged (valid names: terminal, file, session, skills, memory, todo, vision, messaging, cronjob, delegation, clarify), [] disables all tools, clear_enabled_toolsets=true restores all tools. repeat: max runs; recurring jobs run forever for 0/negative/omitted, one-shot schedules run once (0/negative/omitted treated as 1). paused_reason and reason are synonyms. monitor (one script path or http/https URL) and no_agent (requires script) are mutually exclusive. run executes immediately and an optional prompt is appended as run context. Job final responses are delivered automatically to the configured target.",
             schema::<cron::CronJobArgs>(),
         ),
     ];
@@ -399,16 +399,16 @@ pub async fn execute(runtime: &ToolRuntime, name: &str, args: Value) -> String {
 pub struct TerminalArgs {
     /// Shell command to run.
     pub command: String,
-    /// Run without waiting; returns a process id.
+    /// Run without waiting; returns a process id (manage with process).
     #[serde(default)]
     pub background: Option<bool>,
-    /// Max seconds for this command (default 180, max 3600). A long command blocks the turn.
+    /// Max seconds for this command (default 180, clamped 1-3600). A long command blocks the turn.
     #[serde(default)]
     pub timeout: Option<u64>,
-    /// Absolute or workspace-relative working directory for this command only; cwd/env changes are not persisted.
+    /// Absolute or workspace-relative working directory for this command only (must exist and be a directory); cwd/env changes are not persisted.
     #[serde(default)]
     pub workdir: Option<String>,
-    /// Background only: send a completion notice (default true).
+    /// Background only: send a completion notice when the process exits (default true; suppressed for subagent turns).
     #[serde(default)]
     pub notify: Option<bool>,
 }
@@ -417,26 +417,27 @@ pub struct TerminalArgs {
 pub struct ProcessArgs {
     /// One of: list, poll, log, wait, kill, write, submit, close.
     pub action: String,
-    /// Process id for all actions except list.
+    /// Process id; required for all actions except list.
     #[serde(default)]
     pub id: Option<String>,
-    /// Stdin text for write/submit.
+    /// Stdin text for write (raw) or submit (raw + newline); required for write/submit.
     #[serde(default)]
     pub data: Option<String>,
     /// Max seconds for wait (default 30).
     #[serde(default)]
     pub timeout: Option<u64>,
-    /// Log line offset (default 0).
+    /// log: 0-based line offset to skip (default 0).
     #[serde(default)]
     pub offset: Option<usize>,
-    /// Max log lines (default 200).
+    /// log: max lines to return (default 200, max 5000).
     #[serde(default)]
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SendFileArgs {
-    /// Path to the file, absolute or relative to the workspace.
+    /// Path to the file, absolute or workspace-relative; must be an existing
+    /// regular file (WebUI max 25 MiB, Telegram max 50 MiB).
     pub path: String,
 }
 
@@ -799,11 +800,33 @@ mod schema_tests {
             !memory_search.contains("semantic embedding + keyword hybrid"),
             "{memory_search}"
         );
+        for absent in ["SQLite", "embedding"] {
+            assert!(
+                !memory_search.contains(absent),
+                "{absent} in: {memory_search}"
+            );
+        }
         let memory_manage = description("memory_manage");
         assert!(
             !memory_manage.contains("by semantic search"),
             "{memory_manage}"
         );
+        for absent in ["SQLite", "recalled automatically"] {
+            assert!(
+                !memory_manage.contains(absent),
+                "{absent} in: {memory_manage}"
+            );
+        }
+
+        let terminal = description("terminal");
+        assert!(terminal.contains("workdir"), "{terminal}");
+        assert!(
+            terminal.contains("disables cwd/env persistence"),
+            "{terminal}"
+        );
+        let view_image = description("view_image");
+        assert!(!view_image.contains("vision_model"), "{view_image}");
+        assert!(view_image.contains("10 MiB"), "{view_image}");
 
         let clarify = description("clarify");
         assert!(
@@ -811,12 +834,14 @@ mod schema_tests {
             "{clarify}"
         );
         assert!(clarify.contains("Telegram"), "{clarify}");
+        assert!(clarify.contains("timed_out"), "{clarify}");
 
         let todo = description("todo_list");
         for absent in ["item1", "dangling parent"] {
             assert!(!todo.contains(absent), "{absent} in: {todo}");
         }
         assert!(todo.contains("needs its own id"), "{todo}");
+        assert!(todo.contains("[Current task list]"), "{todo}");
     }
 
     #[test]

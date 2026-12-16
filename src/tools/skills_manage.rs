@@ -26,28 +26,43 @@ static NAME_PATTERN: LazyLock<regex::Regex> =
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SkillManageArgs {
     /// create | edit | patch | write_file | remove_file | delete
+    /// (case-insensitive). Required: create/edit need content (create also uses
+    /// name and optional category); patch needs non-empty old_string;
+    /// write_file needs file_path and file_content; remove_file needs file_path;
+    /// delete needs name.
     pub action: String,
-    /// Skill name; for an existing skill, `category/name` when the bare name is ambiguous.
+    /// Skill name. create requires 1-64 chars starting with a lowercase letter
+    /// or digit, then only lowercase letters, digits, '.', '_' or '-'. Existing
+    /// skills resolve by name, or by `category/name` when the name is ambiguous.
     pub name: String,
-    /// Full SKILL.md content for create/edit.
+    /// Full SKILL.md content for create/edit (max 100,000 chars). Frontmatter
+    /// name must equal the skill name and description must be non-empty (hard
+    /// max 1024 chars; keep <=60 for listings).
     #[serde(default)]
     pub content: Option<String>,
-    /// Optional category for create, e.g. devops or devops/ci (max 2 segments).
+    /// create only: optional category path with at most 2 segments, each matching
+    /// the skill-name character rules (e.g. devops or devops/ci).
     #[serde(default)]
     pub category: Option<String>,
     /// Support file path relative to the skill directory, e.g. references/api.md.
+    /// Required for write_file/remove_file; optional for patch (defaults to
+    /// SKILL.md; may also be SKILL.md explicitly). Must start with references/,
+    /// templates/, scripts/ or assets/; no absolute paths, '..', or escapes.
     #[serde(default)]
     pub file_path: Option<String>,
-    /// Content for write_file.
+    /// write_file only: file content, at most 1,048,576 bytes (1 MiB).
     #[serde(default)]
     pub file_content: Option<String>,
-    /// Text to find for patch.
+    /// patch only: non-empty exact text to find in the target file (SKILL.md by
+    /// default). Fails if missing; must be unique unless replace_all=true.
     #[serde(default)]
     pub old_string: Option<String>,
-    /// Replacement text for patch; empty deletes the match.
+    /// patch only: replacement text; omit or pass an empty string to delete the
+    /// matched text.
     #[serde(default)]
     pub new_string: Option<String>,
-    /// Patch: replace every occurrence instead of failing when the match repeats.
+    /// patch only: replace every occurrence instead of failing when old_string
+    /// matches more than once (default false).
     #[serde(default)]
     pub replace_all: Option<bool>,
 }

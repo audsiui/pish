@@ -52,7 +52,10 @@ async fn memory_bank_recall_is_injected_once_and_skipped_for_trivial_prompts() {
         stop_stream(&text_stream("ok")),
     ])
     .await;
-    let harness = harness(server.port, |_| {}).await;
+    let harness = harness(server.port, |config| {
+        config.memory.recall_interval = 5;
+    })
+    .await;
     harness
         .state
         .memory_bank
@@ -99,7 +102,10 @@ async fn memory_bank_recall_reuses_cache_until_refresh_interval_or_bank_change()
         stop_stream(&text_stream("ok")),
     ])
     .await;
-    let harness = harness(server.port, |_| {}).await;
+    let harness = harness(server.port, |config| {
+        config.memory.recall_interval = 5;
+    })
+    .await;
     harness
         .state
         .memory_bank
@@ -148,6 +154,35 @@ async fn memory_bank_recall_reuses_cache_until_refresh_interval_or_bank_change()
         "a bank mutation must invalidate the cached recall: {changed_events:?}"
     );
     server.requests.recv().await.expect("changed request");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_bank_recall_is_disabled_by_default() {
+    let mut server = spawn(vec![stop_stream(&text_stream("ok"))]).await;
+    let harness = harness(server.port, |_| {}).await;
+    harness
+        .state
+        .memory_bank
+        .create(
+            "deploy-prod",
+            "发布流程",
+            "发布前先跑 cargo test，再推送 tag。",
+            None,
+        )
+        .await
+        .unwrap();
+    let (outcome, events) = harness.run_text("发布流程怎么走").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::MemoryRecalled { .. })),
+        "default config must not emit recall event: {events:?}"
+    );
+    let request = server.requests.recv().await.expect("request");
+    assert!(!request.contains("Memory bank recall"), "{request}");
+    assert!(!request.contains("deploy-prod"), "{request}");
     harness.cleanup();
 }
 
@@ -718,6 +753,52 @@ async fn budget_exhaustion_summarizes_without_tools() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iteration_checkpoint_is_a_request_hint_and_requests_todo_update() {
+    let server = spawn(vec![
+        stop_stream(&tool_call_stream("list_files", "{}")),
+        stop_stream(&text_stream("done")),
+    ])
+    .await;
+    let harness = harness(server.port, |config| config.max_turn_iterations = 2).await;
+    let (outcome, _events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+
+    let mut requests = server.requests;
+    let first = requests.recv().await.expect("first request");
+    let second = requests.recv().await.expect("checkpoint request");
+    assert!(!first.contains("iteration budget checkpoint"), "{first}");
+    assert!(
+        second.contains("iteration budget checkpoint"),
+        "checkpoint hint missing from request: {second}"
+    );
+    assert!(
+        second.contains("Call todo_list with your updated checklist now"),
+        "checkpoint hint must name the action: {second}"
+    );
+    assert!(
+        second.contains("keep one in_progress"),
+        "checkpoint hint must state the checklist invariant: {second}"
+    );
+
+    let messages = harness.session.messages_snapshot();
+    let tool = messages
+        .iter()
+        .find(|message| message.role == "tool")
+        .expect("tool row");
+    assert!(
+        !tool.content.contains("iteration budget checkpoint"),
+        "checkpoint must not be appended to tool output: {tool:?}"
+    );
+    assert!(
+        !messages.iter().any(|message| {
+            message.role == "user" && message.content.contains("iteration budget checkpoint")
+        }),
+        "request-only hint must not persist: {messages:?}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compression_summarizes_before_the_api_call() {
     let server = spawn(vec![
         stop_stream(&text_stream("summary")),
@@ -788,7 +869,7 @@ async fn compression_skips_when_only_the_previous_summary_remains() {
     .await;
     let harness = harness(server.port, |config| {
         config.context_window = 200_000;
-        config.compression_threshold = 0.05;
+        config.compression_threshold = 0.10;
         config.compression_keep_last_messages = 1;
     })
     .await;
@@ -852,7 +933,7 @@ async fn unusable_summary_fails_closed_without_a_summary_row() {
         // Keep the threshold above the floor (system prompt + tool schemas):
         // the test is about an unusable summary, not about a fixed tool count.
         config.context_window = 200_000;
-        config.compression_threshold = 0.04;
+        config.compression_threshold = 0.07;
         config.compression_keep_last_messages = 1;
         config.max_compression_attempts = 1;
     })

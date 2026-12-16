@@ -105,6 +105,10 @@ pub(crate) const ALBUM_DEBOUNCE_MAX_MS: u64 = 10_000;
 /// Upper bound for repeated failure alerts (~100 years). Keeps the duration
 /// well inside `std::time::Duration` and `chrono::Duration` ranges.
 pub(crate) const MAX_FAILURE_REPEAT_ALERT_HOURS: f64 = 876_000.0;
+/// Upper bound on the automatic recall refresh interval accepted from config.
+const MAX_MEMORY_RECALL_INTERVAL: u32 = 10_000;
+/// Upper bound on the requested embedding vector dimension.
+const MAX_MEMORY_EMBEDDING_DIMENSIONS: usize = 16_384;
 
 fn parse_bool_value(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -112,6 +116,42 @@ fn parse_bool_value(value: &str) -> Option<bool> {
         "false" | "0" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+fn validate_memory_recall_interval(interval: u32) -> Result<()> {
+    if interval > MAX_MEMORY_RECALL_INTERVAL {
+        bail!("memory.recall_interval 不能超过 {MAX_MEMORY_RECALL_INTERVAL}");
+    }
+    Ok(())
+}
+
+fn validate_memory_recall_min_rerank_score(score: f64) -> Result<()> {
+    if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+        bail!("memory.recall_min_rerank_score 必须在 0 到 1 之间");
+    }
+    Ok(())
+}
+
+fn validate_memory_embedding_dimensions(dimensions: Option<usize>) -> Result<()> {
+    if let Some(dimensions) = dimensions
+        && !(1..=MAX_MEMORY_EMBEDDING_DIMENSIONS).contains(&dimensions)
+    {
+        bail!("memory.embedding.dimensions 必须在 1 到 {MAX_MEMORY_EMBEDDING_DIMENSIONS} 之间");
+    }
+    Ok(())
+}
+
+fn validate_memory_api_base(key: &str, value: &str) -> Result<()> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let valid = reqwest::Url::parse(value)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some());
+    if !valid {
+        bail!("{key} 必须是合法的 http/https 地址: {value}");
+    }
+    Ok(())
 }
 
 fn default_output_retention() -> usize {
@@ -186,8 +226,8 @@ pub struct MemorySettings {
     /// 每 N 个完成的用户回合触发一次 memory review；0 关闭。
     #[serde(default = "default_memory_nudge_interval")]
     pub nudge_interval: u32,
-    /// 自动召回缓存刷新间隔（用户回合）；首次非寒暄消息查询，之后每 N 个
-    /// 用户回合刷新一次；0 关闭自动召回。
+    /// 自动召回缓存刷新间隔（用户回合）；0 关闭自动召回；
+    /// 大于 0 时首次非寒暄消息查询，之后每 N 个用户回合刷新一次。
     #[serde(default = "default_memory_recall_interval")]
     pub recall_interval: u32,
     /// 自动召回在 rerank 调用成功时的最低分数（0 关闭该门槛）。
@@ -206,7 +246,7 @@ fn default_memory_nudge_interval() -> u32 {
 }
 
 fn default_memory_recall_interval() -> u32 {
-    5
+    0
 }
 
 fn default_memory_recall_min_rerank_score() -> f64 {
@@ -692,6 +732,9 @@ impl Config {
         if self.cron.max_parallel_jobs == Some(0) {
             self.cron.max_parallel_jobs = None;
         }
+        if self.memory.embedding.dimensions == Some(0) {
+            self.memory.embedding.dimensions = None;
+        }
     }
 
     /// Normalize derived values and reject a configuration the daemon cannot
@@ -699,6 +742,11 @@ impl Config {
     /// update calls it on a candidate before writing it to disk.
     pub(crate) fn validate(&mut self) -> Result<()> {
         self.normalize();
+        validate_memory_recall_interval(self.memory.recall_interval)?;
+        validate_memory_recall_min_rerank_score(self.memory.recall_min_rerank_score)?;
+        validate_memory_embedding_dimensions(self.memory.embedding.dimensions)?;
+        validate_memory_api_base("memory.embedding.api_base", &self.memory.embedding.api_base)?;
+        validate_memory_api_base("memory.rerank.api_base", &self.memory.rerank.api_base)?;
         if self.api_base.trim().is_empty() {
             bail!("config.api_base 不能为空");
         }
@@ -1331,25 +1379,24 @@ impl Config {
                     .with_context(|| format!("memory.nudge_interval 必须是整数: {value}"))?;
             }
             "memory.recall_interval" => {
-                self.memory.recall_interval = value
+                let parsed = value
                     .trim()
                     .parse::<u32>()
                     .with_context(|| format!("memory.recall_interval 必须是整数: {value}"))?;
-                if self.memory.recall_interval > 10_000 {
-                    bail!("memory.recall_interval 不能超过 10000");
-                }
+                validate_memory_recall_interval(parsed)?;
+                self.memory.recall_interval = parsed;
             }
             "memory.recall_min_rerank_score" => {
                 let parsed = value.trim().parse::<f64>().with_context(|| {
                     format!("memory.recall_min_rerank_score 必须是数字: {value}")
                 })?;
-                if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
-                    bail!("memory.recall_min_rerank_score 必须在 0 到 1 之间");
-                }
+                validate_memory_recall_min_rerank_score(parsed)?;
                 self.memory.recall_min_rerank_score = parsed;
             }
             "memory.embedding.api_base" => {
-                self.memory.embedding.api_base = value.trim().to_string();
+                let trimmed = value.trim();
+                validate_memory_api_base("memory.embedding.api_base", trimmed)?;
+                self.memory.embedding.api_base = trimmed.to_string();
             }
             "memory.embedding.api_key" => {
                 self.memory.embedding.api_key = value.trim().to_string();
@@ -1359,20 +1406,21 @@ impl Config {
             }
             "memory.embedding.dimensions" => {
                 let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    self.memory.embedding.dimensions = None;
+                let dimensions = if trimmed.is_empty() {
+                    None
                 } else {
                     let parsed = trimmed.parse::<usize>().with_context(|| {
                         format!("memory.embedding.dimensions 必须是整数: {value}")
                     })?;
-                    if parsed > 16_384 {
-                        bail!("memory.embedding.dimensions 不能超过 16384");
-                    }
-                    self.memory.embedding.dimensions = (parsed > 0).then_some(parsed);
-                }
+                    (parsed > 0).then_some(parsed)
+                };
+                validate_memory_embedding_dimensions(dimensions)?;
+                self.memory.embedding.dimensions = dimensions;
             }
             "memory.rerank.api_base" => {
-                self.memory.rerank.api_base = value.trim().to_string();
+                let trimmed = value.trim();
+                validate_memory_api_base("memory.rerank.api_base", trimmed)?;
+                self.memory.rerank.api_base = trimmed.to_string();
             }
             "memory.rerank.api_key" => {
                 self.memory.rerank.api_key = value.trim().to_string();
@@ -1714,7 +1762,7 @@ mod tests {
     fn memory_skills_review_and_cron_keys_set_and_get() {
         let mut config = Config::default();
         assert_eq!(config.get("memory.nudge_interval").unwrap(), "10");
-        assert_eq!(config.get("memory.recall_interval").unwrap(), "5");
+        assert_eq!(config.get("memory.recall_interval").unwrap(), "0");
         assert_eq!(
             config.get("memory.recall_min_rerank_score").unwrap(),
             "0.45"
@@ -1727,6 +1775,7 @@ mod tests {
         assert_eq!(config.get("memory.recall_interval").unwrap(), "0");
         assert!(config.set("memory.recall_interval", "many").is_err());
         assert!(config.set("memory.recall_interval", "10001").is_err());
+        assert_eq!(config.get("memory.recall_interval").unwrap(), "0");
         config.set("memory.recall_min_rerank_score", "0").unwrap();
         assert_eq!(config.get("memory.recall_min_rerank_score").unwrap(), "0");
         assert!(config.set("memory.recall_min_rerank_score", "1.1").is_err());
@@ -1748,6 +1797,20 @@ mod tests {
             config.get("memory.embedding.api_base").unwrap(),
             "http://127.0.0.1:11434/v1/embeddings"
         );
+        assert!(
+            config
+                .set("memory.embedding.api_base", "127.0.0.1:11434/v1/embeddings")
+                .is_err()
+        );
+        assert!(
+            config
+                .set("memory.embedding.api_base", "ftp://127.0.0.1/v1/embeddings")
+                .is_err()
+        );
+        assert_eq!(
+            config.get("memory.embedding.api_base").unwrap(),
+            "http://127.0.0.1:11434/v1/embeddings"
+        );
         config.set("memory.embedding.api_key", " secret ").unwrap();
         assert_eq!(config.get("memory.embedding.api_key").unwrap(), "secret");
         config.set("memory.embedding.model", "bge-m3").unwrap();
@@ -1762,6 +1825,11 @@ mod tests {
         config
             .set("memory.rerank.api_base", "http://127.0.0.1:9997/v1/reranks")
             .unwrap();
+        assert_eq!(
+            config.get("memory.rerank.api_base").unwrap(),
+            "http://127.0.0.1:9997/v1/reranks"
+        );
+        assert!(config.set("memory.rerank.api_base", "not-a-url").is_err());
         assert_eq!(
             config.get("memory.rerank.api_base").unwrap(),
             "http://127.0.0.1:9997/v1/reranks"
@@ -1815,6 +1883,71 @@ mod tests {
         config.set("cron.timezone", "").unwrap();
         assert_eq!(config.get("cron.timezone").unwrap(), "");
         assert!(config.set("memory.nudge_interval", "many").is_err());
+    }
+
+    fn valid_base_config() -> Config {
+        Config {
+            api_base: "https://example.test/v1".to_string(),
+            api_key: "test-key".to_string(),
+            model: "test-model".to_string(),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn memory_config_validate_rejects_out_of_range_values() {
+        let mut config = valid_base_config();
+        config.validate().unwrap();
+
+        config.memory.recall_interval = 10_001;
+        assert!(config.validate().is_err());
+        config.memory.recall_interval = 10_000;
+        config.validate().unwrap();
+
+        config.memory.recall_min_rerank_score = -0.1;
+        assert!(config.validate().is_err());
+        config.memory.recall_min_rerank_score = f64::NAN;
+        assert!(config.validate().is_err());
+        config.memory.recall_min_rerank_score = 0.45;
+
+        config.memory.embedding.dimensions = Some(16_385);
+        assert!(config.validate().is_err());
+        config.memory.embedding.dimensions = Some(16_384);
+        config.validate().unwrap();
+
+        config.memory.rerank.api_base = "ftp://example.test/reranks".to_string();
+        assert!(config.validate().is_err());
+        config.memory.rerank.api_base = "http://example.test/reranks".to_string();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn load_validates_memory_settings() {
+        let dir = std::env::temp_dir().join(format!("pish-config-memory-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        let mut root = serde_json::to_value(Config::default()).unwrap();
+        root["api_base"] = serde_json::json!("https://example.test/v1");
+        root["api_key"] = serde_json::json!("test-key");
+        root["model"] = serde_json::json!("test-model");
+
+        root["memory"]["recall_min_rerank_score"] = serde_json::json!(2.0);
+        std::fs::write(&paths.config, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+        assert!(Config::load(&paths).is_err());
+
+        root["memory"]["recall_min_rerank_score"] = serde_json::json!(0.45);
+        root["memory"]["embedding"]["api_base"] = serde_json::json!("not-a-url");
+        std::fs::write(&paths.config, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+        assert!(Config::load(&paths).is_err());
+
+        root["memory"]["embedding"]["api_base"] =
+            serde_json::json!("https://example.test/v1/embeddings");
+        root["memory"]["embedding"]["dimensions"] = serde_json::json!(0);
+        std::fs::write(&paths.config, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+        let loaded = Config::load(&paths).unwrap();
+        assert_eq!(loaded.memory.embedding.dimensions, None);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

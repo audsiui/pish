@@ -8,102 +8,142 @@ use crate::tools::{ToolRuntime, parse_args, tool_error, tool_ok};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CronJobArgs {
-    /// One of: create, list, update, pause, resume, remove, run, cancel, status, runs, incidents,
-    /// notepad, doctor, tick.
+    /// One of: create, list, update, pause, resume, remove, run, cancel, status, runs,
+    /// incidents, notepad, doctor, tick.
+    ///
+    /// Required fields by action: create requires `schedule` and at least one of
+    /// `prompt`/`script`/`skills`; update/pause/resume/remove/run/cancel require
+    /// `job_id`; notepad requires `job_id` (plus `key` for get/set/delete and
+    /// `value` for set); runs takes an optional `job_id` (omit for all jobs in
+    /// the current channel); incidents takes an optional `state` or `incident_id`;
+    /// list/status/doctor/tick need no other fields.
     pub action: String,
-    /// Job id (or a unique job name) for update/pause/resume/remove/run/cancel, and for
-    /// runs/notepad.
+    /// Job id or unique job name, scoped to the current channel. Required for
+    /// update/pause/resume/remove/run/cancel/notepad; optional for runs (omit to
+    /// list runs across all current-channel jobs) and incidents; ignored by
+    /// list/status/doctor/tick.
     #[serde(default)]
     pub job_id: Option<String>,
-    /// Schedule: 5-field cron, `30m`, `every 2h`, `in 30m`, ISO time, or `every monday 9am`.
+    /// Schedule: 5-field or longer cron, interval (`30m`, `every 2h`), one-shot
+    /// (`in 30m`, ISO date/time), or natural language (`every monday 9am`,
+    /// `weekdays at 9am`). Required for create; omit on update to keep unchanged.
     #[serde(default)]
     pub schedule: Option<String>,
-    /// The task prompt executed on every run.
+    /// Task prompt. create/update sets the stored prompt; run appends this text
+    /// to the run prompt as Run Context (it does not replace the stored prompt).
     #[serde(default)]
     pub prompt: Option<String>,
-    /// Display name; defaults to the prompt's first line.
+    /// Display name; create defaults to the first skill, first prompt line, or
+    /// script stem. Blank update values are ignored.
     #[serde(default)]
     pub name: Option<String>,
-    /// How many runs before the job completes; 0 or negative means forever.
+    /// Maximum runs before completion. Positive N stops after N runs; for
+    /// recurring schedules 0, negative or omitted means unlimited (update clears
+    /// the limit). One-shot schedules execute once: omit/0/negative are treated as
+    /// 1, and a positive count cannot make them recur. Values above u32::MAX are
+    /// rejected.
     #[serde(default)]
     pub repeat: Option<i64>,
-    /// `webui`, `telegram`, or `local`. WebUI sessions default to `webui`, Telegram to
-    /// `telegram`; cross-channel targets are rejected.
+    /// Delivery target: `webui`, `telegram`, or `local`; must match the caller
+    /// channel. create defaults to the caller channel; update omitted keeps the
+    /// current target.
     #[serde(default)]
     pub deliver: Option<String>,
-    /// Where failure notices go: `webui`, `telegram`, or `local`. Omit to follow `deliver`.
+    /// Delivery target for failure notices: `webui`, `telegram`, or `local`; must
+    /// match the caller channel. Omit to follow `deliver`.
     #[serde(default)]
     pub failure_deliver: Option<String>,
-    /// Skills injected into the prompt, in order.
+    /// Skills injected into the run prompt in order. update omitted keeps the
+    /// current list; `[]` clears it.
     #[serde(default)]
     pub skills: Option<Vec<String>>,
     /// Run missed periods once after downtime instead of only booking them.
     #[serde(default)]
     pub catch_up: Option<bool>,
-    /// `on`, `off`, or `inherit` (inherit = use the global setting).
+    /// `on`, `off`, or `inherit` (inherit uses the default delivery wrapping).
     #[serde(default)]
     pub wrap_response: Option<String>,
-    /// Script to run before the agent; its output is injected into the prompt.
+    /// Path to a script run before the agent; its output is injected into the
+    /// prompt. Must exist (absolute, or relative to the scripts directory). Empty
+    /// string clears on update.
     #[serde(default)]
     pub script: Option<String>,
-    /// Run only the script and deliver its stdout (no agent).
+    /// Run only `script` and deliver its stdout (no agent); requires `script` and
+    /// is mutually exclusive with `monitor`.
     #[serde(default)]
     pub no_agent: Option<bool>,
-    /// Watch a URL (http/https) or a script; the agent runs only when output changes.
+    /// Watch a URL (http/https) or a script path; the agent runs only when output
+    /// changes. Only one source is allowed and a script must exist (absolute, or
+    /// relative to the scripts directory). Mutually exclusive with `no_agent`;
+    /// empty string clears on update.
     #[serde(default)]
     pub monitor: Option<String>,
-    /// Job ids whose latest output is injected as context.
+    /// Job ids/names or `self` whose latest output is injected as context; must
+    /// reference current-channel jobs (or this job/self) and not be ambiguous.
     #[serde(default)]
     pub context_from: Option<Vec<String>>,
     /// Include this job's own previous output in the prompt.
     #[serde(default)]
     pub continuity: Option<bool>,
-    /// Toolset names to enable; omit for all tools, `[]` for none.
+    /// Toolset names to enable. create: omit = all tools, `[]` = no tools. update:
+    /// omit = unchanged, `[]` = no tools (use `clear_enabled_toolsets=true` to
+    /// restore all tools). Valid names: terminal, file, session, skills, memory,
+    /// todo, vision, messaging, cronjob, delegation, clarify.
     #[serde(default)]
     pub enabled_toolsets: Option<Vec<String>>,
-    /// Reset enabled_toolsets to the default (all tools).
+    /// update only: true resets `enabled_toolsets` to unset (all tools), taking
+    /// precedence over `enabled_toolsets`; ignored on other actions.
     #[serde(default)]
     pub clear_enabled_toolsets: Option<bool>,
-    /// Absolute working directory for the run.
+    /// Absolute existing working directory for the run; relative or missing paths
+    /// are rejected. Empty string clears on update.
     #[serde(default)]
     pub workdir: Option<String>,
-    /// IANA timezone for the schedule.
+    /// IANA timezone name for the schedule (e.g. `Asia/Shanghai`); invalid names
+    /// are rejected. Empty string clears on update.
     #[serde(default)]
     pub timezone: Option<String>,
-    /// Create the job paused, or pause it on update.
+    /// create: start paused. update: true pauses, false resumes (clears the pause
+    /// reason and recomputes the next run); omitted keeps the current state.
     #[serde(default)]
     pub paused: Option<bool>,
-    /// Why the job is paused.
+    /// Pause reason (synonym of `reason`): used by create when `paused=true`, by
+    /// update, and by pause.
     #[serde(default)]
     pub paused_reason: Option<String>,
-    /// Pause reason shorthand.
+    /// Synonym of `paused_reason`.
     #[serde(default)]
     pub reason: Option<String>,
-    /// Include completed/disabled jobs in `list` (default true).
+    /// list only: include completed jobs (default true); false keeps only
+    /// scheduled, paused and error jobs.
     #[serde(default)]
     pub include_disabled: Option<bool>,
-    /// `create`/`update`: per-run grace window in minutes (max 1440).
+    /// create/update: per-run grace window in minutes (0-1440); values above 1440
+    /// are rejected.
     #[serde(default)]
     pub grace_minutes: Option<u32>,
-    /// `update`/`resume`: set the next run time (`now` or an ISO timestamp).
+    /// update/resume: set the next run time (`now` or an RFC3339 timestamp); also
+    /// marks the job scheduled and clears the paused state.
     #[serde(default)]
     pub run_at: Option<String>,
-    /// `runs`: how many records to return (1-500, default 20).
+    /// runs only: number of run records to return (default 20, clamped 1-500).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// `incidents`: filter by state (detected/alerted/resolved/closed).
+    /// incidents filter: `detected`, `alerted`, `resolved`, or `closed`; invalid
+    /// values are rejected.
     #[serde(default)]
     pub state: Option<String>,
-    /// `incidents`: close this incident id instead of listing.
+    /// incidents: close (acknowledge) this incident id instead of listing; it
+    /// must belong to a current-channel job.
     #[serde(default)]
     pub incident_id: Option<String>,
-    /// `notepad`: list | get | set | delete (default list).
+    /// notepad: list (default) | get | set | delete.
     #[serde(default)]
     pub notepad_action: Option<String>,
-    /// `notepad` key for get/set/delete.
+    /// notepad get/set/delete: entry key.
     #[serde(default)]
     pub key: Option<String>,
-    /// `notepad` value for set.
+    /// notepad set: entry value.
     #[serde(default)]
     pub value: Option<String>,
 }

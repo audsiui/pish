@@ -88,7 +88,12 @@ fn truncate_summary(
     let footer = match stored {
         Ok(()) => {
             let path = target.display().to_string();
-            let offset = summary[..head_end].matches('\n').count() + 2;
+            let newlines = summary[..head_end].matches('\n').count();
+            let offset = if head_end > 0 && summary.as_bytes().get(head_end) == Some(&b'\n') {
+                newlines + 2
+            } else {
+                newlines + 1
+            };
             result.summary_full_path = Some(path.clone());
             format!(
                 "──────── [SUMMARY TRUNCATED] ────────\nFull subagent output saved to: {path}\nTo read the omitted middle: read_file path=\"{path}\" offset={offset} limit=200\n─────────────────────────────────────"
@@ -201,6 +206,19 @@ mod tests {
         // Head and tail survive: the first and last lines are both present.
         assert!(text.starts_with("line"));
         assert!(text.ends_with("─────"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_line_summary_offsets_to_line_one() {
+        let (paths, root) = test_paths();
+        let full = "x".repeat(10_000);
+        let mut one = result(&full);
+        let text = truncate_summary(&full, &mut one, &paths, 2_000);
+        let path = one.summary_full_path.clone().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), full);
+        assert_eq!(full.lines().count(), 1);
+        assert!(text.contains("offset=1 limit=200"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

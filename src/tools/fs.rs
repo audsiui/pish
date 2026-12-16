@@ -10,31 +10,43 @@ use super::{ToolRuntime, parse_args, result_json};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ReadFileArgs {
-    /// File path, absolute or relative to the workspace.
+    /// File path, absolute or relative to the workspace; must be an existing
+    /// regular file (symlinks to regular files are allowed).
     pub path: String,
-    /// 1-based line number to start at.
+    /// 1-based line number to start at (default 1; values below 1 are treated as
+    /// 1).
     pub offset: Option<usize>,
-    /// Maximum number of lines to return (default 2000, max 5000).
+    /// Maximum number of lines to return (default 2000, clamped 1-5000).
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WriteFileArgs {
-    /// File path, absolute or relative to the workspace.
+    /// File path, absolute or relative to the workspace; creates parent
+    /// directories. Existing files must have been fully read and unmodified
+    /// since.
     pub path: String,
-    /// Full file content.
+    /// Full UTF-8 file content; new files are written as UTF-8, existing files
+    /// keep their encoding (UTF-8/UTF-8 BOM/UTF-16) and line-ending style. Max
+    /// 32 MiB after encoding.
     pub content: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct PatchArgs {
-    /// File path, absolute or relative to the workspace.
+    /// File path, absolute or relative to the workspace; must be an existing
+    /// regular UTF-8/UTF-16 text file (binary and legacy 8-bit encodings are
+    /// refused).
     pub path: String,
-    /// Exact text to replace.
+    /// Exact non-empty text to replace; must exist even when replace_all=true.
+    /// LF/CRLF differences are normalized against the file's line-ending style
+    /// before failing.
     pub old: String,
-    /// Replacement text.
+    /// Replacement text; LF/CRLF are aligned to the file's existing line-ending
+    /// style. The resulting file must stay <=32 MiB.
     pub new: String,
-    /// Replace every occurrence instead of requiring a unique match.
+    /// Replace every occurrence instead of failing when old matches more than
+    /// once (default false).
     pub replace_all: Option<bool>,
 }
 

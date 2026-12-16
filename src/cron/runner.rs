@@ -1050,8 +1050,6 @@ pub enum ResponseKind {
     Failure(String),
 }
 
-const SILENCE_TOKENS: [&str; 4] = ["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"];
-
 pub fn classify_response(text: &str) -> ResponseKind {
     let trimmed = text.trim();
     if let Some(rest) = trimmed.strip_prefix("[CRON_FAILURE]") {
@@ -1062,24 +1060,10 @@ pub fn classify_response(text: &str) -> ResponseKind {
             evidence.to_string()
         });
     }
-    if is_silence(trimmed) {
+    if trimmed == "[SILENT]" {
         return ResponseKind::Silent;
     }
     ResponseKind::Report(trimmed.to_string())
-}
-
-fn is_silence(text: &str) -> bool {
-    let candidates = [
-        text,
-        text.lines().next().unwrap_or(""),
-        text.lines().last().unwrap_or(""),
-    ];
-    candidates.iter().any(|candidate| {
-        let candidate = candidate.trim();
-        SILENCE_TOKENS
-            .iter()
-            .any(|token| candidate.eq_ignore_ascii_case(token))
-    })
 }
 
 fn save_output(
@@ -1120,18 +1104,33 @@ mod tests {
     #[test]
     fn silence_and_failure_markers() {
         assert_eq!(classify_response("[SILENT]"), ResponseKind::Silent);
-        assert_eq!(classify_response("  silent  "), ResponseKind::Silent);
-        assert_eq!(classify_response("NO_REPLY"), ResponseKind::Silent);
-        assert_eq!(classify_response("no reply"), ResponseKind::Silent);
+        assert_eq!(classify_response("  [SILENT]\n"), ResponseKind::Silent);
+        assert_eq!(
+            classify_response("silent"),
+            ResponseKind::Report("silent".to_string()),
+            "silence must be the exact bracketed token"
+        );
+        assert_eq!(
+            classify_response("[silent]"),
+            ResponseKind::Report("[silent]".to_string()),
+            "silence token is case-sensitive"
+        );
+        assert_eq!(
+            classify_response("NO_REPLY"),
+            ResponseKind::Report("NO_REPLY".to_string())
+        );
+        assert_eq!(
+            classify_response("no reply"),
+            ResponseKind::Report("no reply".to_string())
+        );
         assert_eq!(
             classify_response("[SILENT]\nshould not happen"),
-            ResponseKind::Silent,
-            "first line silence token"
+            ResponseKind::Report("[SILENT]\nshould not happen".to_string()),
+            "silence must be the entire response"
         );
         assert_eq!(
             classify_response("all quiet\nNO_REPLY"),
-            ResponseKind::Silent,
-            "last line silence token"
+            ResponseKind::Report("all quiet\nNO_REPLY".to_string())
         );
         assert_eq!(
             classify_response("[CRON_FAILURE]\nboom"),

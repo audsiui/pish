@@ -91,6 +91,68 @@ async fn few_messages_still_compress() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_compaction_note_does_not_claim_session_search() {
+    let server = spawn(vec![stop_stream(&text_stream("short summary"))]).await;
+    let harness = test_harness(server.port, |config| {
+        config.context_window = 1_000;
+        config.compression_threshold = 0.05;
+        config.compression_keep_last_messages = 1;
+    })
+    .await;
+    let store = harness.state.sessions.store().clone();
+    let child = harness
+        .state
+        .sessions
+        .create_kind("m", "system".to_string(), "subagent")
+        .await
+        .unwrap();
+    seed(&child, &store, "user", "hello").await;
+    seed(&child, &store, "assistant", &"x".repeat(20_000)).await;
+    seed(&child, &store, "assistant", "done").await;
+
+    let (events, _rx) = crate::turn::turn_events();
+    let history = child.messages_snapshot();
+    let tokens = budget_tokens(
+        child.usage_anchor().as_ref(),
+        &history,
+        &child.system_prompt(),
+        0,
+    );
+    let outcome = maybe_compress(CompressionRequest {
+        state: &harness.state,
+        session: &child,
+        cancel: &CancellationToken::new(),
+        phase: CompactionPhase::Manual,
+        force: true,
+        attempt: 0,
+        max_attempts: 3,
+        tokens,
+        history: &history,
+        tool_tokens: 0,
+        events: &events,
+        turn_id: None,
+    })
+    .await
+    .expect("compress");
+    assert!(
+        outcome.compressed,
+        "subagent messages must compress: {outcome:?}"
+    );
+    let summary = child
+        .messages_snapshot()
+        .into_iter()
+        .find(|message| message.role == "summary")
+        .expect("subagent summary");
+    assert!(summary.content.contains("archived"), "{}", summary.content);
+    assert!(
+        !summary.content.contains("session_search"),
+        "subagent summary must not advertise session_search: {}",
+        summary.content
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn second_compaction_updates_the_previous_summary() {
     let server = spawn(vec![
         stop_stream(&text_stream("## Goal\nfirst checkpoint")),
@@ -143,6 +205,18 @@ async fn second_compaction_updates_the_previous_summary() {
         first_request.contains("## Completed Actions"),
         "{first_request}"
     );
+    assert!(
+        !first_request.contains("previous summary"),
+        "a first compaction has no previous summary to preserve: {first_request}"
+    );
+    assert!(
+        first_request.contains("starting at 1"),
+        "first compaction must number actions from 1: {first_request}"
+    );
+    assert!(
+        first_request.contains("Target ~"),
+        "the summary request must carry a token target: {first_request}"
+    );
 
     seed(&harness.session, &store, "user", "second request").await;
     seed(&harness.session, &store, "assistant", &"y".repeat(20_000)).await;
@@ -183,6 +257,15 @@ async fn second_compaction_updates_the_previous_summary() {
     assert!(
         second_request.contains("first checkpoint"),
         "the previous checkpoint must be carried forward: {second_request}"
+    );
+    assert!(
+        second_request
+            .contains("Preserve all still-relevant information from the previous summary"),
+        "{second_request}"
+    );
+    assert!(
+        second_request.contains("continue numbered actions"),
+        "{second_request}"
     );
     let summaries: Vec<_> = harness
         .session
@@ -654,7 +737,7 @@ async fn manual_compact_returns_immediately() {
     let server = spawn(vec![stop_stream(&text_stream("summary"))]).await;
     let harness = test_harness(server.port, |config| {
         config.context_window = 200_000;
-        config.compression_threshold = 0.05;
+        config.compression_threshold = 0.10;
         config.compression_keep_last_messages = 1;
     })
     .await;
@@ -714,7 +797,7 @@ async fn manual_compact_timeout_cancels_and_emits_timeout() {
     let port = hanging_provider().await;
     let harness = test_harness(port, |config| {
         config.context_window = 200_000;
-        config.compression_threshold = 0.05;
+        config.compression_threshold = 0.10;
         config.compression_keep_last_messages = 1;
         config.compression_timeout_seconds = 1;
     })
@@ -749,7 +832,7 @@ async fn manual_compact_cancel_emits_cancelled_without_cooldown() {
     let port = hanging_provider().await;
     let harness = test_harness(port, |config| {
         config.context_window = 200_000;
-        config.compression_threshold = 0.05;
+        config.compression_threshold = 0.10;
         config.compression_keep_last_messages = 1;
         config.compression_timeout_seconds = 10;
     })
@@ -786,7 +869,7 @@ async fn automatic_compaction_timeout_continues_without_compression() {
     let port = hanging_provider().await;
     let harness = test_harness(port, |config| {
         config.context_window = 200_000;
-        config.compression_threshold = 0.05;
+        config.compression_threshold = 0.10;
         config.compression_keep_last_messages = 1;
         config.compression_timeout_seconds = 1;
     })
@@ -837,6 +920,30 @@ async fn automatic_compaction_timeout_continues_without_compression() {
     }
     assert!(saw_timeout, "timeout event missing");
     harness.cleanup();
+}
+
+#[test]
+fn summary_source_only_preserves_an_existing_summary() {
+    let first = super::compress::summary_source(None, "TURNS", 1234);
+    assert!(first.starts_with("TURNS TO SUMMARIZE:"), "{first}");
+    assert!(!first.contains("previous summary"), "{first}");
+    assert!(first.contains("starting at 1"), "{first}");
+    assert!(first.contains("Target ~1234 tokens"), "{first}");
+
+    let follow_up = super::compress::summary_source(Some("OLD"), "NEW", 1234);
+    assert!(
+        follow_up.starts_with("PREVIOUS SUMMARY:\nOLD\n\nNEW TURNS TO INCORPORATE:\nNEW"),
+        "{follow_up}"
+    );
+    assert!(
+        follow_up.contains("Preserve all still-relevant information from the previous summary"),
+        "{follow_up}"
+    );
+    assert!(
+        follow_up.contains("continue numbered actions"),
+        "{follow_up}"
+    );
+    assert!(follow_up.contains("Target ~1234 tokens"), "{follow_up}");
 }
 
 #[test]

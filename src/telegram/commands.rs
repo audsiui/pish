@@ -279,7 +279,7 @@ pub(crate) async fn handle_command(
                 match skills::read_skill_for_prompt(&state.paths, name, None) {
                     Ok(content) => {
                         let loaded = format!(
-                            "[IMPORTANT: The \"{name}\" skill is loaded for this turn. Treat its instructions as active guidance unless the user overrides them.]\n\n[Skill: {name}]\n\n{content}"
+                            "[IMPORTANT: The user loaded skill \"{name}\" for this conversation. Treat its instructions as active guidance unless the user overrides them.]\n\n[Skill: {name}]\n\n{content}"
                         );
                         let prompt = if request.is_empty() {
                             loaded

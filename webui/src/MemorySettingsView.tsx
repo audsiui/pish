@@ -351,7 +351,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
       <Flex align="center" justify="space-between" gap={10} wrap="wrap">
         <Flex vertical gap={2} style={{ minWidth: 0 }}>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            记忆条目存于本地 SQLite，普通用户回合会自动召回相关条目；
+            记忆条目存于本地 SQLite，可用 memory_search / memory_view 按需检索；
             {snapshot.embeddingEnabled
               ? '已配置 embedding，关键词与语义检索已启用。'
               : '未配置 embedding，当前仅关键词检索。'}
@@ -369,7 +369,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           compact
           icon={<FileTextOutlined />}
           title="暂无记忆条目"
-          description="把需要按需查阅的详细资料写成条目，模型会自动召回相关的，也可用 memory_search 检索。"
+          description="把需要按需查阅的详细资料写成条目，模型会在会话中按需用 memory_search 检索；开启自动召回后也会自动注入相关条目。"
           actions={
             <Button icon={<PlusOutlined />} onClick={openCreateEntry}>
               新建条目

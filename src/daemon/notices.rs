@@ -200,7 +200,7 @@ pub(crate) fn format_notice_batch(notices: &[SessionNotice]) -> String {
         return bodies[0].to_string();
     }
     format!(
-        "[IMPORTANT: {} 个后台任务已完成。请把这些结果作为一个批次处理，保留失败和可执行的输出。]\n\n{}",
+        "[后台任务结果：共 {} 项，全部已结束，可能包含失败或未完成项。逐项核对状态/错误信息，保留关键输出并跟进失败项。]\n\n{}",
         bodies.len(),
         bodies.join("\n\n")
     )
