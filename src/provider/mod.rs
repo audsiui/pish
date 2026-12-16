@@ -3,6 +3,9 @@ mod errors;
 mod messages;
 mod types;
 
+pub(crate) const CLIENT_ID_HEADER: &str = "X-Pish-Client";
+pub(crate) const CLIENT_ID: &str = concat!("pish/", env!("CARGO_PKG_VERSION"));
+
 #[cfg(test)]
 mod tests;
 

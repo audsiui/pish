@@ -20,6 +20,7 @@ use super::types::{
     AssistantTurn, PartialCall, ToolCall, apply_delta, convert_finish_reason, tool_arguments_valid,
     usage_from_openai, uses_max_completion_tokens,
 };
+use super::{CLIENT_ID, CLIENT_ID_HEADER};
 
 const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -38,6 +39,8 @@ impl Provider {
     pub fn new(config: &Config, model: &str) -> Self {
         let mut client = Client::new(config.api_key.clone());
         client.set_base_url(config.api_base.trim_end_matches('/'));
+        client.add_header(CLIENT_ID_HEADER, CLIENT_ID);
+        client.add_header("User-Agent", CLIENT_ID);
         Self {
             client,
             model: model.to_string(),

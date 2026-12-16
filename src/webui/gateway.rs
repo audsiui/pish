@@ -609,11 +609,16 @@ async fn list_models(state: &Arc<AppState>) -> Result<Value, GatewayError> {
     let mut models = Vec::new();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
+        .user_agent(crate::provider::CLIENT_ID)
         .build()
         .map_err(internal_error)?;
     match client
         .get(&url)
         .bearer_auth(&state.config.api_key)
+        .header(
+            crate::provider::CLIENT_ID_HEADER,
+            crate::provider::CLIENT_ID,
+        )
         .send()
         .await
     {

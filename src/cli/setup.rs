@@ -335,8 +335,17 @@ pub(crate) fn fetch_models(rt: &Runtime, api_base: &str, api_key: &str) -> Resul
     let body = rt.block_on(async {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .user_agent(crate::provider::CLIENT_ID)
             .build()?;
-        let response = client.get(&url).bearer_auth(api_key).send().await?;
+        let response = client
+            .get(&url)
+            .bearer_auth(api_key)
+            .header(
+                crate::provider::CLIENT_ID_HEADER,
+                crate::provider::CLIENT_ID,
+            )
+            .send()
+            .await?;
         let status = response.status();
         if !status.is_success() {
             bail!("HTTP {status}");

@@ -190,6 +190,21 @@ async fn stream_retries_without_stream_options_and_keeps_usage() {
     let second = rx.recv().await.unwrap();
     assert!(first.contains("\"stream_options\""), "{first}");
     assert!(!second.contains("\"stream_options\""), "{second}");
+    let client_id = format!("pish/{}", env!("CARGO_PKG_VERSION"));
+    for request in [&first, &second] {
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains(&format!(
+                "x-pish-client: {}",
+                client_id.to_ascii_lowercase()
+            )),
+            "missing client identifier header: {request}"
+        );
+        assert!(
+            lower.contains(&format!("user-agent: {}", client_id.to_ascii_lowercase())),
+            "missing client user agent: {request}"
+        );
+    }
 }
 
 #[tokio::test]
