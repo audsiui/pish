@@ -177,4 +177,8 @@ impl Session {
         state.activity = SessionActivity::Deleted;
         true
     }
+
+    pub fn is_deleted(&self) -> bool {
+        self.state.lock().expect("lock poisoned").activity == SessionActivity::Deleted
+    }
 }

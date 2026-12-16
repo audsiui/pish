@@ -92,6 +92,16 @@ pub(super) async fn run_review_task(input: ReviewInput) {
     if !actions.is_empty() {
         let summary = format_review_summary(&actions);
         input.session.record_review_summary(summary.clone());
+        if let Err(err) = input
+            .state
+            .sessions
+            .store()
+            .set_review_summary(&input.session.id, &summary)
+            .await
+        {
+            log::warn!("保存自审摘要失败: {err:#}");
+        }
+        publish_review_summary(&input.state, &input.session, &summary).await;
         let state = input.state.clone();
         let origin = input.origin.clone();
         // Display-only: never hold the review slot (or `/delete`) on a network
@@ -100,6 +110,31 @@ pub(super) async fn run_review_task(input: ReviewInput) {
             crate::daemon::deliver_review_summary(&state, origin.as_ref(), &summary).await;
         });
     }
+}
+
+/// Push a display-only system message into an open WebUI conversation after a
+/// review wrote something. Other origins have no per-conversation stream;
+/// Telegram receives the summary through `deliver_review_summary`.
+async fn publish_review_summary(
+    state: &crate::daemon::AppState,
+    session: &crate::session::Session,
+    summary: &str,
+) {
+    let info = session.info();
+    if !crate::channel::is_webui_conversation(&info.channel, &info.kind) || session.is_deleted() {
+        return;
+    }
+    let message = crate::webui::view::system_message(
+        format!("后台自审\n\n{summary}"),
+        crate::webui::protocol::NoticeTone::Info,
+    );
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            crate::webui::protocol::ConversationEvent::SystemMessage { message },
+        )
+        .await;
 }
 
 async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::Result<()> {

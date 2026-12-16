@@ -66,7 +66,7 @@ impl Session {
             pending_clarify: Mutex::new(None),
             clarify_available: std::sync::atomic::AtomicBool::new(false),
             review: Mutex::new(None),
-            last_review_summary: Mutex::new(None),
+            last_review_summary: Mutex::new(row.review_last_summary.clone()),
             read_files: Mutex::new(HashMap::new()),
             compression_failures: Mutex::new(compression_failures),
             compression_cooldown_until: Mutex::new(compression_cooldown_until),

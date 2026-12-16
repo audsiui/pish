@@ -53,6 +53,8 @@ pub struct SessionRow {
     pub last_seq: i64,
     pub cron_job_id: Option<String>,
     pub cron_run_id: Option<String>,
+    /// Most recent background-review summary; `None` until a review wrote something.
+    pub review_last_summary: Option<String>,
 }
 
 /// Lightweight row for the WebUI conversation picker. `preview` is a bounded

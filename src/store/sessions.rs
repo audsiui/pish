@@ -93,7 +93,7 @@ impl Store {
                     reasoning_effort, usage_anchor_json,
                     COALESCE((SELECT MAX(seq) FROM messages
                               WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq,
-                    cron_job_id, cron_run_id
+                    cron_job_id, cron_run_id, review_last_summary
              FROM sessions WHERE id = ?",
         )
         .bind(id)
@@ -119,7 +119,7 @@ impl Store {
                     reasoning_effort, usage_anchor_json,
                     COALESCE((SELECT MAX(seq) FROM messages
                               WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq,
-                    cron_job_id, cron_run_id
+                    cron_job_id, cron_run_id, review_last_summary
              FROM sessions
              WHERE kind <> 'subagent' AND (? = 1 OR kind <> 'cron')
              ORDER BY updated_at DESC LIMIT ?",
@@ -184,7 +184,7 @@ impl Store {
                     reasoning_effort, usage_anchor_json,
                     COALESCE((SELECT MAX(seq) FROM messages
                               WHERE session_id = sessions.id AND archived = 0), 0) AS last_seq,
-                    cron_job_id, cron_run_id
+                    cron_job_id, cron_run_id, review_last_summary
              FROM sessions
              WHERE kind <> 'subagent' AND (? = 1 OR kind <> 'cron') AND channel = ?
              ORDER BY updated_at DESC LIMIT ?",
@@ -370,6 +370,17 @@ impl Store {
         sqlx::query("UPDATE sessions SET model = ?, updated_at = ? WHERE id = ?")
             .bind(model)
             .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Persist the most recent background-review summary. `updated_at` is
+    /// intentionally untouched: a review is not a conversation activity.
+    pub async fn set_review_summary(&self, id: &str, summary: &str) -> Result<()> {
+        sqlx::query("UPDATE sessions SET review_last_summary = ? WHERE id = ?")
+            .bind(summary)
             .bind(id)
             .execute(&self.pool)
             .await?;

@@ -20,6 +20,7 @@ use crate::turn_loop::test_support::{
     usage_chunk,
 };
 use crate::turn_loop::{TurnOptions, TurnStatus};
+use crate::webui::protocol::ConversationEvent;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -353,12 +354,70 @@ async fn review_records_summary_and_memory_write() {
         harness.session.last_review_summary().as_deref(),
         Some("[自审] 记忆 新增 1 条")
     );
+    let row = harness
+        .state
+        .sessions
+        .store()
+        .get_session(&harness.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.review_last_summary.as_deref(),
+        Some("[自审] 记忆 新增 1 条")
+    );
     let memory =
         std::fs::read_to_string(harness.state.paths.memories.join("MEMORY.md")).unwrap_or_default();
     assert!(memory.contains("review-wrote-this"), "{memory:?}");
     let info = harness.session.info();
     assert_eq!(info.prompt_tokens, 30, "{info:?}");
     assert_eq!(info.completion_tokens, 12, "{info:?}");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_review_pushes_summary_system_message() {
+    let args = serde_json::json!({
+        "target": "memory",
+        "operations": [{"action": "add", "content": "webui-review-summary"}]
+    })
+    .to_string();
+    let server = spawn(vec![
+        stop_stream(&text_stream("done")),
+        stop_stream(&tool_call_stream("memory", &args)),
+        stop_stream(&text_stream("saved")),
+    ])
+    .await;
+    let harness = harness(server.port, |config| {
+        config.memory.nudge_interval = 1;
+        config.skills.creation_nudge_interval = 0;
+    })
+    .await;
+    let session = harness
+        .state
+        .sessions
+        .create_with_preset_channel("m", "system".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let before = harness.state.webui.subscribe_cursor(&session.id, None).0;
+    let (outcome, _) = harness.run_on_text(session.clone(), "hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    tokio::time::timeout(Duration::from_secs(5), session.wait_review_done())
+        .await
+        .expect("review did not finish");
+    let (_, replay, gap) = harness
+        .state
+        .webui
+        .subscribe_cursor(&session.id, Some(before));
+    assert!(!gap);
+    assert!(
+        replay.iter().any(|entry| matches!(
+            &entry.event,
+            ConversationEvent::SystemMessage { message }
+                if message.text.contains("[自审] 记忆 新增 1 条")
+        )),
+        "{replay:?}"
+    );
     harness.cleanup();
 }
 

@@ -34,6 +34,14 @@ function parseNotice(text: string, tone?: NoticeTone | null): ParsedNotice {
       icon: <FileTextOutlined />,
     };
   }
+  const reviewPrefix = '后台自审\n\n';
+  if (text.startsWith(reviewPrefix)) {
+    return {
+      title: '后台自审',
+      body: text.slice(reviewPrefix.length),
+      icon: <InfoCircleOutlined />,
+    };
+  }
   if (tone === 'error') {
     return { title: '错误', body: text, icon: <WarningOutlined /> };
   }

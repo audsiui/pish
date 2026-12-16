@@ -1464,6 +1464,30 @@ async fn webui_conversation_snapshot_and_events_carry_todos() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn webui_session_resume_loads_persisted_review_summary() {
+    let dir = temp_webui_dir("review");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let sid = "resume-review";
+    let store = state.sessions.store();
+    store
+        .create_session_with_kind_channel(sid, "Review", "m", "sys", "user", "webui")
+        .await
+        .unwrap();
+    store
+        .set_review_summary(sid, "[自审] 技能 foo 更新")
+        .await
+        .unwrap();
+    let resumed = state.sessions.resume(sid).await.unwrap();
+    assert_eq!(
+        resumed.last_review_summary().as_deref(),
+        Some("[自审] 技能 foo 更新")
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn history_parses_rich_clarify_choices() {
     let assistant = MessageRow {
