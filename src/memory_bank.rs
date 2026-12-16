@@ -101,7 +101,8 @@ static EMBED_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 /// Independent OpenAI-compatible embeddings endpoint for the memory bank.
-/// All three fields must be set for semantic recall to turn on; an incomplete
+/// `api_base` is the complete embeddings URL (nothing is appended). All three
+/// required fields must be set for semantic recall to turn on; an incomplete
 /// configuration degrades to keyword-only search instead of failing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddingSettings {
@@ -129,8 +130,9 @@ impl EmbeddingSettings {
     }
 }
 
-/// Optional OpenAI/Jina/Cohere-compatible `/rerank` endpoint used to reorder
-/// hybrid candidates before they reach the prompt or tool result.
+/// Optional OpenAI/Jina/Cohere-compatible rerank endpoint used to reorder
+/// hybrid candidates before they reach the prompt or tool result. `api_base`
+/// is the complete rerank URL; nothing is appended.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RerankSettings {
     #[serde(default)]
@@ -1235,7 +1237,7 @@ async fn rerank_request(
     documents: &[String],
     top_n: usize,
 ) -> Result<Vec<(usize, f64)>> {
-    let url = format!("{}/rerank", settings.api_base.trim().trim_end_matches('/'));
+    let url = settings.api_base.trim().trim_end_matches('/').to_string();
     let body = json!({
         "model": settings.model.trim(),
         "query": query,
@@ -1651,8 +1653,9 @@ fn strip_frontmatter(text: &str) -> &str {
     text
 }
 
-/// OpenAI-compatible `/embeddings` call. `inputs` maps 1:1 to the returned
-/// vectors (sorted by the response `index` when present).
+/// OpenAI-compatible embeddings call. `api_base` is the complete endpoint URL.
+/// `inputs` maps 1:1 to the returned vectors (sorted by the response `index`
+/// when present).
 async fn embed_texts(settings: &EmbeddingSettings, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
     if !settings.enabled() {
         bail!("embedding 未配置");
@@ -1660,10 +1663,7 @@ async fn embed_texts(settings: &EmbeddingSettings, inputs: &[String]) -> Result<
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
-    let url = format!(
-        "{}/embeddings",
-        settings.api_base.trim().trim_end_matches('/')
-    );
+    let url = settings.api_base.trim().trim_end_matches('/').to_string();
     let mut body = json!({
         "model": settings.model.trim(),
         "input": inputs,
@@ -1989,7 +1989,7 @@ mod tests {
             .await
             .unwrap();
         let settings = EmbeddingSettings {
-            api_base: format!("http://127.0.0.1:{port}/v1"),
+            api_base: format!("http://127.0.0.1:{port}/v1/embeddings"),
             api_key: "test".to_string(),
             model: "fake-embed".to_string(),
             dimensions: None,
@@ -2106,7 +2106,7 @@ mod tests {
                                 .collect();
                             ("200 OK", json!({"results": results}).to_string())
                         }
-                    } else {
+                    } else if path.ends_with("/embeddings") {
                         let inputs: Vec<String> = match value.get("input") {
                             Some(Value::String(text)) => vec![text.clone()],
                             Some(Value::Array(items)) => items
@@ -2146,6 +2146,8 @@ mod tests {
                             })
                             .collect();
                         ("200 OK", json!({"data": data}).to_string())
+                    } else {
+                        ("404 Not Found", "not found".to_string())
                     };
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -2175,7 +2177,7 @@ mod tests {
             .await
             .unwrap();
         let mut settings = EmbeddingSettings {
-            api_base: format!("http://127.0.0.1:{port}/v1"),
+            api_base: format!("http://127.0.0.1:{port}/v1/embeddings"),
             api_key: "test".to_string(),
             model: "fake-embed".to_string(),
             dimensions: Some(4),
@@ -2269,7 +2271,7 @@ mod tests {
             .unwrap();
         let embedding = EmbeddingSettings::default();
         let mut rerank = RerankSettings {
-            api_base: format!("http://127.0.0.1:{port}/v1"),
+            api_base: format!("http://127.0.0.1:{port}/v1/reranks"),
             api_key: "test".to_string(),
             model: "fake-rerank".to_string(),
         };

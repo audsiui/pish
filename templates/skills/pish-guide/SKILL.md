@@ -106,9 +106,9 @@ pish restart
 | 配置项 | 含义 |
 |---|---|
 | `memory.nudge_interval` | 每 N 个完成回合提醒复盘记忆，0 关闭 |
-| `memory.embedding.api_base` / `api_key` / `model` | 记忆库语义检索的独立 OpenAI 兼容 embedding 端点；三项齐全才启用，否则只用关键词检索 |
+| `memory.embedding.api_base` / `api_key` / `model` | 记忆库语义检索的独立 embedding 端点；`api_base` 必须填完整 POST 地址（如 `https://host/v1/embeddings`，不会自动补路径）；三项齐全才启用，否则只用关键词检索 |
 | `memory.embedding.dimensions` | 可选输出维度（1–16384）；填写后随请求发送并校验返回维度，留空由模型决定；同模型维度变化会自动重嵌入 |
-| `memory.rerank.api_base` / `api_key` / `model` | 可选的 rerank 端点（兼容 `/rerank` 且请求体为 `query` + `documents` + `top_n` 的 Cohere/Jina 风格）；三项齐全才启用，失败或超时回退融合排序 |
+| `memory.rerank.api_base` / `api_key` / `model` | 可选的 rerank 端点（兼容 `/rerank` 或 `/reranks` 响应的 Cohere/Jina 风格）；`api_base` 必须填完整 POST 地址（如 `https://host/v1/reranks`，不会自动补路径）；三项齐全才启用，失败或超时回退融合排序 |
 | `skills.index_desc_limit` | 技能索引描述字符上限 |
 | `skills.auto_load` | 启用 skills 工具集的会话自动全文注入的技能名列表 |
 | `skills.creation_nudge_interval` | 每 N 次工具迭代提醒沉淀技能，0 关闭 |

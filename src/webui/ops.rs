@@ -528,7 +528,7 @@ const FIELDS: &[FieldSpec] = &[
         "memory.embedding.api_base",
         "memory",
         "Embedding API Base URL",
-        "OpenAI 兼容的 /embeddings 接口地址；需同时填写 api_key 和模型才会启用语义召回，否则只用关键词检索。"
+        "完整 POST 地址（OpenAI 兼容 /embeddings 接口，如 https://host/v1/embeddings，不会自动补路径）；需同时填写 api_key 和模型才会启用语义召回，否则只用关键词检索。"
     ),
     field!(
         Secret,
@@ -559,7 +559,7 @@ const FIELDS: &[FieldSpec] = &[
         "memory.rerank.api_base",
         "memory",
         "Rerank API Base URL",
-        "兼容 /rerank 且请求体为 query + documents + top_n 的重排序接口地址（Cohere/Jina 风格）；三项齐全才启用重排序。"
+        "完整 POST 地址（兼容 /rerank 或 /reranks 响应的 Cohere/Jina 风格接口，如 https://host/v1/reranks，不会自动补路径）；三项齐全才启用重排序。"
     ),
     field!(
         Secret,
