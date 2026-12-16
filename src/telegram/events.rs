@@ -264,7 +264,10 @@ pub(crate) async fn telegram_events(
                 if let Some(reaction) = terminal_reaction(&event)
                     && state.config.telegram.reactions
                 {
-                    set_reaction(&bot, chat_id, trigger, reaction).await;
+                    let reaction_bot = bot.clone();
+                    tokio::spawn(async move {
+                        set_reaction(&reaction_bot, chat_id, trigger, reaction).await;
+                    });
                 }
                 // The status line follows every event, including the ones the
                 // match below only forwards to the prose buffer.
@@ -277,6 +280,7 @@ pub(crate) async fn telegram_events(
                         if let Err(err) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
                             log::debug!("telegram typing failed: {err}");
                         }
+                        typing.reset();
                         progress =
                             Some(start_progress(&state, &bot, chat_id, trigger, &session).await);
                     }
@@ -408,6 +412,7 @@ pub(crate) async fn telegram_events(
                             .await;
                         }
                         started = true;
+                        typing.reset();
                         // The turn resumes after an answer, skip or timeout.
                         // A cancellation is followed by an interruption, so it
                         // must not leave a fresh "thinking" message behind.

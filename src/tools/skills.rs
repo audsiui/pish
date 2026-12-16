@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use super::{ToolRuntime, parse_args, result_json};
 use crate::paths::PishPaths;
@@ -527,14 +528,46 @@ fn collect_linked(
     }
 }
 
+#[derive(Clone)]
+struct CachedFront {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    front: SkillFront,
+}
+
+static FRONT_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedFront>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn read_front(dir: &Path) -> Option<SkillFront> {
     let path = dir.join("SKILL.md");
     let metadata = std::fs::metadata(&path).ok()?;
     if metadata.len() > MAX_SKILL_BYTES as u64 {
         return None;
     }
+    let modified = metadata.modified().ok();
+    let len = metadata.len();
+    if modified.is_some() {
+        let cache = FRONT_CACHE.lock().expect("lock poisoned");
+        if let Some(cached) = cache.get(&path)
+            && cached.modified == modified
+            && cached.len == len
+        {
+            return Some(cached.front.clone());
+        }
+    }
     let text = std::fs::read_to_string(&path).ok()?;
-    Some(parse_frontmatter(&text))
+    let front = parse_frontmatter(&text);
+    if modified.is_some() {
+        FRONT_CACHE.lock().expect("lock poisoned").insert(
+            path,
+            CachedFront {
+                modified,
+                len,
+                front: front.clone(),
+            },
+        );
+    }
+    Some(front)
 }
 
 fn category_of(paths: &PishPaths, dir: &Path) -> String {

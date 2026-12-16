@@ -221,7 +221,7 @@ impl Session {
             let mut cache = self.image_cache.lock().expect("lock poisoned");
             let mut slot = 0usize;
             for row in history {
-                let count = crate::attachments::count_images(row.attachments_json.as_deref());
+                let count = row.resolved_image_count();
                 if count == 0 {
                     continue;
                 }

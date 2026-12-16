@@ -1127,6 +1127,277 @@ async fn webui_settings_snapshot_and_update_are_validated_and_masked() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn webui_memory_and_refs_management_roundtrip() {
+    let dir = temp_webui_dir("memory-manage");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let mut conn = gateway::ConnState::default();
+
+    let snapshot = gateway::handle_request(&state, &mut conn, "memory.get", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot["memory"]["limit"], 2200);
+    assert_eq!(snapshot["user"]["limit"], 1375);
+    assert_eq!(snapshot["memory"]["entries"], serde_json::json!([]));
+
+    let saved = gateway::handle_request(
+        &state,
+        &mut conn,
+        "memory.save",
+        serde_json::json!({"target": "memory", "entries": ["alpha", "beta", "alpha"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        saved["memory"]["entries"],
+        serde_json::json!(["alpha", "beta"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.paths.memories.join("MEMORY.md")).unwrap(),
+        "alpha\n§\nbeta"
+    );
+
+    let saved = gateway::handle_request(
+        &state,
+        &mut conn,
+        "memory.save",
+        serde_json::json!({"target": "user", "entries": ["用户偏好简洁"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        saved["user"]["entries"],
+        serde_json::json!(["用户偏好简洁"])
+    );
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "memory.save",
+        serde_json::json!({"target": "memory", "entries": ["x".repeat(2300)]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(
+        std::fs::read_to_string(state.paths.memories.join("MEMORY.md")).unwrap(),
+        "alpha\n§\nbeta",
+        "an over-budget save must leave the store untouched"
+    );
+
+    // Clearing snapshots the previous content.
+    let cleared = gateway::handle_request(
+        &state,
+        &mut conn,
+        "memory.save",
+        serde_json::json!({"target": "memory", "entries": []}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared["memory"]["entries"], serde_json::json!([]));
+    let backups = std::fs::read_dir(&state.paths.memories)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains("MEMORY.md.bak.")
+        })
+        .count();
+    assert_eq!(backups, 1);
+
+    let saved = gateway::handle_request(
+        &state,
+        &mut conn,
+        "memory.ref.save",
+        serde_json::json!({
+            "name": "deploy",
+            "description": "发布流程",
+            "content": "先跑测试，再发布。"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["refs"][0]["name"], "deploy");
+    assert_eq!(saved["refs"][0]["description"], "发布流程");
+    assert!(saved["refs"][0]["bytes"].as_u64().unwrap() > 0);
+
+    let detail = gateway::handle_request(
+        &state,
+        &mut conn,
+        "memory.ref.get",
+        serde_json::json!({"name": "deploy"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["description"], "发布流程");
+    assert_eq!(detail["content"], "先跑测试，再发布。");
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "memory.ref.save",
+        serde_json::json!({"name": "../escape", "description": "x", "content": "y"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+
+    let deleted = gateway::handle_request(
+        &state,
+        &mut conn,
+        "memory.ref.delete",
+        serde_json::json!({"name": "deploy"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted["refs"], serde_json::json!([]));
+    assert!(!state.paths.memory_refs().join("deploy.md").exists());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_preset_management_roundtrip() {
+    let dir = temp_webui_dir("preset-manage");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    state.config.save(&state.paths).unwrap();
+    let mut conn = gateway::ConnState::default();
+
+    let saved = gateway::handle_request(
+        &state,
+        &mut conn,
+        "preset.save",
+        serde_json::json!({
+            "name": "demo",
+            "messages": [
+                {"role": "user", "content": "你好"},
+                {"role": "assistant", "content": "你好，我是 pish。", "reasoning": "直接回应"}
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    let find_preset = |result: &serde_json::Value, name: &str| {
+        result["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|preset| preset["name"] == name)
+            .cloned()
+    };
+    let demo = find_preset(&saved, "demo").expect("demo preset listed");
+    assert_eq!(demo["messageCount"], 2);
+    assert_eq!(demo["active"], false);
+    assert!(find_preset(&saved, "default").is_some());
+    assert_eq!(saved["active"], "default");
+    assert_eq!(saved["restartRequired"], false);
+
+    let detail = gateway::handle_request(
+        &state,
+        &mut conn,
+        "preset.get",
+        serde_json::json!({"name": "demo"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["messages"][1]["reasoning"], "直接回应");
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "preset.save",
+        serde_json::json!({
+            "name": "bad",
+            "messages": [{"role": "user", "content": "只有用户消息"}]
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert!(!state.paths.home.join("presets/bad.json").exists());
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "preset.save",
+        serde_json::json!({
+            "name": "../escape",
+            "messages": [
+                {"role": "user", "content": "a"},
+                {"role": "assistant", "content": "b"}
+            ]
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+
+    let activated = gateway::handle_request(
+        &state,
+        &mut conn,
+        "preset.activate",
+        serde_json::json!({"name": "demo"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(activated["active"], "demo");
+    assert_eq!(activated["restartRequired"], true);
+    assert_eq!(find_preset(&activated, "demo").unwrap()["active"], true);
+    assert_eq!(
+        crate::config::Config::load_raw(&state.paths)
+            .unwrap()
+            .preset,
+        "demo"
+    );
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "preset.delete",
+        serde_json::json!({"name": "demo"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert!(error.message.contains("当前激活"));
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "preset.activate",
+        serde_json::json!({"name": "missing"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+
+    let deactivated = gateway::handle_request(
+        &state,
+        &mut conn,
+        "preset.activate",
+        serde_json::json!({"name": ""}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deactivated["active"], "");
+    let deleted = gateway::handle_request(
+        &state,
+        &mut conn,
+        "preset.delete",
+        serde_json::json!({"name": "demo"}),
+    )
+    .await
+    .unwrap();
+    assert!(find_preset(&deleted, "demo").is_none());
+    assert!(find_preset(&deleted, "default").is_some());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn collect_leaf_paths(value: &serde_json::Value, prefix: &mut String, out: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(map) => {

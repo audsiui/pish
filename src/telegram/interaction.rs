@@ -176,8 +176,8 @@ pub async fn handle_callback(
             }
             Ok(target) => match switch_session(&state, &route, target).await {
                 Ok(text) => {
-                    edit_card(&bot, chat_id, message_id, &text, None).await;
                     let _ = bot.answer_callback_query(query.id).text("已恢复").await;
+                    edit_card(&bot, chat_id, message_id, &text, None).await;
                 }
                 Err(err) => {
                     let _ = bot
@@ -240,11 +240,11 @@ async fn expired(
     message_id: MessageId,
     text: &str,
 ) {
-    edit_card(bot, chat_id, message_id, text, None).await;
     let _ = bot
         .answer_callback_query(query.id.clone())
         .text("按钮已过期，请重新执行命令")
         .await;
+    edit_card(bot, chat_id, message_id, text, None).await;
 }
 
 async fn edit_card(
@@ -465,13 +465,13 @@ async fn handle_clarify_callback(
         ClarifyAction::Toggle(index) => match session.toggle_clarify(clarify_id, index) {
             Ok(_) => match session.pending_clarify_info() {
                 Some(updated) => {
+                    toast(bot, query, "已更新选择").await;
                     if let Some(markup) = clarify_keyboard(session_id, clarify_id, &updated) {
                         let _ = bot
                             .edit_message_reply_markup(chat_id, _message_id)
                             .reply_markup(markup)
                             .await;
                     }
-                    toast(bot, query, "已更新选择").await;
                 }
                 // Answered by a typed reply in the same instant: still answer
                 // the query, or the button spins until the client gives up.
@@ -493,6 +493,7 @@ async fn handle_clarify_callback(
         }
         ClarifyAction::Other => {
             if session.await_clarify_text(clarify_id).is_ok() {
+                toast(bot, query, "请发送文本").await;
                 edit_card(
                     bot,
                     chat_id,
@@ -501,7 +502,6 @@ async fn handle_clarify_callback(
                     None,
                 )
                 .await;
-                toast(bot, query, "请发送文本").await;
             } else {
                 toast(bot, query, "这个提问已结束").await;
             }

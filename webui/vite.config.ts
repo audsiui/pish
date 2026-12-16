@@ -6,6 +6,11 @@ const backend = process.env.PISH_WEBUI_URL ?? 'http://127.0.0.1:8787'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
+  build: {
+    // The shared React + antd runtime is one cacheable chunk (~393 kB gzip);
+    // Cron/Settings/Subagent views are split into lazy chunks.
+    chunkSizeWarningLimit: 1500,
+  },
   server: {
     cors: false,
     proxy: {

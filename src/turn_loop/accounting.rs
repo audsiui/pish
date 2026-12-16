@@ -34,7 +34,7 @@ pub(crate) async fn budget_exhausted(
         .await;
     let mut messages = {
         let calls = session.tool_call_cache();
-        match transcript::build_api_messages(
+        match transcript::build_repaired_api_messages(
             &session.system_prompt(),
             prepared.as_ref(),
             None,
@@ -147,20 +147,15 @@ pub(crate) async fn record_response_usage(
         }
     }
     if let Err(err) = session
-        .add_usage(ctx.state.sessions.store(), &usage, cost)
+        .add_usage_with_admission(
+            ctx.state.sessions.store(),
+            &usage,
+            cost,
+            ctx.admission_id.as_deref(),
+        )
         .await
     {
         log::warn!("累计会话 usage 失败: {err:#}");
-    }
-    if let Some(admission_id) = ctx.admission_id.as_deref()
-        && let Err(err) = ctx
-            .state
-            .sessions
-            .store()
-            .update_admission_usage(admission_id, usage, cost)
-            .await
-    {
-        log::warn!("累计 admission usage 失败: {err:#}");
     }
     emit(
         ctx,
@@ -198,20 +193,15 @@ pub(crate) async fn record_error_usage(
     state.estimated_cost_usd += cost;
     if let Err(err) = ctx
         .session
-        .add_usage(ctx.state.sessions.store(), &usage, cost)
+        .add_usage_with_admission(
+            ctx.state.sessions.store(),
+            &usage,
+            cost,
+            ctx.admission_id.as_deref(),
+        )
         .await
     {
         log::warn!("累计失败请求 usage 失败: {err:#}");
-    }
-    if let Some(admission_id) = ctx.admission_id.as_deref()
-        && let Err(err) = ctx
-            .state
-            .sessions
-            .store()
-            .update_admission_usage(admission_id, usage, cost)
-            .await
-    {
-        log::warn!("累计 admission 失败请求 usage 失败: {err:#}");
     }
     emit(
         ctx,
@@ -246,24 +236,15 @@ pub(crate) async fn record_compaction_usage(
     }
     if let Err(err) = ctx
         .session
-        .add_usage(
+        .add_usage_with_admission(
             ctx.state.sessions.store(),
             &outcome.usage,
             outcome.estimated_cost_usd,
+            ctx.admission_id.as_deref(),
         )
         .await
     {
         log::warn!("累计压缩 usage 失败: {err:#}");
-    }
-    if let Some(admission_id) = ctx.admission_id.as_deref()
-        && let Err(err) = ctx
-            .state
-            .sessions
-            .store()
-            .update_admission_usage(admission_id, outcome.usage, outcome.estimated_cost_usd)
-            .await
-    {
-        log::warn!("累计 admission 压缩 usage 失败: {err:#}");
     }
     emit(
         ctx,

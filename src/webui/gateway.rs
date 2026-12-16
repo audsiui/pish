@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket};
@@ -17,30 +17,31 @@ use crate::attachments::StoredFile;
 use crate::channel::{ChannelKind, ChannelRoute};
 use crate::daemon::{self, AppState};
 use crate::session::{InterruptOutcome, PromptKind, QueuePlacement, Session};
-use crate::store::{SearchOptions, SearchSort, SessionListScope};
+use crate::store::{SearchOptions, SearchSort};
 use crate::turn::{TurnEvent, TurnInput};
 use crate::webui::hub::HubBroadcast;
 use crate::webui::protocol::{
     BackgroundProcessInfo, ClarifyReason, ConnectParams, ConversationClarifyAnswerParams,
-    ConversationCompactResult, ConversationDiscardResult, ConversationEvent,
-    ConversationEventPayload, ConversationGetResult, ConversationHistoryParams,
-    ConversationHistoryResult, ConversationIdParams, ConversationInterruptResult,
-    ConversationModelSetParams, ConversationModelSetResult, ConversationReasoningSetParams,
-    ConversationReasoningSetResult, ConversationSendParams, ConversationSendResult,
-    ConversationSubscribeParams, ConversationSubscribeResult, ConversationsCreateResult,
-    ConversationsListParams, ConversationsListResult, ConversationsRenameParams,
-    ConversationsRenameResult, ConversationsSearchParams, ConversationsSearchResult,
-    CronJobActionParams, CronListResult, CronRunDetailResult, CronRunGetParams, CronRunsListParams,
-    CronRunsListResult, EventFrame, EventFrameType, GatewayError, GatewayFeatures, GatewayPolicy,
-    HelloAuth, HelloOk, HelloOkType, HelloSnapshot, ModelsListResult, NoticeTone,
-    NotificationMarkReadParams, NotificationsListParams, NotificationsListResult, OkResult,
-    PROTOCOL_VERSION, PendingClarify, ProcessActionParams, ProcessEntryResult, ProcessLogParams,
-    ProcessLogResult, ProcessWriteParams, ProcessesListParams, ProcessesListResult,
-    QueueRemoveParams, RequestFrame, ResponseFrame, ResponseFrameType, RuntimeActionParams,
-    RuntimeLogsParams, RuntimeRestartResult, RuntimeUpdateCheckResult, RuntimeUpdateResult,
-    SearchHit, ServerInfo, SettingsUpdateParams, SkillsListResult, SubagentDetailResult,
-    SubagentGetParams, SubagentsListParams, SubagentsListResult, SystemMessage, ToolStatus,
-    UsageInfo,
+    ConversationCompactResult, ConversationDiscardResult, ConversationEvent, ConversationGetResult,
+    ConversationHistoryParams, ConversationHistoryResult, ConversationIdParams,
+    ConversationInterruptResult, ConversationModelSetParams, ConversationModelSetResult,
+    ConversationReasoningSetParams, ConversationReasoningSetResult, ConversationSendParams,
+    ConversationSendResult, ConversationSubscribeParams, ConversationSubscribeResult,
+    ConversationsCreateResult, ConversationsListParams, ConversationsListResult,
+    ConversationsRenameParams, ConversationsRenameResult, ConversationsSearchParams,
+    ConversationsSearchResult, CronJobActionParams, CronListResult, CronRunDetailResult,
+    CronRunGetParams, CronRunsListParams, CronRunsListResult, EventFrame, EventFrameType,
+    GatewayError, GatewayFeatures, GatewayPolicy, HelloAuth, HelloOk, HelloOkType, HelloSnapshot,
+    MemoryRefDeleteParams, MemoryRefGetParams, MemoryRefSaveParams, MemorySaveParams,
+    ModelsListResult, NoticeTone, NotificationMarkReadParams, NotificationsListParams,
+    NotificationsListResult, OkResult, PROTOCOL_VERSION, PendingClarify, PresetActivateParams,
+    PresetDeleteParams, PresetGetParams, PresetSaveParams, ProcessActionParams, ProcessEntryResult,
+    ProcessLogParams, ProcessLogResult, ProcessWriteParams, ProcessesListParams,
+    ProcessesListResult, QueueRemoveParams, RequestFrame, ResponseFrame, ResponseFrameType,
+    RuntimeActionParams, RuntimeLogsParams, RuntimeRestartResult, RuntimeUpdateCheckResult,
+    RuntimeUpdateResult, SearchHit, ServerInfo, SettingsUpdateParams, SkillsListResult,
+    SubagentDetailResult, SubagentGetParams, SubagentsListParams, SubagentsListResult,
+    SystemMessage, ToolStatus, UsageInfo,
 };
 use crate::webui::view;
 
@@ -49,6 +50,31 @@ const MAX_USER_MESSAGE_BYTES: usize = 512 * 1024;
 const MAX_CLARIFY_VALUES: usize = 32;
 const MAX_CLARIFY_VALUE_BYTES: usize = 16 * 1024;
 const TICK_INTERVAL_MS: u64 = 15_000;
+/// Methods that may touch the network or blocking work. Running them on the
+/// connection loop would freeze event delivery and every other request on this
+/// socket for up to their timeout, so they run in their own task and their
+/// response is sent when it completes.
+const ASYNC_METHODS: &[&str] = &[
+    "models.list",
+    "runtime.status",
+    "runtime.logs",
+    "runtime.restart",
+    "runtime.update",
+    "runtime.update.check",
+    "settings.get",
+    "settings.update",
+    "memory.get",
+    "memory.save",
+    "memory.ref.get",
+    "memory.ref.save",
+    "memory.ref.delete",
+    "presets.list",
+    "preset.get",
+    "preset.save",
+    "preset.delete",
+    "preset.activate",
+    "conversations.search",
+];
 
 const METHODS: &[&str] = &[
     "ping",
@@ -90,6 +116,16 @@ const METHODS: &[&str] = &[
     "notifications.mark_all_read",
     "settings.get",
     "settings.update",
+    "memory.get",
+    "memory.save",
+    "memory.ref.get",
+    "memory.ref.save",
+    "memory.ref.delete",
+    "presets.list",
+    "preset.get",
+    "preset.save",
+    "preset.delete",
+    "preset.activate",
     "runtime.status",
     "runtime.logs",
     "runtime.restart",
@@ -116,6 +152,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
     let mut hub_rx = app.webui.subscribe_broadcast();
     let mut connected = false;
     let mut conn = ConnState::default();
+    let mut inflight = tokio::task::JoinSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_INTERVAL_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -128,21 +165,22 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                 };
                 match message {
                     Message::Text(text) => {
-            let parsed = if text.len() as u64 > MAX_PAYLOAD_BYTES {
-                Err(gateway_error(
-                    "payload_too_large",
-                    format!("请求超过 {MAX_PAYLOAD_BYTES} 字节上限"),
-                ))
-            } else {
-                serde_json::from_str::<RequestFrame>(text.as_str())
-                    .map_err(|err| gateway_error("invalid_frame", format!("无效的请求帧: {err}")))
-            };
-            let response = match parsed {
-                Ok(frame) => {
+                        let parsed = if text.len() as u64 > MAX_PAYLOAD_BYTES {
+                            Err(gateway_error(
+                                "payload_too_large",
+                                format!("请求超过 {MAX_PAYLOAD_BYTES} 字节上限"),
+                            ))
+                        } else {
+                            serde_json::from_str::<RequestFrame>(text.as_str()).map_err(|err| {
+                                gateway_error("invalid_frame", format!("无效的请求帧: {err}"))
+                            })
+                        };
+                        let response = match parsed {
+                            Ok(frame) => {
                                 let RequestFrame { id, method, params, .. } = frame;
                                 let params = params.unwrap_or(Value::Null);
-                                let result = if method == "connect" {
-                                    if connected {
+                                if method == "connect" {
+                                    let result = if connected {
                                         Err(gateway_error("already_connected", "连接已完成握手"))
                                     } else {
                                         match handle_connect(&app, params).await {
@@ -152,27 +190,27 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                                             }
                                             Err(error) => Err(error),
                                         }
-                                    }
+                                    };
+                                    response_frame(id, result)
                                 } else if !connected {
-                                    Err(gateway_error("not_connected", "请先发送 connect 握手"))
+                                    response_frame(
+                                        id,
+                                        Err(gateway_error("not_connected", "请先发送 connect 握手")),
+                                    )
+                                } else if ASYNC_METHODS.contains(&method.as_str()) {
+                                    let state = app.clone();
+                                    inflight.spawn(async move {
+                                        let mut scratch = ConnState::default();
+                                        let result =
+                                            handle_request(&state, &mut scratch, &method, params)
+                                                .await;
+                                        response_frame(id, result)
+                                    });
+                                    continue;
                                 } else {
-                                    handle_request(&app, &mut conn, &method, params).await
-                                };
-                                match result {
-                                    Ok(payload) => ResponseFrame {
-                                        kind: ResponseFrameType::Res,
-                                        id,
-                                        ok: true,
-                                        payload: Some(payload),
-                                        error: None,
-                                    },
-                                    Err(error) => ResponseFrame {
-                                        kind: ResponseFrameType::Res,
-                                        id,
-                                        ok: false,
-                                        payload: None,
-                                        error: Some(error),
-                                    },
+                                    let result =
+                                        handle_request(&app, &mut conn, &method, params).await;
+                                    response_frame(id, result)
                                 }
                             }
                             Err(error) => ResponseFrame {
@@ -243,7 +281,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                     Ok(HubBroadcast::Conversation {
                         conversation_id,
                         seq,
-                        event,
+                        frame_json,
                     }) => {
                         let Some(last_seq) = conn.subscriptions.get_mut(&conversation_id) else {
                             continue;
@@ -252,18 +290,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                             continue;
                         }
                         *last_seq = seq;
-                        let payload = ConversationEventPayload {
-                            conversation_id,
-                            seq,
-                            event,
-                        };
-                        let frame = EventFrame {
-                            kind: EventFrameType::Event,
-                            event: "conversation.event".to_string(),
-                            payload: serde_json::to_value(payload).ok(),
-                            seq: Some(seq),
-                        };
-                        if !send_frame(&mut sink, &frame).await {
+                        if !send_text_frame(&mut sink, &frame_json).await {
                             break;
                         }
                     }
@@ -271,6 +298,16 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                         log::warn!("webui 事件广播落后，丢弃 {missed} 条；客户端将按序号缺口重新同步");
                     }
                     Err(RecvError::Closed) => break,
+                }
+            }
+            Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
+                match joined {
+                    Ok(frame) => {
+                        if !send_frame(&mut sink, &frame).await {
+                            break;
+                        }
+                    }
+                    Err(err) => log::warn!("webui 异步请求任务失败: {err}"),
                 }
             }
             _ = tick.tick() => {
@@ -295,6 +332,31 @@ async fn send_frame<T: Serialize>(sink: &mut SplitSink<WebSocket, Message>, fram
         return true;
     };
     sink.send(Message::Text(text.into())).await.is_ok()
+}
+
+async fn send_text_frame(sink: &mut SplitSink<WebSocket, Message>, text: &str) -> bool {
+    sink.send(Message::Text(text.to_owned().into()))
+        .await
+        .is_ok()
+}
+
+fn response_frame(id: String, result: Result<Value, GatewayError>) -> ResponseFrame {
+    match result {
+        Ok(payload) => ResponseFrame {
+            kind: ResponseFrameType::Res,
+            id,
+            ok: true,
+            payload: Some(payload),
+            error: None,
+        },
+        Err(error) => ResponseFrame {
+            kind: ResponseFrameType::Res,
+            id,
+            ok: false,
+            payload: None,
+            error: Some(error),
+        },
+    }
 }
 
 fn gateway_error(code: &str, message: impl Into<String>) -> GatewayError {
@@ -454,7 +516,7 @@ pub(crate) async fn handle_request(
         "skills.list" => to_json(SkillsListResult {
             skills: view::skills_list(state),
         }),
-        "models.list" => list_models(state).await,
+        "models.list" => list_models(state, params).await,
         "conversation.discard" => discard_conversation(state, params).await,
         "conversation.history" => history_conversation(state, params).await,
         "conversations.search" => search_conversations(state, params).await,
@@ -476,6 +538,16 @@ pub(crate) async fn handle_request(
         "notifications.mark_all_read" => mark_all_notifications_read(state).await,
         "settings.get" => settings_get(state).await,
         "settings.update" => settings_update(state, params).await,
+        "memory.get" => memory_get(state).await,
+        "memory.save" => memory_save(state, params).await,
+        "memory.ref.get" => memory_ref_get(state, params).await,
+        "memory.ref.save" => memory_ref_save(state, params).await,
+        "memory.ref.delete" => memory_ref_delete(state, params).await,
+        "presets.list" => presets_list(state).await,
+        "preset.get" => preset_get(state, params).await,
+        "preset.save" => preset_save(state, params).await,
+        "preset.delete" => preset_delete(state, params).await,
+        "preset.activate" => preset_activate(state, params).await,
         "runtime.status" => runtime_status(state).await,
         "runtime.logs" => runtime_logs(state, params).await,
         "runtime.restart" => runtime_restart(state, params).await,
@@ -560,7 +632,7 @@ async fn subscribe_conversation(
     let params: ConversationSubscribeParams = parse_params(params)?;
     // Block event publication while reading the snapshot and its cursor:
     // every event after this cursor is queued and delivered after the reply.
-    let _snapshot = state.webui.begin_snapshot().await;
+    let _snapshot = state.webui.begin_snapshot(&params.id).await;
     let snapshot = view::conversation_detail_by_id(state, &params.id)
         .await
         .map_err(internal_error)?
@@ -602,19 +674,55 @@ fn parse_model_ids(body: &str) -> std::result::Result<Vec<String>, String> {
     Ok(models)
 }
 
-async fn list_models(state: &Arc<AppState>) -> Result<Value, GatewayError> {
-    let default = state.config.model.clone();
-    let url = format!("{}/models", state.config.api_base.trim_end_matches('/'));
-    let mut error: Option<String> = None;
-    let mut models = Vec::new();
-    let client = reqwest::Client::builder()
+static MODELS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .user_agent(crate::provider::CLIENT_ID)
         .build()
-        .map_err(internal_error)?;
-    match client
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
+
+async fn list_models(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let refresh = params
+        .get("refresh")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let api_base_override = params
+        .get("apiBase")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let api_key_override = params
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let using_override = api_base_override.is_some() || api_key_override.is_some();
+    if !refresh
+        && !using_override
+        && let Some(cached) = state.webui.cached_models()
+    {
+        return Ok(cached);
+    }
+    // Settings saves write config.json before a daemon restart, so read the
+    // saved provider config here; a draft override from the settings form wins.
+    let configured = {
+        let paths = state.paths.clone();
+        tokio::task::spawn_blocking(move || crate::config::Config::load(&paths))
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .unwrap_or_else(|| state.config.clone())
+    };
+    let api_base = api_base_override.unwrap_or(configured.api_base.as_str());
+    let api_key = api_key_override.unwrap_or(configured.api_key.as_str());
+    let default = configured.model.clone();
+    let url = format!("{}/models", api_base.trim_end_matches('/'));
+    let mut error: Option<String> = None;
+    let mut models = Vec::new();
+    match MODELS_CLIENT
         .get(&url)
-        .bearer_auth(&state.config.api_key)
+        .bearer_auth(api_key)
         .header(
             crate::provider::CLIENT_ID_HEADER,
             crate::provider::CLIENT_ID,
@@ -638,26 +746,22 @@ async fn list_models(state: &Arc<AppState>) -> Result<Value, GatewayError> {
         }
         Err(err) => error = Some(err.to_string()),
     }
-    if !default.is_empty() && !models.iter().any(|model| model == &default) {
-        models.insert(0, default.clone());
-    }
-    if let Ok(rows) = state
-        .sessions
-        .store()
-        .list_sessions_for_channel(100, SessionListScope::HideCron, "webui")
-        .await
-    {
-        for row in rows {
-            if !row.model.is_empty() && !models.iter().any(|model| model == &row.model) {
-                models.push(row.model);
-            }
-        }
-    }
-    to_json(ModelsListResult {
+    let has_error = error.is_some();
+    let value = to_json(ModelsListResult {
         models,
         default,
         error,
-    })
+    })?;
+    if !using_override {
+        if has_error {
+            if refresh {
+                state.webui.invalidate_models();
+            }
+        } else {
+            state.webui.cache_models(value.clone());
+        }
+    }
+    Ok(value)
 }
 
 async fn discard_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
@@ -1182,12 +1286,124 @@ async fn settings_update(state: &Arc<AppState>, params: Value) -> Result<Value, 
     .await
     .map_err(|err| gateway_error("settings_failed", err.to_string()))?;
     match result {
-        Ok(snapshot) => to_json(snapshot),
+        Ok(snapshot) => {
+            state.webui.invalidate_models();
+            to_json(snapshot)
+        }
         Err(crate::webui::ops::SettingsError::Invalid(message)) => {
             Err(gateway_error("invalid_params", message))
         }
         Err(crate::webui::ops::SettingsError::Internal(err)) => Err(internal_error(err)),
     }
+}
+
+async fn blocking_manage<T, F>(task: F) -> Result<T, GatewayError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(internal_error)?
+        .map_err(|err| gateway_error("invalid_params", format!("{err:#}")))
+}
+
+async fn memory_get(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    let paths = state.paths.clone();
+    let snapshot = blocking_manage(move || crate::webui::manage::memory_snapshot(&paths)).await?;
+    to_json(snapshot)
+}
+
+async fn memory_save(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: MemorySaveParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let snapshot = blocking_manage(move || {
+        crate::webui::manage::memory_save(&paths, &params.target, &params.entries)
+    })
+    .await?;
+    to_json(snapshot)
+}
+
+async fn memory_ref_get(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: MemoryRefGetParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let detail =
+        blocking_manage(move || crate::webui::manage::memory_ref_detail(&paths, &params.name))
+            .await?;
+    to_json(detail)
+}
+
+async fn memory_ref_save(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: MemoryRefSaveParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let snapshot = blocking_manage(move || {
+        crate::webui::manage::memory_ref_save(
+            &paths,
+            &params.name,
+            &params.description,
+            &params.content,
+        )
+    })
+    .await?;
+    to_json(snapshot)
+}
+
+async fn memory_ref_delete(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: MemoryRefDeleteParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let snapshot =
+        blocking_manage(move || crate::webui::manage::memory_ref_delete(&paths, &params.name))
+            .await?;
+    to_json(snapshot)
+}
+
+async fn presets_list(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    let paths = state.paths.clone();
+    let running = state.config.clone();
+    let result =
+        blocking_manage(move || Ok(crate::webui::manage::presets_list(&paths, &running))).await?;
+    to_json(result)
+}
+
+async fn preset_get(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: PresetGetParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let detail =
+        blocking_manage(move || crate::webui::manage::preset_detail(&paths, &params.name)).await?;
+    to_json(detail)
+}
+
+async fn preset_save(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: PresetSaveParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let running = state.config.clone();
+    let result = blocking_manage(move || {
+        crate::webui::manage::preset_save(&paths, &running, &params.name, &params.messages)
+    })
+    .await?;
+    to_json(result)
+}
+
+async fn preset_delete(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: PresetDeleteParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let running = state.config.clone();
+    let result = blocking_manage(move || {
+        crate::webui::manage::preset_delete(&paths, &running, &params.name)
+    })
+    .await?;
+    to_json(result)
+}
+
+async fn preset_activate(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: PresetActivateParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let running = state.config.clone();
+    let result = blocking_manage(move || {
+        crate::webui::manage::preset_activate(&paths, &running, &params.name)
+    })
+    .await?;
+    to_json(result)
 }
 
 async fn runtime_status(state: &Arc<AppState>) -> Result<Value, GatewayError> {
@@ -1720,6 +1936,45 @@ pub(crate) fn spawn_turn_bridge(
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingDeltaKind {
+    Text,
+    Reasoning,
+}
+
+const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+
+async fn flush_bridge_delta(
+    state: &AppState,
+    session_id: &str,
+    message_id: Option<&str>,
+    kind: Option<PendingDeltaKind>,
+    buffer: &mut String,
+) {
+    let Some(kind) = kind else {
+        buffer.clear();
+        return;
+    };
+    if buffer.is_empty() {
+        return;
+    }
+    let delta = std::mem::take(buffer);
+    let Some(message_id) = message_id else {
+        return;
+    };
+    let event = match kind {
+        PendingDeltaKind::Text => ConversationEvent::TextDelta {
+            message_id: message_id.to_string(),
+            delta,
+        },
+        PendingDeltaKind::Reasoning => ConversationEvent::ReasoningDelta {
+            message_id: message_id.to_string(),
+            delta,
+        },
+    };
+    state.webui.publish_event(session_id, event).await;
+}
+
 async fn run_turn_bridge(
     state: Arc<AppState>,
     session: Arc<Session>,
@@ -1730,9 +1985,33 @@ async fn run_turn_bridge(
 ) {
     let mut assistant_message_id: Option<String> = None;
     let mut started = false;
+    let mut pending_kind: Option<PendingDeltaKind> = None;
+    let mut pending_buffer = String::new();
+    let mut flush_at: Option<tokio::time::Instant> = None;
 
     loop {
-        let event = match rx.recv().await {
+        let received = if let Some(deadline) = flush_at {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    let kind = pending_kind.take();
+                    flush_bridge_delta(
+                        &state,
+                        &session.id,
+                        assistant_message_id.as_deref(),
+                        kind,
+                        &mut pending_buffer,
+                    )
+                    .await;
+                    flush_at = None;
+                    continue;
+                }
+                received = rx.recv() => received,
+            }
+        } else {
+            rx.recv().await
+        };
+        let event = match received {
             Ok(event) => event,
             Err(RecvError::Lagged(missed)) => {
                 log::warn!(
@@ -1742,8 +2021,64 @@ async fn run_turn_bridge(
                 );
                 continue;
             }
-            Err(RecvError::Closed) => break,
+            Err(RecvError::Closed) => {
+                let kind = pending_kind.take();
+                flush_bridge_delta(
+                    &state,
+                    &session.id,
+                    assistant_message_id.as_deref(),
+                    kind,
+                    &mut pending_buffer,
+                )
+                .await;
+                break;
+            }
         };
+
+        if started {
+            let kind = match &event {
+                TurnEvent::Text { .. } => Some(PendingDeltaKind::Text),
+                TurnEvent::Reasoning { .. } => Some(PendingDeltaKind::Reasoning),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let delta = match &event {
+                    TurnEvent::Text { text, .. } | TurnEvent::Reasoning { text, .. } => text,
+                    _ => unreachable!(),
+                };
+                if pending_kind.is_some() && pending_kind != Some(kind) {
+                    let old = pending_kind.take();
+                    flush_bridge_delta(
+                        &state,
+                        &session.id,
+                        assistant_message_id.as_deref(),
+                        old,
+                        &mut pending_buffer,
+                    )
+                    .await;
+                    flush_at = None;
+                }
+                if pending_kind.is_none() {
+                    pending_kind = Some(kind);
+                }
+                pending_buffer.push_str(delta);
+                if flush_at.is_none() {
+                    flush_at = Some(tokio::time::Instant::now() + DELTA_FLUSH_INTERVAL);
+                }
+                continue;
+            }
+        }
+        if let Some(kind) = pending_kind.take() {
+            flush_bridge_delta(
+                &state,
+                &session.id,
+                assistant_message_id.as_deref(),
+                Some(kind),
+                &mut pending_buffer,
+            )
+            .await;
+            flush_at = None;
+        }
 
         match event {
             TurnEvent::Started {
@@ -1807,34 +2142,6 @@ async fn run_turn_bridge(
                     )
                     .await;
                 publish_upsert(&state, &session).await;
-            }
-            TurnEvent::Text { text, .. } if started => {
-                if let Some(message_id) = &assistant_message_id {
-                    state
-                        .webui
-                        .publish_event(
-                            &session.id,
-                            ConversationEvent::TextDelta {
-                                message_id: message_id.clone(),
-                                delta: text,
-                            },
-                        )
-                        .await;
-                }
-            }
-            TurnEvent::Reasoning { text, .. } if started => {
-                if let Some(message_id) = &assistant_message_id {
-                    state
-                        .webui
-                        .publish_event(
-                            &session.id,
-                            ConversationEvent::ReasoningDelta {
-                                message_id: message_id.clone(),
-                                delta: text,
-                            },
-                        )
-                        .await;
-                }
             }
             TurnEvent::ToolStarted {
                 turn_id,

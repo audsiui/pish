@@ -701,6 +701,9 @@ impl Config {
         if self.model.trim().is_empty() {
             bail!("config.model 不能为空");
         }
+        if !self.preset.trim().is_empty() {
+            crate::preset::validate_name(&self.preset)?;
+        }
         if self.max_turn_iterations == 0 {
             bail!("config.max_turn_iterations 必须大于 0");
         }

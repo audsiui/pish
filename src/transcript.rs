@@ -54,11 +54,17 @@ fn reasoning_carrier(row: &MessageRow) -> Option<ReasoningCarrier> {
         .and_then(ReasoningCarrier::parse)
 }
 
-fn call_ids(cache: &ToolCallCache, row: &MessageRow) -> Vec<String> {
-    match calls_for(cache, row).as_ref() {
-        Ok(calls) => calls.iter().map(|call| call.id.clone()).collect(),
-        Err(_) => Vec::new(),
+fn fill_call_ids(cache: &ToolCallCache, row: &MessageRow, out: &mut Vec<String>) {
+    out.clear();
+    if let Ok(calls) = calls_for(cache, row).as_ref() {
+        out.extend(calls.iter().map(|call| call.id.clone()));
     }
+}
+
+fn call_ids(cache: &ToolCallCache, row: &MessageRow) -> Vec<String> {
+    let mut out = Vec::new();
+    fill_call_ids(cache, row, &mut out);
+    out
 }
 
 /// Rebuild the API message list from stored rows.
@@ -72,6 +78,7 @@ fn call_ids(cache: &ToolCallCache, row: &MessageRow) -> Vec<String> {
 /// each one must already be loaded into `images` (keyed by message id). Every
 /// other image is a text marker, so a long session replays a bounded number of
 /// pictures instead of re-uploading its whole past on every request.
+#[cfg(test)]
 pub(crate) fn build_api_messages(
     system_prompt: &str,
     history: &[Arc<MessageRow>],
@@ -81,7 +88,26 @@ pub(crate) fn build_api_messages(
     calls: &ToolCallCache,
 ) -> Result<Vec<ChatMessage>> {
     let repaired = repair_sequence(history, calls);
+    build_repaired_api_messages(
+        system_prompt,
+        repaired.as_ref(),
+        request_hint,
+        images,
+        replay,
+        calls,
+    )
+}
 
+/// Rebuild the API message list for a history already passed through
+/// [`repair_sequence`], avoiding a second dry-run scan of the transcript.
+pub(crate) fn build_repaired_api_messages(
+    system_prompt: &str,
+    repaired: &[Arc<MessageRow>],
+    request_hint: Option<&str>,
+    images: &HashMap<String, Arc<Vec<ImageData>>>,
+    replay: ImageReplayPlan,
+    calls: &ToolCallCache,
+) -> Result<Vec<ChatMessage>> {
     let mut messages = Vec::with_capacity(repaired.len() + 1 + usize::from(request_hint.is_some()));
     messages.push(system_message(system_prompt));
     let mut last_visible_role: Option<&str> = None;
@@ -293,7 +319,7 @@ pub(crate) fn needs_repair(history: &[Arc<MessageRow>], cache: &ToolCallCache) -
                 if row.content.trim().is_empty() && row.tool_calls.is_none() {
                     return true;
                 }
-                active = call_ids(cache, row);
+                fill_call_ids(cache, row, &mut active);
                 answered.clear();
             }
             "tool" => {

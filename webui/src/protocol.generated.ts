@@ -206,6 +206,14 @@ export interface ProtocolExport {
   event: EventFrame;
   event_payload: ConversationEventPayload;
   hello: HelloOk;
+  memory_file_info: MemoryFileInfo;
+  memory_ref_delete_params: MemoryRefDeleteParams;
+  memory_ref_detail: MemoryRefDetail;
+  memory_ref_get_params: MemoryRefGetParams;
+  memory_ref_info: MemoryRefInfo;
+  memory_ref_save_params: MemoryRefSaveParams;
+  memory_save_params: MemorySaveParams;
+  memory_snapshot: MemorySnapshot;
   model_set: ConversationModelSetParams;
   model_set_result: ConversationModelSetResult;
   models_list: ModelsListResult;
@@ -215,6 +223,14 @@ export interface ProtocolExport {
   notifications_list_params: NotificationsListParams;
   notifications_list_result: NotificationsListResult;
   ok: OkResult;
+  preset_activate_params: PresetActivateParams;
+  preset_delete_params: PresetDeleteParams;
+  preset_detail: PresetDetail;
+  preset_get_params: PresetGetParams;
+  preset_info: PresetInfo;
+  preset_message_info: PresetMessageInfo;
+  preset_save_params: PresetSaveParams;
+  presets_list_result: PresetsListResult;
   process_action_params: ProcessActionParams;
   process_entry_result: ProcessEntryResult;
   process_log_params: ProcessLogParams;
@@ -578,6 +594,46 @@ export interface SkillInfo {
   description: string;
   name: string;
 }
+export interface MemoryFileInfo {
+  chars: number;
+  entries: string[];
+  filename: string;
+  limit: number;
+  path: string;
+  target: string;
+}
+export interface MemoryRefDeleteParams {
+  name: string;
+}
+export interface MemoryRefDetail {
+  content: string;
+  description: string;
+  name: string;
+}
+export interface MemoryRefGetParams {
+  name: string;
+}
+export interface MemoryRefInfo {
+  bytes: number;
+  description: string;
+  name: string;
+}
+export interface MemoryRefSaveParams {
+  content: string;
+  description: string;
+  name: string;
+}
+export interface MemorySaveParams {
+  entries: string[];
+  target: string;
+}
+export interface MemorySnapshot {
+  maxRefBytes: number;
+  memory: MemoryFileInfo;
+  refs: MemoryRefInfo[];
+  refsDir: string;
+  user: MemoryFileInfo;
+}
 export interface ConversationModelSetParams {
   id: string;
   model: string;
@@ -622,6 +678,40 @@ export interface NotificationsListResult {
 }
 export interface OkResult {
   ok: boolean;
+}
+export interface PresetActivateParams {
+  name: string;
+}
+export interface PresetDeleteParams {
+  name: string;
+}
+export interface PresetDetail {
+  messages: PresetMessageInfo[];
+  name: string;
+}
+export interface PresetMessageInfo {
+  content: string;
+  reasoning?: string | null;
+  role: string;
+}
+export interface PresetGetParams {
+  name: string;
+}
+export interface PresetInfo {
+  active: boolean;
+  chars: number;
+  error?: string | null;
+  messageCount: number;
+  name: string;
+}
+export interface PresetSaveParams {
+  messages: PresetMessageInfo[];
+  name: string;
+}
+export interface PresetsListResult {
+  active: string;
+  presets: PresetInfo[];
+  restartRequired: boolean;
 }
 export interface ProcessActionParams {
   conversationId: string;

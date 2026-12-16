@@ -26,6 +26,7 @@ import {
   WarningOutlined,
 } from '@ant-design/icons';
 import { UiEmptyState } from './UiState';
+import { usePolling } from './usePolling';
 import { GatewayBackend } from './gatewayBackend';
 import {
   formatProcessRunningTime,
@@ -84,6 +85,15 @@ export function ProcessesDrawer({
   const [actionBusy, setActionBusy] = useState<'write' | 'close' | 'kill' | null>(null);
   const onErrorRef = useRef(onError);
   const logRef = useRef<HTMLPreElement | null>(null);
+  const selectionKey = `${conversationId ?? ''}:${selectedId ?? ''}`;
+  const [selectionResetKey, setSelectionResetKey] = useState(selectionKey);
+  if (selectionResetKey !== selectionKey) {
+    setSelectionResetKey(selectionKey);
+    setStdin('');
+    setStdinClosed(false);
+    setLog(null);
+    setLogLoading(false);
+  }
   useEffect(() => {
     onErrorRef.current = onError;
   }, [onError]);
@@ -96,53 +106,34 @@ export function ProcessesDrawer({
   }, [open, conversationId, processes, selectedId, onSelect]);
 
   useEffect(() => {
-    setStdin('');
-    setStdinClosed(false);
-    setLog(null);
-  }, [selectedId, conversationId]);
-
-  useEffect(() => {
     const node = logRef.current;
     if (node) node.scrollTop = node.scrollHeight;
   }, [log?.output]);
 
-  useEffect(() => {
-    if (!open || !conversationId || !selectedId) {
-      setLog(null);
-      setLogLoading(false);
-      return;
-    }
-    let disposed = false;
-    let timer: number | undefined;
-    const id = selectedId;
-    const conversation = conversationId;
-    setLogLoading(true);
-    const load = async (initial: boolean) => {
+  usePolling(
+    async (signal, attempt) => {
+      if (!conversationId || !selectedId) return null;
+      if (attempt === 1) setLogLoading(true);
       try {
-        const result = await backend.getProcessLog(conversation, id, 1000);
-        if (disposed) return;
+        const result = await backend.getProcessLog(conversationId, selectedId, 1000);
+        if (signal.aborted) return null;
         setLog(result);
         setLogLoading(false);
-        if (result.process.status === 'running') {
-          timer = window.setTimeout(() => void load(false), 900);
-        }
+        return result.process.status === 'running' ? 900 : null;
       } catch (error) {
-        if (disposed) return;
+        if (signal.aborted) return null;
         setLogLoading(false);
-        if (initial) {
+        if (attempt === 1) {
           setLog(null);
           onErrorRef.current(errorText(error));
-        } else {
-          timer = window.setTimeout(() => void load(false), 2500);
+          return null;
         }
+        return 2500;
       }
-    };
-    void load(true);
-    return () => {
-      disposed = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [open, conversationId, selectedId, backend]);
+    },
+    open && Boolean(conversationId) && Boolean(selectedId),
+    `${conversationId ?? ''}:${selectedId ?? ''}`,
+  );
 
   const handleWrite = async () => {
     if (!conversationId || !selectedId || actionBusy) return;
@@ -192,6 +183,7 @@ export function ProcessesDrawer({
     <Drawer
       open={open}
       onClose={onClose}
+      destroyOnHidden
       placement="right"
       size="min(94vw, 640px)"
       title={

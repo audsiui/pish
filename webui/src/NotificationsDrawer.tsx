@@ -117,6 +117,7 @@ export function NotificationsDrawer({
     <Drawer
       open={open}
       onClose={onClose}
+      destroyOnHidden
       placement="right"
       size="min(92vw, 420px)"
       rootClassName="notifications-drawer"

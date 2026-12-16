@@ -439,7 +439,8 @@ export function CronView({
   const [jobsLoading, setJobsLoading] = useState(true);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [runs, setRuns] = useState<CronRunInfo[]>([]);
-  const [runsLoading, setRunsLoading] = useState(false);
+  const [runsJobId, setRunsJobId] = useState<string | null>(null);
+  const [runsRefreshing, setRunsRefreshing] = useState(false);
   const [runDetail, setRunDetail] = useState<CronRunDetailResult | null>(null);
   const [runLoading, setRunLoading] = useState(false);
   const [runUnavailable, setRunUnavailable] = useState<string | null>(null);
@@ -458,8 +459,7 @@ export function CronView({
     unavailableRef.current = onRunUnavailable;
   }, [onError, onOpenRunConsumed, onRunUnavailable]);
 
-  const refreshJobs = async () => {
-    setJobsLoading(true);
+  const fetchJobs = async () => {
     try {
       const loaded = await backend.listCron();
       setJobs(loaded);
@@ -474,33 +474,36 @@ export function CronView({
     }
   };
 
+  const refreshJobs = async () => {
+    setJobsLoading(true);
+    await fetchJobs();
+  };
+
   useEffect(() => {
-    void refreshJobs();
+    void (async () => {
+      await fetchJobs();
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backend]);
 
   useEffect(() => {
-    const requestId = ++runsRequestRef.current;
-    if (!selectedJobId) {
-      setRuns([]);
-      setRunsLoading(false);
-      return;
-    }
+    if (!selectedJobId) return;
     let disposed = false;
-    setRunsLoading(true);
+    const requestId = ++runsRequestRef.current;
     void backend
       .listCronRuns(selectedJobId, 50)
       .then((loaded) => {
-        if (!disposed && requestId === runsRequestRef.current) setRuns(loaded);
+        if (!disposed && requestId === runsRequestRef.current) {
+          setRuns(loaded);
+          setRunsJobId(selectedJobId);
+        }
       })
       .catch((error: unknown) => {
         if (!disposed && requestId === runsRequestRef.current) {
           setRuns([]);
+          setRunsJobId(selectedJobId);
           onErrorRef.current(errorText(error));
         }
-      })
-      .finally(() => {
-        if (!disposed && requestId === runsRequestRef.current) setRunsLoading(false);
       });
     return () => {
       disposed = true;
@@ -511,18 +514,18 @@ export function CronView({
     if (!openRunId) return;
     let disposed = false;
     const requestId = ++runRequestRef.current;
-    setRunUnavailable(null);
-    setRunLoading(true);
     void backend
       .getCronRun(openRunId)
       .then((detail) => {
         if (disposed || requestId !== runRequestRef.current) return;
         setSessionViewOpen(false);
+        setRunUnavailable(null);
         setRunDetail(detail);
         setSelectedJobId(detail.run.jobId);
       })
       .catch((error: unknown) => {
         if (disposed || requestId !== runRequestRef.current) return;
+        setRunUnavailable(null);
         if (isNotFoundError(error)) {
           setRunDetail(null);
           setRunUnavailable('该计划任务或运行记录已删除，无法查看本次运行。');
@@ -601,14 +604,17 @@ export function CronView({
     if (!selectedJobId) return;
     const requestId = ++runsRequestRef.current;
     const jobId = selectedJobId;
-    setRunsLoading(true);
+    setRunsRefreshing(true);
     try {
       const loaded = await backend.listCronRuns(jobId, 50);
-      if (requestId === runsRequestRef.current) setRuns(loaded);
+      if (requestId === runsRequestRef.current) {
+        setRuns(loaded);
+        setRunsJobId(jobId);
+      }
     } catch (error) {
       if (requestId === runsRequestRef.current) onErrorRef.current(errorText(error));
     } finally {
-      if (requestId === runsRequestRef.current) setRunsLoading(false);
+      setRunsRefreshing(false);
     }
   };
 
@@ -635,6 +641,11 @@ export function CronView({
   };
 
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null;
+  const runsLoading =
+    (selectedJobId !== null && runsJobId !== selectedJobId) || runsRefreshing;
+  const visibleRuns = selectedJobId !== null && runsJobId === selectedJobId ? runs : [];
+  const openRunPending = Boolean(openRunId) && runDetail?.run.id !== openRunId;
+  const paneLoading = runLoading || openRunPending;
 
   return (
     <div className="cron-view">
@@ -1089,7 +1100,7 @@ export function CronView({
                 </Tooltip>
               }
             />
-            {runLoading ? (
+            {paneLoading ? (
               <PaneState>
                 <UiLoadingState compact title="正在加载运行记录…" />
               </PaneState>
@@ -1128,15 +1139,15 @@ export function CronView({
                 {selectedJob && <JobDetailCard job={selectedJob} />}
                 <Flex align="center" justify="space-between" gap={8}>
                   <Typography.Text strong>运行记录</Typography.Text>
-                  {runs.length > 0 && (
+                  {visibleRuns.length > 0 && (
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      {runs.length} 条
+                      {visibleRuns.length} 条
                     </Typography.Text>
                   )}
                 </Flex>
-                {runsLoading && runs.length === 0 ? (
+                {runsLoading && visibleRuns.length === 0 ? (
                   <UiLoadingState compact title="正在加载运行记录…" />
-                ) : runs.length === 0 ? (
+                ) : visibleRuns.length === 0 ? (
                   <UiEmptyState
                     compact
                     icon={<UnorderedListOutlined />}
@@ -1154,7 +1165,7 @@ export function CronView({
                   />
                 ) : (
                   <List
-                    dataSource={runs}
+                    dataSource={visibleRuns}
                     split={false}
                     style={{ width: '100%' }}
                     renderItem={(run) => (

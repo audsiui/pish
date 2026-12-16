@@ -1,6 +1,7 @@
 mod auth;
 mod gateway;
 pub(crate) mod hub;
+mod manage;
 pub(crate) mod ops;
 pub(crate) mod protocol;
 #[cfg(test)]
@@ -464,7 +465,14 @@ async fn download_image(
                 "image/gif" => "image.gif",
                 _ => "image.png",
             };
-            file_response(name, &image.mime, image.data, true)
+            let mut response = file_response(name, &image.mime, image.data, true);
+            // Images are addressed by content hash, so a given URL never
+            // changes bytes; browsers can reuse them across sessions.
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=31536000, immutable"),
+            );
+            response
         }
         Ok(Err(err)) => {
             log::warn!("下载图片附件失败: {err:#}");

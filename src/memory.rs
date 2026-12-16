@@ -104,6 +104,49 @@ pub fn read(paths: &PishPaths, target: MemoryTarget) -> Result<String, MemoryErr
     read_entries(paths, target).map(|(raw, _)| raw)
 }
 
+/// Parsed entries for one memory store, in file order.
+pub fn entries(paths: &PishPaths, target: MemoryTarget) -> Result<Vec<String>, MemoryError> {
+    read_entries(paths, target).map(|(_, entries)| entries)
+}
+
+/// Character budget used by the memory tool: entries joined by the entry
+/// delimiter, matching `check_budget`.
+pub fn entries_char_count(entries: &[String]) -> usize {
+    entries.join(ENTRY_DELIMITER).chars().count()
+}
+
+/// Replace the whole store in one atomic edit (used by the WebUI editor).
+/// Entries are trimmed and de-duplicated like `read_entries`; the same budget,
+/// drift and backup guards as the memory tool apply. Clearing a non-empty store
+/// snapshots the old file first.
+pub fn replace_entries(
+    paths: &PishPaths,
+    target: MemoryTarget,
+    entries: &[String],
+) -> Result<Vec<String>, MemoryError> {
+    let mut seen = HashSet::new();
+    let mut after = Vec::new();
+    for entry in entries {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(MemoryError::new("empty_entry", "记忆条目不能为空"));
+        }
+        if seen.insert(entry.to_string()) {
+            after.push(entry.to_string());
+        }
+    }
+    with_memory_lock(paths, target, || {
+        let (raw, before) = read_entries(paths, target)?;
+        guard_drift(paths, target, &raw, &before, &after)?;
+        check_budget(target, &after)?;
+        if !before.is_empty() && after.is_empty() {
+            backup_raw(&path(paths, target), &raw)?;
+        }
+        write_entries(paths, target, &after)?;
+        Ok(after)
+    })
+}
+
 /// Existing entries whose text overlaps `contents`, as previews for a warning.
 /// Conservative on purpose: a normalized containment in either direction, with
 /// entries identical to the just-added text and text too short to be meaningful

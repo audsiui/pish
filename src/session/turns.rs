@@ -23,6 +23,8 @@ impl Session {
     /// Drain corrections a finished subagent turn never consumed.
     pub fn take_steering(&self) -> Vec<String> {
         std::mem::take(&mut *self.steering.lock().expect("lock poisoned"))
+            .into_iter()
+            .collect()
     }
 
     /// Mirror of the session's notice-turn events.

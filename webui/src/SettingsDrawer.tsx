@@ -44,7 +44,7 @@ interface SettingsDrawerProps {
   models: string[];
   modelsLoading: boolean;
   modelsError: string | null;
-  onRefreshModels: () => Promise<void>;
+  onRefreshModels: (refresh?: boolean) => Promise<void>;
   onModelChange: (model: string) => Promise<void>;
   onReasoningChange: (level: ReasoningLevel) => Promise<void>;
   onCompact: () => Promise<void>;
@@ -183,6 +183,7 @@ export function SettingsDrawer({
     <Drawer
       open={open}
       onClose={onClose}
+      destroyOnHidden
       placement="right"
       size="min(94vw, 600px)"
       rootClassName="settings-drawer"
@@ -271,7 +272,7 @@ export function SettingsDrawer({
                         icon={<ReloadOutlined />}
                         loading={modelsLoading}
                         aria-label="刷新模型列表"
-                        onClick={() => void onRefreshModels()}
+                        onClick={() => void onRefreshModels(true)}
                       />
                     </Tooltip>
                   </Space>

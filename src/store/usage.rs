@@ -14,7 +14,22 @@ impl Store {
         Ok(count.max(0) as u64)
     }
 
+    #[cfg(test)]
     pub async fn add_usage(&self, id: &str, usage: &TokenUsage, cost: f64) -> Result<()> {
+        self.add_usage_with_admission(id, usage, cost, None).await
+    }
+
+    /// Accrue usage on the session and, when present, its admission row in one
+    /// transaction so `synchronous = FULL` issues a single WAL commit.
+    pub async fn add_usage_with_admission(
+        &self,
+        id: &str,
+        usage: &TokenUsage,
+        cost: f64,
+        admission_id: Option<&str>,
+    ) -> Result<()> {
+        let now = now();
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "UPDATE sessions SET
                 prompt_tokens = prompt_tokens + ?,
@@ -32,10 +47,30 @@ impl Store {
         .bind(usage.cached_tokens as i64)
         .bind(usage.reasoning_tokens as i64)
         .bind(cost)
-        .bind(now())
+        .bind(&now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if let Some(admission_id) = admission_id {
+            sqlx::query(
+                "UPDATE turn_admissions SET
+                    prompt_tokens = prompt_tokens + ?,
+                    completion_tokens = completion_tokens + ?,
+                    cached_tokens = cached_tokens + ?,
+                    reasoning_tokens = reasoning_tokens + ?,
+                    estimated_cost_usd = estimated_cost_usd + ?
+                 WHERE id = ?",
+            )
+            .bind(usage.prompt_tokens as i64)
+            .bind(usage.completion_tokens as i64)
+            .bind(usage.cached_tokens as i64)
+            .bind(usage.reasoning_tokens as i64)
+            .bind(cost)
+            .bind(admission_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -76,15 +111,22 @@ impl Store {
     /// database does one empty scan.
     pub async fn backfill_message_token_metadata(&self) -> Result<usize> {
         let mut total = 0usize;
+        let mut last_id = String::new();
         loop {
             let rows: Vec<BackfillRow> = sqlx::query_as(
                 "SELECT id, role, content, tool_calls, attachments_json
-                     FROM messages WHERE rough_text_tokens IS NULL LIMIT 500",
+                     FROM messages
+                 WHERE rough_text_tokens IS NULL AND id > ?
+                 ORDER BY id LIMIT 500",
             )
+            .bind(&last_id)
             .fetch_all(&self.pool)
             .await?;
             if rows.is_empty() {
                 return Ok(total);
+            }
+            if let Some(last) = rows.last() {
+                last_id = last.0.clone();
             }
             let mut tx = self.pool.begin().await?;
             for (id, role, content, tool_calls, attachments_json) in &rows {

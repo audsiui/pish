@@ -170,7 +170,7 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
     );
     let mut messages = {
         let calls = input.session.tool_call_cache();
-        transcript::build_api_messages(
+        transcript::build_repaired_api_messages(
             &system_prompt,
             prepared.as_ref(),
             None,

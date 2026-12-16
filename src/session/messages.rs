@@ -89,7 +89,7 @@ impl Session {
     /// split an assistant tool-call group.
     pub fn queue_steering(&self, text: &str) -> usize {
         let mut pending = self.steering.lock().expect("lock poisoned");
-        pending.push(format!("[Steering instruction]\n{text}"));
+        pending.push_back(format!("[Steering instruction]\n{text}"));
         pending.len()
     }
 
@@ -102,7 +102,7 @@ impl Session {
                 .steering
                 .lock()
                 .expect("lock poisoned")
-                .first()
+                .front()
                 .cloned();
             let Some(text) = text else {
                 break;
@@ -142,7 +142,7 @@ impl Session {
                 MessageMeta::default(),
             )
             .await?;
-            self.steering.lock().expect("lock poisoned").remove(0);
+            self.steering.lock().expect("lock poisoned").pop_front();
             inserted += 1;
         }
         Ok(inserted)

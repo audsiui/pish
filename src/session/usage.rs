@@ -14,7 +14,20 @@ impl Session {
     }
 
     pub async fn add_usage(&self, store: &Store, usage: &TokenUsage, cost: f64) -> Result<()> {
-        store.add_usage(&self.id, usage, cost).await?;
+        self.add_usage_with_admission(store, usage, cost, None)
+            .await
+    }
+
+    pub async fn add_usage_with_admission(
+        &self,
+        store: &Store,
+        usage: &TokenUsage,
+        cost: f64,
+        admission_id: Option<&str>,
+    ) -> Result<()> {
+        store
+            .add_usage_with_admission(&self.id, usage, cost, admission_id)
+            .await?;
         let mut info = self.info.lock().expect("lock poisoned");
         info.prompt_tokens = info.prompt_tokens.saturating_add(usage.prompt_tokens);
         info.completion_tokens = info

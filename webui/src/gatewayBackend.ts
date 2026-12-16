@@ -36,12 +36,25 @@ import type {
   EventFrame,
   GatewayError,
   HelloOk,
+  MemoryRefDeleteParams,
+  MemoryRefDetail,
+  MemoryRefGetParams,
+  MemoryRefSaveParams,
+  MemorySaveParams,
+  MemorySnapshot,
   ModelsListResult,
   NotificationCreatedPayload,
   NotificationMarkReadParams,
   NotificationsListParams,
   NotificationsListResult,
   OkResult,
+  PresetActivateParams,
+  PresetDeleteParams,
+  PresetDetail,
+  PresetGetParams,
+  PresetMessageInfo,
+  PresetSaveParams,
+  PresetsListResult,
   ProcessActionParams,
   ProcessEntryResult,
   ProcessLogParams,
@@ -118,6 +131,29 @@ function parseErrorCode(error: unknown): string {
   return error instanceof GatewayRequestError ? error.code : '';
 }
 
+/** Merge adjacent stream deltas for the same message; everything else keeps
+ * arrival order so terminal and snapshot events cannot be reordered. */
+function appendCoalescedEvent(list: ConversationEvent[], event: ConversationEvent): void {
+  const last = list[list.length - 1];
+  if (
+    event.type === 'text_delta' &&
+    last?.type === 'text_delta' &&
+    last.messageId === event.messageId
+  ) {
+    list[list.length - 1] = { ...last, delta: last.delta + event.delta };
+    return;
+  }
+  if (
+    event.type === 'reasoning_delta' &&
+    last?.type === 'reasoning_delta' &&
+    last.messageId === event.messageId
+  ) {
+    list[list.length - 1] = { ...last, delta: last.delta + event.delta };
+    return;
+  }
+  list.push(event);
+}
+
 /**
  * Browser client for the pish WebUI WebSocket gateway.
  * Keeps the same method surface the UI used with the mock backend.
@@ -134,6 +170,10 @@ export class GatewayBackend {
     Set<(event: ConversationEvent) => void>
   >();
   private readonly bufferedEvents = new Map<string, ConversationEvent[]>();
+  /** Events waiting for the next animation frame, coalesced per conversation. */
+  private readonly pendingEvents = new Map<string, ConversationEvent[]>();
+  private flushFrame: number | null = null;
+  private flushTimer: number | null = null;
   /** Active server-side conversation subscriptions, id -> last delivered seq. */
   private readonly subscriptions = new Map<string, number>();
   private readonly resyncing = new Set<string>();
@@ -411,6 +451,7 @@ export class GatewayBackend {
       if (payload?.id) {
         this.subscriptions.delete(payload.id);
         this.bufferedEvents.delete(payload.id);
+        this.pendingEvents.delete(payload.id);
         this.emitGlobal({ type: 'conversation_removed', id: payload.id });
       }
       return;
@@ -454,6 +495,44 @@ export class GatewayBackend {
   }
 
   private deliverConversationEvent(conversationId: string, event: ConversationEvent): void {
+    let queue = this.pendingEvents.get(conversationId);
+    if (!queue) {
+      queue = [];
+      this.pendingEvents.set(conversationId, queue);
+    }
+    appendCoalescedEvent(queue, event);
+    this.scheduleFlush();
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushFrame !== null || this.flushTimer !== null) return;
+    const flush = () => {
+      this.flushFrame = null;
+      this.flushTimer = null;
+      this.flushPendingEvents();
+    };
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.requestAnimationFrame === 'function'
+    ) {
+      this.flushFrame = window.requestAnimationFrame(flush);
+    } else {
+      this.flushTimer = window.setTimeout(flush, 16);
+    }
+  }
+
+  private flushPendingEvents(): void {
+    if (this.pendingEvents.size === 0) return;
+    const entries = [...this.pendingEvents.entries()];
+    this.pendingEvents.clear();
+    for (const [conversationId, events] of entries) {
+      for (const event of events) {
+        this.dispatchConversationEvent(conversationId, event);
+      }
+    }
+  }
+
+  private dispatchConversationEvent(conversationId: string, event: ConversationEvent): void {
     const listeners = this.conversationListeners.get(conversationId);
     if (listeners && listeners.size > 0) {
       for (const listener of [...listeners]) {
@@ -470,7 +549,7 @@ export class GatewayBackend {
       buffer = [];
       this.bufferedEvents.set(conversationId, buffer);
     }
-    buffer.push(event);
+    appendCoalescedEvent(buffer, event);
     if (buffer.length > 512) buffer.shift();
   }
 
@@ -556,6 +635,7 @@ export class GatewayBackend {
       this.conversationListeners.delete(conversationId);
       this.subscriptions.delete(conversationId);
       this.bufferedEvents.delete(conversationId);
+      this.pendingEvents.delete(conversationId);
       if (this.ready) {
         void this.sendFrame<OkResult>('conversation.unsubscribe', {
           id: conversationId,
@@ -570,6 +650,7 @@ export class GatewayBackend {
     if ((this.conversationListeners.get(conversationId)?.size ?? 0) > 0) return;
     this.subscriptions.delete(conversationId);
     this.bufferedEvents.delete(conversationId);
+    this.pendingEvents.delete(conversationId);
     if (this.ready) {
       void this.sendFrame<OkResult>('conversation.unsubscribe', {
         id: conversationId,
@@ -607,6 +688,7 @@ export class GatewayBackend {
   async getConversation(id: string): Promise<ConversationDetail> {
     await this.connect();
     this.bufferedEvents.delete(id);
+    this.pendingEvents.delete(id);
     const result = await this.sendFrame<ConversationSubscribeResult>(
       'conversation.subscribe',
       { id, sinceSeq: null } satisfies ConversationSubscribeParams,
@@ -712,8 +794,12 @@ export class GatewayBackend {
     );
   }
 
-  async listModels(): Promise<ModelsListResult> {
-    return this.request<ModelsListResult>('models.list');
+  async listModels(options?: {
+    refresh?: boolean;
+    apiBase?: string;
+    apiKey?: string;
+  }): Promise<ModelsListResult> {
+    return this.request<ModelsListResult>('models.list', options);
   }
 
   async search(query: string, limit = 20): Promise<SearchHit[]> {
@@ -863,6 +949,58 @@ export class GatewayBackend {
     return this.request<SettingsSnapshot>('settings.update', {
       changes,
     } satisfies SettingsUpdateParams);
+  }
+
+  async getMemory(): Promise<MemorySnapshot> {
+    return this.request<MemorySnapshot>('memory.get');
+  }
+
+  async saveMemory(target: 'memory' | 'user', entries: string[]): Promise<MemorySnapshot> {
+    return this.request<MemorySnapshot>('memory.save', {
+      target,
+      entries,
+    } satisfies MemorySaveParams);
+  }
+
+  async getMemoryRef(name: string): Promise<MemoryRefDetail> {
+    return this.request<MemoryRefDetail>('memory.ref.get', { name } satisfies MemoryRefGetParams);
+  }
+
+  async saveMemoryRef(params: MemoryRefSaveParams): Promise<MemorySnapshot> {
+    return this.request<MemorySnapshot>('memory.ref.save', params);
+  }
+
+  async deleteMemoryRef(name: string): Promise<MemorySnapshot> {
+    return this.request<MemorySnapshot>('memory.ref.delete', {
+      name,
+    } satisfies MemoryRefDeleteParams);
+  }
+
+  async listPresets(): Promise<PresetsListResult> {
+    return this.request<PresetsListResult>('presets.list');
+  }
+
+  async getPreset(name: string): Promise<PresetDetail> {
+    return this.request<PresetDetail>('preset.get', { name } satisfies PresetGetParams);
+  }
+
+  async savePreset(name: string, messages: PresetMessageInfo[]): Promise<PresetsListResult> {
+    return this.request<PresetsListResult>('preset.save', {
+      name,
+      messages,
+    } satisfies PresetSaveParams);
+  }
+
+  async deletePreset(name: string): Promise<PresetsListResult> {
+    return this.request<PresetsListResult>('preset.delete', {
+      name,
+    } satisfies PresetDeleteParams);
+  }
+
+  async activatePreset(name: string): Promise<PresetsListResult> {
+    return this.request<PresetsListResult>('preset.activate', {
+      name,
+    } satisfies PresetActivateParams);
   }
 
   async getRuntimeStatus(): Promise<RuntimeStatus> {

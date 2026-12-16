@@ -14,7 +14,7 @@ pub const RECOVERED_PREFIX: &str = "♻️ Recovered reply — may be a duplicat
 const MAX_ATTEMPTS: i64 = 3;
 const MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
 const BATCH_SIZE: usize = 20;
-const WORKER_INTERVAL: Duration = Duration::from_secs(30);
+const WORKER_INTERVAL: Duration = Duration::from_secs(5);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 fn now() -> String {

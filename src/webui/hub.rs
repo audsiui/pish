@@ -1,16 +1,23 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use tokio::sync::{RwLock, broadcast};
 
 use crate::webui::protocol::{
     AssistantMessage, AssistantPart, AssistantRole, AssistantState, ClarifyState,
-    ConversationEvent, ConversationMeta, NotificationInfo, PendingClarify, SequencedEvent,
-    ToolStatus, UserMessage,
+    ConversationEvent, ConversationEventPayload, ConversationMeta, EventFrame, EventFrameType,
+    NotificationInfo, PendingClarify, SequencedEvent, ToolStatus, UserMessage,
 };
 
 const RING_CAPACITY: usize = 512;
+/// Cap replay history by bytes as well as event count: a single tool event can
+/// carry a large file body and a ring of those would otherwise keep megabytes
+/// alive per conversation.
+const RING_MAX_BYTES: usize = 2 * 1024 * 1024;
 const BROADCAST_CAPACITY: usize = 2048;
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub enum HubBroadcast {
@@ -23,7 +30,9 @@ pub enum HubBroadcast {
     Conversation {
         conversation_id: String,
         seq: u64,
-        event: ConversationEvent,
+        /// Fully serialized `conversation.event` frame, shared by every
+        /// connection instead of re-serializing the same payload per client.
+        frame_json: Arc<str>,
     },
     Notification {
         notification: NotificationInfo,
@@ -37,24 +46,35 @@ pub struct LiveConversation {
     pub assistant: AssistantMessage,
 }
 
+#[derive(Debug)]
+struct RingEntry {
+    event: SequencedEvent,
+    bytes: usize,
+}
+
 #[derive(Default)]
 struct ConversationStream {
     seq: u64,
-    ring: VecDeque<SequencedEvent>,
+    ring: VecDeque<RingEntry>,
+    ring_bytes: usize,
     live: Option<LiveConversation>,
 }
 
 #[derive(Default)]
 struct HubInner {
     streams: HashMap<String, ConversationStream>,
+    gates: HashMap<String, Arc<RwLock<()>>>,
+}
+
+struct ModelsCache {
+    expires_at: Instant,
+    value: Value,
 }
 
 pub struct WebuiHub {
     inner: Mutex<HubInner>,
     sender: broadcast::Sender<HubBroadcast>,
-    /// Serializes conversation snapshot reads against event publication so a
-    /// snapshot and its returned cursor describe one consistent point.
-    event_gate: RwLock<()>,
+    models_cache: Mutex<Option<ModelsCache>>,
 }
 
 impl WebuiHub {
@@ -63,15 +83,28 @@ impl WebuiHub {
         Self {
             inner: Mutex::new(HubInner::default()),
             sender,
-            event_gate: RwLock::new(()),
+            models_cache: Mutex::new(None),
         }
     }
 
+    fn gate_for(&self, conversation_id: &str) -> Arc<RwLock<()>> {
+        let mut inner = self.inner.lock().expect("lock poisoned");
+        inner
+            .gates
+            .entry(conversation_id.to_string())
+            .or_insert_with(|| Arc::new(RwLock::new(())))
+            .clone()
+    }
+
     /// Hold this while reading a conversation snapshot and its cursor. Event
-    /// publication waits for the guard to drop, then becomes a queued frame
-    /// with a seq above the returned cursor.
-    pub async fn begin_snapshot(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        self.event_gate.write().await
+    /// publication for the same conversation waits for the guard to drop, then
+    /// becomes a queued frame with a seq above the returned cursor. Other
+    /// conversations keep streaming meanwhile.
+    pub async fn begin_snapshot(
+        &self,
+        conversation_id: &str,
+    ) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.gate_for(conversation_id).write_owned().await
     }
 
     pub fn subscribe_broadcast(&self) -> broadcast::Receiver<HubBroadcast> {
@@ -83,7 +116,9 @@ impl WebuiHub {
     }
 
     pub fn remove_stream(&self, id: &str) {
-        self.inner.lock().expect("lock poisoned").streams.remove(id);
+        let mut inner = self.inner.lock().expect("lock poisoned");
+        inner.streams.remove(id);
+        inner.gates.remove(id);
     }
 
     pub fn publish_removed(&self, id: String) {
@@ -98,9 +133,29 @@ impl WebuiHub {
         });
     }
 
+    pub fn cached_models(&self) -> Option<Value> {
+        let cache = self.models_cache.lock().expect("lock poisoned");
+        cache
+            .as_ref()
+            .filter(|entry| Instant::now() < entry.expires_at)
+            .map(|entry| entry.value.clone())
+    }
+
+    pub fn cache_models(&self, value: Value) {
+        *self.models_cache.lock().expect("lock poisoned") = Some(ModelsCache {
+            expires_at: Instant::now() + MODELS_CACHE_TTL,
+            value,
+        });
+    }
+
+    pub fn invalidate_models(&self) {
+        *self.models_cache.lock().expect("lock poisoned") = None;
+    }
+
     pub async fn publish_event(&self, conversation_id: &str, event: ConversationEvent) -> u64 {
-        let _read = self.event_gate.read().await;
-        let seq = {
+        let gate = self.gate_for(conversation_id);
+        let _read = gate.read().await;
+        let (seq, frame_json) = {
             let mut inner = self.inner.lock().expect("lock poisoned");
             let stream = inner
                 .streams
@@ -109,19 +164,40 @@ impl WebuiHub {
             stream.seq = stream.seq.saturating_add(1);
             let seq = stream.seq;
             apply_live_event(stream, &event);
-            stream.ring.push_back(SequencedEvent {
+            let ring_event = event.clone();
+            let payload = ConversationEventPayload {
+                conversation_id: conversation_id.to_string(),
                 seq,
-                event: event.clone(),
+                event,
+            };
+            let frame = EventFrame {
+                kind: EventFrameType::Event,
+                event: "conversation.event".to_string(),
+                payload: serde_json::to_value(payload).ok(),
+                seq: Some(seq),
+            };
+            let frame_json = serde_json::to_string(&frame).unwrap_or_default();
+            let bytes = frame_json.len();
+            stream.ring.push_back(RingEntry {
+                event: SequencedEvent {
+                    seq,
+                    event: ring_event,
+                },
+                bytes,
             });
-            while stream.ring.len() > RING_CAPACITY {
-                stream.ring.pop_front();
+            stream.ring_bytes = stream.ring_bytes.saturating_add(bytes);
+            while stream.ring.len() > RING_CAPACITY || stream.ring_bytes > RING_MAX_BYTES {
+                let Some(removed) = stream.ring.pop_front() else {
+                    break;
+                };
+                stream.ring_bytes = stream.ring_bytes.saturating_sub(removed.bytes);
             }
-            seq
+            (seq, frame_json)
         };
         let _ = self.sender.send(HubBroadcast::Conversation {
             conversation_id: conversation_id.to_string(),
             seq,
-            event,
+            frame_json: Arc::from(frame_json),
         });
         seq
     }
@@ -143,7 +219,7 @@ impl WebuiHub {
         if previous >= latest {
             return (latest, Vec::new(), false);
         }
-        let first = stream.ring.front().map(|entry| entry.seq);
+        let first = stream.ring.front().map(|entry| entry.event.seq);
         let gap = match first {
             Some(first) => previous.saturating_add(1) < first,
             None => previous < latest,
@@ -154,8 +230,8 @@ impl WebuiHub {
         let replay = stream
             .ring
             .iter()
-            .filter(|entry| entry.seq > previous)
-            .cloned()
+            .filter(|entry| entry.event.seq > previous)
+            .map(|entry| entry.event.clone())
             .collect();
         (latest, replay, false)
     }

@@ -150,6 +150,18 @@ pub trait MessageRef {
     fn message(&self) -> &MessageRow;
 }
 
+impl MessageRow {
+    /// Image count for replay planning: use the persisted column when it has
+    /// been populated and fall back to parsing for legacy or hand-built rows.
+    pub fn resolved_image_count(&self) -> usize {
+        if self.image_count > 0 {
+            self.image_count as usize
+        } else {
+            crate::attachments::count_images(self.attachments_json.as_deref())
+        }
+    }
+}
+
 impl MessageRef for MessageRow {
     fn message(&self) -> &MessageRow {
         self

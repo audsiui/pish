@@ -655,10 +655,15 @@ pub async fn history_page_from_store(
             .load_visible_messages_range(session_id, oldest, before_seq)
             .await?;
         let rows: Vec<Arc<MessageRow>> = rows.into_iter().map(Arc::new).collect();
-        let has_more = has_more_groups
-            || store
+        // The extra group start already proves there is a previous page; only
+        // probe for non-group rows when the page reached the beginning.
+        let has_more = if has_more_groups {
+            true
+        } else {
+            store
                 .has_visible_messages_before(session_id, oldest)
-                .await?;
+                .await?
+        };
         let mut messages = Vec::new();
         for group in history_groups(&rows) {
             messages.extend(messages_from_rows(&group.rows));

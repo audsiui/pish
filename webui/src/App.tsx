@@ -1,4 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Suspense,
+  lazy,
+  memo,
+  startTransition,
+  useCallback,
+  useEffect,
+  useMemo,
+  useOptimistic,
+  useRef,
+  useState,
+  useTransition,
+} from 'react';
 import {
   Alert,
   App as AntdApp,
@@ -42,16 +54,14 @@ import { AttachmentGrid } from './AttachmentGrid';
 import { BrandMark } from './BrandMark';
 import { AssistantTurn } from './AssistantTurn';
 import { ConversationSidebar } from './ConversationSidebar';
-import { CronView } from './CronView';
 import { EmptyState, NoConversation } from './EmptyState';
-import { GlobalSettingsView } from './GlobalSettingsView';
 import { NotificationsDrawer } from './NotificationsDrawer';
 import { ProcessStrip } from './ProcessStrip';
 import { ProcessesDrawer } from './ProcessesDrawer';
 import { SystemNoticeCard } from './SystemNoticeCard';
 import { SettingsDrawer } from './SettingsDrawer';
+import { usePolling } from './usePolling';
 import { SubagentStrip } from './SubagentStrip';
-import { SubagentView } from './SubagentView';
 import { SubagentsDrawer } from './SubagentsDrawer';
 import { TodoPanel } from './TodoPanel';
 import { UiLoadingState } from './UiState';
@@ -61,6 +71,7 @@ import { GatewayBackend } from './gatewayBackend';
 import { LoginView } from './LoginView';
 import type {
   AttachmentInfo,
+  ChatMessage,
   ConversationDetail,
   ConversationMeta,
   NotificationInfo,
@@ -73,6 +84,15 @@ import type {
 } from './types';
 
 const backend = new GatewayBackend();
+const CronView = lazy(() =>
+  import('./CronView').then((module) => ({ default: module.CronView })),
+);
+const SettingsPage = lazy(() =>
+  import('./SettingsPage').then((module) => ({ default: module.SettingsPage })),
+);
+const SubagentView = lazy(() =>
+  import('./SubagentView').then((module) => ({ default: module.SubagentView })),
+);
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const CONVERSATION_PAGE_SIZE = 30;
 const HISTORY_PAGE_SIZE = 20;
@@ -99,6 +119,75 @@ function errorText(error: unknown): string {
 function isNotFoundError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'not_found';
 }
+
+interface ChatBubblesProps {
+  messages: ChatMessage[];
+  bubbleRole: NonNullable<BubbleListProps['role']>;
+  onClarifyAnswer: (clarifyId: string, values: string[]) => Promise<void>;
+}
+
+const ChatBubbles = memo(function ChatBubbles({
+  messages,
+  bubbleRole,
+  onClarifyAnswer,
+}: ChatBubblesProps) {
+  const items = useMemo<BubbleItemType[]>(
+    () =>
+      messages.map((item) => {
+        if (item.role === 'user') {
+          return {
+            key: item.id,
+            role: 'user',
+            content: (
+              <Flex
+                vertical
+                gap={6}
+                className="user-message-content"
+                data-message-id={item.id}
+              >
+                <Typography.Text
+                  className="user-message-text"
+                  style={{ color: 'inherit', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
+                >
+                  {item.text}
+                </Typography.Text>
+                <AttachmentGrid attachments={item.attachments} compact />
+              </Flex>
+            ),
+          };
+        }
+        if (item.role === 'system') {
+          return {
+            key: item.id,
+            role: 'system',
+            content: (
+              <div className="system-message-content" data-message-id={item.id}>
+                <SystemNoticeCard text={item.text} tone={item.tone} />
+              </div>
+            ),
+          };
+        }
+        return {
+          key: item.id,
+          role: 'ai',
+          content: (
+            <div data-message-id={item.id}>
+              <AssistantTurn message={item} onClarifyAnswer={onClarifyAnswer} />
+            </div>
+          ),
+        };
+      }),
+    [messages, onClarifyAnswer],
+  );
+  return (
+    <Bubble.List
+      className="pish-bubble-list"
+      autoScroll
+      items={items}
+      role={bubbleRole}
+    />
+  );
+});
 
 function mergeSubagentDetail(
   prev: SubagentDetailResult | null,
@@ -163,6 +252,32 @@ interface PendingFocus {
   tries: number;
 }
 
+interface NotificationOverlay {
+  notifications: NotificationInfo[];
+  unreadCount: number;
+}
+
+type NotificationReadAction = { id: string } | 'all';
+
+function applyNotificationRead(
+  state: NotificationOverlay,
+  action: NotificationReadAction,
+): NotificationOverlay {
+  let changed = false;
+  const notifications = state.notifications.map((item) => {
+    if ((action === 'all' || item.id === action.id) && !item.read) {
+      changed = true;
+      return { ...item, read: true };
+    }
+    return item;
+  });
+  if (action === 'all') {
+    return { notifications, unreadCount: 0 };
+  }
+  if (!changed) return state;
+  return { notifications, unreadCount: Math.max(0, state.unreadCount - 1) };
+}
+
 function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => void }) {
   const { message, modal, notification: toast } = AntdApp.useApp();
   const [authState, setAuthState] = useState<'checking' | 'login' | 'ready'>('checking');
@@ -175,7 +290,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [models, setModels] = useState<string[]>([]);
-  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsLoading, setModelsLoading] = useState(true);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<NotificationInfo[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -205,10 +320,31 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<ConversationMeta | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [viewPending, startViewTransition] = useTransition();
+  const notificationBase = useMemo(
+    () => ({ notifications, unreadCount }),
+    [notifications, unreadCount],
+  );
+  const [notificationOverlay, markReadOptimistic] = useOptimistic<
+    NotificationOverlay,
+    NotificationReadAction
+  >(notificationBase, applyNotificationRead);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const focusLoadingRef = useRef(false);
   const detailRunning = Boolean(detail?.running);
+  const handleClarifyAnswer = useCallback(
+    async (clarifyId: string, values: string[]) => {
+      const conversationId = activeIdRef.current;
+      if (!conversationId) return;
+      try {
+        await backend.answerClarify(conversationId, clarifyId, values);
+      } catch (error) {
+        message.error(errorText(error));
+      }
+    },
+    [message],
+  );
   const openNotificationRef = useRef<(item: NotificationInfo) => Promise<void>>(
     async () => undefined,
   );
@@ -217,17 +353,23 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     activeIdRef.current = activeId;
   }, [activeId]);
 
-  const refreshModels = async () => {
-    setModelsLoading(true);
+  const fetchModels = async (refresh = false) => {
     try {
-      const result = await backend.listModels();
-      setModels(result.models);
+      const result = await backend.listModels({ refresh });
+      setModels((prev) =>
+        result.models.length > 0 || !result.error ? result.models : prev,
+      );
       setModelsError(result.error ?? null);
     } catch (error) {
       setModelsError(errorText(error));
     } finally {
       setModelsLoading(false);
     }
+  };
+
+  const refreshModels = async (refresh = false) => {
+    setModelsLoading(true);
+    await fetchModels(refresh);
   };
 
   const refreshNotifications = async () => {
@@ -297,27 +439,33 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
   };
 
-  const handleMarkRead = async (item: NotificationInfo) => {
+  const handleMarkRead = (item: NotificationInfo) => {
     if (item.read) return;
-    try {
-      await backend.markNotificationRead(item.id);
-      setNotifications((prev) =>
-        prev.map((entry) => (entry.id === item.id ? { ...entry, read: true } : entry)),
-      );
-      setUnreadCount((prev) => Math.max(0, prev - 1));
-    } catch (error) {
-      message.error(errorText(error));
-    }
+    startTransition(async () => {
+      markReadOptimistic({ id: item.id });
+      try {
+        await backend.markNotificationRead(item.id);
+        setNotifications((prev) =>
+          prev.map((entry) => (entry.id === item.id ? { ...entry, read: true } : entry)),
+        );
+        setUnreadCount((prev) => Math.max(0, prev - 1));
+      } catch (error) {
+        message.error(errorText(error));
+      }
+    });
   };
 
-  const handleMarkAllRead = async () => {
-    try {
-      await backend.markAllNotificationsRead();
-      setNotifications((prev) => prev.map((entry) => ({ ...entry, read: true })));
-      setUnreadCount(0);
-    } catch (error) {
-      message.error(errorText(error));
-    }
+  const handleMarkAllRead = () => {
+    startTransition(async () => {
+      markReadOptimistic('all');
+      try {
+        await backend.markAllNotificationsRead();
+        setNotifications((prev) => prev.map((entry) => ({ ...entry, read: true })));
+        setUnreadCount(0);
+      } catch (error) {
+        message.error(errorText(error));
+      }
+    });
   };
 
   const handleNotificationOpen = async (item: NotificationInfo) => {
@@ -345,7 +493,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setSubagentError(null);
       setProcessesOpen(false);
       setSelectedProcessId(null);
-      setView('cron');
+      startViewTransition(() => setView('cron'));
       setPendingCronRunId(item.sourceRunId);
       setSidebarOpen(false);
       return;
@@ -542,9 +690,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
 
   useEffect(() => {
     if (authState === 'ready') {
-      void refreshModels();
+      void (async () => {
+        await fetchModels();
+      })();
     }
-    // refreshModels is intentionally only triggered on auth transition.
+    // Models are loaded once per auth transition.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authState]);
 
@@ -579,75 +729,69 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     };
   }, [authState, activeId, message]);
 
-  useEffect(() => {
-    if (authState !== 'ready' || view !== 'chat' || !activeId) {
-      return;
-    }
-    let disposed = false;
-    let timer: number | undefined;
-    const load = async () => {
+  usePolling(
+    async (signal) => {
+      if (!activeId) return null;
       try {
         const result = await backend.listSubagents(activeId);
-        if (disposed) return;
+        if (signal.aborted) return null;
         setSubagents(result.subagents);
         setSubagentsLoading(false);
-        const delay = result.runningCount > 0 || detailRunning ? 900 : 3000;
-        timer = window.setTimeout(() => void load(), delay);
+        const active =
+          result.runningCount > 0 ||
+          result.subagents.some((item) => isSubagentActive(item.status) || Boolean(item.live));
+        if (active) return 1000;
+        return detailRunning ? 2000 : null;
       } catch (error) {
-        if (disposed) return;
+        if (signal.aborted) return null;
         setSubagentsLoading(false);
         if (isNotFoundError(error)) {
           setSubagents([]);
-          return;
+          return null;
         }
-        timer = window.setTimeout(() => void load(), 3000);
+        return 5000;
       }
-    };
-    void load();
-    return () => {
-      disposed = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [authState, view, activeId, detailRunning]);
+    },
+    authState === 'ready' && view === 'chat' && Boolean(activeId),
+    `${activeId ?? ''}:${detailRunning}`,
+  );
 
-  useEffect(() => {
-    if (authState !== 'ready' || view !== 'chat' || !activeId) {
-      return;
-    }
-    let disposed = false;
-    let timer: number | undefined;
-    const load = async () => {
+  usePolling(
+    async (signal) => {
+      if (!activeId) return null;
       try {
         const result = await backend.listProcesses(activeId);
-        if (disposed) return;
+        if (signal.aborted) return null;
         setProcesses(result.processes);
-        const delay = result.runningCount > 0 || detailRunning ? 900 : 3000;
-        timer = window.setTimeout(() => void load(), delay);
+        const active =
+          result.runningCount > 0 ||
+          result.processes.some((item) => item.status === 'running');
+        if (active) return 1000;
+        return detailRunning ? 2000 : null;
       } catch (error) {
-        if (disposed) return;
+        if (signal.aborted) return null;
         if (isNotFoundError(error)) {
           setProcesses([]);
-          return;
+          return null;
         }
-        timer = window.setTimeout(() => void load(), 3000);
+        return 5000;
       }
-    };
-    void load();
-    return () => {
-      disposed = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [authState, view, activeId, detailRunning]);
+    },
+    authState === 'ready' && view === 'chat' && Boolean(activeId),
+    `${activeId ?? ''}:${detailRunning}`,
+  );
 
-  useEffect(() => {
-    if (authState !== 'ready' || view !== 'chat' || !activeId || !selectedSubagentId) return;
-    let disposed = false;
-    let timer: number | undefined;
-    const subagentId = selectedSubagentId;
-    const load = async (initial: boolean) => {
+  usePolling(
+    async (signal, attempt) => {
+      if (!activeId || !selectedSubagentId) return null;
       try {
-        const result = await backend.getSubagent(activeId, subagentId, null, SUBAGENT_PAGE_SIZE);
-        if (disposed) return;
+        const result = await backend.getSubagent(
+          activeId,
+          selectedSubagentId,
+          null,
+          SUBAGENT_PAGE_SIZE,
+        );
+        if (signal.aborted) return null;
         setSubagentDetail((prev) => mergeSubagentDetail(prev, result));
         setSubagentError(null);
         setSubagentLoading(false);
@@ -655,26 +799,28 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           Boolean(result.subagent.live) ||
           result.subagent.status === 'running' ||
           result.subagent.status === 'stopping';
-        if (live) timer = window.setTimeout(() => void load(false), 900);
+        return live ? 1000 : null;
       } catch (error) {
-        if (disposed) return;
+        if (signal.aborted) return null;
         setSubagentLoading(false);
-        if (initial) {
+        if (attempt === 1) {
           setSubagentDetail(null);
           setSubagentError(errorText(error));
-        } else if (isNotFoundError(error)) {
-          setSubagentError(errorText(error));
-        } else {
-          timer = window.setTimeout(() => void load(false), 2500);
+          return null;
         }
+        if (isNotFoundError(error)) {
+          setSubagentError(errorText(error));
+          return null;
+        }
+        return 2500;
       }
-    };
-    void load(true);
-    return () => {
-      disposed = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [authState, view, activeId, selectedSubagentId]);
+    },
+    authState === 'ready' &&
+      view === 'chat' &&
+      Boolean(activeId) &&
+      Boolean(selectedSubagentId),
+    `${activeId ?? ''}:${selectedSubagentId ?? ''}`,
+  );
 
   useEffect(() => {
     if (
@@ -692,8 +838,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         (item.role === 'assistant' && (item.sourceIds ?? []).includes(messageId)),
     );
     if (targetMessage) {
-      setPendingFocus(null);
       const targetId = targetMessage.id;
+      queueMicrotask(() => setPendingFocus(null));
       window.setTimeout(() => {
         const element = document.querySelector(
           `[data-message-id="${CSS.escape(targetId)}"]`,
@@ -742,8 +888,10 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       return;
     }
     if (!detail.hasMore || tries >= 5) {
-      message.info(`命中消息位于更早或已归档历史：${snippet}`);
-      setPendingFocus(null);
+      queueMicrotask(() => {
+        message.info(`命中消息位于更早或已归档历史：${snippet}`);
+        setPendingFocus(null);
+      });
     }
   }, [authState, detail, pendingFocus, message]);
 
@@ -1074,15 +1222,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
   };
 
-  const handleClarifyAnswer = async (clarifyId: string, values: string[]) => {
-    if (!activeId) return;
-    try {
-      await backend.answerClarify(activeId, clarifyId, values);
-    } catch (error) {
-      message.error(errorText(error));
-    }
-  };
-
   const handleModelChange = async (model: string) => {
     if (!activeId) return;
     try {
@@ -1134,7 +1273,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleSelectView = (nextView: 'chat' | 'cron' | 'settings') => {
-    setView(nextView);
+    if (nextView === 'chat') setView(nextView);
+    else startViewTransition(() => setView(nextView));
     setSidebarOpen(false);
     setSubagentsOpen(false);
     setProcessesOpen(false);
@@ -1158,15 +1298,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleOpenSettings = () => {
+    // The live subscription already keeps detail, usage and settings current;
+    // re-subscribing here would replace loaded history with the latest page.
     setSettingsOpen(true);
-    const conversationId = activeId;
-    if (!conversationId) return;
-    void backend
-      .getConversation(conversationId)
-      .then((loaded) => {
-        if (activeIdRef.current === conversationId) setDetail(loaded);
-      })
-      .catch(() => undefined);
   };
 
   const handleSelectProcessFromStrip = (process: BackgroundProcessInfo) => {
@@ -1232,53 +1366,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
   };
 
-  const bubbleItems: BubbleItemType[] = detail
-    ? detail.messages.map((item) => {
-        if (item.role === 'user') {
-          return {
-            key: item.id,
-            role: 'user',
-            content: (
-              <Flex
-                vertical
-                gap={6}
-                className="user-message-content"
-                data-message-id={item.id}
-              >
-                <Typography.Text
-                  className="user-message-text"
-                  style={{ color: 'inherit', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
-                >
-                  {item.text}
-                </Typography.Text>
-                <AttachmentGrid attachments={item.attachments} compact />
-              </Flex>
-            ),
-          };
-        }
-        if (item.role === 'system') {
-          return {
-            key: item.id,
-            role: 'system',
-            content: (
-              <div className="system-message-content" data-message-id={item.id}>
-                <SystemNoticeCard text={item.text} tone={item.tone} />
-              </div>
-            ),
-          };
-        }
-        return {
-          key: item.id,
-          role: 'ai',
-          content: (
-            <div data-message-id={item.id}>
-              <AssistantTurn message={item} onClarifyAnswer={handleClarifyAnswer} />
-            </div>
-          ),
-        };
-      })
-    : [];
-
   const viewingSubagent = view === 'chat' && selectedSubagentId !== null;
   const activeSubagent =
     (subagentDetail && subagentDetail.subagent.subagentId === selectedSubagentId
@@ -1322,6 +1409,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         placement="left"
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
+        destroyOnHidden
         closable={false}
         size="min(86vw, 320px)"
         rootClassName="mobile-sidebar-drawer"
@@ -1410,7 +1498,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     ellipsis
                     style={{ margin: 0 }}
                   >
-                    全局设置
+                    设置
                   </Typography.Title>
                 </>
               ) : view === 'cron' ? (
@@ -1524,7 +1612,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   </Badge>
                 </Tooltip>
               )}
-              <Badge count={unreadCount} size="small" overflowCount={99} offset={[-2, 4]}>
+              <Badge
+                count={notificationOverlay.unreadCount}
+                size="small"
+                overflowCount={99}
+                offset={[-2, 4]}
+              >
                 <Button
                   className="icon-btn"
                   type="text"
@@ -1552,6 +1645,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         </Layout.Header>
 
         <Layout.Content
+          aria-busy={viewPending}
           className={
             view === 'settings'
               ? 'settings-body'
@@ -1560,9 +1654,16 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 : 'chat-body'
           }
         >
-          {view === 'settings' ? (
-            <GlobalSettingsView backend={backend} />
-          ) : view === 'cron' ? (
+          <Suspense
+            fallback={
+              <Flex flex={1} align="center" justify="center" className="center-state">
+                <UiLoadingState title="正在加载视图…" description="首次打开按需加载模块" />
+              </Flex>
+            }
+          >
+            {view === 'settings' ? (
+              <SettingsPage backend={backend} />
+            ) : view === 'cron' ? (
             <CronView
               backend={backend}
               openRunId={pendingCronRunId}
@@ -1616,14 +1717,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   </Button>
                 </Flex>
               )}
-              <Bubble.List
-                className="pish-bubble-list"
-                autoScroll
-                items={bubbleItems}
-                role={bubbleRole}
+              <ChatBubbles
+                messages={detail.messages}
+                bubbleRole={bubbleRole}
+                onClarifyAnswer={handleClarifyAnswer}
               />
             </Flex>
-          )}
+            )}
+          </Suspense>
         </Layout.Content>
 
         {view === 'chat' && detail && !viewingSubagent && (
@@ -1861,8 +1962,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       <NotificationsDrawer
         open={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
-        notifications={notifications}
-        unreadCount={unreadCount}
+        notifications={notificationOverlay.notifications}
+        unreadCount={notificationOverlay.unreadCount}
         hasMore={notificationsHasMore}
         loadingMore={loadingMoreNotifications}
         onRefresh={refreshNotifications}

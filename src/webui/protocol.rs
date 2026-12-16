@@ -1157,6 +1157,130 @@ pub struct SettingsUpdateParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct MemoryFileInfo {
+    pub target: String,
+    pub filename: String,
+    pub path: String,
+    pub entries: Vec<String>,
+    pub chars: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryRefInfo {
+    pub name: String,
+    pub description: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySnapshot {
+    pub memory: MemoryFileInfo,
+    pub user: MemoryFileInfo,
+    pub refs: Vec<MemoryRefInfo>,
+    pub refs_dir: String,
+    pub max_ref_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySaveParams {
+    pub target: String,
+    pub entries: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryRefGetParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryRefDetail {
+    pub name: String,
+    pub description: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryRefSaveParams {
+    pub name: String,
+    pub description: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryRefDeleteParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetInfo {
+    pub name: String,
+    pub message_count: u32,
+    pub chars: u32,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetsListResult {
+    pub presets: Vec<PresetInfo>,
+    pub active: String,
+    pub restart_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetGetParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetMessageInfo {
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetDetail {
+    pub name: String,
+    pub messages: Vec<PresetMessageInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetSaveParams {
+    pub name: String,
+    pub messages: Vec<PresetMessageInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetDeleteParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetActivateParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateStatusInfo {
     pub available: bool,
     pub current_version: String,
@@ -1349,6 +1473,22 @@ pub struct ProtocolExport {
     pub settings_field: SettingsField,
     pub settings_snapshot: SettingsSnapshot,
     pub settings_update: SettingsUpdateParams,
+    pub memory_file_info: MemoryFileInfo,
+    pub memory_ref_info: MemoryRefInfo,
+    pub memory_snapshot: MemorySnapshot,
+    pub memory_save_params: MemorySaveParams,
+    pub memory_ref_get_params: MemoryRefGetParams,
+    pub memory_ref_detail: MemoryRefDetail,
+    pub memory_ref_save_params: MemoryRefSaveParams,
+    pub memory_ref_delete_params: MemoryRefDeleteParams,
+    pub preset_info: PresetInfo,
+    pub presets_list_result: PresetsListResult,
+    pub preset_get_params: PresetGetParams,
+    pub preset_message_info: PresetMessageInfo,
+    pub preset_detail: PresetDetail,
+    pub preset_save_params: PresetSaveParams,
+    pub preset_delete_params: PresetDeleteParams,
+    pub preset_activate_params: PresetActivateParams,
     pub update_status: UpdateStatusInfo,
     pub service_status: ServiceStatusInfo,
     pub runtime_status: RuntimeStatus,

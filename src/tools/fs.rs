@@ -271,12 +271,26 @@ fn write_atomic_direct(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub async fn read_file(runtime: &ToolRuntime, args: Value) -> String {
-    result_json(read_file_inner(runtime, args))
+    let workspace = runtime.workspace.clone();
+    let session = runtime.session.clone();
+    match tokio::task::spawn_blocking(move || read_file_ctx(&workspace, &session, args)).await {
+        Ok(result) => result_json(result),
+        Err(err) => result_json(Err(anyhow!("读取文件任务失败: {err}"))),
+    }
 }
 
+#[cfg(test)]
 fn read_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
+    read_file_ctx(&runtime.workspace, &runtime.session, args)
+}
+
+fn read_file_ctx(
+    workspace: &Path,
+    session: &crate::session::Session,
+    args: Value,
+) -> Result<Value> {
     let args: ReadFileArgs = parse_args(args).map_err(anyhow::Error::msg)?;
-    let path = resolve_path(&runtime.workspace, &args.path);
+    let path = resolve_path(workspace, &args.path);
     guard_regular_file(&path)?;
     let bytes =
         std::fs::read(&path).with_context(|| format!("读取文件失败: {}", path.display()))?;
@@ -292,10 +306,7 @@ fn read_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     let (content, truncated, rendered) = render_lines(&lines, start, end);
     // Every page accounts for the lines it fully rendered, so reading all
     // pages authorizes a later overwrite exactly like one full read did.
-    let full_read =
-        runtime
-            .session
-            .mark_read(&path, content_hash(&bytes), start, start + rendered, total);
+    let full_read = session.mark_read(&path, content_hash(&bytes), start, start + rendered, total);
 
     Ok(json!({
         "path": path.display().to_string(),
@@ -336,12 +347,26 @@ fn render_lines(lines: &[&str], start: usize, end: usize) -> (String, bool, usiz
 }
 
 pub async fn write_file(runtime: &ToolRuntime, args: Value) -> String {
-    result_json(write_file_inner(runtime, args))
+    let workspace = runtime.workspace.clone();
+    let session = runtime.session.clone();
+    match tokio::task::spawn_blocking(move || write_file_ctx(&workspace, &session, args)).await {
+        Ok(result) => result_json(result),
+        Err(err) => result_json(Err(anyhow!("写入文件任务失败: {err}"))),
+    }
 }
 
+#[cfg(test)]
 fn write_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
+    write_file_ctx(&runtime.workspace, &runtime.session, args)
+}
+
+fn write_file_ctx(
+    workspace: &Path,
+    session: &crate::session::Session,
+    args: Value,
+) -> Result<Value> {
     let args: WriteFileArgs = parse_args(args).map_err(anyhow::Error::msg)?;
-    let path = resolve_path(&runtime.workspace, &args.path);
+    let path = resolve_path(workspace, &args.path);
     guard_write_size(&path, args.content.len())?;
     let existed = path.exists();
     if existed {
@@ -359,7 +384,7 @@ fn write_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         .with_context(|| format!("拒绝写入：无法识别原文件编码 {}", path.display()))?;
     if let Some(bytes) = &old_bytes {
         let current = content_hash(bytes);
-        match runtime.session.read_baseline(&path) {
+        match session.read_baseline(&path) {
             Some((seen, true)) if seen == current => {}
             Some((_, true)) => {
                 bail!("write_file 拒绝：文件在完整读取后已变化，请重新完整 read_file 后再写")
@@ -387,7 +412,7 @@ fn write_file_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     let bytes = encoding.encode(&content);
     guard_write_size(&path, bytes.len())?;
     write_atomic(&path, &bytes).with_context(|| format!("写入文件失败: {}", path.display()))?;
-    runtime.session.mark_written(&path, content_hash(&bytes));
+    session.mark_written(&path, content_hash(&bytes));
     let old_text = old_text.as_ref().map(|(text, _)| text.as_str());
     let syntax_error = syntax_error(&path, old_text, &content);
     Ok(json!({
@@ -425,15 +450,20 @@ fn syntax_error(path: &Path, old: Option<&str>, new: &str) -> Option<String> {
 }
 
 pub async fn patch(runtime: &ToolRuntime, args: Value) -> String {
-    result_json(patch_inner(runtime, args))
+    let workspace = runtime.workspace.clone();
+    let session = runtime.session.clone();
+    match tokio::task::spawn_blocking(move || patch_ctx(&workspace, &session, args)).await {
+        Ok(result) => result_json(result),
+        Err(err) => result_json(Err(anyhow!("修改文件任务失败: {err}"))),
+    }
 }
 
-fn patch_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
+fn patch_ctx(workspace: &Path, session: &crate::session::Session, args: Value) -> Result<Value> {
     let args: PatchArgs = parse_args(args).map_err(anyhow::Error::msg)?;
     if args.old.is_empty() {
         return Err(anyhow!("old 不能为空"));
     }
-    let path = resolve_path(&runtime.workspace, &args.path);
+    let path = resolve_path(workspace, &args.path);
     guard_write_size(&path, args.new.len())?;
     guard_regular_file(&path)?;
     let bytes =
@@ -452,7 +482,7 @@ fn patch_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     write_atomic(&path, &bytes).with_context(|| format!("写入文件失败: {}", path.display()))?;
     // The model now holds a patched view, not the full file: it must read the
     // file again before write_file may overwrite it.
-    runtime.session.clear_read(&path);
+    session.clear_read(&path);
 
     Ok(json!({
         "path": path.display().to_string(),

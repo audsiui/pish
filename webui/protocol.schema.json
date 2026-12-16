@@ -124,6 +124,30 @@
     "hello": {
       "$ref": "#/$defs/HelloOk"
     },
+    "memory_file_info": {
+      "$ref": "#/$defs/MemoryFileInfo"
+    },
+    "memory_ref_delete_params": {
+      "$ref": "#/$defs/MemoryRefDeleteParams"
+    },
+    "memory_ref_detail": {
+      "$ref": "#/$defs/MemoryRefDetail"
+    },
+    "memory_ref_get_params": {
+      "$ref": "#/$defs/MemoryRefGetParams"
+    },
+    "memory_ref_info": {
+      "$ref": "#/$defs/MemoryRefInfo"
+    },
+    "memory_ref_save_params": {
+      "$ref": "#/$defs/MemoryRefSaveParams"
+    },
+    "memory_save_params": {
+      "$ref": "#/$defs/MemorySaveParams"
+    },
+    "memory_snapshot": {
+      "$ref": "#/$defs/MemorySnapshot"
+    },
     "model_set": {
       "$ref": "#/$defs/ConversationModelSetParams"
     },
@@ -150,6 +174,30 @@
     },
     "ok": {
       "$ref": "#/$defs/OkResult"
+    },
+    "preset_activate_params": {
+      "$ref": "#/$defs/PresetActivateParams"
+    },
+    "preset_delete_params": {
+      "$ref": "#/$defs/PresetDeleteParams"
+    },
+    "preset_detail": {
+      "$ref": "#/$defs/PresetDetail"
+    },
+    "preset_get_params": {
+      "$ref": "#/$defs/PresetGetParams"
+    },
+    "preset_info": {
+      "$ref": "#/$defs/PresetInfo"
+    },
+    "preset_message_info": {
+      "$ref": "#/$defs/PresetMessageInfo"
+    },
+    "preset_save_params": {
+      "$ref": "#/$defs/PresetSaveParams"
+    },
+    "presets_list_result": {
+      "$ref": "#/$defs/PresetsListResult"
     },
     "process_action_params": {
       "$ref": "#/$defs/ProcessActionParams"
@@ -351,6 +399,22 @@
     "settings_field",
     "settings_snapshot",
     "settings_update",
+    "memory_file_info",
+    "memory_ref_info",
+    "memory_snapshot",
+    "memory_save_params",
+    "memory_ref_get_params",
+    "memory_ref_detail",
+    "memory_ref_save_params",
+    "memory_ref_delete_params",
+    "preset_info",
+    "presets_list_result",
+    "preset_get_params",
+    "preset_message_info",
+    "preset_detail",
+    "preset_save_params",
+    "preset_delete_params",
+    "preset_activate_params",
     "update_status",
     "service_status",
     "runtime_status",
@@ -2282,6 +2346,175 @@
         "skills"
       ]
     },
+    "MemoryFileInfo": {
+      "type": "object",
+      "properties": {
+        "chars": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "filename": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "filename",
+        "path",
+        "entries",
+        "chars",
+        "limit"
+      ]
+    },
+    "MemoryRefDeleteParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "MemoryRefDetail": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "content"
+      ]
+    },
+    "MemoryRefGetParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "MemoryRefInfo": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "bytes"
+      ]
+    },
+    "MemoryRefSaveParams": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "content"
+      ]
+    },
+    "MemorySaveParams": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "entries"
+      ]
+    },
+    "MemorySnapshot": {
+      "type": "object",
+      "properties": {
+        "maxRefBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "memory": {
+          "$ref": "#/$defs/MemoryFileInfo"
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryRefInfo"
+          }
+        },
+        "refsDir": {
+          "type": "string"
+        },
+        "user": {
+          "$ref": "#/$defs/MemoryFileInfo"
+        }
+      },
+      "required": [
+        "memory",
+        "user",
+        "refs",
+        "refsDir",
+        "maxRefBytes"
+      ]
+    },
     "ModelsListResult": {
       "type": "object",
       "properties": {
@@ -2501,6 +2734,151 @@
         "multiSelect",
         "index",
         "total"
+      ]
+    },
+    "PresetActivateParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "PresetDeleteParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "PresetDetail": {
+      "type": "object",
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PresetMessageInfo"
+          }
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "messages"
+      ]
+    },
+    "PresetGetParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "PresetInfo": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "chars": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "messageCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "messageCount",
+        "chars",
+        "active"
+      ]
+    },
+    "PresetMessageInfo": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "reasoning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "content"
+      ]
+    },
+    "PresetSaveParams": {
+      "type": "object",
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PresetMessageInfo"
+          }
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "messages"
+      ]
+    },
+    "PresetsListResult": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "string"
+        },
+        "presets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PresetInfo"
+          }
+        },
+        "restartRequired": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "presets",
+        "active",
+        "restartRequired"
       ]
     },
     "ProcessActionParams": {

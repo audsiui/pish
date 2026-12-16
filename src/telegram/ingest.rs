@@ -9,7 +9,7 @@ use crate::config::TelegramConfig;
 use crate::daemon::AppState;
 use crate::turn::{ImageData, TurnInput};
 
-use super::album::{AlbumItem, ReplyInput, media_attachment};
+use super::album::{AlbumBatch, AlbumItem, ReplyInput, media_attachment};
 use super::album_flow::{flush_album, spawn_album_timer};
 use super::commands::handle_command;
 use super::media::{
@@ -120,47 +120,75 @@ pub(crate) async fn handle_message(
     let chat_id = msg.chat.id;
     let route = format!("telegram:{}", chat_id.0);
 
-    // An album arrives as one update per item; buffering them turns the group
-    // into a single turn. The gate serializes buffering against flushing, so a
-    // timer can never submit an album a newer message is still extending.
-    let album = state.telegram_albums.chat(chat_id);
-    let _intake_guard = album.gate.lock().await;
-
-    let group = msg.media_group_id().map(|group| group.0.clone());
-    let debounce = state.config.telegram.album_debounce_ms;
-
-    // Every member is buffered, videos and documents included: an album that
-    // mixes them still has to become one turn, and a member left to the
-    // single-message path would flush the group instead.
-    if let Some(group) = group.filter(|_| debounce > 0)
-        && let Some(item) = AlbumItem::from_message(&msg)
-    {
-        // A different group means the previous album is complete: submit it
-        // before starting to buffer this one.
-        if album.pending_group().as_deref() != Some(group.as_str())
-            && let Some(batch) = album.take(None)
-        {
-            flush_album(&state, &bot, chat_id, batch).await?;
-        }
-        let generation = album.push(&group, item);
-        // The 👀 goes on the album's first message, once per group.
-        if generation == 1 && state.config.telegram.reactions {
-            set_reaction(&bot, chat_id, msg.id, Some(REACTION_SEEN)).await;
-        }
-        spawn_album_timer(state.clone(), bot.clone(), chat_id, generation, debounce);
-        return Ok(());
-    }
-
-    // Not an album item: close the pending album first so the chat keeps the
-    // order in which its messages were sent.
-    if let Some(batch) = album.take(None) {
-        flush_album(&state, &bot, chat_id, batch).await?;
-    }
-
-    // Commands are dispatched before session creation so /help never creates
-    // an empty conversation.
+    // Commands are dispatched before any intake gate or media work so /stop
+    // and status commands stay responsive while an upload is in flight.
     if text.starts_with('/') {
         return handle_command(state, &bot, chat_id, &route, &text, msg.id).await;
+    }
+
+    // An album arrives as one update per item; buffering them turns the group
+    // into a single turn. The gate only serializes the short in-memory
+    // buffer/take steps; media downloads happen outside it so a slow upload
+    // never blocks later messages.
+    let album = state.telegram_albums.chat(chat_id);
+    let group = msg.media_group_id().map(|group| group.0.clone());
+    let debounce = state.config.telegram.album_debounce_ms;
+    enum AlbumIntake {
+        Album {
+            generation: u64,
+            previous: Option<AlbumBatch>,
+        },
+        Flush(Option<AlbumBatch>),
+    }
+    let intake = {
+        let _intake_guard = album.gate.lock().await;
+        // Every member is buffered, videos and documents included: an album
+        // that mixes them still has to become one turn, and a member left to
+        // the single-message path would flush the group instead.
+        if let Some(group) = group.filter(|_| debounce > 0)
+            && let Some(item) = AlbumItem::from_message(&msg)
+        {
+            // A different group means the previous album is complete: submit
+            // it before starting to buffer this one.
+            let previous = if album.pending_group().as_deref() != Some(group.as_str()) {
+                album.take(None)
+            } else {
+                None
+            };
+            let generation = album.push(&group, item);
+            AlbumIntake::Album {
+                generation,
+                previous,
+            }
+        } else {
+            // Not an album item: close the pending album first so the chat
+            // keeps the order in which its messages were sent.
+            AlbumIntake::Flush(album.take(None))
+        }
+    };
+    match intake {
+        AlbumIntake::Album {
+            generation,
+            previous,
+        } => {
+            if let Some(batch) = previous {
+                flush_album(&state, &bot, chat_id, batch).await?;
+            }
+            // The 👀 goes on the album's first message, once per group.
+            if generation == 1 && state.config.telegram.reactions {
+                let reaction_bot = bot.clone();
+                let trigger_id = msg.id;
+                tokio::spawn(async move {
+                    set_reaction(&reaction_bot, chat_id, trigger_id, Some(REACTION_SEEN)).await;
+                });
+            }
+            spawn_album_timer(state.clone(), bot.clone(), chat_id, generation, debounce);
+            return Ok(());
+        }
+        AlbumIntake::Flush(Some(batch)) => {
+            flush_album(&state, &bot, chat_id, batch).await?;
+        }
+        AlbumIntake::Flush(None) => {}
     }
 
     let reply = ReplyInput::from_message(&msg);
@@ -235,7 +263,11 @@ pub(crate) async fn handle_message(
     // Seen, not done: the reaction only turns into 👍/👎 once the turn reports
     // a terminal state, which a rejected or ignored message never does.
     if state.config.telegram.reactions {
-        set_reaction(&bot, chat_id, msg.id, Some(REACTION_SEEN)).await;
+        let reaction_bot = bot.clone();
+        let trigger_id = msg.id;
+        tokio::spawn(async move {
+            set_reaction(&reaction_bot, chat_id, trigger_id, Some(REACTION_SEEN)).await;
+        });
     }
 
     start_turn(

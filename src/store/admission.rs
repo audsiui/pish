@@ -1,5 +1,4 @@
 use super::*;
-use crate::usage::TokenUsage;
 use anyhow::Result;
 
 impl Store {
@@ -73,32 +72,6 @@ impl Store {
         )
         .bind(turn_id)
         .bind(now())
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn update_admission_usage(
-        &self,
-        id: &str,
-        usage: TokenUsage,
-        cost: f64,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE turn_admissions SET
-                prompt_tokens = prompt_tokens + ?,
-                completion_tokens = completion_tokens + ?,
-                cached_tokens = cached_tokens + ?,
-                reasoning_tokens = reasoning_tokens + ?,
-                estimated_cost_usd = estimated_cost_usd + ?
-             WHERE id = ?",
-        )
-        .bind(usage.prompt_tokens as i64)
-        .bind(usage.completion_tokens as i64)
-        .bind(usage.cached_tokens as i64)
-        .bind(usage.reasoning_tokens as i64)
-        .bind(cost)
         .bind(id)
         .execute(&self.pool)
         .await?;

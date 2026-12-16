@@ -1677,18 +1677,6 @@ textarea {
   background: var(--app-bg);
 }
 
-.settings-page {
-  width: 100%;
-  max-width: 1080px;
-  min-width: 0;
-  margin: 0 auto;
-}
-
-.settings-page-section {
-  min-width: 0;
-  padding-bottom: 12px;
-}
-
 .runtime-log-pre {
   margin: 0;
   padding: 12px;
@@ -1712,10 +1700,6 @@ textarea {
 
 /* ============================ Global settings layout ============================ */
 
-.settings-header {
-  margin: 2px 0 6px;
-}
-
 .settings-toolbar {
   position: sticky;
   top: 0;
@@ -1727,59 +1711,168 @@ textarea {
   box-shadow: 0 6px 18px -14px rgba(15, 23, 42, 0.35);
 }
 
-.settings-layout {
+.settings-shell {
   display: flex;
   align-items: flex-start;
-  gap: 16px;
+  gap: 18px;
+  width: 100%;
+  max-width: 1120px;
   min-width: 0;
-  max-width: 100%;
+  margin: 0 auto;
 }
 
-.settings-nav {
+.settings-rail {
   position: sticky;
-  top: 78px;
-  flex: 0 0 178px;
+  top: 0;
+  flex: 0 0 220px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  max-height: calc(100vh - 170px);
-  overflow-y: auto;
-  padding: 6px;
+  gap: 4px;
+  padding: 8px;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 14px;
   background: var(--surface);
 }
 
-.settings-nav-item {
+.settings-rail-caption {
+  padding: 4px 8px 6px;
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+}
+
+.settings-rail-item {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  align-items: flex-start;
+  gap: 10px;
   width: 100%;
-  padding: 7px 10px;
-  border: 0;
-  border-radius: 8px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
   text-align: left;
   cursor: pointer;
 }
 
-.settings-nav-item:hover {
-  background: var(--surface-soft);
-  color: var(--text-primary);
+.settings-rail-item:hover {
+  background: var(--surface-2);
+  color: var(--text);
 }
 
-.settings-nav-pending {
-  min-width: 18px;
-  padding: 0 5px;
+.settings-rail-item.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.settings-rail-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.settings-rail-item.is-active .settings-rail-icon {
+  background: var(--accent);
+  color: #fff;
+}
+
+.settings-rail-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-rail-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings-rail-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+}
+
+.settings-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.settings-pane[hidden] {
+  display: none;
+}
+
+.settings-view {
+  min-width: 0;
+}
+
+.settings-view-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.settings-view-title.ant-typography {
+  margin: 0 0 4px;
+  font-size: 20px;
+  line-height: 1.3;
+}
+
+.settings-group-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.settings-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.settings-group-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.settings-chip-pending {
+  min-width: 16px;
+  padding: 0 4px;
   border-radius: 999px;
   background: var(--accent);
   color: #fff;
-  font-size: 11px;
-  line-height: 18px;
+  font-size: 10.5px;
+  line-height: 16px;
   text-align: center;
+}
+
+.memory-budget-card .ant-card-body,
+.memory-entry-card .ant-card-body,
+.memory-ref-card .ant-card-body,
+.preset-active-card .ant-card-body,
+.preset-card .ant-card-body {
+  padding: 10px 12px;
+}
+
+.preset-pair-card {
+  background: var(--surface-2);
 }
 
 .settings-sections {
@@ -1867,27 +1960,32 @@ textarea {
 }
 
 @media (max-width: 900px) {
-  .settings-layout {
+  .settings-shell {
     flex-direction: column;
     align-items: stretch;
   }
 
-  .settings-sections {
-    width: 100%;
-  }
-
-  .settings-nav {
+  .settings-rail {
     position: static;
     flex-direction: row;
     flex-wrap: wrap;
     width: 100%;
-    max-height: none;
-    overflow: visible;
+    padding: 6px;
   }
 
-  .settings-nav-item {
+  .settings-rail-caption,
+  .settings-rail-hint {
+    display: none;
+  }
+
+  .settings-rail-item {
     width: auto;
-    border: 1px solid var(--border);
+    align-items: center;
+    padding: 6px 10px;
+  }
+
+  .settings-sections {
+    width: 100%;
   }
 
   .settings-field-control {

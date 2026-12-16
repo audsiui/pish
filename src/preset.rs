@@ -20,7 +20,7 @@
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::config::Config;
@@ -38,12 +38,12 @@ pub const MAX_FIELD_CHARS: usize = 12_000;
 /// Example dialogues longer than this are almost always an imported transcript.
 pub const MAX_MESSAGES: usize = 64;
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PresetMessage {
     pub role: String,
     pub content: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
 }
 
@@ -151,6 +151,57 @@ impl Preset {
             name: name.trim().to_string(),
             messages,
         })
+    }
+}
+
+/// Names of valid preset JSON files under `presets/`, sorted.
+pub fn names(paths: &PishPaths) -> Vec<String> {
+    let dir = paths.home.join("presets");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            log::warn!("读取预设目录失败 {}: {err}", dir.display());
+            return Vec::new();
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension() != Some(std::ffi::OsStr::new("json")) {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if name == name.trim() && validate_name(name).is_ok() {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Validate and atomically write a preset file. Validation runs through the
+/// same parser as loading, so the editor cannot save a file that would fail
+/// to load later.
+pub fn save(paths: &PishPaths, name: &str, messages: &[PresetMessage]) -> Result<Preset> {
+    let name = name.trim();
+    validate_name(name)?;
+    let raw = serde_json::to_string_pretty(messages)?;
+    let preset = Preset::parse(name, &raw)?;
+    let path = Preset::path(paths, name)?;
+    crate::paths::write_private(&path, raw.as_bytes())
+        .with_context(|| format!("写入预设失败: {}", path.display()))?;
+    Ok(preset)
+}
+
+pub fn delete(paths: &PishPaths, name: &str) -> Result<()> {
+    let path = Preset::path(paths, name)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!("预设不存在: {name}"),
+        Err(err) => Err(err).with_context(|| format!("删除预设失败: {}", path.display())),
     }
 }
 

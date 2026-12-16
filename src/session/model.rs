@@ -395,7 +395,7 @@ pub struct Session {
     pub(super) notices: Mutex<Vec<SessionNotice>>,
     /// Corrections queued for a running turn; appended only at round
     /// boundaries so a user row can never split an assistant tool-call group.
-    pub(super) steering: Mutex<Vec<String>>,
+    pub(super) steering: Mutex<VecDeque<String>>,
     pub(super) current_turn: Mutex<Option<CurrentTurn>>,
     /// Mirrors the notice-turn event stream so a late-joining consumer can
     /// render subagent result turns that started before it connected.

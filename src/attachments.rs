@@ -343,7 +343,7 @@ pub fn count_images(json: Option<&str>) -> usize {
 pub fn count_history_images<M: crate::store::MessageRef>(history: &[M]) -> usize {
     history
         .iter()
-        .map(|row| count_images(row.message().attachments_json.as_deref()))
+        .map(|row| row.message().resolved_image_count())
         .sum()
 }
 

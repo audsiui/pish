@@ -38,7 +38,7 @@ pub async fn memory_ref_manage(runtime: &ToolRuntime, args: Value) -> String {
     result_json(manage(&runtime.paths, &args))
 }
 
-fn manage(paths: &PishPaths, args: &MemoryRefManageArgs) -> Result<Value> {
+pub(crate) fn manage(paths: &PishPaths, args: &MemoryRefManageArgs) -> Result<Value> {
     let action = args.action.trim().to_ascii_lowercase();
     if !matches!(
         action.as_str(),

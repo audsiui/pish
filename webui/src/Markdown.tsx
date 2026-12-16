@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { memo, useDeferredValue, useState, type ReactNode } from 'react';
 import { Button } from 'antd';
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
 
@@ -119,8 +119,19 @@ function tableAlign(cell: string): 'left' | 'center' | 'right' | undefined {
  * It returns React nodes only (no dangerouslySetInnerHTML), so model output
  * cannot inject HTML or scripts.
  */
-export function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+export const Markdown = memo(function Markdown({
+  text,
+  streaming = false,
+}: {
+  text: string;
+  streaming?: boolean;
+}) {
+  // While tokens stream in, parse the deferred copy so typing and button
+  // clicks stay responsive on a long answer; the final non-streaming render
+  // always uses the complete text.
+  const deferredText = useDeferredValue(text);
+  const source = streaming ? deferredText : text;
+  const lines = source.replace(/\r\n?/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   let paragraph: string[] = [];
 
@@ -291,4 +302,4 @@ export function Markdown({ text, streaming = false }: { text: string; streaming?
   flushParagraph();
 
   return <div className={streaming ? 'md md-streaming' : 'md'}>{blocks}</div>;
-}
+});

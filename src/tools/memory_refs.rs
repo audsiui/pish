@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use super::{ToolRuntime, parse_args, result_json, skills, skills_manage, toolsets};
 use crate::paths::PishPaths;
@@ -29,6 +30,15 @@ pub struct MemoryViewArgs {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct MemoryRefsListArgs {}
+
+struct CachedRefDesc {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    description: String,
+}
+
+static REF_DESC_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedRefDesc>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Every valid reference file in the flat `refs/` directory, sorted by name.
 pub fn scan_refs(paths: &PishPaths) -> Vec<MemoryRefMeta> {
@@ -88,17 +98,46 @@ pub fn scan_refs(paths: &PishPaths) -> Vec<MemoryRefMeta> {
         if metadata.len() > MAX_REF_BYTES as u64 {
             continue;
         }
-        let text = match std::fs::read_to_string(entry.path()) {
-            Ok(text) => text,
-            Err(_) => continue,
+        let path = entry.path();
+        let len = metadata.len();
+        let modified = metadata.modified().ok();
+        let mut cached_description = None;
+        if modified.is_some() {
+            let cache = REF_DESC_CACHE.lock().expect("lock poisoned");
+            if let Some(cached) = cache.get(&path)
+                && cached.modified == modified
+                && cached.len == len
+            {
+                cached_description = Some(cached.description.clone());
+            }
+        }
+        let description = match cached_description {
+            Some(description) => description,
+            None => {
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(_) => continue,
+                };
+                let description = skills::parse_frontmatter(&text)
+                    .description
+                    .unwrap_or_default();
+                if modified.is_some() {
+                    REF_DESC_CACHE.lock().expect("lock poisoned").insert(
+                        path.clone(),
+                        CachedRefDesc {
+                            modified,
+                            len,
+                            description: description.clone(),
+                        },
+                    );
+                }
+                description
+            }
         };
-        let description = skills::parse_frontmatter(&text)
-            .description
-            .unwrap_or_default();
         refs.push(MemoryRefMeta {
             name,
             description,
-            path: entry.path(),
+            path,
         });
     }
     refs.sort_by(|left, right| left.name.cmp(&right.name));

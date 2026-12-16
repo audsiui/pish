@@ -11,21 +11,23 @@ function updateAssistant(
   messageId: string,
   updater: (message: AssistantMessage) => AssistantMessage,
 ): ConversationDetail {
-  return {
-    ...detail,
-    messages: detail.messages.map((message) =>
-      message.role === 'assistant' && message.id === messageId
-        ? updater(message)
-        : message,
-    ),
-  };
+  const index = detail.messages.findIndex(
+    (message) => message.role === 'assistant' && message.id === messageId,
+  );
+  if (index < 0) return detail;
+  const current = detail.messages[index] as AssistantMessage;
+  const next = updater(current);
+  if (next === current) return detail;
+  const messages = detail.messages.slice();
+  messages[index] = next;
+  return { ...detail, messages };
 }
 
 function finalizeReasoning(parts: AssistantPart[]): AssistantPart[] {
-  let changed = false;
-  const next = parts.map((part) => {
+  const hasStreaming = parts.some((part) => part.kind === 'reasoning' && part.streaming);
+  if (!hasStreaming) return parts;
+  return parts.map((part) => {
     if (part.kind === 'reasoning' && part.streaming) {
-      changed = true;
       const finished: ReasoningPart = {
         ...part,
         streaming: false,
@@ -35,7 +37,6 @@ function finalizeReasoning(parts: AssistantPart[]): AssistantPart[] {
     }
     return part;
   });
-  return changed ? next : parts;
 }
 
 /**
@@ -75,31 +76,32 @@ export function applyConversationEvent(
 
     case 'reasoning_delta':
       return updateAssistant(detail, event.messageId, (message) => {
-        const parts = message.parts.slice();
-        const last = parts[parts.length - 1];
+        const last = message.parts[message.parts.length - 1];
         if (last && last.kind === 'reasoning' && last.streaming) {
+          const parts = message.parts.slice();
           parts[parts.length - 1] = { ...last, text: last.text + event.delta };
           return { ...message, parts };
         }
-        const finalized = finalizeReasoning(parts);
-        finalized.push({
+        const parts = finalizeReasoning(message.parts).slice();
+        parts.push({
           kind: 'reasoning',
           text: event.delta,
           streaming: true,
           startedAt: Date.now(),
         });
-        return { ...message, parts: finalized };
+        return { ...message, parts };
       });
 
     case 'text_delta':
       return updateAssistant(detail, event.messageId, (message) => {
-        const parts = finalizeReasoning(message.parts).slice();
-        const last = parts[parts.length - 1];
+        const last = message.parts[message.parts.length - 1];
         if (last && last.kind === 'text') {
+          const parts = message.parts.slice();
           parts[parts.length - 1] = { ...last, text: last.text + event.delta };
-        } else {
-          parts.push({ kind: 'text', text: event.delta });
+          return { ...message, parts };
         }
+        const parts = finalizeReasoning(message.parts).slice();
+        parts.push({ kind: 'text', text: event.delta });
         return { ...message, parts };
       });
 
@@ -156,34 +158,42 @@ export function applyConversationEvent(
     }
 
     case 'clarify_settled': {
-      let matched = false;
-      const messages = detail.messages.map((message) => {
-        if (message.role !== 'assistant') return message;
-        let changed = false;
-        const parts = message.parts.map((part) => {
-          if (part.kind === 'clarify' && part.clarifyId === event.clarifyId) {
-            changed = true;
-            matched = true;
-            return {
-              ...part,
-              state: 'settled' as const,
-              reason: event.reason,
-              detail: event.detail,
-              selected: [],
-            };
-          }
-          return part;
-        });
-        return changed ? { ...message, parts } : message;
-      });
-      if (!matched && !detail.pendingClarify) return detail;
+      let targetIndex = -1;
+      for (let index = 0; index < detail.messages.length; index += 1) {
+        const message = detail.messages[index];
+        if (
+          message.role === 'assistant' &&
+          message.parts.some(
+            (part) => part.kind === 'clarify' && part.clarifyId === event.clarifyId,
+          )
+        ) {
+          targetIndex = index;
+          break;
+        }
+      }
+      const clearsPending = detail.pendingClarify?.clarifyId === event.clarifyId;
+      if (targetIndex < 0 && !clearsPending) return detail;
+      let messages = detail.messages;
+      if (targetIndex >= 0) {
+        const message = detail.messages[targetIndex] as AssistantMessage;
+        const parts = message.parts.map((part) =>
+          part.kind === 'clarify' && part.clarifyId === event.clarifyId
+            ? {
+                ...part,
+                state: 'settled' as const,
+                reason: event.reason,
+                detail: event.detail,
+                selected: [],
+              }
+            : part,
+        );
+        messages = detail.messages.slice();
+        messages[targetIndex] = { ...message, parts };
+      }
       return {
         ...detail,
         messages,
-        pendingClarify:
-          detail.pendingClarify?.clarifyId === event.clarifyId
-            ? null
-            : detail.pendingClarify,
+        pendingClarify: clearsPending ? null : detail.pendingClarify,
       };
     }
 

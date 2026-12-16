@@ -31,8 +31,11 @@ pub(crate) fn spawn_album_timer(
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         let album = state.telegram_albums.chat(chat_id);
-        let _gate = album.gate.lock().await;
-        if let Some(batch) = album.take(Some(generation)) {
+        let batch = {
+            let _gate = album.gate.lock().await;
+            album.take(Some(generation))
+        };
+        if let Some(batch) = batch {
             let _ = flush_album(&state, &bot, chat_id, batch).await;
         }
     });

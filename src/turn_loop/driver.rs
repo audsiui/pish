@@ -405,7 +405,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             .await;
         let messages = {
             let calls = session.tool_call_cache();
-            match transcript::build_api_messages(
+            match transcript::build_repaired_api_messages(
                 &system_prompt,
                 prepared.as_ref(),
                 hint.as_deref(),
@@ -479,7 +479,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                     session.cron(),
                 );
                 let calls = session.tool_call_cache();
-                transcript::build_api_messages(
+                transcript::build_repaired_api_messages(
                     &system_prompt,
                     prepared.as_ref(),
                     hint.as_deref(),

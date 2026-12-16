@@ -158,7 +158,7 @@ const FIELDS: &[FieldSpec] = &[
         "model",
         "model",
         "默认模型",
-        "新建会话使用的模型；会话内可单独切换。",
+        "新建会话使用的模型；列表从提供商 /models 刷新，会话内可单独切换。",
         env_vars = &["PISH_MODEL"]
     ),
     field!(

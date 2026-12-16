@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
   Avatar,
@@ -75,7 +75,7 @@ const TOOL_META: Record<string, { label: string; icon: ReactNode }> = {
   clarify: { label: '提问确认', icon: <QuestionCircleOutlined /> },
 };
 
-function ReasoningBlock({ part }: { part: ReasoningPart }) {
+const ReasoningBlock = memo(function ReasoningBlock({ part }: { part: ReasoningPart }) {
   const [expanded, setExpanded] = useState(part.streaming);
   const wasStreaming = useRef(part.streaming);
   useEffect(() => {
@@ -107,9 +107,9 @@ function ReasoningBlock({ part }: { part: ReasoningPart }) {
       </Typography.Paragraph>
     </Think>
   );
-}
+});
 
-function ToolCard({ part }: { part: ToolPart }) {
+const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
   const { token } = theme.useToken();
   const [open, setOpen] = useState(false);
   const meta = TOOL_META[part.name] ?? { label: part.name, icon: <ThunderboltOutlined /> };
@@ -201,7 +201,7 @@ function ToolCard({ part }: { part: ToolPart }) {
       ]}
     />
   );
-}
+});
 
 function clarifySettledText(part: ClarifyPart): string {
   switch (part.reason) {
@@ -251,7 +251,7 @@ function ClarifyChoiceBody({
   );
 }
 
-function ClarifyCard({
+const ClarifyCard = memo(function ClarifyCard({
   part,
   onAnswer,
 }: {
@@ -440,9 +440,9 @@ function ClarifyCard({
       </Flex>
     </Card>
   );
-}
+});
 
-function UsageFooter({ message }: { message: AssistantMessage }) {
+const UsageFooter = memo(function UsageFooter({ message }: { message: AssistantMessage }) {
   const [copied, setCopied] = useState(false);
   const usage = message.usage;
   if (!usage || message.state === 'streaming') return null;
@@ -494,9 +494,9 @@ function UsageFooter({ message }: { message: AssistantMessage }) {
       )}
     </Flex>
   );
-}
+});
 
-export function AssistantTurn({
+export const AssistantTurn = memo(function AssistantTurn({
   message,
   onClarifyAnswer,
 }: {
@@ -550,4 +550,4 @@ export function AssistantTurn({
       <UsageFooter message={message} />
     </Flex>
   );
-}
+});

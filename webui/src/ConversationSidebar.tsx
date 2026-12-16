@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useState } from 'react';
 import {
   Avatar,
   Badge,
@@ -73,10 +73,7 @@ export function ConversationSidebar({
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
-  const searchRef = useRef(onSearch);
-  useEffect(() => {
-    searchRef.current = onSearch;
-  }, [onSearch]);
+  const search = useEffectEvent(onSearch);
 
   useEffect(() => {
     const q = query.trim();
@@ -85,8 +82,7 @@ export function ConversationSidebar({
     const timer = window.setTimeout(() => {
       if (disposed) return;
       setSearching(true);
-      void searchRef
-        .current(q)
+      void search(q)
         .then((results) => {
           if (disposed) return;
           setHits(results);
@@ -377,7 +373,7 @@ export function ConversationSidebar({
             onClose?.();
           }}
         >
-          全局设置
+          设置
         </Button>
       </Flex>
     </Flex>
