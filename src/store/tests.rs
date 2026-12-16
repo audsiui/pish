@@ -7,6 +7,105 @@ use std::time::Duration;
 
 use std::path::Path;
 
+#[tokio::test]
+async fn synthetic_view_image_rows_are_hidden_from_previews_and_visibility() {
+    let dir = std::env::temp_dir().join(format!("pish-store-synthetic-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session_with_kind_channel("s1", "Synthetic", "mock", "system", "user", "webui")
+        .await
+        .unwrap();
+    store
+        .insert_message_with_meta(
+            "real",
+            "s1",
+            NewMessage {
+                role: "user",
+                content: "真实消息",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    for (id, content, finish_reason) in [
+        (
+            "synthetic",
+            "[image attached: sha256:abc]",
+            Some("view_image"),
+        ),
+        ("legacy", "[image attached: sha256:def]", None),
+    ] {
+        store
+            .insert_message_with_meta(
+                id,
+                "s1",
+                NewMessage {
+                    role: "user",
+                    content,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+                MessageMeta {
+                    finish_reason: finish_reason.map(str::to_string),
+                    attachments_json: Some("[]".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.last_message_preview("s1").await.unwrap(), "真实消息");
+    let summaries = store
+        .list_conversation_summaries(10, 0, "webui")
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].preview, "真实消息");
+
+    store
+        .create_session_with_kind_channel("s2", "Only synthetic", "mock", "system", "user", "webui")
+        .await
+        .unwrap();
+    let synthetic = store
+        .insert_message_with_meta(
+            "only-synthetic",
+            "s2",
+            NewMessage {
+                role: "user",
+                content: "[image attached]",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            MessageMeta {
+                finish_reason: Some("view_image".to_string()),
+                attachments_json: Some("[]".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .load_history_group_starts("s2", None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !store
+            .has_visible_messages_before("s2", synthetic.seq + 1)
+            .await
+            .unwrap()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 pub(super) fn test_paths(dir: &Path) -> PishPaths {
     PishPaths {
         home: dir.to_path_buf(),

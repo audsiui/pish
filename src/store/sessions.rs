@@ -143,26 +143,29 @@ impl Store {
         offset: i64,
         channel: &str,
     ) -> Result<Vec<ConversationSummaryRow>> {
-        let rows = sqlx::query_as::<_, ConversationSummaryRow>(
+        let visible = super::messages::not_synthetic_image_row_sql("m.");
+        let sql = format!(
             "SELECT s.id, s.title, s.model, s.created_at, s.updated_at, s.active_turn,
                     COALESCE((
                         SELECT substr(m.content, 1, 1000)
                         FROM messages m
                         WHERE m.session_id = s.id AND m.archived = 0 AND m.is_preset = 0
                           AND m.role IN ('user', 'assistant')
+                          AND {visible}
                         ORDER BY m.seq DESC
                         LIMIT 1
                     ), '') AS preview
              FROM sessions s
              WHERE s.kind <> 'subagent' AND s.kind <> 'cron' AND s.channel = ?
              ORDER BY s.updated_at DESC, s.id DESC
-             LIMIT ? OFFSET ?",
-        )
-        .bind(channel)
-        .bind(limit.max(1))
-        .bind(offset.max(0))
-        .fetch_all(&self.pool)
-        .await?;
+             LIMIT ? OFFSET ?"
+        );
+        let rows = sqlx::query_as::<_, ConversationSummaryRow>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(channel)
+            .bind(limit.max(1))
+            .bind(offset.max(0))
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows)
     }
 
@@ -230,15 +233,18 @@ impl Store {
     }
 
     pub async fn last_message_preview(&self, session_id: &str) -> Result<String> {
-        let content: Option<String> = sqlx::query_scalar(
+        let visible = super::messages::not_synthetic_image_row_sql("");
+        let sql = format!(
             "SELECT content FROM messages
              WHERE session_id = ? AND archived = 0 AND is_preset = 0
                AND role IN ('user', 'assistant')
-             ORDER BY seq DESC, id DESC LIMIT 1",
-        )
-        .bind(session_id)
-        .fetch_optional(&self.pool)
-        .await?;
+               AND {visible}
+             ORDER BY seq DESC, id DESC LIMIT 1"
+        );
+        let content: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(content.unwrap_or_default())
     }
 

@@ -132,6 +132,16 @@ pub struct MessageRow {
     pub files_json: Option<String>,
 }
 
+/// True for the synthetic user row inserted when `view_image` attaches an
+/// image. Mirrors the SQL predicate in `messages::not_synthetic_image_row_sql`.
+pub(crate) fn is_synthetic_image_row(row: &MessageRow) -> bool {
+    row.role == "user"
+        && (row.finish_reason.as_deref() == Some("view_image")
+            || (row.finish_reason.is_none()
+                && row.attachments_json.is_some()
+                && row.content.starts_with("[image attached")))
+}
+
 /// Borrow a stored message whether the caller holds rows outright (tests,
 /// Kani proofs) or `Arc<MessageRow>` (a session snapshot).
 pub trait MessageRef {

@@ -1,6 +1,16 @@
 use super::*;
 use anyhow::Result;
 
+/// SQL predicate matching synthetic `view_image` user rows. Keep in sync with
+/// `is_synthetic_image_row`; `alias` is `""` or a table prefix such as `"m."`.
+pub(crate) fn not_synthetic_image_row_sql(alias: &str) -> String {
+    format!(
+        "NOT ({alias}role = 'user' AND ({alias}finish_reason IS 'view_image' \
+         OR ({alias}finish_reason IS NULL AND {alias}attachments_json IS NOT NULL \
+         AND {alias}content GLOB '[[]image attached*')))"
+    )
+}
+
 impl Store {
     #[cfg(test)]
     pub async fn insert_message(
@@ -172,37 +182,36 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<i64>> {
         let limit = limit.max(1) as i64;
+        let visible = not_synthetic_image_row_sql("");
         let rows = match before_seq {
             Some(before) => {
-                sqlx::query_scalar(
+                let sql = format!(
                     "SELECT seq FROM messages
                  WHERE session_id = ? AND archived = 0 AND is_preset = 0
                    AND role IN ('user', 'summary') AND seq < ?
-                   AND NOT (role = 'user' AND (finish_reason = 'view_image'
-                     OR (finish_reason IS NULL AND attachments_json IS NOT NULL
-                         AND content LIKE '[image attached%')))
-                 ORDER BY seq DESC LIMIT ?",
-                )
-                .bind(session_id)
-                .bind(before)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
+                   AND {visible}
+                 ORDER BY seq DESC LIMIT ?"
+                );
+                sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(session_id)
+                    .bind(before)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
             }
             None => {
-                sqlx::query_scalar(
+                let sql = format!(
                     "SELECT seq FROM messages
                  WHERE session_id = ? AND archived = 0 AND is_preset = 0
                    AND role IN ('user', 'summary')
-                   AND NOT (role = 'user' AND (finish_reason = 'view_image'
-                     OR (finish_reason IS NULL AND attachments_json IS NOT NULL
-                         AND content LIKE '[image attached%')))
-                 ORDER BY seq DESC LIMIT ?",
-                )
-                .bind(session_id)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
+                   AND {visible}
+                 ORDER BY seq DESC LIMIT ?"
+                );
+                sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(session_id)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
             }
         };
         Ok(rows)
@@ -330,15 +339,18 @@ impl Store {
     }
 
     pub async fn has_visible_messages_before(&self, session_id: &str, seq: i64) -> Result<bool> {
-        let found: Option<i64> = sqlx::query_scalar(
+        let visible = not_synthetic_image_row_sql("");
+        let sql = format!(
             "SELECT 1 FROM messages
              WHERE session_id = ? AND archived = 0 AND is_preset = 0 AND seq < ?
-             LIMIT 1",
-        )
-        .bind(session_id)
-        .bind(seq)
-        .fetch_optional(&self.pool)
-        .await?;
+               AND {visible}
+             LIMIT 1"
+        );
+        let found: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(session_id)
+            .bind(seq)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(found.is_some())
     }
 

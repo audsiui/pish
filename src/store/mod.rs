@@ -29,4 +29,4 @@ pub use model::{
 };
 pub use subagent::{SubagentDelegationRow, SubagentRunRow};
 
-pub(crate) use model::{RECOVERY_NOTICE, lease_expiry, now};
+pub(crate) use model::{RECOVERY_NOTICE, is_synthetic_image_row, lease_expiry, now};

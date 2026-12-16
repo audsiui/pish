@@ -12,6 +12,7 @@ use crate::reasoning::ReasoningLevel;
 use crate::session::Session;
 use crate::store::{
     MessageRow, NotificationRow, Store, SubagentDelegationRow, SubagentRunRow, TodoRow,
+    is_synthetic_image_row,
 };
 use crate::subagent::SubagentResult;
 use crate::subagent::registry::SubagentSnapshot;
@@ -709,18 +710,6 @@ pub async fn history_page_from_store(
 struct HistoryGroup {
     min_seq: i64,
     rows: Vec<Arc<MessageRow>>,
-}
-
-fn is_synthetic_image_row(row: &MessageRow) -> bool {
-    if row.role != "user" {
-        return false;
-    }
-    if row.finish_reason.as_deref() == Some("view_image") {
-        return true;
-    }
-    row.finish_reason.is_none()
-        && row.attachments_json.is_some()
-        && row.content.trim_start().starts_with("[image attached")
 }
 
 fn tool_image_info(
