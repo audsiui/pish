@@ -3,6 +3,7 @@ use super::tool_batch::{self, ToolStatus};
 use super::validation::ValidCall;
 use super::{TurnExitReason, TurnOptions, TurnStatus};
 use crate::compression::{self, CompactionPhase};
+use crate::session::MemoryRecallStep;
 use crate::store::AdmissionStatus;
 use crate::turn::TurnEvent;
 use crate::usage::ModelPrice;
@@ -87,6 +88,104 @@ async fn memory_bank_recall_is_injected_once_and_skipped_for_trivial_prompts() {
     );
     let request = server.requests.recv().await.expect("trivial request");
     assert!(!request.contains("Memory bank recall"), "{request}");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_bank_recall_reuses_cache_until_refresh_interval_or_bank_change() {
+    let mut server = spawn(vec![
+        stop_stream(&text_stream("ok")),
+        stop_stream(&text_stream("ok")),
+        stop_stream(&text_stream("ok")),
+    ])
+    .await;
+    let harness = harness(server.port, |_| {}).await;
+    harness
+        .state
+        .memory_bank
+        .create("deploy-prod", "发布流程", "发布前先跑 cargo test。", None)
+        .await
+        .unwrap();
+
+    let (_, first_events) = harness.run_text("发布流程怎么走").await;
+    assert!(
+        first_events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::MemoryRecalled { .. })),
+        "first turn must query and emit recall: {first_events:?}"
+    );
+    let first_request = server.requests.recv().await.expect("first request");
+    assert!(
+        first_request.contains("Memory bank recall"),
+        "{first_request}"
+    );
+
+    let (outcome, repeated_events) = harness.run_text("再确认下发布流程").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert!(
+        !repeated_events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::MemoryRecalled { .. })),
+        "cached turn should not re-query or emit a fresh recall: {repeated_events:?}"
+    );
+    let repeated_request = server.requests.recv().await.expect("repeated request");
+    assert!(
+        repeated_request.contains("Memory bank recall") && repeated_request.contains("deploy-prod"),
+        "cached recall block must still be injected: {repeated_request}"
+    );
+
+    harness
+        .state
+        .memory_bank
+        .create("new-entry", "新记忆", "发布前补充新条目", None)
+        .await
+        .unwrap();
+    let (_, changed_events) = harness.run_text("发布流程还要注意什么").await;
+    assert!(
+        changed_events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::MemoryRecalled { .. })),
+        "a bank mutation must invalidate the cached recall: {changed_events:?}"
+    );
+    server.requests.recv().await.expect("changed request");
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_recall_cache_refreshes_every_interval() {
+    let server = spawn(vec![stop_stream(&text_stream("ok"))]).await;
+    let harness = harness(server.port, |_| {}).await;
+    let generation = harness.state.memory_bank.generation();
+    let session = &harness.session;
+    assert!(matches!(
+        session.begin_memory_recall(5, generation),
+        MemoryRecallStep::Query
+    ));
+    session.finish_memory_recall(generation, None);
+    for _ in 0..4 {
+        assert!(matches!(
+            session.begin_memory_recall(5, generation),
+            MemoryRecallStep::Reuse(None)
+        ));
+    }
+    assert!(matches!(
+        session.begin_memory_recall(5, generation),
+        MemoryRecallStep::Query
+    ));
+    session.finish_memory_recall(generation, None);
+    assert!(matches!(
+        session.begin_memory_recall(5, generation),
+        MemoryRecallStep::Reuse(None)
+    ));
+    // Bank generation changes force a refresh before the interval elapses.
+    assert!(matches!(
+        session.begin_memory_recall(5, generation + 1),
+        MemoryRecallStep::Query
+    ));
+    assert!(matches!(
+        session.begin_memory_recall(0, generation),
+        MemoryRecallStep::Reuse(None)
+    ));
     harness.cleanup();
 }
 

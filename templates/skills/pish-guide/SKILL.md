@@ -25,7 +25,7 @@ pish 是单 daemon + 运维 CLI + Telegram/WebUI 的个人 AI agent。日常对�
 
 会话管理：Telegram 用 `/new`、`/resume`，WebUI 在侧栏新建和切换；历史检索与会话删除交给 AI（`session_search` / `session_delete` 工具）。定时任务由 AI 用 `cronjob_manage` 创建、暂停、查询或删除，WebUI 也提供定时任务面板；CLI 和 Telegram 都没有 `/cron`、`/history`、`/search`、`/read`、`/delete` 命令。
 
-记忆和技能由 AI 通过 `memory`、`memory_manage`、`memory_search`、`memory_view`、`memory_list`、`skill_manage` 等工具管理；Telegram 没有 `/memory` 和 `/learn` 命令。记忆库会在普通用户回合自动召回相关条目，cron、子代理和寒暄/确认消息不自动查。直接说“记住这件事”“忘掉那条”或“把这套流程存成技能”，AI 会在当前回合完成对应操作；后台 self-review 也会按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 定期复盘。
+记忆和技能由 AI 通过 `memory`、`memory_manage`、`memory_search`、`memory_view`、`memory_list`、`skill_manage` 等工具管理；Telegram 没有 `/memory` 和 `/learn` 命令。记忆库会在普通用户回合自动召回相关条目（首次非寒暄消息查询，之后每 `memory.recall_interval` 轮刷新并在中间复用缓存；重排分数低于 `memory.recall_min_rerank_score` 的不注入），cron、子代理和寒暄/确认消息不自动查。直接说“记住这件事”“忘掉那条”或“把这套流程存成技能”，AI 会在当前回合完成对应操作；后台 self-review 也会按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 定期复盘。
 
 安装和更新位置：
 
@@ -106,6 +106,8 @@ pish restart
 | 配置项 | 含义 |
 |---|---|
 | `memory.nudge_interval` | 每 N 个完成回合提醒复盘记忆，0 关闭 |
+| `memory.recall_interval` | 自动召回刷新间隔（非寒暄用户回合）；首次消息查询，之后每 N 个用户回合刷新并复用缓存，0 关闭（默认 5） |
+| `memory.recall_min_rerank_score` | 自动召回启用 rerank 时的最低分数门槛（0-1）；重排成功且分数不达标不注入，0 关闭（默认 0.45） |
 | `memory.embedding.api_base` / `api_key` / `model` | 记忆库语义检索的独立 embedding 端点；`api_base` 必须填完整 POST 地址（如 `https://host/v1/embeddings`，不会自动补路径）；三项齐全才启用，否则只用关键词检索 |
 | `memory.embedding.dimensions` | 可选输出维度（1–16384）；填写后随请求发送并校验返回维度，留空由模型决定；同模型维度变化会自动重嵌入 |
 | `memory.rerank.api_base` / `api_key` / `model` | 可选的 rerank 端点（兼容 `/rerank` 或 `/reranks` 响应的 Cohere/Jina 风格）；`api_base` 必须填完整 POST 地址（如 `https://host/v1/reranks`，不会自动补路径）；三项齐全才启用，失败或超时回退融合排序 |

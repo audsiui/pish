@@ -190,6 +190,23 @@ pub struct SessionNotice {
     pub delivery_id: Option<String>,
 }
 
+/// Outcome of consulting the per-session auto-recall cache for one user turn.
+#[derive(Debug, Clone)]
+pub enum MemoryRecallStep {
+    /// A fresh search is due; call `finish_memory_recall` afterwards.
+    Query,
+    /// Reuse the cached report (which may be `None` when nothing was recalled).
+    Reuse(Option<crate::memory_bank::RecallReport>),
+}
+
+#[derive(Default)]
+pub(super) struct MemoryRecallCache {
+    pub(super) primed: bool,
+    pub(super) generation: u64,
+    pub(super) turns_since_refresh: u32,
+    pub(super) report: Option<crate::memory_bank::RecallReport>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionActivity {
     Idle,
@@ -426,4 +443,6 @@ pub struct Session {
     pub(super) turns_since_memory_review: std::sync::atomic::AtomicU32,
     pub(super) iters_since_skill_review: std::sync::atomic::AtomicU32,
     pub(super) review_counters_seeded: std::sync::atomic::AtomicBool,
+    /// Auto-recall cache shared by turns of this session.
+    pub(super) memory_recall: Mutex<MemoryRecallCache>,
 }

@@ -13,7 +13,7 @@ const MEMORY_ROUTING_BLOCK: &str = "\
 Route each fact to exactly one of three stores:
   • USER.md (memory tool, target='user'): who the user is — persona, communication and work style, personal details, and cross-cutting expectations not owned by a task-specific skill. Do not copy task-specific style or workflow preferences here; they belong in the governing skill.
   • MEMORY.md (memory tool, target='memory'): standing environment facts, conventions and gotchas that matter every session; keep it to short rules and summaries.
-  • Memory bank (memory_manage / memory_search / memory_list / memory_view): durable exact details — paths, commands, IDs, dates, error strings, decisions and their reasons — stored in local SQLite and automatically recalled on real user turns by hybrid search (keyword plus optional embedding/rerank). There is no index in the system prompt: use memory_list or memory_search to find existing entries before adding, and memory_view(name) to read one in full.
+  • Memory bank (memory_manage / memory_search / memory_list / memory_view): durable exact details — paths, commands, IDs, dates, error strings, decisions and their reasons — stored in local SQLite and automatically recalled for real user turns (cached and refreshed periodically) by hybrid search (keyword plus optional embedding/rerank). There is no index in the system prompt: use memory_list or memory_search to find existing entries before adding, and memory_view(name) to read one in full.
 
 A standing rule and its exact evidence are two linked records — the rule in MEMORY.md, the verbatim evidence in a memory-bank entry; do not copy the same detail into both. A fact stale within a week belongs in session history, not core memory or a bank entry.
 

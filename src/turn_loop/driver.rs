@@ -10,7 +10,7 @@ use crate::compression;
 use crate::compression::CompactionPhase;
 use crate::daemon;
 use crate::provider::ChatErrorKind;
-use crate::session::Session;
+use crate::session::{MemoryRecallStep, Session};
 use crate::store::MessageMeta;
 use crate::tools;
 use crate::tools::ToolRuntime;
@@ -227,25 +227,44 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     );
     let tool_tokens = payload.tokens;
     let tool_payload = (!payload.definitions.is_empty()).then_some(payload.clone());
-    // Automatic memory recall runs once per real user turn; cron, subagents,
-    // background notices and sessions without the memory toolset skip it.
+    // Automatic memory recall runs on real user turns; cron, subagents,
+    // background notices, trivial prompts and sessions without the memory
+    // toolset skip it. The session caches the last report and refreshes it
+    // every `recall_interval` non-trivial user turns (or immediately after the
+    // memory bank changes / finishes embedding).
+    let recall_interval = ctx.state.config.memory.recall_interval;
+    let mut fresh_recall = false;
     let recalled = if session.cron()
         || session.is_subagent()
         || ctx.input.background
         || !tools::toolsets::allows(session.toolsets().as_deref(), "memory")
+        || recall_interval == 0
+        || crate::memory_bank::is_trivial_prompt(&stored_text)
     {
         None
     } else {
-        ctx.state
-            .memory_bank
-            .recall_report(
-                &stored_text,
-                &ctx.state.config.memory.embedding,
-                &ctx.state.config.memory.rerank,
-            )
-            .await
+        let generation = ctx.state.memory_bank.generation();
+        match session.begin_memory_recall(recall_interval, generation) {
+            MemoryRecallStep::Reuse(report) => report,
+            MemoryRecallStep::Query => {
+                fresh_recall = true;
+                let report = ctx
+                    .state
+                    .memory_bank
+                    .recall_report(
+                        &stored_text,
+                        &ctx.state.config.memory.embedding,
+                        &ctx.state.config.memory.rerank,
+                        ctx.state.config.memory.recall_min_rerank_score,
+                    )
+                    .await;
+                session.finish_memory_recall(generation, report.clone());
+                report
+            }
+        }
     };
-    if let Some(report) = recalled.as_ref()
+    if fresh_recall
+        && let Some(report) = recalled.as_ref()
         && !report.entries.is_empty()
     {
         emit(

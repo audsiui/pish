@@ -82,6 +82,7 @@ impl Session {
             turns_since_memory_review: std::sync::atomic::AtomicU32::new(0),
             iters_since_skill_review: std::sync::atomic::AtomicU32::new(0),
             review_counters_seeded: std::sync::atomic::AtomicBool::new(false),
+            memory_recall: Mutex::new(Default::default()),
         }
     }
 }

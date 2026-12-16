@@ -67,7 +67,7 @@ const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         id: "memory",
         title: "记忆",
-        description: "记忆复盘节奏、记忆库 embedding 维度与重排序端点。",
+        description: "记忆复盘节奏、自动召回缓存与重排门槛、embedding 与重排序端点。",
     },
     GroupSpec {
         id: "skills",
@@ -522,6 +522,24 @@ const FIELDS: &[FieldSpec] = &[
         "记忆复盘间隔（回合）",
         "每 N 个完成的用户回合触发一次记忆复盘；0 关闭。",
         min = Some(0.0)
+    ),
+    field!(
+        Int,
+        "memory.recall_interval",
+        "memory",
+        "自动召回刷新间隔（回合）",
+        "首次非寒暄用户消息自动召回，之后每 N 个用户回合刷新一次并复用缓存；0 关闭自动召回。",
+        min = Some(0.0),
+        max = Some(10_000.0)
+    ),
+    field!(
+        Float,
+        "memory.recall_min_rerank_score",
+        "memory",
+        "自动召回最低重排分数",
+        "启用 rerank 且调用成功时，低于该分数的候选不会自动注入；0 关闭阈值。范围 0-1。",
+        min = Some(0.0),
+        max = Some(1.0)
     ),
     field!(
         Text,

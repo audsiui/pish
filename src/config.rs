@@ -186,6 +186,13 @@ pub struct MemorySettings {
     /// 每 N 个完成的用户回合触发一次 memory review；0 关闭。
     #[serde(default = "default_memory_nudge_interval")]
     pub nudge_interval: u32,
+    /// 自动召回缓存刷新间隔（用户回合）；首次非寒暄消息查询，之后每 N 个
+    /// 用户回合刷新一次；0 关闭自动召回。
+    #[serde(default = "default_memory_recall_interval")]
+    pub recall_interval: u32,
+    /// 自动召回在 rerank 调用成功时的最低分数（0 关闭该门槛）。
+    #[serde(default = "default_memory_recall_min_rerank_score")]
+    pub recall_min_rerank_score: f64,
     /// 记忆库语义检索使用的独立 embedding 端点；三项留空则只用关键词检索。
     #[serde(default)]
     pub embedding: crate::memory_bank::EmbeddingSettings,
@@ -198,10 +205,20 @@ fn default_memory_nudge_interval() -> u32 {
     10
 }
 
+fn default_memory_recall_interval() -> u32 {
+    5
+}
+
+fn default_memory_recall_min_rerank_score() -> f64 {
+    0.45
+}
+
 impl Default for MemorySettings {
     fn default() -> Self {
         Self {
             nudge_interval: default_memory_nudge_interval(),
+            recall_interval: default_memory_recall_interval(),
+            recall_min_rerank_score: default_memory_recall_min_rerank_score(),
             embedding: crate::memory_bank::EmbeddingSettings::default(),
             rerank: crate::memory_bank::RerankSettings::default(),
         }
@@ -987,6 +1004,10 @@ impl Config {
                 Some(self.delegation.child_timeout_seconds.to_string())
             }
             "memory.nudge_interval" => Some(self.memory.nudge_interval.to_string()),
+            "memory.recall_interval" => Some(self.memory.recall_interval.to_string()),
+            "memory.recall_min_rerank_score" => {
+                Some(self.memory.recall_min_rerank_score.to_string())
+            }
             "memory.embedding.api_base" => Some(self.memory.embedding.api_base.clone()),
             "memory.embedding.api_key" => Some(self.memory.embedding.api_key.clone()),
             "memory.embedding.model" => Some(self.memory.embedding.model.clone()),
@@ -1308,6 +1329,24 @@ impl Config {
                     .trim()
                     .parse::<u32>()
                     .with_context(|| format!("memory.nudge_interval 必须是整数: {value}"))?;
+            }
+            "memory.recall_interval" => {
+                self.memory.recall_interval = value
+                    .trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("memory.recall_interval 必须是整数: {value}"))?;
+                if self.memory.recall_interval > 10_000 {
+                    bail!("memory.recall_interval 不能超过 10000");
+                }
+            }
+            "memory.recall_min_rerank_score" => {
+                let parsed = value.trim().parse::<f64>().with_context(|| {
+                    format!("memory.recall_min_rerank_score 必须是数字: {value}")
+                })?;
+                if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                    bail!("memory.recall_min_rerank_score 必须在 0 到 1 之间");
+                }
+                self.memory.recall_min_rerank_score = parsed;
             }
             "memory.embedding.api_base" => {
                 self.memory.embedding.api_base = value.trim().to_string();
@@ -1675,14 +1714,39 @@ mod tests {
     fn memory_skills_review_and_cron_keys_set_and_get() {
         let mut config = Config::default();
         assert_eq!(config.get("memory.nudge_interval").unwrap(), "10");
+        assert_eq!(config.get("memory.recall_interval").unwrap(), "5");
+        assert_eq!(
+            config.get("memory.recall_min_rerank_score").unwrap(),
+            "0.45"
+        );
         config.set("memory.nudge_interval", "0").unwrap();
         assert_eq!(config.get("memory.nudge_interval").unwrap(), "0");
+        config.set("memory.recall_interval", "1").unwrap();
+        assert_eq!(config.get("memory.recall_interval").unwrap(), "1");
+        config.set("memory.recall_interval", "0").unwrap();
+        assert_eq!(config.get("memory.recall_interval").unwrap(), "0");
+        assert!(config.set("memory.recall_interval", "many").is_err());
+        assert!(config.set("memory.recall_interval", "10001").is_err());
+        config.set("memory.recall_min_rerank_score", "0").unwrap();
+        assert_eq!(config.get("memory.recall_min_rerank_score").unwrap(), "0");
+        assert!(config.set("memory.recall_min_rerank_score", "1.1").is_err());
+        assert!(config.set("memory.recall_min_rerank_score", "NaN").is_err());
+        assert!(
+            config
+                .set("memory.recall_min_rerank_score", "many")
+                .is_err()
+        );
+        config.set("memory.recall_min_rerank_score", "0.5").unwrap();
+        assert_eq!(config.get("memory.recall_min_rerank_score").unwrap(), "0.5");
         config
-            .set("memory.embedding.api_base", "http://127.0.0.1:11434/v1")
+            .set(
+                "memory.embedding.api_base",
+                "http://127.0.0.1:11434/v1/embeddings",
+            )
             .unwrap();
         assert_eq!(
             config.get("memory.embedding.api_base").unwrap(),
-            "http://127.0.0.1:11434/v1"
+            "http://127.0.0.1:11434/v1/embeddings"
         );
         config.set("memory.embedding.api_key", " secret ").unwrap();
         assert_eq!(config.get("memory.embedding.api_key").unwrap(), "secret");
@@ -1696,11 +1760,11 @@ mod tests {
         assert!(config.set("memory.embedding.dimensions", "20000").is_err());
         assert!(config.set("memory.embedding.dimensions", "many").is_err());
         config
-            .set("memory.rerank.api_base", "http://127.0.0.1:9997/v1")
+            .set("memory.rerank.api_base", "http://127.0.0.1:9997/v1/reranks")
             .unwrap();
         assert_eq!(
             config.get("memory.rerank.api_base").unwrap(),
-            "http://127.0.0.1:9997/v1"
+            "http://127.0.0.1:9997/v1/reranks"
         );
         config.set("memory.rerank.api_key", " rk ").unwrap();
         assert_eq!(config.get("memory.rerank.api_key").unwrap(), "rk");

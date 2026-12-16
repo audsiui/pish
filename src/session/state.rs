@@ -129,6 +129,36 @@ impl Session {
         )
     }
 
+    /// Decide whether this non-trivial user turn needs a fresh memory-bank
+    /// search or can reuse the session's cached recall report. The generation
+    /// check invalidates stale caches after any bank mutation or embedding pass.
+    pub fn begin_memory_recall(&self, interval: u32, generation: u64) -> MemoryRecallStep {
+        if interval == 0 {
+            return MemoryRecallStep::Reuse(None);
+        }
+        let mut cache = self.memory_recall.lock().expect("lock poisoned");
+        if !cache.primed || cache.generation != generation {
+            return MemoryRecallStep::Query;
+        }
+        if cache.turns_since_refresh.saturating_add(1) >= interval {
+            return MemoryRecallStep::Query;
+        }
+        cache.turns_since_refresh = cache.turns_since_refresh.saturating_add(1);
+        MemoryRecallStep::Reuse(cache.report.clone())
+    }
+
+    pub fn finish_memory_recall(
+        &self,
+        generation: u64,
+        report: Option<crate::memory_bank::RecallReport>,
+    ) {
+        let mut cache = self.memory_recall.lock().expect("lock poisoned");
+        cache.primed = true;
+        cache.generation = generation;
+        cache.turns_since_refresh = 0;
+        cache.report = report;
+    }
+
     pub fn info(&self) -> SessionInfo {
         self.info.lock().expect("lock poisoned").clone()
     }

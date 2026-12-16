@@ -172,7 +172,8 @@ something, act in that turn with the right store: skill_manage for task-specific
 memory tool for USER/MEMORY, and memory_manage for durable exact details (delete the entry there when the user \
 asks to forget it). Durable exact details — paths, \
 commands, IDs, dates, error strings, decisions and their reasons — that do not need every-session attention \
-belong in the memory bank, stored in local SQLite and automatically recalled on real user turns by hybrid \
+belong in the memory bank, stored in local SQLite and automatically recalled for real user turns \
+(cached and refreshed periodically) by hybrid \
 search (keyword plus optional embedding and rerank). Use memory_search or memory_list to look up existing \
 entries and memory_view to read one in full. Never copy the same detail into both core and the memory bank: if \
 a convention needs exact evidence, keep the convention in core and the evidence in the bank. If a bank entry and \
