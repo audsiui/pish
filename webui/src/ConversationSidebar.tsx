@@ -145,14 +145,9 @@ export function ConversationSidebar({
       >
         <Flex align="center" gap={10} style={{ minWidth: 0 }}>
           <BrandMark size={34} />
-          <Flex vertical style={{ minWidth: 0 }}>
-            <Typography.Text strong style={{ fontSize: 18, lineHeight: 1.2 }}>
-              pish
-            </Typography.Text>
-            <Typography.Text type="secondary" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
-              WebUI · 本地 daemon
-            </Typography.Text>
-          </Flex>
+          <Typography.Text strong style={{ fontSize: 18, lineHeight: 1.2 }}>
+            pish
+          </Typography.Text>
         </Flex>
         <Flex align="center" gap={2} style={{ flex: 'none' }}>
           <Tooltip title={dark ? '切换浅色' : '切换深色'}>
@@ -369,7 +364,6 @@ export function ConversationSidebar({
 
       <Flex
         vertical
-        gap={8}
         className="sidebar-foot"
         style={{ padding: '10px 12px 12px', borderTop: `1px solid ${token.colorBorderSecondary}` }}
       >
@@ -385,12 +379,6 @@ export function ConversationSidebar({
         >
           全局设置
         </Button>
-        <Flex align="center" gap={8} style={{ padding: '0 2px' }}>
-          <Badge status="warning" />
-          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-            会话与 Telegram 隔离，技能 / 记忆共享
-          </Typography.Text>
-        </Flex>
       </Flex>
     </Flex>
   );

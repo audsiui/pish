@@ -36,7 +36,6 @@ struct Assets;
 struct ServerState {
     app: Arc<AppState>,
     auth: Arc<AuthState>,
-    loopback_bind: bool,
 }
 
 #[derive(Deserialize)]
@@ -68,7 +67,6 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
     let server = ServerState {
         app: state.clone(),
         auth,
-        loopback_bind,
     };
     let app = build_router(server);
     let shutdown = state.clone();
@@ -101,26 +99,11 @@ fn build_router(state: ServerState) -> Router {
         )
         .route("/api/conversations/{id}/images/{sha}", get(download_image))
         .fallback(get(serve_static))
-        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .layer(middleware::from_fn(guard))
         .with_state(state)
 }
 
-async fn guard(State(state): State<ServerState>, request: Request, next: Next) -> Response {
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok());
-    if !auth::host_and_origin_allowed(host, origin, state.loopback_bind) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden_origin" })),
-        )
-            .into_response();
-    }
+async fn guard(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response
         .headers_mut()

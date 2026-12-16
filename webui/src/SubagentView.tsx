@@ -348,12 +348,7 @@ export function SubagentView({
             wrap
             className="subagent-transcript-head"
           >
-            <Space size={6} wrap>
-              <Typography.Text strong>对话记录</Typography.Text>
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                子代理独立会话 · 只读
-              </Typography.Text>
-            </Space>
+            <Typography.Text strong>对话记录</Typography.Text>
             <Space size={6} wrap>
               {detail.hasMore && (
                 <Button

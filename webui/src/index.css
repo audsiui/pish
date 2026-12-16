@@ -1657,11 +1657,14 @@ textarea {
 }
 
 .settings-page {
+  width: 100%;
   max-width: 1080px;
+  min-width: 0;
   margin: 0 auto;
 }
 
 .settings-page-section {
+  min-width: 0;
   padding-bottom: 12px;
 }
 
@@ -1707,6 +1710,8 @@ textarea {
   display: flex;
   align-items: flex-start;
   gap: 16px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .settings-nav {
@@ -1766,10 +1771,32 @@ textarea {
 
 .settings-section {
   scroll-margin-top: 78px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.settings-section .ant-card {
+  max-width: 100%;
+}
+
+.settings-section .ant-card-body {
+  min-width: 0;
 }
 
 .settings-field {
+  min-width: 0;
+  max-width: 100%;
   padding: 12px 2px;
+}
+
+.settings-field-head {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.settings-field-control {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .settings-field:first-child {
@@ -1797,13 +1824,35 @@ textarea {
   font-size: 11.5px;
 }
 
-.pricing-row {
+.pricing-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+
+.pricing-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
   width: 100%;
+}
+
+.pricing-input {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 
 @media (max-width: 900px) {
   .settings-layout {
     flex-direction: column;
+    align-items: stretch;
+  }
+
+  .settings-sections {
+    width: 100%;
   }
 
   .settings-nav {
@@ -1825,6 +1874,31 @@ textarea {
   }
 
   .settings-field-control > * {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  .settings-field-head {
+    flex-direction: column;
+    align-items: stretch !important;
+    gap: 10px !important;
+  }
+
+  .settings-field-head > * {
+    flex: 1 1 auto !important;
     width: 100%;
+  }
+
+  .settings-field-control .ant-select,
+  .settings-field-control .ant-input,
+  .settings-field-control .ant-input-affix-wrapper,
+  .settings-field-control .ant-space {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  .settings-field-desc,
+  .settings-field-key {
+    overflow-wrap: anywhere;
   }
 }

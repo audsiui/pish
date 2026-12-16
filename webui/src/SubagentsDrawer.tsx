@@ -117,9 +117,6 @@ export function SubagentsDrawer({
       styles={{ body: { padding: '8px 14px 24px' } }}
     >
       <Flex vertical gap={10} style={{ minHeight: 0 }}>
-        <Typography.Paragraph type="secondary" style={{ margin: 0, fontSize: 12.5, lineHeight: 1.55 }}>
-          WebUI 会话通过 delegate_task 派发的子代理。模型与工具集和父代理保持一致；点击任意一项切换查看实时状态与只读对话记录。
-        </Typography.Paragraph>
         <Flex wrap gap={6}>
           <Tag color="processing" style={{ margin: 0 }}>
             运行中 {runningCount}

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Button, Flex, Typography } from 'antd';
+import { Button, Flex } from 'antd';
 import { Prompts, Welcome } from '@ant-design/x';
 import type { PromptsItemType } from '@ant-design/x';
 import {
@@ -56,7 +56,6 @@ export function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void })
         variant="borderless"
         icon={<BrandMark size={64} />}
         title="有什么可以帮你？"
-        description="WebUI 会话独立于 Telegram；技能、记忆、模型与预设完全共享。"
       />
       <Prompts
         className="empty-prompts"
@@ -67,9 +66,6 @@ export function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void })
           if (action) onPrompt(action.prompt);
         }}
       />
-      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-        发送「帮我选一个下一步方案」可以体验 Clarify 选择卡片
-      </Typography.Text>
     </Flex>
   );
 }
@@ -81,7 +77,6 @@ export function NoConversation({ onNew }: { onNew: () => void }) {
         variant="borderless"
         icon={<BrandMark size={64} />}
         title="开始一个新的会话"
-        description="WebUI 会话列表与 Telegram 完全隔离，共享技能与记忆。"
         extra={
           <Button type="primary" size="large" icon={<PlusOutlined />} onClick={onNew}>
             新建会话

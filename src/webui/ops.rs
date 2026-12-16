@@ -644,7 +644,7 @@ const FIELDS: &[FieldSpec] = &[
         "pricing",
         "pricing",
         "模型计费",
-        "按精确模型名配置每百万 token 单价（美元）；未配置的模型按 0 计费。"
+        "当前模型每百万 token 的美元单价（输入、输出、缓存读取）；未配置按 0 计费。"
     ),
     // ---- update ----
     field!(

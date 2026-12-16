@@ -21,8 +21,6 @@ import {
 import {
   CloseCircleOutlined,
   CloudDownloadOutlined,
-  DeleteOutlined,
-  PlusOutlined,
   PoweroffOutlined,
   ReloadOutlined,
   RollbackOutlined,
@@ -99,6 +97,24 @@ function convertScalar(
   }
   if (field.nullable && raw.trim() === '') return { value: null };
   return { value: raw };
+}
+
+function pricingEntriesForSettings(settings: SettingsSnapshot): SettingsPricingEntry[] {
+  const pricingField = settings.fields.find((field) => field.kind === 'pricing');
+  const configured = pricingField?.entries ?? [];
+  const currentModel = settings.fields.find((field) => field.key === 'model')?.value.trim() ?? '';
+  if (!currentModel || configured.some((entry) => entry.model === currentModel)) {
+    return configured;
+  }
+  return [
+    {
+      model: currentModel,
+      inputPerMillion: '0',
+      outputPerMillion: '0',
+      cachedInputPerMillion: '0',
+    },
+    ...configured,
+  ];
 }
 
 function canonicalPricing(entries: SettingsPricingEntry[]): string {
@@ -187,72 +203,46 @@ function PricingEditor({
     onChange(entries.map((entry, position) => (position === index ? { ...entry, ...patch } : entry)));
   };
   return (
-    <Flex vertical gap={8} className="pricing-editor">
-      {entries.length === 0 && (
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          尚未配置模型价格；未配置的模型按 0 计费。
-        </Typography.Text>
-      )}
+    <Flex vertical gap={10} className="pricing-editor">
       {entries.map((entry, index) => (
-        <Flex key={index} gap={8} wrap="wrap" align="center" className="pricing-row">
-          <Input
-            aria-label="模型名"
-            placeholder="模型名，如 gpt-4o"
-            value={entry.model}
-            onChange={(event) => updateEntry(index, { model: event.target.value })}
-            style={{ width: 220 }}
-          />
-          <Input
-            aria-label="输入价格"
-            placeholder="输入 $/1M"
-            value={entry.inputPerMillion}
-            onChange={(event) => updateEntry(index, { inputPerMillion: event.target.value })}
-            style={{ width: 150 }}
-          />
-          <Input
-            aria-label="输出价格"
-            placeholder="输出 $/1M"
-            value={entry.outputPerMillion}
-            onChange={(event) => updateEntry(index, { outputPerMillion: event.target.value })}
-            style={{ width: 150 }}
-          />
-          <Input
-            aria-label="缓存输入价格"
-            placeholder="缓存 $/1M"
-            value={entry.cachedInputPerMillion}
-            onChange={(event) => updateEntry(index, { cachedInputPerMillion: event.target.value })}
-            style={{ width: 150 }}
-          />
-          <Tooltip title="删除该模型价格">
-            <Button
-              type="text"
-              danger
-              icon={<DeleteOutlined />}
-              aria-label={`删除 ${entry.model || '该模型'}`}
-              onClick={() => onChange(entries.filter((_, position) => position !== index))}
-            />
-          </Tooltip>
+        <Flex key={entry.model || index} vertical gap={8} className="pricing-card">
+          <Typography.Text strong>{entry.model || '当前模型'}</Typography.Text>
+          <div className="pricing-inputs">
+            <label className="pricing-input">
+              <Typography.Text type="secondary">输入（美元 / 百万 token）</Typography.Text>
+              <Input
+                aria-label="输入价格"
+                placeholder="0"
+                inputMode="decimal"
+                value={entry.inputPerMillion}
+                onChange={(event) => updateEntry(index, { inputPerMillion: event.target.value })}
+              />
+            </label>
+            <label className="pricing-input">
+              <Typography.Text type="secondary">输出（美元 / 百万 token）</Typography.Text>
+              <Input
+                aria-label="输出价格"
+                placeholder="0"
+                inputMode="decimal"
+                value={entry.outputPerMillion}
+                onChange={(event) => updateEntry(index, { outputPerMillion: event.target.value })}
+              />
+            </label>
+            <label className="pricing-input">
+              <Typography.Text type="secondary">缓存读取（美元 / 百万 token）</Typography.Text>
+              <Input
+                aria-label="缓存读取价格"
+                placeholder="0"
+                inputMode="decimal"
+                value={entry.cachedInputPerMillion}
+                onChange={(event) =>
+                  updateEntry(index, { cachedInputPerMillion: event.target.value })
+                }
+              />
+            </label>
+          </div>
         </Flex>
       ))}
-      <Flex>
-        <Button
-          type="dashed"
-          icon={<PlusOutlined />}
-          onClick={() =>
-            onChange([
-              ...entries,
-              {
-                model: '',
-                inputPerMillion: '0',
-                outputPerMillion: '0',
-                cachedInputPerMillion: '0',
-              },
-            ])
-          }
-        >
-          添加模型价格
-        </Button>
-      </Flex>
     </Flex>
   );
 }
@@ -319,7 +309,7 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
       setDraft({});
       setClearSecrets([]);
       const pricingField = next.fields.find((field) => field.kind === 'pricing');
-      setPricingDraft(pricingField ? (pricingField.entries ?? []) : null);
+      setPricingDraft(pricingField ? pricingEntriesForSettings(next) : null);
     } catch (error) {
       if (!disposedRef.current) setSettingsError(describeError(error));
     } finally {
@@ -491,7 +481,7 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
   };
 
   const pricingField = settings?.fields.find((field) => field.kind === 'pricing');
-  const pricingOriginal = pricingField?.entries ?? [];
+  const pricingOriginal = settings ? pricingEntriesForSettings(settings) : [];
   const pricingDirty =
     pricingDraft !== null &&
     Boolean(pricingField) &&
@@ -577,7 +567,7 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
       setDraft({});
       setClearSecrets([]);
       const nextPricing = next.fields.find((field) => field.kind === 'pricing');
-      setPricingDraft(nextPricing ? (nextPricing.entries ?? []) : null);
+      setPricingDraft(nextPricing ? pricingEntriesForSettings(next) : null);
       if (next.restartRequired) {
         message.success('配置已保存；重启 daemon 后生效');
       } else {
@@ -597,7 +587,7 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
     setDraft({});
     setClearSecrets([]);
     const pricing = settings?.fields.find((field) => field.kind === 'pricing');
-    setPricingDraft(pricing ? (pricing.entries ?? []) : null);
+    setPricingDraft(pricing && settings ? pricingEntriesForSettings(settings) : null);
     setSaveError(null);
   };
 
@@ -919,7 +909,7 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
         <Select
           value={current}
           aria-label={field.label}
-          style={{ width: 220 }}
+          style={{ width: '100%', maxWidth: 280 }}
           options={(field.options ?? []).map((option) => ({ value: option, label: option }))}
           onChange={(next) => setFieldValue(field, next)}
         />
@@ -929,7 +919,7 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
       const pendingClear = clearSecrets.includes(field.key);
       const value = draft[field.key] ?? '';
       return (
-        <Space size={6} wrap>
+        <Flex vertical gap={6} style={{ width: '100%', maxWidth: 280 }}>
           <Input.Password
             value={pendingClear ? '' : value}
             aria-label={field.label}
@@ -940,40 +930,45 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
                   ? '已设置（留空保持不变）'
                   : '未设置'
             }
-            style={{ width: 240 }}
+            style={{ width: '100%' }}
             onChange={(event) => setFieldValue(field, event.target.value)}
           />
-          {field.configured && !pendingClear && !value && field.key !== 'api_key' && (
-            <Button
-              type="link"
-              size="small"
-              danger
-              onClick={() => {
-                setDraft((prev) => {
-                  const next = { ...prev };
-                  delete next[field.key];
-                  return next;
-                });
-                setClearSecrets((prev) =>
-                  prev.includes(field.key) ? prev : [...prev, field.key],
-                );
-              }}
-            >
-              清除
-            </Button>
-          )}
-          {pendingClear && (
-            <Button
-              type="link"
-              size="small"
-              onClick={() =>
-                setClearSecrets((prev) => prev.filter((key) => key !== field.key))
-              }
-            >
-              取消清空
-            </Button>
-          )}
-        </Space>
+          {(field.configured && !pendingClear && !value && field.key !== 'api_key') ||
+          pendingClear ? (
+            <Space size={6} wrap>
+              {field.configured && !pendingClear && !value && field.key !== 'api_key' && (
+                <Button
+                  type="link"
+                  size="small"
+                  danger
+                  style={{ padding: 0 }}
+                  onClick={() => {
+                    setDraft((prev) => {
+                      const next = { ...prev };
+                      delete next[field.key];
+                      return next;
+                    });
+                    setClearSecrets((prev) =>
+                      prev.includes(field.key) ? prev : [...prev, field.key],
+                    );
+                  }}
+                >
+                  清除
+                </Button>
+              )}
+              {pendingClear && (
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0 }}
+                  onClick={() => setClearSecrets((prev) => prev.filter((key) => key !== field.key))}
+                >
+                  取消清空
+                </Button>
+              )}
+            </Space>
+          ) : null}
+        </Flex>
       );
     }
     const current = draft[field.key] ?? field.value;
@@ -989,7 +984,7 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
           inputMode={field.kind === 'int' || field.kind === 'float' ? 'decimal' : undefined}
           placeholder={field.kind === 'list' ? '用逗号分隔' : undefined}
           status={issue ? 'error' : undefined}
-          style={{ width: 280 }}
+          style={{ width: '100%', maxWidth: 320 }}
           onChange={(event) => setFieldValue(field, event.target.value)}
         />
         {issue && field.key in draft && (
@@ -1169,6 +1164,7 @@ export function GlobalSettingsView({ backend }: { backend: GatewayBackend }) {
                               }
                             >
                               <Flex
+                                className="settings-field-head"
                                 justify="space-between"
                                 align="flex-start"
                                 gap={16}

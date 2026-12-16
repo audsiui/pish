@@ -224,13 +224,6 @@ export function ProcessesDrawer({
       styles={{ body: { padding: '8px 14px 24px' } }}
     >
       <Flex vertical gap={10}>
-        <Typography.Paragraph
-          type="secondary"
-          style={{ margin: 0, fontSize: 12.5, lineHeight: 1.55 }}
-        >
-          仅显示当前 WebUI 会话启动的后台终端命令。可查看实时输出、向 stdin 发送输入、关闭 stdin
-          或终止进程。
-        </Typography.Paragraph>
         <Flex wrap gap={6}>
           <Tag color="processing" style={{ margin: 0 }}>
             运行中 {runningCount}

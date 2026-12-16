@@ -225,7 +225,7 @@ function PaneHeader({
 }: {
   icon: ReactNode;
   title: string;
-  subtitle: string;
+  subtitle?: string;
   action?: ReactNode;
 }) {
   const { token } = theme.useToken();
@@ -253,9 +253,11 @@ function PaneHeader({
           <Typography.Text strong ellipsis style={{ fontSize: 15 }}>
             {title}
           </Typography.Text>
-          <Typography.Text type="secondary" ellipsis style={{ fontSize: 12 }}>
-            {subtitle}
-          </Typography.Text>
+          {subtitle && (
+            <Typography.Text type="secondary" ellipsis style={{ fontSize: 12 }}>
+              {subtitle}
+            </Typography.Text>
+          )}
         </Flex>
       </Flex>
       {action}
@@ -568,7 +570,6 @@ export function CronView({
         <PaneHeader
           icon={<ClockCircleOutlined />}
           title="计划任务"
-          subtitle="WebUI 独立调度 · 仅管理 WebUI 任务"
           action={
             <Tooltip title="刷新计划任务">
               <Button
@@ -594,7 +595,7 @@ export function CronView({
               title="还没有计划任务"
               description={
                 <>
-                  在 WebUI 会话中让 pish 使用 <Typography.Text code>cronjob_manage</Typography.Text>{' '}
+                  让 pish 使用 <Typography.Text code>cronjob_manage</Typography.Text>{' '}
                   创建任务，运行结果会自动进入通知收件箱。
                 </>
               }
@@ -997,11 +998,7 @@ export function CronView({
             <PaneHeader
               icon={<UnorderedListOutlined />}
               title={selectedJob?.name ?? '运行记录'}
-              subtitle={
-                selectedJob
-                  ? '目标：WebUI 收件箱 · 只读运行轨迹'
-                  : '选择左侧任务查看运行记录'
-              }
+              subtitle={selectedJob ? '只读运行轨迹' : '选择左侧任务查看运行记录'}
               action={
                 <Tooltip title="刷新运行记录">
                   <Button

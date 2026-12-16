@@ -803,10 +803,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     return (
       <div className="login-screen">
         <div className="center-state">
-          <UiLoadingState
-            title="正在连接 pish daemon…"
-            description="建立本地 WebSocket 安全会话"
-          />
+          <UiLoadingState title="正在连接…" />
         </div>
       </div>
     );
@@ -1401,9 +1398,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     {activeSubagent?.goal || '子代理'}
                   </Typography.Title>
                   <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
-                    子代理 ·{' '}
-                    {activeSubagent ? subagentStatusLabel(activeSubagent.status) : '加载中'} ·{' '}
-                    {activeSubagent?.model || '沿用父代理模型'} · 只读
+                    {activeSubagent ? subagentStatusLabel(activeSubagent.status) : '加载中'}
+                    {activeSubagent?.model ? ` · ${activeSubagent.model}` : ''}
                   </Typography.Text>
                 </>
               ) : view === 'settings' ? (
@@ -1416,9 +1412,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   >
                     全局设置
                   </Typography.Title>
-                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
-                    所有配置项 · 运行状态 · 日志 · 更新与重启
-                  </Typography.Text>
                 </>
               ) : view === 'cron' ? (
                 <>
@@ -1430,9 +1423,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   >
                     计划任务
                   </Typography.Title>
-                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
-                    WebUI 独立调度 · 仅 WebUI 任务
-                  </Typography.Text>
                 </>
               ) : detail ? (
                 <>
@@ -1445,12 +1435,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     {detail.meta.title || '新会话'}
                   </Typography.Title>
                   <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
-                    {detail.meta.model} ·{' '}
-                    {detail.paused
-                      ? '队列已暂停'
-                      : detail.running
-                        ? '运行中'
-                        : 'WebUI 独立会话'}
+                    {detail.meta.model}
+                    {detail.paused ? ' · 队列已暂停' : detail.running ? ' · 运行中' : ''}
                   </Typography.Text>
                 </>
               ) : (
@@ -1463,9 +1449,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   >
                     pish
                   </Typography.Title>
-                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-                    WebUI
-                  </Typography.Text>
                 </>
               )}
             </Flex>

@@ -4,7 +4,6 @@ import {
   AutoComplete,
   Button,
   Card,
-  Collapse,
   Drawer,
   Flex,
   Input,
@@ -408,11 +407,11 @@ export function SettingsDrawer({
             title={
               <Flex align="center" gap={8}>
                 <Typography.Text strong>可用技能</Typography.Text>
-                <Tag variant="filled" style={{ margin: 0 }}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                   {normalizedSkillQuery
                     ? `${visibleSkills.length}/${skills.length}`
                     : `${skills.length} 个`}
-                </Tag>
+                </Typography.Text>
               </Flex>
             }
             styles={{ body: { padding: 16 } }}
@@ -460,7 +459,7 @@ export function SettingsDrawer({
                             styles={{ body: { padding: '8px 10px' } }}
                           >
                             <Flex vertical gap={2}>
-                              <Typography.Text code style={{ alignSelf: 'flex-start', fontSize: 11.5 }}>
+                              <Typography.Text strong style={{ fontSize: 13 }}>
                                 {skill.name}
                               </Typography.Text>
                               <Typography.Paragraph
@@ -520,27 +519,6 @@ export function SettingsDrawer({
             </Flex>
           </Card>
 
-          <Collapse
-            ghost
-            size="small"
-            items={[
-              {
-                key: 'about',
-                label: (
-                  <Space size={6}>
-                    <InfoCircleOutlined />
-                    <span>渠道与共享说明</span>
-                  </Space>
-                ),
-                children: (
-                  <Typography.Paragraph type="secondary" style={{ margin: 0, fontSize: 12, lineHeight: 1.65 }}>
-                    WebUI 通过本地 WebSocket 网关连接 pish daemon；会话列表与 Telegram
-                    隔离，技能、记忆、预设与模型配置由所有渠道共享。
-                  </Typography.Paragraph>
-                ),
-              },
-            ]}
-          />
         </Flex>
       )}
     </Drawer>

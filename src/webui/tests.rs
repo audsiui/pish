@@ -78,47 +78,21 @@ fn auth_sessions_survive_restart_and_follow_the_token() {
 }
 
 #[test]
-fn host_and_origin_guard_checks_loopback_and_remote() {
-    assert!(auth::host_and_origin_allowed(
-        Some("127.0.0.1:8787"),
-        Some("http://127.0.0.1:8787"),
-        true
-    ));
-    assert!(!auth::host_and_origin_allowed(
-        Some("127.0.0.1:8787"),
-        Some("http://localhost:5173"),
-        true
-    ));
-    assert!(auth::host_and_origin_allowed(
-        Some("127.0.0.1:8787"),
-        Some("http://127.0.0.1:8787"),
-        true
-    ));
-    assert!(!auth::host_and_origin_allowed(
-        Some("127.0.0.1:8787"),
-        Some("https://evil.example"),
-        true
-    ));
-    assert!(!auth::host_and_origin_allowed(
-        Some("evil.example"),
-        Some("http://evil.example"),
-        true
-    ));
-    assert!(auth::host_and_origin_allowed(
-        Some("pish.example:8787"),
-        Some("https://pish.example:8787"),
-        false
-    ));
-    assert!(!auth::host_and_origin_allowed(
-        Some("pish.example:8787"),
-        Some("https://evil.example:8787"),
-        false
-    ));
-    assert!(auth::host_and_origin_allowed(
-        Some("pish.example:8787"),
-        None,
-        false
-    ));
+fn effective_reasoning_falls_back_to_global_default() {
+    use crate::reasoning::ReasoningLevel;
+    assert_eq!(
+        view::effective_reasoning(None, Some(ReasoningLevel::Max)),
+        ReasoningLevel::Max
+    );
+    assert_eq!(
+        view::effective_reasoning(Some("auto"), Some(ReasoningLevel::Max)),
+        ReasoningLevel::Max
+    );
+    assert_eq!(
+        view::effective_reasoning(Some("low"), Some(ReasoningLevel::Max)),
+        ReasoningLevel::Low
+    );
+    assert_eq!(view::effective_reasoning(None, None), ReasoningLevel::Auto);
 }
 
 #[test]
@@ -1967,7 +1941,6 @@ async fn webui_attachment_download_allows_cron_session_and_rejects_telegram() {
     let server = super::ServerState {
         app: state.clone(),
         auth,
-        loopback_bind: true,
     };
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -2379,7 +2352,6 @@ async fn webui_subagents_list_and_get_are_channel_scoped() {
     let server = super::ServerState {
         app: state.clone(),
         auth,
-        loopback_bind: true,
     };
     let mut headers = HeaderMap::new();
     headers.insert(

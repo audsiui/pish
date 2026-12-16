@@ -470,6 +470,17 @@ fn merge_live_messages(state: &AppState, session_id: &str, messages: &mut Vec<Ch
     }
 }
 
+pub(crate) fn effective_reasoning(
+    stored: Option<&str>,
+    global: Option<ReasoningLevel>,
+) -> ReasoningLevel {
+    stored
+        .and_then(|value| ReasoningLevel::parse(value).ok())
+        .filter(|level| !level.is_auto())
+        .or(global)
+        .unwrap_or(ReasoningLevel::Auto)
+}
+
 pub async fn conversation_detail(
     state: &AppState,
     session: &Arc<Session>,
@@ -497,11 +508,10 @@ pub async fn conversation_detail(
         });
 
     let info = session.info();
-    let reasoning = info
-        .reasoning_effort
-        .as_deref()
-        .and_then(|value| ReasoningLevel::parse(value).ok())
-        .unwrap_or(ReasoningLevel::Auto);
+    let reasoning = effective_reasoning(
+        info.reasoning_effort.as_deref(),
+        state.config.reasoning_effort,
+    );
     let usage = UsageInfo {
         prompt_tokens: info.prompt_tokens,
         completion_tokens: info.completion_tokens,
@@ -571,11 +581,10 @@ pub async fn conversation_detail_by_id(
             .sessions
             .peek_cached(id)
             .is_some_and(|session| session.is_busy());
-    let reasoning = row
-        .reasoning_effort
-        .as_deref()
-        .and_then(|value| ReasoningLevel::parse(value).ok())
-        .unwrap_or(ReasoningLevel::Auto);
+    let reasoning = effective_reasoning(
+        row.reasoning_effort.as_deref(),
+        state.config.reasoning_effort,
+    );
     let usage = UsageInfo {
         prompt_tokens: row.prompt_tokens.max(0) as u64,
         completion_tokens: row.completion_tokens.max(0) as u64,
