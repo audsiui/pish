@@ -18,9 +18,10 @@ pub const TOOLSETS: [(&str, &[&str]); 11] = [
         "memory",
         &[
             "memory",
+            "memory_search",
             "memory_view",
-            "memory_refs_list",
-            "memory_ref_manage",
+            "memory_list",
+            "memory_manage",
         ],
     ),
     ("todo", &["todo_list"]),

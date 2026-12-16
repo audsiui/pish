@@ -1168,7 +1168,7 @@ pub struct MemoryFileInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct MemoryRefInfo {
+pub struct MemoryEntryInfo {
     pub name: String,
     pub description: String,
     pub bytes: u64,
@@ -1179,9 +1179,9 @@ pub struct MemoryRefInfo {
 pub struct MemorySnapshot {
     pub memory: MemoryFileInfo,
     pub user: MemoryFileInfo,
-    pub refs: Vec<MemoryRefInfo>,
-    pub refs_dir: String,
-    pub max_ref_bytes: u64,
+    pub entries: Vec<MemoryEntryInfo>,
+    pub db_path: String,
+    pub embedding_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1193,21 +1193,13 @@ pub struct MemorySaveParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct MemoryRefGetParams {
+pub struct MemoryEntryGetParams {
     pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct MemoryRefDetail {
-    pub name: String,
-    pub description: String,
-    pub content: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct MemoryRefSaveParams {
+pub struct MemoryEntryDetail {
     pub name: String,
     pub description: String,
     pub content: String,
@@ -1215,7 +1207,15 @@ pub struct MemoryRefSaveParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct MemoryRefDeleteParams {
+pub struct MemoryEntrySaveParams {
+    pub name: String,
+    pub description: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEntryDeleteParams {
     pub name: String,
 }
 
@@ -1474,13 +1474,13 @@ pub struct ProtocolExport {
     pub settings_snapshot: SettingsSnapshot,
     pub settings_update: SettingsUpdateParams,
     pub memory_file_info: MemoryFileInfo,
-    pub memory_ref_info: MemoryRefInfo,
+    pub memory_entry_info: MemoryEntryInfo,
     pub memory_snapshot: MemorySnapshot,
     pub memory_save_params: MemorySaveParams,
-    pub memory_ref_get_params: MemoryRefGetParams,
-    pub memory_ref_detail: MemoryRefDetail,
-    pub memory_ref_save_params: MemoryRefSaveParams,
-    pub memory_ref_delete_params: MemoryRefDeleteParams,
+    pub memory_entry_get_params: MemoryEntryGetParams,
+    pub memory_entry_detail: MemoryEntryDetail,
+    pub memory_entry_save_params: MemoryEntrySaveParams,
+    pub memory_entry_delete_params: MemoryEntryDeleteParams,
     pub preset_info: PresetInfo,
     pub presets_list_result: PresetsListResult,
     pub preset_get_params: PresetGetParams,

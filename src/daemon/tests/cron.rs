@@ -52,6 +52,7 @@ async fn test_state(
         sessions: SessionManager::new(store, workspace, dir.join("shell"), dir.join("attachments")),
         cron: service,
         config,
+        memory_bank: crate::memory_bank::MemoryBank::new(&paths),
         paths,
         shutdown: CancellationToken::new(),
         processes: ProcessRegistry::default(),

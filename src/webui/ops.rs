@@ -67,7 +67,7 @@ const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         id: "memory",
         title: "记忆",
-        description: "记忆复盘节奏与引用索引预算。",
+        description: "记忆复盘节奏与记忆库 embedding 端点。",
     },
     GroupSpec {
         id: "skills",
@@ -524,22 +524,25 @@ const FIELDS: &[FieldSpec] = &[
         min = Some(0.0)
     ),
     field!(
-        Int,
-        "memory.ref_index_desc_limit",
+        Text,
+        "memory.embedding.api_base",
         "memory",
-        "记忆引用描述上限（字符）",
-        "范围 20-200。",
-        min = Some(20.0),
-        max = Some(200.0)
+        "Embedding API Base URL",
+        "OpenAI 兼容的 /embeddings 接口地址；需同时填写 api_key 和模型才会启用语义召回，否则只用关键词检索。"
     ),
     field!(
-        Int,
-        "memory.ref_index_max_chars",
+        Secret,
+        "memory.embedding.api_key",
         "memory",
-        "记忆引用索引预算（字符）",
-        "范围 400-10000。",
-        min = Some(400.0),
-        max = Some(10_000.0)
+        "Embedding API Key",
+        "留空表示不启用语义检索；保存后不回显。"
+    ),
+    field!(
+        Text,
+        "memory.embedding.model",
+        "memory",
+        "Embedding 模型",
+        "记忆库向量检索使用的模型名；留空则仅用 FTS 关键词检索。"
     ),
     // ---- skills ----
     field!(
@@ -1036,10 +1039,8 @@ pub(crate) fn update(
         let normalized =
             normalize_change_value(spec, value.clone()).map_err(SettingsError::Invalid)?;
         let pointer = json_pointer(key);
-        let target = root
-            .pointer_mut(&pointer)
-            .ok_or_else(|| SettingsError::Invalid(format!("配置路径不存在: {key}")))?;
-        *target = normalized;
+        set_pointer(&mut root, &pointer, normalized)
+            .map_err(|()| SettingsError::Invalid(format!("配置路径不存在或不是对象: {key}")))?;
         // Deserialize right after each change so type errors name the field.
         serde_json::from_value::<Config>(root.clone())
             .map_err(|err| SettingsError::Invalid(format!("{key}: {err}")))?;
@@ -1058,6 +1059,30 @@ pub(crate) fn update(
         .with_context(|| format!("写入配置文件失败: {}", paths.config.display()))
         .map_err(SettingsError::Internal)?;
     snapshot(paths, running).map_err(SettingsError::Internal)
+}
+
+/// Write `value` at a JSON pointer, creating missing intermediate objects so
+/// config keys added in a new release are editable before `config complete`
+/// has materialized them on disk.
+fn set_pointer(root: &mut Value, pointer: &str, value: Value) -> Result<(), ()> {
+    let parts: Vec<&str> = pointer.trim_start_matches('/').split('/').collect();
+    let Some((last, parents)) = parts.split_last() else {
+        return Err(());
+    };
+    let mut current = root;
+    for part in parents {
+        let Value::Object(map) = current else {
+            return Err(());
+        };
+        current = map
+            .entry((*part).to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    }
+    let Value::Object(map) = current else {
+        return Err(());
+    };
+    map.insert((*last).to_string(), value);
+    Ok(())
 }
 
 /// Copy every known key from `source` into `target`, preserving unknown keys

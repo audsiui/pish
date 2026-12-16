@@ -41,21 +41,6 @@ impl Session {
         *self.skills_baseline.lock().expect("lock poisoned") = None;
     }
 
-    pub fn memory_refs_baseline(&self) -> Option<std::collections::HashMap<String, String>> {
-        self.memory_refs_baseline
-            .lock()
-            .expect("lock poisoned")
-            .clone()
-    }
-
-    pub fn set_memory_refs_baseline(&self, refs: std::collections::HashMap<String, String>) {
-        *self.memory_refs_baseline.lock().expect("lock poisoned") = Some(refs);
-    }
-
-    pub fn clear_memory_refs_baseline(&self) {
-        *self.memory_refs_baseline.lock().expect("lock poisoned") = None;
-    }
-
     /// Count one completed user turn; true when a memory review is due.
     /// A due counter is reset by the review task after it finishes, not here:
     /// a review that is preempted or cannot start must retry next turn.
@@ -295,7 +280,6 @@ impl Session {
         store.update_system_prompt(&self.id, prompt).await?;
         *self.system_prompt.lock().expect("lock poisoned") = Arc::from(prompt);
         self.clear_skills_baseline();
-        self.clear_memory_refs_baseline();
         // The cached prompt size described the previous system prompt.
         self.clear_usage_anchor(store).await?;
         Ok(())

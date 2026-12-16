@@ -423,10 +423,6 @@ pub struct Session {
     /// Skill names the current system prompt was built from; `None` until the
     /// first skill tool call establishes it.
     pub(super) skills_baseline: Mutex<Option<std::collections::HashSet<String>>>,
-    /// Reference name -> clipped description the current system prompt was
-    /// built from; `None` until the first delta check seeds it.
-    pub(super) memory_refs_baseline: Mutex<Option<std::collections::HashMap<String, String>>>,
-
     pub(super) turns_since_memory_review: std::sync::atomic::AtomicU32,
     pub(super) iters_since_skill_review: std::sync::atomic::AtomicU32,
     pub(super) review_counters_seeded: std::sync::atomic::AtomicBool,

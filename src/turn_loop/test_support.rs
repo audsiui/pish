@@ -81,6 +81,7 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
         sessions: SessionManager::new(store, workspace, dir.join("shell"), dir.join("attachments")),
         cron,
         config,
+        memory_bank: crate::memory_bank::MemoryBank::new(&paths),
         paths,
         shutdown: CancellationToken::new(),
         processes: ProcessRegistry::default(),

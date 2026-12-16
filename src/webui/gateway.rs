@@ -32,7 +32,7 @@ use crate::webui::protocol::{
     ConversationsSearchResult, CronJobActionParams, CronListResult, CronRunDetailResult,
     CronRunGetParams, CronRunsListParams, CronRunsListResult, EventFrame, EventFrameType,
     GatewayError, GatewayFeatures, GatewayPolicy, HelloAuth, HelloOk, HelloOkType, HelloSnapshot,
-    MemoryRefDeleteParams, MemoryRefGetParams, MemoryRefSaveParams, MemorySaveParams,
+    MemoryEntryDeleteParams, MemoryEntryGetParams, MemoryEntrySaveParams, MemorySaveParams,
     ModelsListResult, NoticeTone, NotificationMarkReadParams, NotificationsListParams,
     NotificationsListResult, OkResult, PROTOCOL_VERSION, PendingClarify, PresetActivateParams,
     PresetDeleteParams, PresetGetParams, PresetSaveParams, ProcessActionParams, ProcessEntryResult,
@@ -65,9 +65,9 @@ const ASYNC_METHODS: &[&str] = &[
     "settings.update",
     "memory.get",
     "memory.save",
-    "memory.ref.get",
-    "memory.ref.save",
-    "memory.ref.delete",
+    "memory.entry.get",
+    "memory.entry.save",
+    "memory.entry.delete",
     "presets.list",
     "preset.get",
     "preset.save",
@@ -118,9 +118,9 @@ const METHODS: &[&str] = &[
     "settings.update",
     "memory.get",
     "memory.save",
-    "memory.ref.get",
-    "memory.ref.save",
-    "memory.ref.delete",
+    "memory.entry.get",
+    "memory.entry.save",
+    "memory.entry.delete",
     "presets.list",
     "preset.get",
     "preset.save",
@@ -540,9 +540,9 @@ pub(crate) async fn handle_request(
         "settings.update" => settings_update(state, params).await,
         "memory.get" => memory_get(state).await,
         "memory.save" => memory_save(state, params).await,
-        "memory.ref.get" => memory_ref_get(state, params).await,
-        "memory.ref.save" => memory_ref_save(state, params).await,
-        "memory.ref.delete" => memory_ref_delete(state, params).await,
+        "memory.entry.get" => memory_entry_get(state, params).await,
+        "memory.entry.save" => memory_entry_save(state, params).await,
+        "memory.entry.delete" => memory_entry_delete(state, params).await,
         "presets.list" => presets_list(state).await,
         "preset.get" => preset_get(state, params).await,
         "preset.save" => preset_save(state, params).await,
@@ -1309,51 +1309,71 @@ where
 }
 
 async fn memory_get(state: &Arc<AppState>) -> Result<Value, GatewayError> {
-    let paths = state.paths.clone();
-    let snapshot = blocking_manage(move || crate::webui::manage::memory_snapshot(&paths)).await?;
+    let snapshot = crate::webui::manage::memory_snapshot(
+        &state.memory_bank,
+        &state.paths,
+        state.config.memory.embedding.enabled(),
+    )
+    .await
+    .map_err(|err| gateway_error("invalid_params", format!("{err:#}")))?;
     to_json(snapshot)
 }
 
 async fn memory_save(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: MemorySaveParams = parse_params(params)?;
-    let paths = state.paths.clone();
-    let snapshot = blocking_manage(move || {
-        crate::webui::manage::memory_save(&paths, &params.target, &params.entries)
-    })
-    .await?;
+    let snapshot = crate::webui::manage::memory_save(
+        &state.memory_bank,
+        &state.paths,
+        state.config.memory.embedding.enabled(),
+        &params.target,
+        &params.entries,
+    )
+    .await
+    .map_err(|err| gateway_error("invalid_params", format!("{err:#}")))?;
     to_json(snapshot)
 }
 
-async fn memory_ref_get(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
-    let params: MemoryRefGetParams = parse_params(params)?;
-    let paths = state.paths.clone();
-    let detail =
-        blocking_manage(move || crate::webui::manage::memory_ref_detail(&paths, &params.name))
-            .await?;
+async fn memory_entry_get(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: MemoryEntryGetParams = parse_params(params)?;
+    let detail = crate::webui::manage::memory_entry_detail(&state.memory_bank, &params.name)
+        .await
+        .map_err(|err| gateway_error("invalid_params", format!("{err:#}")))?;
     to_json(detail)
 }
 
-async fn memory_ref_save(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
-    let params: MemoryRefSaveParams = parse_params(params)?;
-    let paths = state.paths.clone();
-    let snapshot = blocking_manage(move || {
-        crate::webui::manage::memory_ref_save(
-            &paths,
-            &params.name,
-            &params.description,
-            &params.content,
-        )
-    })
-    .await?;
+async fn memory_entry_save(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: MemoryEntrySaveParams = parse_params(params)?;
+    crate::webui::manage::memory_entry_save(
+        &state.memory_bank,
+        &params.name,
+        &params.description,
+        &params.content,
+    )
+    .await
+    .map_err(|err| gateway_error("invalid_params", format!("{err:#}")))?;
+    crate::memory_bank::spawn_embed(&state.memory_bank, &state.config.memory.embedding);
+    let snapshot = crate::webui::manage::memory_snapshot(
+        &state.memory_bank,
+        &state.paths,
+        state.config.memory.embedding.enabled(),
+    )
+    .await
+    .map_err(|err| gateway_error("invalid_params", format!("{err:#}")))?;
     to_json(snapshot)
 }
 
-async fn memory_ref_delete(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
-    let params: MemoryRefDeleteParams = parse_params(params)?;
-    let paths = state.paths.clone();
-    let snapshot =
-        blocking_manage(move || crate::webui::manage::memory_ref_delete(&paths, &params.name))
-            .await?;
+async fn memory_entry_delete(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: MemoryEntryDeleteParams = parse_params(params)?;
+    crate::webui::manage::memory_entry_delete(&state.memory_bank, &params.name)
+        .await
+        .map_err(|err| gateway_error("invalid_params", format!("{err:#}")))?;
+    let snapshot = crate::webui::manage::memory_snapshot(
+        &state.memory_bank,
+        &state.paths,
+        state.config.memory.embedding.enabled(),
+    )
+    .await
+    .map_err(|err| gateway_error("invalid_params", format!("{err:#}")))?;
     to_json(snapshot)
 }
 

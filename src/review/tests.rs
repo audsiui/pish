@@ -803,12 +803,12 @@ async fn skill_delete_requires_a_view_in_review() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_requires_memory_view_before_ref_write() {
+async fn review_requires_memory_view_before_bank_write() {
     let server = spawn(Vec::new()).await;
     let harness = harness(server.port, |_| {}).await;
     let runtime = harness.runtime();
     let mut viewed = HashSet::new();
-    let mut viewed_refs = HashSet::new();
+    let mut viewed_entries = HashSet::new();
 
     let create = json!({
         "action": "create",
@@ -818,10 +818,10 @@ async fn review_requires_memory_view_before_ref_write() {
     });
     let created = review_call(
         &runtime,
-        "memory_ref_manage",
+        "memory_manage",
         &create,
         &mut viewed,
-        &mut viewed_refs,
+        &mut viewed_entries,
     )
     .await;
     assert!(
@@ -837,10 +837,10 @@ async fn review_requires_memory_view_before_ref_write() {
     });
     let refused = review_call(
         &runtime,
-        "memory_ref_manage",
+        "memory_manage",
         &patch,
         &mut viewed,
-        &mut viewed_refs,
+        &mut viewed_entries,
     )
     .await;
     assert!(refused.contains("memory_view(name)"), "{refused}");
@@ -850,21 +850,27 @@ async fn review_requires_memory_view_before_ref_write() {
         "memory_view",
         &json!({"name": "ref-guard"}),
         &mut viewed,
-        &mut viewed_refs,
+        &mut viewed_entries,
     )
     .await;
     assert!(!view.contains("\"error\""), "{view}");
     let patched = review_call(
         &runtime,
-        "memory_ref_manage",
+        "memory_manage",
         &patch,
         &mut viewed,
-        &mut viewed_refs,
+        &mut viewed_entries,
     )
     .await;
     assert!(patched.contains("\"success\":true"), "{patched}");
-    let (_, body) = crate::tools::memory_refs::read_ref(&runtime.paths, "ref-guard").unwrap();
-    assert!(body.contains("new value"), "{body}");
+    let entry = runtime
+        .state
+        .memory_bank
+        .get("ref-guard")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(entry.content.contains("new value"), "{}", entry.content);
     harness.cleanup();
 }
 
@@ -880,8 +886,8 @@ fn review_prompt_selection_is_combined_when_both_due() {
     assert!(combined.contains("skill_manage"), "{combined}");
     assert!(combined.contains("Memory") && combined.contains("Skills"));
     let memory = prompt_for(ReviewKind::Memory);
-    assert!(combined.contains("memory_ref_manage"), "{combined}");
-    assert!(memory.contains("memory_ref_manage"), "{memory}");
+    assert!(combined.contains("memory_manage"), "{combined}");
+    assert!(memory.contains("memory_manage"), "{memory}");
     // The skills block legitimately cites repo AGENTS.md as something a skill
     // must not duplicate; the memory routing must not send facts there.
     let combined_memory = combined.split("**Skills**").next().unwrap_or_default();
@@ -980,35 +986,35 @@ fn review_summary_names_successful_writes_only() {
     );
     assert_eq!(
         summarize_action(
-            "memory_ref_manage",
+            "memory_manage",
             &json!({"action": "create", "name": "deploy"}),
             &ok
         )
         .as_deref(),
-        Some("记忆引用 deploy 新增引用")
+        Some("记忆库 deploy 新增条目")
     );
     // `manage` normalizes action and name; the summary must do the same.
     assert_eq!(
         summarize_action(
-            "memory_ref_manage",
+            "memory_manage",
             &json!({"action": " Create ", "name": " deploy "}),
             &ok
         )
         .as_deref(),
-        Some("记忆引用 deploy 新增引用")
+        Some("记忆库 deploy 新增条目")
     );
     assert_eq!(
         summarize_action(
-            "memory_ref_manage",
+            "memory_manage",
             &json!({"action": " DELETE ", "name": "deploy"}),
             &ok
         )
         .as_deref(),
-        Some("记忆引用 deploy 删除引用")
+        Some("记忆库 deploy 删除条目")
     );
     assert!(
         summarize_action(
-            "memory_ref_manage",
+            "memory_manage",
             &json!({"action": "flip", "name": "deploy"}),
             &ok
         )

@@ -180,38 +180,26 @@ impl CronConfig {
     }
 }
 
-/// Memory review cadence.
+/// Memory review cadence and the memory bank's embedding endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemorySettings {
     /// 每 N 个完成的用户回合触发一次 memory review；0 关闭。
     #[serde(default = "default_memory_nudge_interval")]
     pub nudge_interval: u32,
-    /// 记忆引用索引的描述字符上限，20..=200。
-    #[serde(default = "default_ref_index_desc_limit")]
-    pub ref_index_desc_limit: usize,
-    /// 记忆引用索引的总字符预算，400..=10000。
-    #[serde(default = "default_ref_index_max_chars")]
-    pub ref_index_max_chars: usize,
+    /// 记忆库语义检索使用的独立 embedding 端点；三项留空则只用关键词检索。
+    #[serde(default)]
+    pub embedding: crate::memory_bank::EmbeddingSettings,
 }
 
 fn default_memory_nudge_interval() -> u32 {
     10
 }
 
-fn default_ref_index_desc_limit() -> usize {
-    crate::tools::memory_refs::DEFAULT_REF_DESC_LIMIT
-}
-
-fn default_ref_index_max_chars() -> usize {
-    2_000
-}
-
 impl Default for MemorySettings {
     fn default() -> Self {
         Self {
             nudge_interval: default_memory_nudge_interval(),
-            ref_index_desc_limit: default_ref_index_desc_limit(),
-            ref_index_max_chars: default_ref_index_max_chars(),
+            embedding: crate::memory_bank::EmbeddingSettings::default(),
         }
     }
 }
@@ -668,8 +656,6 @@ impl Config {
             self.context_window = default_context_window();
         }
         self.skills.index_desc_limit = self.skills.index_desc_limit.clamp(60, 1024);
-        self.memory.ref_index_desc_limit = self.memory.ref_index_desc_limit.clamp(20, 200);
-        self.memory.ref_index_max_chars = self.memory.ref_index_max_chars.clamp(400, 10_000);
         self.delegation.max_concurrent_children =
             self.delegation.max_concurrent_children.clamp(1, 32);
         self.delegation.max_tasks = self.delegation.max_tasks.clamp(1, 32);
@@ -997,8 +983,9 @@ impl Config {
                 Some(self.delegation.child_timeout_seconds.to_string())
             }
             "memory.nudge_interval" => Some(self.memory.nudge_interval.to_string()),
-            "memory.ref_index_desc_limit" => Some(self.memory.ref_index_desc_limit.to_string()),
-            "memory.ref_index_max_chars" => Some(self.memory.ref_index_max_chars.to_string()),
+            "memory.embedding.api_base" => Some(self.memory.embedding.api_base.clone()),
+            "memory.embedding.api_key" => Some(self.memory.embedding.api_key.clone()),
+            "memory.embedding.model" => Some(self.memory.embedding.model.clone()),
             "skills.index_desc_limit" => Some(self.skills.index_desc_limit.to_string()),
             "skills.creation_nudge_interval" => {
                 Some(self.skills.creation_nudge_interval.to_string())
@@ -1308,25 +1295,14 @@ impl Config {
                     .parse::<u32>()
                     .with_context(|| format!("memory.nudge_interval 必须是整数: {value}"))?;
             }
-            "memory.ref_index_desc_limit" => {
-                let parsed = value
-                    .trim()
-                    .parse::<usize>()
-                    .with_context(|| format!("memory.ref_index_desc_limit 必须是整数: {value}"))?;
-                if !(20..=200).contains(&parsed) {
-                    bail!("memory.ref_index_desc_limit 必须在 20 到 200 之间");
-                }
-                self.memory.ref_index_desc_limit = parsed;
+            "memory.embedding.api_base" => {
+                self.memory.embedding.api_base = value.trim().to_string();
             }
-            "memory.ref_index_max_chars" => {
-                let parsed = value
-                    .trim()
-                    .parse::<usize>()
-                    .with_context(|| format!("memory.ref_index_max_chars 必须是整数: {value}"))?;
-                if !(400..=10_000).contains(&parsed) {
-                    bail!("memory.ref_index_max_chars 必须在 400 到 10000 之间");
-                }
-                self.memory.ref_index_max_chars = parsed;
+            "memory.embedding.api_key" => {
+                self.memory.embedding.api_key = value.trim().to_string();
+            }
+            "memory.embedding.model" => {
+                self.memory.embedding.model = value.trim().to_string();
             }
             "skills.index_desc_limit" => {
                 let parsed = value
@@ -1664,11 +1640,17 @@ mod tests {
         assert_eq!(config.get("memory.nudge_interval").unwrap(), "10");
         config.set("memory.nudge_interval", "0").unwrap();
         assert_eq!(config.get("memory.nudge_interval").unwrap(), "0");
-        assert!(config.set("memory.ref_index_desc_limit", "19").is_err());
-        config.set("memory.ref_index_desc_limit", "80").unwrap();
-        assert_eq!(config.get("memory.ref_index_desc_limit").unwrap(), "80");
-        assert!(config.set("memory.ref_index_max_chars", "399").is_err());
-        config.set("memory.ref_index_max_chars", "4000").unwrap();
+        config
+            .set("memory.embedding.api_base", "http://127.0.0.1:11434/v1")
+            .unwrap();
+        assert_eq!(
+            config.get("memory.embedding.api_base").unwrap(),
+            "http://127.0.0.1:11434/v1"
+        );
+        config.set("memory.embedding.api_key", " secret ").unwrap();
+        assert_eq!(config.get("memory.embedding.api_key").unwrap(), "secret");
+        config.set("memory.embedding.model", "bge-m3").unwrap();
+        assert_eq!(config.get("memory.embedding.model").unwrap(), "bge-m3");
         assert!(config.set("skills.index_desc_limit", "59").is_err());
         config.set("skills.index_desc_limit", "120").unwrap();
         config.set("skills.creation_nudge_interval", "5").unwrap();

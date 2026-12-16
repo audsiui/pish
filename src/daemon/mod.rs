@@ -86,6 +86,7 @@ impl AdapterHealth {
 pub(crate) struct AppState {
     pub(crate) config: Config,
     pub(crate) paths: PishPaths,
+    pub(crate) memory_bank: crate::memory_bank::MemoryBank,
     pub(crate) sessions: SessionManager,
     pub(crate) cron: Arc<CronService>,
     pub(crate) shutdown: CancellationToken,
@@ -419,6 +420,7 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         cron,
         config,
         paths: paths.clone(),
+        memory_bank: crate::memory_bank::MemoryBank::new(&paths),
         shutdown: CancellationToken::new(),
         processes,
         subagents,
@@ -436,6 +438,27 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     if let Some(client) = telegram_client {
         let _ = state.telegram_client.set(client);
     }
+    if let Err(err) = state.memory_bank.prepare().await {
+        log::warn!("初始化记忆库失败: {err:#}");
+    }
+    let embed_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = embed_state.shutdown.cancelled() => break,
+                _ = ticker.tick() => {
+                    let settings = &embed_state.config.memory.embedding;
+                    if settings.enabled()
+                        && let Err(err) = embed_state.memory_bank.embed_pending(settings).await
+                    {
+                        log::warn!("记忆库 embedding 失败: {err:#}");
+                    }
+                }
+            }
+        }
+    });
     start_update_check(state.clone());
     tokio::spawn(notice_consumer(state.clone(), notice_rx));
     // Re-deliver subagent results that were never handed to the parent before

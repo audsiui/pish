@@ -167,21 +167,17 @@ task-specific user preferences, record it in the skill you used or built (skill_
 when relevant. Core memory is the narrow exception for facts that apply to EVERY session (who the user is, \
 environment facts, standing conventions); it has a hard character budget, so consolidate stale entries when it \
 fills. Write declarative facts in core memory rather than imperative commands: 'User prefers concise \
-responses' ✓ — 'Always respond concisely' ✗. A fact stale within a week belongs in session history, not core \
-memory or a reference. When the user explicitly asks you to remember or forget something, act in that turn with \
-the memory tools: store standing preferences or conventions in core as declarative facts, and durable exact \
-details in a memory reference (memory_ref_manage; delete a ref there when the user asks to forget it). Exact \
-details that do not need every-session attention belong in a reference; load it with memory_view only when the \
-task needs its content. Never copy the same detail into both core and a reference: if a convention needs exact \
-evidence, keep the convention in core and the evidence in the reference. If a reference and a core entry \
-disagree, reconcile them and update the stale one rather than assuming either side wins. Before adding to core, \
-check the MEMORY/USER block already in your prompt and patch an existing entry that covers the same fact \
-instead of adding a near-duplicate.";
-
-pub const MEMORY_REFS_INDEX_GUIDANCE: &str = "\
-Reference bodies are not shown here. Load a matching ref with memory_view(name) only when the current task \
-needs its exact content; do not load refs speculatively. If the task depends on a ref but no listed entry \
-matches, state what is uncertain; never guess.";
+responses' ✓ — 'Always respond concisely' ✗. A fact stale within a week belongs in session history, not memory. \
+When the user explicitly asks you to remember or forget something, act in that turn with the memory tools: \
+store standing preferences or conventions in core as declarative facts, and durable exact details in the memory \
+bank (memory_manage; delete the entry there when the user asks to forget it). Durable exact details — paths, \
+commands, IDs, dates, error strings, decisions and their reasons — that do not need every-session attention \
+belong in the memory bank, which is stored in local SQLite and automatically recalled by semantic search each \
+turn. Use memory_search to look up existing entries and memory_view to read one in full. Never copy the same \
+detail into both core and the memory bank: if a convention needs exact evidence, keep the convention in core and \
+the evidence in the bank. If a bank entry and a core entry disagree, reconcile them and update the stale one \
+rather than assuming either side wins. Before adding to core, check the MEMORY/USER block already in your prompt \
+and patch an existing entry that covers the same fact instead of adding a near-duplicate.";
 
 pub const SESSION_SEARCH_GUIDANCE: &str = "\
 When the user references something from a past conversation or you suspect relevant cross-session context exists, \

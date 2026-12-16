@@ -75,11 +75,6 @@ pub fn build_system_prompt(
             volatile.push(block);
         }
     }
-    if toolsets::allows(toolsets, "memory_view")
-        && let Some(block) = memory_refs_block(paths, config)
-    {
-        volatile.push(block);
-    }
     volatile.push(runtime_block(paths, workspace, model, started_at));
 
     stable
@@ -209,49 +204,6 @@ fn read_capped(path: &Path, cap: usize) -> Option<String> {
             None
         }
     }
-}
-
-/// The reference index: one row per ref within the configured budget, plus a
-/// pointer to `memory_refs_list` when the budget hides some. Bodies never enter
-/// the prompt.
-fn memory_refs_block(paths: &PishPaths, config: &Config) -> Option<String> {
-    let refs = crate::tools::memory_refs::scan_refs(paths);
-    if refs.is_empty() {
-        return None;
-    }
-    let desc_limit = config.memory.ref_index_desc_limit.clamp(20, 200);
-    // `Config::load` clamps the configured budget; use the value as given so a
-    // caller that builds a `Config` directly (tests, fixtures) can set a tiny
-    // budget and still see the truncation footer.
-    let max_chars = config.memory.ref_index_max_chars;
-    let mut rows: Vec<String> = Vec::new();
-    let mut used = 0usize;
-    let mut truncated = false;
-    for meta in &refs {
-        let description = skills::clip_skill_description(&meta.description, desc_limit);
-        let line = if description.is_empty() {
-            format!("  - {}", meta.name)
-        } else {
-            format!("  - {}: {description}", meta.name)
-        };
-        let cost = line.chars().count() + usize::from(!rows.is_empty());
-        if used + cost > max_chars {
-            truncated = true;
-            break;
-        }
-        used += cost;
-        rows.push(line);
-    }
-    if truncated {
-        rows.push(
-            "  - [index truncated — call memory_refs_list() for the complete list]".to_string(),
-        );
-    }
-    Some(format!(
-        "## Memory references\n\n{}\n\n<available_memory_refs>\n{}\n</available_memory_refs>",
-        text::MEMORY_REFS_INDEX_GUIDANCE,
-        rows.join("\n")
-    ))
 }
 
 /// Skills named in `skills.auto_load`, injected whole into sessions with the

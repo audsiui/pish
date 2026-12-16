@@ -124,23 +124,23 @@
     "hello": {
       "$ref": "#/$defs/HelloOk"
     },
+    "memory_entry_delete_params": {
+      "$ref": "#/$defs/MemoryEntryDeleteParams"
+    },
+    "memory_entry_detail": {
+      "$ref": "#/$defs/MemoryEntryDetail"
+    },
+    "memory_entry_get_params": {
+      "$ref": "#/$defs/MemoryEntryGetParams"
+    },
+    "memory_entry_info": {
+      "$ref": "#/$defs/MemoryEntryInfo"
+    },
+    "memory_entry_save_params": {
+      "$ref": "#/$defs/MemoryEntrySaveParams"
+    },
     "memory_file_info": {
       "$ref": "#/$defs/MemoryFileInfo"
-    },
-    "memory_ref_delete_params": {
-      "$ref": "#/$defs/MemoryRefDeleteParams"
-    },
-    "memory_ref_detail": {
-      "$ref": "#/$defs/MemoryRefDetail"
-    },
-    "memory_ref_get_params": {
-      "$ref": "#/$defs/MemoryRefGetParams"
-    },
-    "memory_ref_info": {
-      "$ref": "#/$defs/MemoryRefInfo"
-    },
-    "memory_ref_save_params": {
-      "$ref": "#/$defs/MemoryRefSaveParams"
     },
     "memory_save_params": {
       "$ref": "#/$defs/MemorySaveParams"
@@ -400,13 +400,13 @@
     "settings_snapshot",
     "settings_update",
     "memory_file_info",
-    "memory_ref_info",
+    "memory_entry_info",
     "memory_snapshot",
     "memory_save_params",
-    "memory_ref_get_params",
-    "memory_ref_detail",
-    "memory_ref_save_params",
-    "memory_ref_delete_params",
+    "memory_entry_get_params",
+    "memory_entry_detail",
+    "memory_entry_save_params",
+    "memory_entry_delete_params",
     "preset_info",
     "presets_list_result",
     "preset_get_params",
@@ -2346,6 +2346,87 @@
         "skills"
       ]
     },
+    "MemoryEntryDeleteParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "MemoryEntryDetail": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "content"
+      ]
+    },
+    "MemoryEntryGetParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "MemoryEntryInfo": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "bytes"
+      ]
+    },
+    "MemoryEntrySaveParams": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "content"
+      ]
+    },
     "MemoryFileInfo": {
       "type": "object",
       "properties": {
@@ -2384,87 +2465,6 @@
         "limit"
       ]
     },
-    "MemoryRefDeleteParams": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name"
-      ]
-    },
-    "MemoryRefDetail": {
-      "type": "object",
-      "properties": {
-        "content": {
-          "type": "string"
-        },
-        "description": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "description",
-        "content"
-      ]
-    },
-    "MemoryRefGetParams": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name"
-      ]
-    },
-    "MemoryRefInfo": {
-      "type": "object",
-      "properties": {
-        "bytes": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "description": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "description",
-        "bytes"
-      ]
-    },
-    "MemoryRefSaveParams": {
-      "type": "object",
-      "properties": {
-        "content": {
-          "type": "string"
-        },
-        "description": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "description",
-        "content"
-      ]
-    },
     "MemorySaveParams": {
       "type": "object",
       "properties": {
@@ -2486,22 +2486,20 @@
     "MemorySnapshot": {
       "type": "object",
       "properties": {
-        "maxRefBytes": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
+        "dbPath": {
+          "type": "string"
+        },
+        "embeddingEnabled": {
+          "type": "boolean"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryEntryInfo"
+          }
         },
         "memory": {
           "$ref": "#/$defs/MemoryFileInfo"
-        },
-        "refs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/MemoryRefInfo"
-          }
-        },
-        "refsDir": {
-          "type": "string"
         },
         "user": {
           "$ref": "#/$defs/MemoryFileInfo"
@@ -2510,9 +2508,9 @@
       "required": [
         "memory",
         "user",
-        "refs",
-        "refsDir",
-        "maxRefBytes"
+        "entries",
+        "dbPath",
+        "embeddingEnabled"
       ]
     },
     "ModelsListResult": {

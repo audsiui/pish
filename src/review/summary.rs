@@ -46,7 +46,7 @@ pub(super) fn summarize_action(name: &str, args: &Value, content: &str) -> Optio
             }
             Some(format!("{label} {}", parts.join("、")))
         }
-        "memory_ref_manage" => {
+        "memory_manage" => {
             let action = args
                 .get("action")
                 .and_then(Value::as_str)
@@ -59,12 +59,12 @@ pub(super) fn summarize_action(name: &str, args: &Value, content: &str) -> Optio
                 .map(str::trim)
                 .unwrap_or("?");
             let label = match action.as_str() {
-                "create" => "新增引用",
-                "edit" | "patch" | "append" => "更新引用",
-                "delete" => "删除引用",
+                "create" => "新增条目",
+                "edit" | "patch" | "append" => "更新条目",
+                "delete" => "删除条目",
                 _ => return None,
             };
-            Some(format!("记忆引用 {name} {label}"))
+            Some(format!("记忆库 {name} {label}"))
         }
         "skill_manage" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");

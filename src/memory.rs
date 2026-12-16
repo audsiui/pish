@@ -634,7 +634,7 @@ fn check_budget(target: MemoryTarget, entries: &[String]) -> Result<(), MemoryEr
     let over = total - limit;
     Err(MemoryError {
         message: format!(
-            "Applying all operations would put memory at {total}/{limit} chars, {over} over the limit. Add removes or shortening patches of other stale entries to the same batch, then retry — no operation was applied (the batch is all-or-nothing) and the limit is checked only on the batch result. If a detail belongs in a ref, save it with memory_ref_manage first, then shorten or remove the core entry."
+            "Applying all operations would put memory at {total}/{limit} chars, {over} over the limit. Add removes or shortening patches of other stale entries to the same batch, then retry — no operation was applied (the batch is all-or-nothing) and the limit is checked only on the batch result. If a detail belongs in the memory bank, save it with memory_manage first, then shorten or remove the core entry."
         ),
         kind: "over_budget",
         current_entries: Some(list_entries(entries)),

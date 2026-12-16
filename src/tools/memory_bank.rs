@@ -1,0 +1,188 @@
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use super::{ToolRuntime, parse_args, result_json, tool_error};
+use crate::memory_bank::{self, clip_chars, single_line};
+use crate::tools::skills_manage;
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct MemorySearchArgs {
+    /// Query text (semantic and keyword search over the memory bank).
+    pub query: String,
+    /// Maximum results (default 5, max 20).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct MemoryViewArgs {
+    /// Entry name.
+    pub name: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct MemoryListArgs {}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct MemoryManageArgs {
+    /// create | edit | patch | append | delete
+    pub action: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub old_string: Option<String>,
+    #[serde(default)]
+    pub new_string: Option<String>,
+    #[serde(default)]
+    pub replace_all: Option<bool>,
+}
+
+pub async fn memory_search(runtime: &ToolRuntime, args: Value) -> String {
+    let args: MemorySearchArgs = match parse_args(args) {
+        Ok(args) => args,
+        Err(err) => return tool_error(err),
+    };
+    let query = args.query.trim();
+    if query.is_empty() {
+        return tool_error("query 不能为空");
+    }
+    let limit = args.limit.unwrap_or(5).clamp(1, 20);
+    let result = runtime
+        .state
+        .memory_bank
+        .search(query, limit, &runtime.state.config.memory.embedding)
+        .await;
+    result_json(result.map(|hits| {
+        let results = hits
+            .into_iter()
+            .map(|hit| {
+                json!({
+                    "name": hit.name,
+                    "description": hit.description,
+                    "snippet": clip_chars(&single_line(&hit.content), 400),
+                    "score": (hit.score * 10_000.0).round() / 10_000.0,
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({ "results": results })
+    }))
+}
+
+pub async fn memory_view(runtime: &ToolRuntime, args: Value) -> String {
+    result_json(memory_view_inner(runtime, args).await)
+}
+
+async fn memory_view_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
+    let args: MemoryViewArgs = parse_args(args).map_err(anyhow::Error::msg)?;
+    let entry = runtime
+        .state
+        .memory_bank
+        .get(&args.name)
+        .await?
+        .with_context(|| {
+            format!(
+                "记忆条目不存在: {}（可用 memory_list() 查看）",
+                args.name.trim()
+            )
+        })?;
+    Ok(json!({
+        "name": entry.name,
+        "description": entry.description,
+        "content": entry.content,
+        "created_at": entry.created_at,
+        "updated_at": entry.updated_at,
+    }))
+}
+
+pub async fn memory_list(runtime: &ToolRuntime, args: Value) -> String {
+    result_json(memory_list_inner(runtime, args).await)
+}
+
+async fn memory_list_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
+    let _args: MemoryListArgs = parse_args(args).map_err(anyhow::Error::msg)?;
+    let entries = runtime
+        .state
+        .memory_bank
+        .list()
+        .await?
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "name": entry.name,
+                "description": entry.description,
+                "bytes": entry.bytes,
+                "updated_at": entry.updated_at,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({ "entries": entries }))
+}
+
+pub async fn memory_manage(runtime: &ToolRuntime, args: Value) -> String {
+    result_json(memory_manage_inner(runtime, args).await)
+}
+
+async fn memory_manage_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
+    let args: MemoryManageArgs = parse_args(args).map_err(anyhow::Error::msg)?;
+    let action = args.action.trim().to_ascii_lowercase();
+    if !matches!(
+        action.as_str(),
+        "create" | "edit" | "patch" | "append" | "delete"
+    ) {
+        bail!(
+            "未知 action: {}（可用 create / edit / patch / append / delete）",
+            args.action.trim()
+        );
+    }
+    let name = skills_manage::validate_name(&args.name)?;
+    let bank = &runtime.state.memory_bank;
+    match action.as_str() {
+        "create" => {
+            let description = args
+                .description
+                .as_deref()
+                .context("create 需要 description")?;
+            let content = args.content.as_deref().context("create 需要 content")?;
+            bank.create(&name, description, content, Some(&runtime.session.id))
+                .await?;
+        }
+        "edit" => {
+            let content = args.content.as_deref().context("edit 需要 content")?;
+            bank.edit(&name, args.description.as_deref(), content)
+                .await?;
+        }
+        "patch" => {
+            let old_string = args
+                .old_string
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .context("patch 需要非空的 old_string")?;
+            let new_string = args.new_string.as_deref().unwrap_or("");
+            bank.patch(
+                &name,
+                old_string,
+                new_string,
+                args.replace_all == Some(true),
+            )
+            .await?;
+        }
+        "append" => {
+            let content = args.content.as_deref().context("append 需要 content")?;
+            bank.append(&name, content).await?;
+        }
+        "delete" => {
+            bank.delete(&name).await?;
+        }
+        _ => unreachable!("action was validated above"),
+    }
+    memory_bank::spawn_embed(bank, &runtime.state.config.memory.embedding);
+    Ok(json!({
+        "success": true,
+        "action": action,
+        "name": name,
+    }))
+}

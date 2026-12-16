@@ -206,12 +206,12 @@ export interface ProtocolExport {
   event: EventFrame;
   event_payload: ConversationEventPayload;
   hello: HelloOk;
+  memory_entry_delete_params: MemoryEntryDeleteParams;
+  memory_entry_detail: MemoryEntryDetail;
+  memory_entry_get_params: MemoryEntryGetParams;
+  memory_entry_info: MemoryEntryInfo;
+  memory_entry_save_params: MemoryEntrySaveParams;
   memory_file_info: MemoryFileInfo;
-  memory_ref_delete_params: MemoryRefDeleteParams;
-  memory_ref_detail: MemoryRefDetail;
-  memory_ref_get_params: MemoryRefGetParams;
-  memory_ref_info: MemoryRefInfo;
-  memory_ref_save_params: MemoryRefSaveParams;
   memory_save_params: MemorySaveParams;
   memory_snapshot: MemorySnapshot;
   model_set: ConversationModelSetParams;
@@ -594,6 +594,27 @@ export interface SkillInfo {
   description: string;
   name: string;
 }
+export interface MemoryEntryDeleteParams {
+  name: string;
+}
+export interface MemoryEntryDetail {
+  content: string;
+  description: string;
+  name: string;
+}
+export interface MemoryEntryGetParams {
+  name: string;
+}
+export interface MemoryEntryInfo {
+  bytes: number;
+  description: string;
+  name: string;
+}
+export interface MemoryEntrySaveParams {
+  content: string;
+  description: string;
+  name: string;
+}
 export interface MemoryFileInfo {
   chars: number;
   entries: string[];
@@ -602,36 +623,15 @@ export interface MemoryFileInfo {
   path: string;
   target: string;
 }
-export interface MemoryRefDeleteParams {
-  name: string;
-}
-export interface MemoryRefDetail {
-  content: string;
-  description: string;
-  name: string;
-}
-export interface MemoryRefGetParams {
-  name: string;
-}
-export interface MemoryRefInfo {
-  bytes: number;
-  description: string;
-  name: string;
-}
-export interface MemoryRefSaveParams {
-  content: string;
-  description: string;
-  name: string;
-}
 export interface MemorySaveParams {
   entries: string[];
   target: string;
 }
 export interface MemorySnapshot {
-  maxRefBytes: number;
+  dbPath: string;
+  embeddingEnabled: boolean;
+  entries: MemoryEntryInfo[];
   memory: MemoryFileInfo;
-  refs: MemoryRefInfo[];
-  refsDir: string;
   user: MemoryFileInfo;
 }
 export interface ConversationModelSetParams {

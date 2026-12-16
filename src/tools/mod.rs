@@ -26,8 +26,7 @@ pub mod delegation;
 pub mod fs;
 pub mod image;
 pub mod memory;
-pub mod memory_refs;
-pub mod memory_refs_manage;
+pub mod memory_bank;
 pub mod search;
 pub mod session;
 pub mod skills;
@@ -258,23 +257,28 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "memory",
-            "Save durable standing facts across sessions. Batch all changes for one target in one call via operations [{action, content?, old_text?}]; applied atomically, the char limit is checked on the final result. target='user' = who the user is; target='memory' = standing environment facts, conventions and notes. Keep core entries to short declarative facts, conventions and summaries. Exact details (paths, commands, IDs, dates, error strings, decisions) belong in memory references via memory_ref_manage; for a linked convention, keep only a one-line pointer here. Skip trivia, progress and temporary state. Use it immediately when the user explicitly asks to remember or forget a standing fact; exact details go to refs. Before add, check the MEMORY/USER block in the prompt and patch an existing entry that covers the fact.",
+            "Save durable standing facts across sessions. Batch all changes for one target in one call via operations [{action, content?, old_text?}]; applied atomically, the char limit is checked on the final result. target='user' = who the user is; target='memory' = standing environment facts, conventions and notes. Keep core entries to short declarative facts, conventions and summaries. Exact details (paths, commands, IDs, dates, error strings, decisions) belong in the memory bank via memory_manage; for a linked convention, keep only a one-line pointer here. Skip trivia, progress and temporary state. Use it immediately when the user explicitly asks to remember or forget a standing fact; exact details go to memory_manage. Before add, check the MEMORY/USER block in the prompt and patch an existing entry that covers the fact.",
             schema::<memory::MemoryArgs>(),
         ),
         tool(
+            "memory_search",
+            "Search the memory bank (SQLite: semantic embedding + keyword hybrid) for stored exact details, decisions, commands, paths and error strings. Returns name, description, short snippet and score. Use before saving a detail to check for duplicates, or when the current task needs stored specifics.",
+            schema::<memory_bank::MemorySearchArgs>(),
+        ),
+        tool(
             "memory_view",
-            "Load one memory reference by name. Returns description and verbatim body. Use only when the task needs the ref's exact content; do not load refs speculatively or guess from core memory.",
-            schema::<memory_refs::MemoryViewArgs>(),
+            "Load one memory-bank entry by name. Returns description and full content. Use when a recalled snippet or search result is insufficient.",
+            schema::<memory_bank::MemoryViewArgs>(),
         ),
         tool(
-            "memory_refs_list",
-            "List all memory references (name + description). Use when the index in the system prompt is truncated or a name/description match is ambiguous.",
-            schema::<memory_refs::MemoryRefsListArgs>(),
+            "memory_list",
+            "List all memory-bank entries (name + description). Use to see what is stored or resolve an ambiguous name.",
+            schema::<memory_bank::MemoryListArgs>(),
         ),
         tool(
-            "memory_ref_manage",
-            "Create, edit, patch, append or delete one memory reference: the exact-detail layer. create requires name, description, content (body only, no frontmatter); edit replaces body and optionally description; patch replaces old_string; append adds to body; delete removes it. Description is the index key: one line, <=200 chars; put the most important Chinese/English aliases first, because the index clips longer text (60 chars by default).",
-            schema::<memory_refs_manage::MemoryRefManageArgs>(),
+            "memory_manage",
+            "Create, edit, patch, append or delete one memory-bank entry: the exact-detail layer stored in SQLite and recalled automatically by semantic search. create requires name, description, content (body only); edit replaces content and optionally description; patch replaces old_string; append adds to content; delete removes it. Description: one line, <=200 chars, put the most important Chinese/English aliases first. Search first (memory_search) to avoid duplicates.",
+            schema::<memory_bank::MemoryManageArgs>(),
         ),
         tool(
             "skill_view",
@@ -377,9 +381,10 @@ pub async fn execute(runtime: &ToolRuntime, name: &str, args: Value) -> String {
         "send_file" => send_file(runtime, args).await,
         "todo_list" => todo::todo_list(runtime, args).await,
         "memory" => memory::memory_tool(runtime, args).await,
-        "memory_view" => memory_refs::memory_view(runtime, args).await,
-        "memory_refs_list" => memory_refs::memory_refs_list(runtime, args).await,
-        "memory_ref_manage" => memory_refs_manage::memory_ref_manage(runtime, args).await,
+        "memory_search" => memory_bank::memory_search(runtime, args).await,
+        "memory_view" => memory_bank::memory_view(runtime, args).await,
+        "memory_list" => memory_bank::memory_list(runtime, args).await,
+        "memory_manage" => memory_bank::memory_manage(runtime, args).await,
         "skill_view" => skills::skill_view(runtime, args).await,
         "skills_list" => skills::skills_list(runtime, args).await,
         "skill_manage" => skills_manage::skill_manage(runtime, args).await,

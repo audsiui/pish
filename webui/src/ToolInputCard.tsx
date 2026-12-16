@@ -123,7 +123,7 @@ const TOOL_FIELD_LABELS: Record<string, Record<string, string>> = {
     deliver: '投递目标',
     failure_deliver: '失败投递目标',
   },
-  memory_ref_manage: { old_string: '旧文本', new_string: '新文本', replace_all: '全部替换' },
+  memory_manage: { old_string: '旧文本', new_string: '新文本', replace_all: '全部替换' },
   skill_manage: {
     old_string: '旧文本',
     new_string: '新文本',

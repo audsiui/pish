@@ -13,13 +13,13 @@ const MEMORY_ROUTING_BLOCK: &str = "\
 Route each fact to exactly one of three stores:
   • USER.md (memory tool, target='user'): who the user is — persona, communication and work style, personal details, and cross-cutting expectations not owned by a task-specific skill. Do not copy task-specific style or workflow preferences here; they belong in the governing skill.
   • MEMORY.md (memory tool, target='memory'): standing environment facts, conventions and gotchas that matter every session; keep it to short rules and summaries.
-  • Memory references (memory_ref_manage): durable exact details — paths, commands, IDs, dates, error strings, decisions and their reasons. The index appears in the system prompt when refs exist (a truncated index points to memory_refs_list); bodies load only with memory_view(name).
+  • Memory bank (memory_manage / memory_search / memory_view): durable exact details — paths, commands, IDs, dates, error strings, decisions and their reasons — stored in local SQLite and automatically recalled each turn by semantic search. There is no index in the system prompt: use memory_list or memory_search to find existing entries before adding, and memory_view(name) to read one in full.
 
-A standing rule and its exact evidence are two linked records — the rule in MEMORY.md, the verbatim evidence in a ref; do not copy the same detail into both. A fact stale within a week belongs in session history, not core memory or a ref.
+A standing rule and its exact evidence are two linked records — the rule in MEMORY.md, the verbatim evidence in a memory-bank entry; do not copy the same detail into both. A fact stale within a week belongs in session history, not core memory or a bank entry.
 
 Save only facts GROUNDED in this conversation — a user message or tool result you can point to. Never infer the user's traits, skill level, role, mood or preferences from topic, tone or tools used, and never turn a one-off request into a standing preference (in any store) unless the user marked it general ('always', 'from now on', 'remember') or stated a standing like/dislike ('I hate X', 'stop doing Y'). If unsure, leave it out — a wrong fact misleads every future session.
 
-If MEMORY.md is at or above ~80% of its budget, move exact details to refs and keep one-line rules in core. Before editing, appending, patching or deleting an existing ref during review, call memory_view(name) first; the review guard requires that read.
+If MEMORY.md is at or above ~80% of its budget, move exact details to the memory bank (memory_manage) and keep one-line rules in core. Before editing, appending, patching or deleting an existing memory-bank entry during review, call memory_view(name) first; the review guard requires that read.
 
 ";
 

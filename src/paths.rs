@@ -55,10 +55,6 @@ impl PishPaths {
                 .with_context(|| format!("创建目录失败: {}", dir.display()))?;
             restrict_dir(dir);
         }
-        let refs = self.memory_refs();
-        std::fs::create_dir_all(&refs)
-            .with_context(|| format!("创建目录失败: {}", refs.display()))?;
-        restrict_dir(&refs);
         self.ensure_default_preset()?;
         Ok(())
     }
@@ -76,9 +72,9 @@ impl PishPaths {
             .with_context(|| format!("写入默认预设失败: {}", path.display()))
     }
 
-    /// Flat directory of on-demand memory references (`refs/<name>.md`).
-    pub fn memory_refs(&self) -> PathBuf {
-        self.memories.join("refs")
+    /// SQLite database holding the semantic memory bank.
+    pub fn memory_db(&self) -> PathBuf {
+        self.memories.join("memory.db")
     }
 
     #[cfg(windows)]

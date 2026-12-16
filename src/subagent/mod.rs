@@ -14,13 +14,14 @@ use serde::{Deserialize, Serialize};
 /// Tools a child may not use. Delegation would recurse, clarify/send_file need
 /// a live surface the child does not have, and memory, cron, session deletion
 /// and skill management write past the child's task.
-pub(crate) const BLOCKED_TOOLS: [&str; 10] = [
+pub(crate) const BLOCKED_TOOLS: [&str; 11] = [
     "delegate_task",
     "clarify",
     "memory",
+    "memory_search",
     "memory_view",
-    "memory_refs_list",
-    "memory_ref_manage",
+    "memory_list",
+    "memory_manage",
     "cronjob_manage",
     "send_file",
     "session_delete",

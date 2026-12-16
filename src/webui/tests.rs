@@ -994,6 +994,7 @@ async fn test_webui_state(
         sessions: SessionManager::new(store, workspace, dir.join("shell"), dir.join("attachments")),
         cron,
         config,
+        memory_bank: crate::memory_bank::MemoryBank::new(&paths),
         paths,
         shutdown: CancellationToken::new(),
         processes: ProcessRegistry::default(),
@@ -1128,7 +1129,40 @@ async fn webui_settings_snapshot_and_update_are_validated_and_masked() {
 }
 
 #[tokio::test]
-async fn webui_memory_and_refs_management_roundtrip() {
+async fn webui_settings_update_creates_missing_nested_memory_embedding() {
+    let dir = temp_webui_dir("settings-upgrade");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    state.config.save(&state.paths).unwrap();
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state.paths.config).unwrap()).unwrap();
+    raw["memory"].as_object_mut().unwrap().remove("embedding");
+    std::fs::write(
+        &state.paths.config,
+        serde_json::to_string_pretty(&raw).unwrap(),
+    )
+    .unwrap();
+    let mut conn = gateway::ConnState::default();
+    let updated = gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {"memory.embedding.model": "bge-m3"}}),
+    )
+    .await
+    .unwrap();
+    let field = updated["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["key"] == "memory.embedding.model")
+        .unwrap();
+    assert_eq!(field["value"], "bge-m3");
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_memory_and_entry_management_roundtrip() {
     let dir = temp_webui_dir("memory-manage");
     let (state, _trigger_rx) = test_webui_state(&dir).await;
     let mut conn = gateway::ConnState::default();
@@ -1139,6 +1173,14 @@ async fn webui_memory_and_refs_management_roundtrip() {
     assert_eq!(snapshot["memory"]["limit"], 2200);
     assert_eq!(snapshot["user"]["limit"], 1375);
     assert_eq!(snapshot["memory"]["entries"], serde_json::json!([]));
+    assert_eq!(snapshot["entries"], serde_json::json!([]));
+    assert_eq!(snapshot["embeddingEnabled"], false);
+    assert!(
+        snapshot["dbPath"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("memory.db")
+    );
 
     let saved = gateway::handle_request(
         &state,
@@ -1210,7 +1252,7 @@ async fn webui_memory_and_refs_management_roundtrip() {
     let saved = gateway::handle_request(
         &state,
         &mut conn,
-        "memory.ref.save",
+        "memory.entry.save",
         serde_json::json!({
             "name": "deploy",
             "description": "发布流程",
@@ -1219,14 +1261,14 @@ async fn webui_memory_and_refs_management_roundtrip() {
     )
     .await
     .unwrap();
-    assert_eq!(saved["refs"][0]["name"], "deploy");
-    assert_eq!(saved["refs"][0]["description"], "发布流程");
-    assert!(saved["refs"][0]["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(saved["entries"][0]["name"], "deploy");
+    assert_eq!(saved["entries"][0]["description"], "发布流程");
+    assert!(saved["entries"][0]["bytes"].as_u64().unwrap() > 0);
 
     let detail = gateway::handle_request(
         &state,
         &mut conn,
-        "memory.ref.get",
+        "memory.entry.get",
         serde_json::json!({"name": "deploy"}),
     )
     .await
@@ -1237,7 +1279,7 @@ async fn webui_memory_and_refs_management_roundtrip() {
     let error = gateway::handle_request(
         &state,
         &mut conn,
-        "memory.ref.save",
+        "memory.entry.save",
         serde_json::json!({"name": "../escape", "description": "x", "content": "y"}),
     )
     .await
@@ -1247,13 +1289,14 @@ async fn webui_memory_and_refs_management_roundtrip() {
     let deleted = gateway::handle_request(
         &state,
         &mut conn,
-        "memory.ref.delete",
+        "memory.entry.delete",
         serde_json::json!({"name": "deploy"}),
     )
     .await
     .unwrap();
-    assert_eq!(deleted["refs"], serde_json::json!([]));
-    assert!(!state.paths.memory_refs().join("deploy.md").exists());
+    assert_eq!(deleted["entries"], serde_json::json!([]));
+    assert!(state.paths.memory_db().is_file());
+    assert!(state.memory_bank.get("deploy").await.unwrap().is_none());
 
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
@@ -1453,12 +1496,16 @@ async fn webui_settings_update_handles_lists_pricing_and_bounds() {
         &state,
         &mut conn,
         "settings.update",
-        serde_json::json!({"changes": {"memory.ref_index_desc_limit": 19}}),
+        serde_json::json!({"changes": {"memory.embedding.model": 5}}),
     )
     .await
     .unwrap_err();
     assert_eq!(error.code, "invalid_params");
-    assert!(error.message.contains("20"), "{}", error.message);
+    assert!(
+        error.message.contains("memory.embedding.model"),
+        "{}",
+        error.message
+    );
     let error = gateway::handle_request(
         &state,
         &mut conn,

@@ -14,6 +14,7 @@ mod ipc;
 mod janitor;
 mod logging;
 mod memory;
+mod memory_bank;
 mod notifications;
 mod paths;
 #[cfg(test)]

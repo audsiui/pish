@@ -25,7 +25,7 @@ pish 是单 daemon + 运维 CLI + Telegram/WebUI 的个人 AI agent。日常对�
 
 会话管理：Telegram 用 `/new`、`/resume`，WebUI 在侧栏新建和切换；历史检索与会话删除交给 AI（`session_search` / `session_delete` 工具）。定时任务由 AI 用 `cronjob_manage` 创建、暂停、查询或删除，WebUI 也提供定时任务面板；CLI 和 Telegram 都没有 `/cron`、`/history`、`/search`、`/read`、`/delete` 命令。
 
-记忆和技能完全由 AI 通过 `memory`、`memory_ref_manage`、`skill_manage` 等工具自主管理；Telegram 没有 `/memory` 和 `/learn` 命令。直接说“记住这件事”“忘掉那条”或“把这套流程存成技能”，AI 会在当前回合完成对应操作；后台 self-review 也会按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 定期复盘。
+记忆和技能完全由 AI 通过 `memory`、`memory_manage`、`memory_search`、`skill_manage` 等工具自主管理；Telegram 没有 `/memory` 和 `/learn` 命令。直接说“记住这件事”“忘掉那条”或“把这套流程存成技能”，AI 会在当前回合完成对应操作；后台 self-review 也会按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 定期复盘。
 
 安装和更新位置：
 

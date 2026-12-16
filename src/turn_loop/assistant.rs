@@ -189,7 +189,7 @@ pub(crate) async fn handle_assistant_turn(
             };
             for record in &records {
                 match record.name.as_str() {
-                    "memory" => match record.status {
+                    "memory" | "memory_manage" => match record.status {
                         tool_batch::ToolStatus::Ok => state.memory_written = true,
                         tool_batch::ToolStatus::Error | tool_batch::ToolStatus::Timeout => {
                             state.memory_write_failed = true;

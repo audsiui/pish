@@ -11,13 +11,12 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::memory::{self, MemoryTarget};
+use crate::memory_bank::MemoryBank;
 use crate::paths::PishPaths;
 use crate::preset::{Preset, PresetMessage};
-use crate::tools::memory_refs::{self, MAX_REF_BYTES};
-use crate::tools::memory_refs_manage::{self, MemoryRefManageArgs};
 use crate::webui::ops::{self, SettingsError};
 use crate::webui::protocol::{
-    MemoryFileInfo, MemoryRefDetail, MemoryRefInfo, MemorySnapshot, PresetDetail, PresetInfo,
+    MemoryEntryDetail, MemoryEntryInfo, MemoryFileInfo, MemorySnapshot, PresetDetail, PresetInfo,
     PresetMessageInfo, PresetsListResult,
 };
 
@@ -25,28 +24,29 @@ fn memory_error(err: memory::MemoryError) -> anyhow::Error {
     anyhow::anyhow!(err.message)
 }
 
-pub(crate) fn memory_snapshot(paths: &PishPaths) -> Result<MemorySnapshot> {
+pub(crate) async fn memory_snapshot(
+    bank: &MemoryBank,
+    paths: &PishPaths,
+    embedding_enabled: bool,
+) -> Result<MemorySnapshot> {
     let memory = memory_file_info(paths, MemoryTarget::Memory)?;
     let user = memory_file_info(paths, MemoryTarget::User)?;
-    let refs = memory_refs::scan_refs(paths)
+    let entries = bank
+        .list()
+        .await?
         .into_iter()
-        .map(|meta| {
-            let bytes = std::fs::metadata(&meta.path)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            MemoryRefInfo {
-                name: meta.name,
-                description: meta.description,
-                bytes,
-            }
+        .map(|entry| MemoryEntryInfo {
+            name: entry.name,
+            description: entry.description,
+            bytes: entry.bytes,
         })
         .collect();
     Ok(MemorySnapshot {
         memory,
         user,
-        refs,
-        refs_dir: paths.memory_refs().display().to_string(),
-        max_ref_bytes: MAX_REF_BYTES as u64,
+        entries,
+        db_path: bank.db_path().display().to_string(),
+        embedding_enabled,
     })
 }
 
@@ -62,65 +62,49 @@ fn memory_file_info(paths: &PishPaths, target: MemoryTarget) -> Result<MemoryFil
     })
 }
 
-pub(crate) fn memory_save(
+pub(crate) async fn memory_save(
+    bank: &MemoryBank,
     paths: &PishPaths,
+    embedding_enabled: bool,
     target: &str,
     entries: &[String],
 ) -> Result<MemorySnapshot> {
     let target = MemoryTarget::parse(target)?;
     memory::replace_entries(paths, target, entries).map_err(memory_error)?;
-    memory_snapshot(paths)
+    memory_snapshot(bank, paths, embedding_enabled).await
 }
 
-pub(crate) fn memory_ref_detail(paths: &PishPaths, name: &str) -> Result<MemoryRefDetail> {
-    let (meta, body) = memory_refs::read_ref(paths, name)?;
-    Ok(MemoryRefDetail {
-        name: meta.name,
-        description: meta.description,
-        content: body,
+pub(crate) async fn memory_entry_detail(
+    bank: &MemoryBank,
+    name: &str,
+) -> Result<MemoryEntryDetail> {
+    let entry = bank
+        .get(name)
+        .await?
+        .with_context(|| format!("记忆条目不存在: {}", name.trim()))?;
+    Ok(MemoryEntryDetail {
+        name: entry.name,
+        description: entry.description,
+        content: entry.content,
     })
 }
 
-pub(crate) fn memory_ref_save(
-    paths: &PishPaths,
+pub(crate) async fn memory_entry_save(
+    bank: &MemoryBank,
     name: &str,
     description: &str,
     content: &str,
-) -> Result<MemorySnapshot> {
-    let action = if memory_refs::ref_exists(paths, name) {
-        "edit"
+) -> Result<()> {
+    if bank.exists(name).await {
+        bank.edit(name, Some(description), content).await?;
     } else {
-        "create"
-    };
-    memory_refs_manage::manage(
-        paths,
-        &MemoryRefManageArgs {
-            action: action.to_string(),
-            name: name.to_string(),
-            description: Some(description.to_string()),
-            content: Some(content.to_string()),
-            old_string: None,
-            new_string: None,
-            replace_all: None,
-        },
-    )?;
-    memory_snapshot(paths)
+        bank.create(name, description, content, None).await?;
+    }
+    Ok(())
 }
 
-pub(crate) fn memory_ref_delete(paths: &PishPaths, name: &str) -> Result<MemorySnapshot> {
-    memory_refs_manage::manage(
-        paths,
-        &MemoryRefManageArgs {
-            action: "delete".to_string(),
-            name: name.to_string(),
-            description: None,
-            content: None,
-            old_string: None,
-            new_string: None,
-            replace_all: None,
-        },
-    )?;
-    memory_snapshot(paths)
+pub(crate) async fn memory_entry_delete(bank: &MemoryBank, name: &str) -> Result<()> {
+    bank.delete(name).await
 }
 
 /// The preset configured on disk (what the next start will use), falling back

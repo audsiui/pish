@@ -227,6 +227,20 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     );
     let tool_tokens = payload.tokens;
     let tool_payload = (!payload.definitions.is_empty()).then_some(payload.clone());
+    // Automatic semantic recall runs once per user turn; cron, subagents,
+    // background notices and sessions without the memory toolset skip it.
+    let recalled = if session.cron()
+        || session.is_subagent()
+        || ctx.input.background
+        || !tools::toolsets::allows(session.toolsets().as_deref(), "memory")
+    {
+        None
+    } else {
+        ctx.state
+            .memory_bank
+            .recall(&stored_text, &ctx.state.config.memory.embedding)
+            .await
+    };
 
     let watchdog = {
         let activity = state.activity.clone();
@@ -370,13 +384,8 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         if let Some(note) = crate::tools::skills::index_delta_note(&session, &ctx.state.paths) {
             hints.push(note);
         }
-        if let Some(note) = crate::tools::memory_refs::index_delta_note(
-            &session,
-            &ctx.state.paths,
-            ctx.state.config.memory.ref_index_desc_limit,
-            ctx.state.config.memory.ref_index_max_chars,
-        ) {
-            hints.push(note);
+        if let Some(block) = recalled.as_ref() {
+            hints.push(block.clone());
         }
         let hint = (!hints.is_empty()).then(|| hints.join("\n\n"));
         let hint_tokens = hint.as_deref().map_or(0, compress::estimate_tokens_rough);

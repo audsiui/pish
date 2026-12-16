@@ -36,10 +36,10 @@ import type {
   EventFrame,
   GatewayError,
   HelloOk,
-  MemoryRefDeleteParams,
-  MemoryRefDetail,
-  MemoryRefGetParams,
-  MemoryRefSaveParams,
+  MemoryEntryDeleteParams,
+  MemoryEntryDetail,
+  MemoryEntryGetParams,
+  MemoryEntrySaveParams,
   MemorySaveParams,
   MemorySnapshot,
   ModelsListResult,
@@ -962,18 +962,20 @@ export class GatewayBackend {
     } satisfies MemorySaveParams);
   }
 
-  async getMemoryRef(name: string): Promise<MemoryRefDetail> {
-    return this.request<MemoryRefDetail>('memory.ref.get', { name } satisfies MemoryRefGetParams);
-  }
-
-  async saveMemoryRef(params: MemoryRefSaveParams): Promise<MemorySnapshot> {
-    return this.request<MemorySnapshot>('memory.ref.save', params);
-  }
-
-  async deleteMemoryRef(name: string): Promise<MemorySnapshot> {
-    return this.request<MemorySnapshot>('memory.ref.delete', {
+  async getMemoryEntry(name: string): Promise<MemoryEntryDetail> {
+    return this.request<MemoryEntryDetail>('memory.entry.get', {
       name,
-    } satisfies MemoryRefDeleteParams);
+    } satisfies MemoryEntryGetParams);
+  }
+
+  async saveMemoryEntry(params: MemoryEntrySaveParams): Promise<MemorySnapshot> {
+    return this.request<MemorySnapshot>('memory.entry.save', params);
+  }
+
+  async deleteMemoryEntry(name: string): Promise<MemorySnapshot> {
+    return this.request<MemorySnapshot>('memory.entry.delete', {
+      name,
+    } satisfies MemoryEntryDeleteParams);
   }
 
   async listPresets(): Promise<PresetsListResult> {

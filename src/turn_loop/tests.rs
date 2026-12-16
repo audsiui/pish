@@ -44,6 +44,38 @@ async fn retries_server_errors_then_completes() {
     harness.cleanup();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_bank_recall_is_injected_once_and_skipped_for_trivial_prompts() {
+    let mut server = spawn(vec![
+        stop_stream(&text_stream("ok")),
+        stop_stream(&text_stream("ok")),
+    ])
+    .await;
+    let harness = harness(server.port, |_| {}).await;
+    harness
+        .state
+        .memory_bank
+        .create(
+            "deploy-prod",
+            "发布流程",
+            "发布前先跑 cargo test，再推送 tag。",
+            None,
+        )
+        .await
+        .unwrap();
+    let (outcome, _) = harness.run_text("发布流程怎么走").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    let request = server.requests.recv().await.expect("recall request");
+    assert!(request.contains("Memory bank recall"), "{request}");
+    assert!(request.contains("deploy-prod"), "{request}");
+
+    let (outcome, _) = harness.run_text("好的").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    let request = server.requests.recv().await.expect("trivial request");
+    assert!(!request.contains("Memory bank recall"), "{request}");
+    harness.cleanup();
+}
+
 /// A stream that reports usage and then ends without a finish reason: the
 /// request failed, but the provider already billed the tokens.
 fn usage_only_truncated_stream() -> (String, String, String) {

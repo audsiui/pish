@@ -21,11 +21,12 @@ const MAX_REVIEW_ITERATIONS: usize = 8;
 const REVIEW_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The only tools a review may call: it can read the library and write to it,
 /// nothing else.
-const REVIEW_TOOLS: [&str; 7] = [
+const REVIEW_TOOLS: [&str; 8] = [
     "memory",
+    "memory_search",
     "memory_view",
-    "memory_refs_list",
-    "memory_ref_manage",
+    "memory_list",
+    "memory_manage",
     "skill_manage",
     "skill_view",
     "skills_list",
@@ -35,7 +36,7 @@ const REVIEW_TOOLS: [&str; 7] = [
 /// parent turn's warm prefix; `review_call` still denies anything outside
 /// `REVIEW_TOOLS`, so this note keeps the model from spending a round on a
 /// call that will be rejected.
-const REVIEW_TOOLS_NOTE: &str = "[Review note: only the memory, memory-reference and skill tools are usable in this review; any other tool call is denied.]";
+const REVIEW_TOOLS_NOTE: &str = "[Review note: only the memory, memory-bank and skill tools are usable in this review; any other tool call is denied.]";
 
 /// The exact payload a normal user turn would send for this session: the same
 /// `(toolsets, excluded)` key, so the provider sees the parent's tool array.
@@ -191,7 +192,7 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
     let tools = Arc::clone(&payload.definitions);
     let provider = crate::daemon::provider_for(&input.state, &input.model);
     let mut viewed: HashSet<(String, String)> = HashSet::new();
-    let mut viewed_refs: HashSet<String> = HashSet::new();
+    let mut viewed_entries: HashSet<String> = HashSet::new();
     let mut total = TokenUsage::default();
     let mut total_cost = 0.0;
     for _ in 0..MAX_REVIEW_ITERATIONS {
@@ -238,8 +239,14 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
             }
             let args: Value =
                 serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
-            let content =
-                review_call(&runtime, &call.name, &args, &mut viewed, &mut viewed_refs).await;
+            let content = review_call(
+                &runtime,
+                &call.name,
+                &args,
+                &mut viewed,
+                &mut viewed_entries,
+            )
+            .await;
             if let Some(action) = summarize_action(&call.name, &args, &content)
                 && !actions.contains(&action)
             {
@@ -312,7 +319,7 @@ pub(super) async fn review_call(
     name: &str,
     args: &Value,
     viewed: &mut HashSet<(String, String)>,
-    viewed_refs: &mut HashSet<String>,
+    viewed_entries: &mut HashSet<String>,
 ) -> String {
     let name = name.trim();
     if !REVIEW_TOOLS.contains(&name) {
@@ -346,7 +353,7 @@ pub(super) async fn review_call(
             }
         }
     }
-    if name == "memory_ref_manage" {
+    if name == "memory_manage" {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -354,17 +361,15 @@ pub(super) async fn review_call(
             .trim()
             .to_ascii_lowercase();
         if matches!(action.as_str(), "edit" | "patch" | "append" | "delete") {
-            let reference = args
+            let entry = args
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            if crate::tools::memory_refs::ref_exists(&runtime.paths, reference)
-                && !viewed_refs.contains(reference)
-            {
+            if runtime.state.memory_bank.exists(entry).await && !viewed_entries.contains(entry) {
                 return json!({
                     "error": format!(
-                        "Refusing background review {action} for memory ref '{reference}': the current ref content has not been loaded in this review turn. Call memory_view(name), then retry."
+                        "Refusing background review {action} for memory-bank entry '{entry}': the current entry content has not been loaded in this review turn. Call memory_view(name), then retry."
                     )
                 })
                 .to_string();
@@ -410,11 +415,11 @@ pub(super) async fn review_call(
             .map(|value| value.get("error").is_none())
             .unwrap_or(false);
         if succeeded {
-            let reference = args.get("name").and_then(Value::as_str).unwrap_or("");
-            viewed_refs.insert(reference.trim().to_string());
+            let entry = args.get("name").and_then(Value::as_str).unwrap_or("");
+            viewed_entries.insert(entry.trim().to_string());
         }
     }
-    if name == "memory" || name == "skill_manage" || name == "memory_ref_manage" {
+    if name == "memory" || name == "skill_manage" || name == "memory_manage" {
         let failed = serde_json::from_str::<Value>(&content)
             .map(|value| value.get("error").is_some())
             .unwrap_or(true);

@@ -29,7 +29,7 @@ const SECTIONS: Array<{
   {
     key: 'memory',
     label: '记忆管理',
-    hint: '核心记忆、用户画像与引用资料',
+    hint: '核心记忆、用户画像与记忆库',
     icon: <DatabaseOutlined />,
   },
   {

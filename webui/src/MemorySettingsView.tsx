@@ -190,16 +190,16 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
   const [snapshot, setSnapshot] = useState<MemorySnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<MemoryTargetKey | 'refs'>('memory');
+  const [tab, setTab] = useState<MemoryTargetKey | 'entries'>('memory');
   const [drafts, setDrafts] = useState<Partial<Record<MemoryTargetKey, string[]>>>({});
   const [savingTarget, setSavingTarget] = useState<MemoryTargetKey | null>(null);
-  const [refEditor, setRefEditor] = useState<{ mode: 'create' } | { mode: 'edit'; name: string } | null>(
-    null,
-  );
-  const [refDraft, setRefDraft] = useState({ name: '', description: '', content: '' });
-  const [refLoading, setRefLoading] = useState(false);
-  const [refSaving, setRefSaving] = useState(false);
-  const [refError, setRefError] = useState<string | null>(null);
+  const [entryEditor, setEntryEditor] = useState<
+    { mode: 'create' } | { mode: 'edit'; name: string } | null
+  >(null);
+  const [entryDraft, setEntryDraft] = useState({ name: '', description: '', content: '' });
+  const [entryLoading, setEntryLoading] = useState(false);
+  const [entrySaving, setEntrySaving] = useState(false);
+  const [entryError, setEntryError] = useState<string | null>(null);
   const disposedRef = useRef(false);
 
   const fetchMemory = async () => {
@@ -270,68 +270,72 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
     void commitSave(target, normalized);
   };
 
-  const openCreateRef = () => {
-    setRefEditor({ mode: 'create' });
-    setRefDraft({ name: '', description: '', content: '' });
-    setRefError(null);
+  const openCreateEntry = () => {
+    setEntryEditor({ mode: 'create' });
+    setEntryDraft({ name: '', description: '', content: '' });
+    setEntryError(null);
   };
 
-  const openEditRef = async (name: string) => {
-    setRefEditor({ mode: 'edit', name });
-    setRefDraft({ name, description: '', content: '' });
-    setRefError(null);
-    setRefLoading(true);
+  const openEditEntry = async (name: string) => {
+    setEntryEditor({ mode: 'edit', name });
+    setEntryDraft({ name, description: '', content: '' });
+    setEntryError(null);
+    setEntryLoading(true);
     try {
-      const detail = await backend.getMemoryRef(name);
+      const detail = await backend.getMemoryEntry(name);
       if (disposedRef.current) return;
-      setRefDraft({ name: detail.name, description: detail.description, content: detail.content });
+      setEntryDraft({
+        name: detail.name,
+        description: detail.description,
+        content: detail.content,
+      });
     } catch (err) {
-      if (!disposedRef.current) setRefError(describeError(err));
+      if (!disposedRef.current) setEntryError(describeError(err));
     } finally {
-      if (!disposedRef.current) setRefLoading(false);
+      if (!disposedRef.current) setEntryLoading(false);
     }
   };
 
-  const handleSaveRef = async () => {
-    if (!refEditor || refSaving) return;
-    const name = refDraft.name.trim();
-    if (!name || !refDraft.description.trim() || !refDraft.content.trim()) {
-      setRefError('名称、描述和正文都不能为空');
+  const handleSaveEntry = async () => {
+    if (!entryEditor || entrySaving) return;
+    const name = entryDraft.name.trim();
+    if (!name || !entryDraft.description.trim() || !entryDraft.content.trim()) {
+      setEntryError('名称、描述和正文都不能为空');
       return;
     }
-    setRefSaving(true);
-    setRefError(null);
+    setEntrySaving(true);
+    setEntryError(null);
     try {
-      const next = await backend.saveMemoryRef({
+      const next = await backend.saveMemoryEntry({
         name,
-        description: refDraft.description.trim(),
-        content: refDraft.content,
+        description: entryDraft.description.trim(),
+        content: entryDraft.content,
       });
       if (disposedRef.current) return;
       setSnapshot(next);
-      setRefEditor(null);
-      message.success('记忆引用已保存');
+      setEntryEditor(null);
+      message.success('记忆条目已保存');
     } catch (err) {
-      if (!disposedRef.current) setRefError(describeError(err));
+      if (!disposedRef.current) setEntryError(describeError(err));
     } finally {
-      if (!disposedRef.current) setRefSaving(false);
+      if (!disposedRef.current) setEntrySaving(false);
     }
   };
 
-  const handleDeleteRef = (name: string) => {
+  const handleDeleteEntry = (name: string) => {
     modal.confirm({
-      title: `删除记忆引用 ${name}？`,
-      content: '删除后引用文件会从 refs 目录移除，确定继续？',
+      title: `删除记忆条目 ${name}？`,
+      content: '删除后该条目会从记忆库（SQLite）移除，确定继续？',
       okText: '删除',
       cancelText: '取消',
       centered: true,
       okButtonProps: { danger: true },
       onOk: async () => {
         try {
-          const next = await backend.deleteMemoryRef(name);
+          const next = await backend.deleteMemoryEntry(name);
           if (disposedRef.current) return;
           setSnapshot(next);
-          message.success('记忆引用已删除');
+          message.success('记忆条目已删除');
         } catch (err) {
           message.error(`删除失败：${describeError(err)}`);
         }
@@ -342,58 +346,62 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
   const entriesFor = (target: MemoryTargetKey) =>
     drafts[target] ?? snapshot?.[target].entries ?? [];
 
-  const refsPanel = snapshot ? (
+  const entriesPanel = snapshot ? (
     <Flex vertical gap={12}>
       <Flex align="center" justify="space-between" gap={10} wrap="wrap">
         <Flex vertical gap={2} style={{ minWidth: 0 }}>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            引用资料按需加载，不占用核心记忆字符预算；单文件上限{' '}
-            {snapshot.maxRefBytes} 字节。
+            记忆条目存于本地 SQLite，模型每轮按语义自动召回；
+            {snapshot.embeddingEnabled
+              ? '已配置 embedding，语义检索已启用。'
+              : '未配置 embedding，当前仅关键词检索。'}
           </Typography.Text>
           <Typography.Text code copyable style={{ fontSize: 11, wordBreak: 'break-all' }}>
-            {snapshot.refsDir}
+            {snapshot.dbPath}
           </Typography.Text>
         </Flex>
-        <Button type="primary" icon={<PlusOutlined />} onClick={openCreateRef}>
-          新建引用
+        <Button type="primary" icon={<PlusOutlined />} onClick={openCreateEntry}>
+          新建条目
         </Button>
       </Flex>
-      {snapshot.refs.length === 0 ? (
+      {snapshot.entries.length === 0 ? (
         <UiEmptyState
           compact
           icon={<FileTextOutlined />}
-          title="暂无记忆引用"
-          description="把需要按需查阅的详细资料写成引用，模型会在相关时用 memory_view 读取。"
+          title="暂无记忆条目"
+          description="把需要按需查阅的详细资料写成条目，模型会自动召回相关的，也可用 memory_search 检索。"
           actions={
-            <Button icon={<PlusOutlined />} onClick={openCreateRef}>
-              新建引用
+            <Button icon={<PlusOutlined />} onClick={openCreateEntry}>
+              新建条目
             </Button>
           }
         />
       ) : (
         <Flex vertical gap={8}>
-          {snapshot.refs.map((ref) => (
+          {snapshot.entries.map((entry) => (
             <Card
-              key={ref.name}
+              key={entry.name}
               size="small"
-              className="memory-ref-card"
+              className="memory-entry-card"
               styles={{ body: { padding: '10px 12px' } }}
             >
               <Flex align="flex-start" justify="space-between" gap={12} wrap="wrap">
                 <Flex vertical gap={3} style={{ minWidth: 0, flex: '1 1 240px' }}>
-                  <Typography.Text strong>{ref.name}</Typography.Text>
+                  <Typography.Text strong>{entry.name}</Typography.Text>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {ref.description || '（无描述）'}
+                    {entry.description || '（无描述）'}
                   </Typography.Text>
                   <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-                    {ref.bytes < 1024 ? `${ref.bytes} B` : `${(ref.bytes / 1024).toFixed(1)} KB`}
+                    {entry.bytes < 1024
+                      ? `${entry.bytes} B`
+                      : `${(entry.bytes / 1024).toFixed(1)} KB`}
                   </Typography.Text>
                 </Flex>
                 <Space size={6}>
                   <Button
                     size="small"
                     icon={<EditOutlined />}
-                    onClick={() => void openEditRef(ref.name)}
+                    onClick={() => void openEditEntry(entry.name)}
                   >
                     编辑
                   </Button>
@@ -401,7 +409,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
                     size="small"
                     danger
                     icon={<DeleteOutlined />}
-                    onClick={() => handleDeleteRef(ref.name)}
+                    onClick={() => handleDeleteEntry(entry.name)}
                   >
                     删除
                   </Button>
@@ -442,7 +450,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
             记忆管理
           </Typography.Title>
           <Typography.Text type="secondary">
-            查看和编辑核心记忆 MEMORY.md、用户画像 USER.md，以及按需加载的记忆引用资料。
+            查看和编辑核心记忆 MEMORY.md、用户画像 USER.md，以及记忆库条目。
           </Typography.Text>
         </div>
         <Button
@@ -468,7 +476,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
         />
       ) : !snapshot && loading ? (
         <Flex align="center" justify="center" style={{ minHeight: 220 }}>
-          <UiLoadingState title="正在读取记忆…" description="MEMORY.md、USER.md 与引用资料" />
+          <UiLoadingState title="正在读取记忆…" description="MEMORY.md、USER.md 与记忆库" />
         </Flex>
       ) : snapshot ? (
         <>
@@ -487,7 +495,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           )}
           <Tabs
             activeKey={tab}
-            onChange={(key) => setTab(key === 'refs' ? 'refs' : (key as MemoryTargetKey))}
+            onChange={(key) => setTab(key === 'entries' ? 'entries' : (key as MemoryTargetKey))}
             items={[
               {
                 key: 'memory',
@@ -500,9 +508,9 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
                 children: renderFilePanel('user'),
               },
               {
-                key: 'refs',
-                label: `引用资料${snapshot.refs.length > 0 ? ` (${snapshot.refs.length})` : ''}`,
-                children: refsPanel,
+                key: 'entries',
+                label: `记忆库${snapshot.entries.length > 0 ? ` (${snapshot.entries.length})` : ''}`,
+                children: entriesPanel,
               },
             ]}
           />
@@ -510,20 +518,20 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
       ) : null}
 
       <Drawer
-        open={refEditor !== null}
-        onClose={() => setRefEditor(null)}
+        open={entryEditor !== null}
+        onClose={() => setEntryEditor(null)}
         placement="right"
         size="min(94vw, 560px)"
-        rootClassName="memory-ref-drawer"
-        title={refEditor?.mode === 'edit' ? `编辑引用：${refEditor.name}` : '新建记忆引用'}
+        rootClassName="memory-entry-drawer"
+        title={entryEditor?.mode === 'edit' ? `编辑条目：${entryEditor.name}` : '新建记忆条目'}
         extra={
           <Space size={8}>
-            <Button onClick={() => setRefEditor(null)}>取消</Button>
+            <Button onClick={() => setEntryEditor(null)}>取消</Button>
             <Button
               type="primary"
-              loading={refSaving}
-              disabled={refLoading}
-              onClick={() => void handleSaveRef()}
+              loading={entrySaving}
+              disabled={entryLoading}
+              onClick={() => void handleSaveEntry()}
             >
               保存
             </Button>
@@ -532,24 +540,24 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
         styles={{ body: { padding: '14px 18px 24px' } }}
       >
         <Flex vertical gap={12}>
-          {refError && (
+          {entryError && (
             <Alert
               type="error"
               showIcon
               closable
-              onClose={() => setRefError(null)}
+              onClose={() => setEntryError(null)}
               title="保存失败"
-              description={refError}
+              description={entryError}
             />
           )}
           <Flex vertical gap={4}>
             <Typography.Text strong>名称</Typography.Text>
             <Input
-              value={refDraft.name}
-              disabled={refEditor?.mode === 'edit'}
+              value={entryDraft.name}
+              disabled={entryEditor?.mode === 'edit'}
               placeholder="例如 deploy-prod"
               onChange={(event) =>
-                setRefDraft((prev) => ({ ...prev, name: event.target.value }))
+                setEntryDraft((prev) => ({ ...prev, name: event.target.value }))
               }
             />
             <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
@@ -559,24 +567,24 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           <Flex vertical gap={4}>
             <Typography.Text strong>描述</Typography.Text>
             <Input
-              value={refDraft.description}
-              placeholder="一句话说明这个引用里有什么"
+              value={entryDraft.description}
+              placeholder="一句话说明这个条目里有什么"
               maxLength={200}
               showCount
               onChange={(event) =>
-                setRefDraft((prev) => ({ ...prev, description: event.target.value }))
+                setEntryDraft((prev) => ({ ...prev, description: event.target.value }))
               }
             />
           </Flex>
           <Flex vertical gap={4}>
             <Typography.Text strong>正文</Typography.Text>
             <Input.TextArea
-              value={refDraft.content}
-              disabled={refLoading}
+              value={entryDraft.content}
+              disabled={entryLoading}
               autoSize={{ minRows: 12, maxRows: 24 }}
-              placeholder="引用正文（Markdown）；frontmatter 由系统自动生成"
+              placeholder="条目正文（Markdown）"
               onChange={(event) =>
-                setRefDraft((prev) => ({ ...prev, content: event.target.value }))
+                setEntryDraft((prev) => ({ ...prev, content: event.target.value }))
               }
             />
           </Flex>
