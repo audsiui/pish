@@ -56,7 +56,12 @@ export function UiEmptyState({
         />
       }
       description={
-        <Flex vertical align="center" gap={4} style={{ maxWidth: 420 }}>
+        <Flex
+          vertical
+          align="center"
+          gap={4}
+          style={{ width: '100%', maxWidth: 420, margin: '0 auto' }}
+        >
           <Typography.Text strong style={{ fontSize: compact ? 13.5 : 15 }}>
             {title}
           </Typography.Text>
@@ -71,7 +76,9 @@ export function UiEmptyState({
         </Flex>
       }
     >
-      {extra ? <div style={{ width: '100%', maxWidth: 360 }}>{extra}</div> : null}
+      {extra ? (
+        <div style={{ width: '100%', maxWidth: 360, margin: '0 auto' }}>{extra}</div>
+      ) : null}
       {actions ? (
         <Flex wrap="wrap" justify="center" gap={8}>
           {actions}
