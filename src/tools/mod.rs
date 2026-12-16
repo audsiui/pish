@@ -277,7 +277,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "memory_manage",
-            "Create, edit, patch, append or delete one memory-bank entry: the exact-detail layer stored in SQLite and recalled automatically on real user turns (keyword plus optional embedding/rerank). create requires name, description, content (body only); edit replaces content and optionally description; patch replaces old_string; append adds to content; delete removes it. Description: one line, <=200 chars, put the most important Chinese/English aliases first. Search first (memory_search) to avoid duplicates.",
+            "Create, edit, patch, append or delete one memory-bank entry: the exact-detail layer stored in SQLite and recalled automatically on real user turns (keyword plus optional embedding/rerank). create requires name, description, content (body only); edit replaces content and optionally description; patch replaces old_string; append adds to content; delete removes it. Description: one line, <=200 chars, put the most important Chinese/English aliases first. Keep entries short and focused; search first (memory_search) and patch/append a similar entry instead of creating a duplicate.",
             schema::<memory_bank::MemoryManageArgs>(),
         ),
         tool(

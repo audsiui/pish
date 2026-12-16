@@ -1602,9 +1602,53 @@ fn fit_recall_content(content: &str, available: usize, name: &str) -> Option<Str
     }
 }
 
-/// Fit ranked hits into a hard character budget. Long entries contribute a
-/// clipped excerpt with a memory_view pointer instead of the whole document;
-/// the returned block never exceeds `max_chars`.
+/// Split a shared content budget across entries, giving back unused space from
+/// short entries to longer ones so every included entry is represented.
+fn allocate_content_caps(lengths: &[usize], budget: usize) -> Vec<usize> {
+    if lengths.is_empty() || budget == 0 {
+        return vec![0; lengths.len()];
+    }
+    let mut caps = vec![0usize; lengths.len()];
+    let base = budget / lengths.len();
+    let mut extra = budget % lengths.len();
+    for cap in &mut caps {
+        *cap = base;
+        if extra > 0 {
+            *cap += 1;
+            extra -= 1;
+        }
+    }
+    loop {
+        let mut leftover = 0usize;
+        let mut longer = Vec::new();
+        for (index, length) in lengths.iter().enumerate() {
+            if *length <= caps[index] {
+                leftover += caps[index] - *length;
+                caps[index] = *length;
+            } else {
+                longer.push(index);
+            }
+        }
+        if leftover == 0 || longer.is_empty() {
+            break;
+        }
+        let share = leftover / longer.len();
+        let mut remainder = leftover % longer.len();
+        for index in longer {
+            caps[index] += share;
+            if remainder > 0 {
+                caps[index] += 1;
+                remainder -= 1;
+            }
+        }
+    }
+    caps
+}
+
+/// Fit ranked hits into a hard character budget. The header, entry prefixes and
+/// all entry excerpts share `max_chars`: long entries are clipped with a
+/// memory_view pointer, and the budget is spread fairly across every included
+/// entry instead of letting the first long entry starve the rest.
 fn select_recall_hits(hits: &[MemoryHit], max_chars: usize) -> Option<(String, Vec<RecallEntry>)> {
     if hits.is_empty() || max_chars == 0 {
         return None;
@@ -1613,31 +1657,57 @@ fn select_recall_hits(hits: &[MemoryHit], max_chars: usize) -> Option<(String, V
     if max_chars <= header_chars {
         return None;
     }
-    let mut out = String::from(RECALL_HEADER);
-    let mut used = header_chars;
-    let mut entries = Vec::new();
-    for hit in hits {
-        let description = single_line(&hit.description);
-        let prefix = format!("\n- [{}] {}: ", hit.name, description);
-        let prefix_chars = prefix.chars().count();
-        if used + prefix_chars >= max_chars {
-            continue;
-        }
-        let available = max_chars - used - prefix_chars;
-        let content = single_line(&hit.content);
-        let Some(snippet) = fit_recall_content(&content, available, &hit.name) else {
-            continue;
-        };
-        out.push_str(&prefix);
-        out.push_str(&snippet);
-        used += prefix_chars + snippet.chars().count();
-        entries.push(RecallEntry {
-            name: hit.name.clone(),
-            description: hit.description.clone(),
-        });
-        if used >= max_chars {
+    struct Candidate<'a> {
+        hit: &'a MemoryHit,
+        prefix: String,
+        prefix_chars: usize,
+        content: String,
+        content_chars: usize,
+    }
+    let mut candidates: Vec<Candidate<'_>> = hits
+        .iter()
+        .map(|hit| {
+            let description = single_line(&hit.description);
+            let prefix = format!("\n- [{}] {}: ", hit.name, description);
+            let prefix_chars = prefix.chars().count();
+            let content = single_line(&hit.content);
+            let content_chars = content.chars().count();
+            Candidate {
+                hit,
+                prefix,
+                prefix_chars,
+                content,
+                content_chars,
+            }
+        })
+        .collect();
+    const MIN_ENTRY_CONTENT: usize = 24;
+    while !candidates.is_empty() {
+        let prefix_total: usize = candidates.iter().map(|c| c.prefix_chars).sum();
+        if header_chars + prefix_total + candidates.len() * MIN_ENTRY_CONTENT <= max_chars {
             break;
         }
+        candidates.pop();
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let prefix_total: usize = candidates.iter().map(|c| c.prefix_chars).sum();
+    let content_budget = max_chars - header_chars - prefix_total;
+    let lengths: Vec<usize> = candidates.iter().map(|c| c.content_chars).collect();
+    let caps = allocate_content_caps(&lengths, content_budget);
+    let mut out = String::from(RECALL_HEADER);
+    let mut entries = Vec::new();
+    for (candidate, cap) in candidates.iter().zip(caps) {
+        let Some(snippet) = fit_recall_content(&candidate.content, cap, &candidate.hit.name) else {
+            continue;
+        };
+        out.push_str(&candidate.prefix);
+        out.push_str(&snippet);
+        entries.push(RecallEntry {
+            name: candidate.hit.name.clone(),
+            description: candidate.hit.description.clone(),
+        });
     }
     (!entries.is_empty()).then_some((out, entries))
 }
@@ -2455,19 +2525,41 @@ mod tests {
             test_hit("small-entry", "短记忆内容", now),
         ];
         let (block, entries) = select_recall_hits(&hits, RECALL_MAX_CHARS).expect("block");
-        assert!(block.chars().count() <= RECALL_MAX_CHARS, "{block}");
+        assert_eq!(block.chars().count(), RECALL_MAX_CHARS, "{block}");
         assert!(block.contains("long-entry"), "{block}");
         assert!(block.contains("memory_view(long-entry)"), "{block}");
+        assert!(block.contains("small-entry"), "{block}");
+        assert!(block.contains("短记忆内容"), "{block}");
         assert!(!block.contains(&long), "long content must be clipped");
-        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].name, "long-entry");
+        assert_eq!(entries[1].name, "small-entry");
 
         // Too small even for the header: emit nothing rather than exceeding budget.
         assert!(select_recall_hits(&hits, 100).is_none());
 
         let notice = format_recall_entries(&entries);
-        assert!(notice.contains("已召回 1 条记忆"), "{notice}");
+        assert!(notice.contains("已召回 2 条记忆"), "{notice}");
         assert!(notice.contains("long-entry"), "{notice}");
+    }
+
+    #[test]
+    fn format_recall_splits_budget_across_three_long_entries() {
+        let now = now_unix();
+        let hits = vec![
+            test_hit("alpha", &"甲".repeat(2000), now),
+            test_hit("beta", &"乙".repeat(2000), now),
+            test_hit("gamma", &"丙".repeat(2000), now),
+        ];
+        let (block, entries) = select_recall_hits(&hits, RECALL_MAX_CHARS).expect("block");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(block.chars().count(), RECALL_MAX_CHARS, "{block}");
+        for name in ["alpha", "beta", "gamma"] {
+            assert!(
+                block.contains(&format!("memory_view({name})")),
+                "{name}: {block}"
+            );
+        }
     }
 
     #[test]

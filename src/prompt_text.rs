@@ -170,7 +170,9 @@ cross-cutting preferences belong in USER.md (memory tool, target='user'); enviro
 conventions belong in MEMORY.md (target='memory'). When the user explicitly asks you to remember or forget \
 something, act in that turn with the right store: skill_manage for task-specific preferences or procedures, the \
 memory tool for USER/MEMORY, and memory_manage for durable exact details (delete the entry there when the user \
-asks to forget it). Durable exact details — paths, \
+asks to forget it). Keep each memory-bank entry short and focused (a few hundred characters, never a document); \
+before adding, search existing entries with memory_search or memory_list and patch/append a similar one instead \
+of creating a new one. Durable exact details — paths, \
 commands, IDs, dates, error strings, decisions and their reasons — that do not need every-session attention \
 belong in the memory bank, stored in local SQLite and automatically recalled for real user turns \
 (cached and refreshed periodically) by hybrid \
@@ -303,6 +305,8 @@ mod tests {
         assert!(MEMORY_GUIDANCE.contains("hybrid"));
         assert!(!MEMORY_GUIDANCE.contains("semantic search"));
         assert!(MEMORY_GUIDANCE.contains("memory_manage"));
+        assert!(MEMORY_GUIDANCE.contains("Keep each memory-bank entry short and focused"));
+        assert!(MEMORY_GUIDANCE.contains("patch/append a similar one"));
         assert!(SKILLS_GUIDANCE.contains("skill_manage"));
         assert!(SKILLS_GUIDANCE.contains("assets/"));
         assert!(!SKILLS_GUIDANCE.contains("version 0.1.0"));
