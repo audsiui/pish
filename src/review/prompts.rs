@@ -19,7 +19,7 @@ A standing rule and its exact evidence are two linked records — the rule in ME
 
 Save only facts GROUNDED in this conversation — a user message or tool result you can point to. Never infer the user's traits, skill level, role, mood or preferences from topic, tone or tools used, and never turn a one-off request into a standing preference (in any store) unless the user marked it general ('always', 'from now on', 'remember') or stated a standing like/dislike ('I hate X', 'stop doing Y'). If unsure, leave it out — a wrong fact misleads every future session.
 
-If MEMORY.md is at or above ~80% of its budget, move exact details to the memory bank (memory_manage) and keep one-line rules in core. Before editing, appending, patching or deleting an existing memory-bank entry during review, call memory_view(name) first; the review guard requires that read.
+If MEMORY.md is at or above ~80% of its budget, move exact details to the memory bank (memory_manage) and keep one-line rules in core. When updating existing memory, patch the affected span and leave the rest untouched — add/patch/remove for core memory, create/edit/patch/append/delete for memory-bank entries — instead of rewriting a whole file or entry. Before editing, appending, patching or deleting an existing memory-bank entry during review, call memory_view(name) first; the review guard requires that read.
 
 ";
 

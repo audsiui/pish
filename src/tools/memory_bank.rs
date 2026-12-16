@@ -69,6 +69,11 @@ pub async fn memory_search(runtime: &ToolRuntime, args: Value) -> String {
                     "description": hit.description,
                     "snippet": clip_chars(&single_line(&hit.content), 400),
                     "score": (hit.score * 10_000.0).round() / 10_000.0,
+                    "keyword_rank": hit.keyword_rank,
+                    "vector_rank": hit.vector_rank,
+                    "rerank_score": hit
+                        .rerank_score
+                        .map(|score| (score * 10_000.0).round() / 10_000.0),
                 })
             })
             .collect::<Vec<_>>();
