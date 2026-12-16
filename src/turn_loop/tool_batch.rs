@@ -269,6 +269,11 @@ fn send_started(events: &TurnEvents, turn_id: &str, call: &ValidCall, index: usi
 }
 
 fn send_completed(events: &TurnEvents, turn_id: &str, record: &ToolResultRecord) {
+    let image = if record.name == "view_image" {
+        crate::tools::image::image_from_result(&record.content)
+    } else {
+        None
+    };
     let _ = events.send(TurnEvent::ToolCompleted {
         turn_id: turn_id.to_string(),
         call_id: record.id.clone(),
@@ -276,6 +281,7 @@ fn send_completed(events: &TurnEvents, turn_id: &str, record: &ToolResultRecord)
         status: record.status.as_str().to_string(),
         duration_ms: record.duration_ms,
         preview: preview(&record.content),
+        image,
     });
 }
 

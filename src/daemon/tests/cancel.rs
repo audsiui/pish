@@ -1762,6 +1762,7 @@ async fn view_image_queues_image_for_next_round() {
         !pending[0].sha256.is_empty(),
         "stored under its content hash"
     );
+    assert_eq!(result["image"]["sha256"], pending[0].sha256.as_str());
     let json = serde_json::to_string(&pending).unwrap();
     let loaded =
         crate::attachments::load_images(&state.paths.attachments, &session.id, Some(&json))

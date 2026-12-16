@@ -489,6 +489,12 @@
             "arguments": {
               "type": "string"
             },
+            "attachments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/AttachmentInfo"
+              }
+            },
             "callId": {
               "type": "string"
             },
@@ -1101,6 +1107,12 @@
         {
           "type": "object",
           "properties": {
+            "attachments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/AttachmentInfo"
+              }
+            },
             "callId": {
               "type": "string"
             },
@@ -1868,7 +1880,14 @@
             "null"
           ]
         },
+        "noAgent": {
+          "type": "boolean",
+          "default": false
+        },
         "originChannel": {
+          "type": "string"
+        },
+        "prompt": {
           "type": "string"
         },
         "promptPreview": {
@@ -1876,6 +1895,18 @@
         },
         "schedule": {
           "type": "string"
+        },
+        "script": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "state": {
           "type": "string"
@@ -1887,6 +1918,7 @@
         "state",
         "schedule",
         "promptPreview",
+        "prompt",
         "originChannel",
         "deliver"
       ]

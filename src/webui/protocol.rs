@@ -110,6 +110,8 @@ pub enum AssistantPart {
         arguments: String,
         index: u32,
         total: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentInfo>,
     },
     Notice {
         tone: NoticeTone,
@@ -330,6 +332,8 @@ pub enum ConversationEvent {
         name: String,
         status: ToolStatus,
         duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentInfo>,
     },
     ClarifyRequested {
         message_id: String,
@@ -750,6 +754,13 @@ pub struct CronJobInfo {
     pub state: String,
     pub schedule: String,
     pub prompt_preview: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub no_agent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
     pub origin_channel: String,
     pub deliver: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

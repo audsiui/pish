@@ -215,6 +215,73 @@ async fn hub_tracks_replay_window_and_live_parts() {
     assert!(hub.live(id).is_none());
 }
 
+#[tokio::test]
+async fn hub_keeps_tool_attachments_on_live_tool_part() {
+    let hub = WebuiHub::new();
+    let id = "conv-1";
+    hub.publish_event(
+        id,
+        ConversationEvent::UserMessage {
+            message: UserMessage {
+                id: "u1".to_string(),
+                role: UserRole::User,
+                text: "看图".to_string(),
+                at: "2026-01-01T00:00:00Z".to_string(),
+                attachments: Vec::new(),
+            },
+        },
+    )
+    .await;
+    hub.publish_event(
+        id,
+        ConversationEvent::AssistantStarted {
+            message_id: "a1".to_string(),
+            turn_id: "t1".to_string(),
+        },
+    )
+    .await;
+    hub.publish_event(
+        id,
+        ConversationEvent::ToolStarted {
+            message_id: "a1".to_string(),
+            call_id: "c1".to_string(),
+            name: "view_image".to_string(),
+            arguments: r#"{"path":"shot.png"}"#.to_string(),
+            index: 1,
+            total: 1,
+        },
+    )
+    .await;
+    let attachment = AttachmentInfo {
+        id: "b".repeat(64),
+        name: "image.png".to_string(),
+        mime: "image/png".to_string(),
+        size: 20,
+        kind: AttachmentKind::Image,
+        url: format!("/api/conversations/{id}/images/{}", "b".repeat(64)),
+        width: Some(8),
+        height: Some(8),
+    };
+    hub.publish_event(
+        id,
+        ConversationEvent::ToolCompleted {
+            message_id: "a1".to_string(),
+            call_id: "c1".to_string(),
+            name: "view_image".to_string(),
+            status: ToolStatus::Ok,
+            duration_ms: 5,
+            attachments: vec![attachment.clone()],
+        },
+    )
+    .await;
+    let live = hub.live(id).expect("live conversation");
+    let AssistantPart::Tool { attachments, .. } = &live.assistant.parts[0] else {
+        panic!("expected tool part");
+    };
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].url, attachment.url);
+}
+
 #[test]
 fn history_messages_merge_tool_rows_and_reasoning() {
     let user = MessageRow {
@@ -762,6 +829,129 @@ fn history_renders_file_attachments_without_exposing_local_paths() {
             .url
             .starts_with("/api/conversations/s/images/")
     );
+}
+
+#[test]
+fn history_attaches_view_image_to_tool_call_and_hides_synthetic_user() {
+    let image = crate::attachments::StoredImage {
+        mime: "image/png".to_string(),
+        sha256: "b".repeat(64),
+        bytes: 20,
+        width: 8,
+        height: 8,
+        path: None,
+    };
+    let attachments_json = serde_json::to_string(&vec![image.clone()]).unwrap();
+    let cases = [
+        (
+            serde_json::json!({
+                "ok": true,
+                "path": "shot.png",
+                "mode": "main",
+                "attachment": image.reference(),
+                "image": image.clone(),
+                "note": "image attached; you can see it in the next message"
+            })
+            .to_string(),
+            Some("view_image".to_string()),
+        ),
+        (
+            serde_json::json!({
+                "ok": true,
+                "path": "shot.png",
+                "mode": "main",
+                "attachment": image.reference(),
+                "note": "image attached; you can see it in the next message"
+            })
+            .to_string(),
+            None,
+        ),
+    ];
+    for (tool_content, finish_reason) in cases {
+        let rows = vec![
+            Arc::new(MessageRow {
+                id: "u1".to_string(),
+                session_id: "s".to_string(),
+                role: "user".to_string(),
+                content: "看看这张图".to_string(),
+                seq: 1,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                ..Default::default()
+            }),
+            Arc::new(MessageRow {
+                id: "a1".to_string(),
+                session_id: "s".to_string(),
+                role: "assistant".to_string(),
+                content: String::new(),
+                tool_calls: Some(
+                    r#"[{"id":"call-1","name":"view_image","arguments":"{\"path\":\"shot.png\"}"}]"#
+                        .to_string(),
+                ),
+                seq: 2,
+                created_at: "2026-01-01T00:00:01Z".to_string(),
+                ..Default::default()
+            }),
+            Arc::new(MessageRow {
+                id: "t1".to_string(),
+                session_id: "s".to_string(),
+                role: "tool".to_string(),
+                content: tool_content,
+                tool_call_id: Some("call-1".to_string()),
+                name: Some("view_image".to_string()),
+                tool_status: Some("ok".to_string()),
+                tool_duration_ms: Some(12),
+                seq: 3,
+                created_at: "2026-01-01T00:00:02Z".to_string(),
+                ..Default::default()
+            }),
+            Arc::new(MessageRow {
+                id: "s1".to_string(),
+                session_id: "s".to_string(),
+                role: "user".to_string(),
+                content: format!("[image attached: {}]", image.reference()),
+                finish_reason,
+                attachments_json: Some(attachments_json.clone()),
+                seq: 4,
+                created_at: "2026-01-01T00:00:03Z".to_string(),
+                ..Default::default()
+            }),
+            Arc::new(MessageRow {
+                id: "a2".to_string(),
+                session_id: "s".to_string(),
+                role: "assistant".to_string(),
+                content: "看到了".to_string(),
+                seq: 5,
+                created_at: "2026-01-01T00:00:04Z".to_string(),
+                ..Default::default()
+            }),
+        ];
+        let messages = view::history_messages(&rows);
+        assert_eq!(messages.len(), 2, "synthetic image row must be hidden");
+        let ChatMessage::Assistant(assistant) = &messages[1] else {
+            panic!("expected assistant message");
+        };
+        let tool = assistant
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                AssistantPart::Tool {
+                    name, attachments, ..
+                } if name == "view_image" => Some(attachments),
+                _ => None,
+            })
+            .expect("view_image tool part");
+        assert_eq!(tool.len(), 1);
+        assert_eq!(
+            tool[0].url,
+            format!("/api/conversations/s/images/{}", image.sha256)
+        );
+        assert!(
+            assistant
+                .parts
+                .iter()
+                .any(|part| matches!(part, AssistantPart::Text { text } if text == "看到了"))
+        );
+    }
 }
 
 async fn test_webui_state(
@@ -1419,7 +1609,7 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
         &state.cron.jobs,
         NewJob {
             schedule: "every 5m".to_string(),
-            prompt: Some("webui job".to_string()),
+            prompt: Some("webui job\n  第二行详细请求".to_string()),
             origin_channel: Some("webui".to_string()),
             ..NewJob::default()
         },
@@ -1447,6 +1637,8 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
     assert_eq!(jobs[0]["id"], webui_job.id.as_str());
     assert_eq!(jobs[0]["originChannel"], "webui");
     assert_eq!(jobs[0]["deliver"], "webui");
+    assert_eq!(jobs[0]["prompt"], "webui job\n  第二行详细请求");
+    assert_eq!(jobs[0]["promptPreview"], "webui job 第二行详细请求");
     assert!(!listed.to_string().contains(&telegram_job.id));
 
     let error = gateway::handle_request(

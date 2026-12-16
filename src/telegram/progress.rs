@@ -802,6 +802,7 @@ mod tests {
             status: "ok".to_string(),
             duration_ms: 5,
             preview: String::new(),
+            image: None,
         });
         assert_eq!(bubble.active.len(), 1);
 

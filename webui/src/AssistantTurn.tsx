@@ -124,6 +124,8 @@ function ToolCard({ part }: { part: ToolPart }) {
   const duration = part.durationMs != null ? formatDurationMs(part.durationMs) : '';
   const argumentsText = part.arguments ?? '';
   const hasInput = argumentsText.trim().length > 0;
+  const attachments = part.attachments ?? [];
+  const hasAttachments = attachments.length > 0;
 
   const header = (
     <Flex align="center" gap={8} style={{ minWidth: 0 }}>
@@ -158,7 +160,7 @@ function ToolCard({ part }: { part: ToolPart }) {
     </Flex>
   );
 
-  if (!hasInput) {
+  if (!hasInput && !hasAttachments) {
     return (
       <Card
         size="small"
@@ -189,7 +191,12 @@ function ToolCard({ part }: { part: ToolPart }) {
         {
           key: 'input',
           label: header,
-          children: <ToolInputCard name={part.name} argumentsText={argumentsText} />,
+          children: (
+            <Flex vertical gap={8}>
+              {hasInput && <ToolInputCard name={part.name} argumentsText={argumentsText} />}
+              {hasAttachments && <AttachmentGrid attachments={attachments} />}
+            </Flex>
+          ),
         },
       ]}
     />

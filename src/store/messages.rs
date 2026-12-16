@@ -178,6 +178,9 @@ impl Store {
                     "SELECT seq FROM messages
                  WHERE session_id = ? AND archived = 0 AND is_preset = 0
                    AND role IN ('user', 'summary') AND seq < ?
+                   AND NOT (role = 'user' AND (finish_reason = 'view_image'
+                     OR (finish_reason IS NULL AND attachments_json IS NOT NULL
+                         AND content LIKE '[image attached%')))
                  ORDER BY seq DESC LIMIT ?",
                 )
                 .bind(session_id)
@@ -191,6 +194,9 @@ impl Store {
                     "SELECT seq FROM messages
                  WHERE session_id = ? AND archived = 0 AND is_preset = 0
                    AND role IN ('user', 'summary')
+                   AND NOT (role = 'user' AND (finish_reason = 'view_image'
+                     OR (finish_reason IS NULL AND attachments_json IS NOT NULL
+                         AND content LIKE '[image attached%')))
                  ORDER BY seq DESC LIMIT ?",
                 )
                 .bind(session_id)

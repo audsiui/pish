@@ -1394,6 +1394,27 @@ textarea {
   min-width: 0;
 }
 
+.cron-job-detail {
+  width: 100%;
+  min-width: 0;
+}
+
+.cron-job-script {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* ============================ Settings / Notifications / Drawers ============================ */
 
 .settings-drawer .settings-model-input.ant-select .ant-select-input {

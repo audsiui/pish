@@ -227,6 +227,7 @@ pub(crate) async fn handle_assistant_turn(
                             None,
                             MessageMeta {
                                 attachments_json: Some(json),
+                                finish_reason: Some("view_image".to_string()),
                                 ..Default::default()
                             },
                         )

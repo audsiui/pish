@@ -196,6 +196,82 @@ function deliveryLabel(outcome?: string | null): string {
   }
 }
 
+function deliveryTargetLabel(deliver: string): string {
+  switch (deliver) {
+    case 'webui':
+      return 'WebUI 收件箱';
+    case 'telegram':
+      return 'Telegram';
+    case 'local':
+      return '本地';
+    default:
+      return deliver || '—';
+  }
+}
+
+function JobDetailCard({ job }: { job: CronJobInfo }) {
+  const items = [
+    { key: 'schedule', label: '调度', children: job.schedule || '—' },
+    {
+      key: 'next',
+      label: '下次运行',
+      children: job.nextRunAt ? formatTime(job.nextRunAt) : '—',
+    },
+    { key: 'deliver', label: '投递目标', children: deliveryTargetLabel(job.deliver) },
+    ...(job.skills && job.skills.length > 0
+      ? [{ key: 'skills', label: '技能', children: job.skills.join(' / ') }]
+      : []),
+    ...(job.noAgent
+      ? [{ key: 'mode', label: '执行方式', children: '脚本任务' }]
+      : []),
+  ];
+  return (
+    <Card
+      size="small"
+      className="cron-job-detail"
+      title={
+        <Space size={8} wrap>
+          <Typography.Text strong>任务请求</Typography.Text>
+          <Tag color={jobStatusColor(job.state)} variant="filled" style={{ margin: 0 }}>
+            {jobStateLabel(job.state)}
+          </Tag>
+        </Space>
+      }
+      styles={{ body: { padding: 16 } }}
+    >
+      <Flex vertical gap={12}>
+        <Descriptions size="small" column={{ xs: 1, sm: 2 }} colon={false} items={items} />
+        <Flex vertical gap={6}>
+          <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
+            完整请求
+          </Typography.Text>
+          {job.prompt ? (
+            <Typography.Paragraph
+              style={{
+                margin: 0,
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {job.prompt}
+            </Typography.Paragraph>
+          ) : !job.script && !job.noAgent ? (
+            <Typography.Text type="secondary">（无提示词）</Typography.Text>
+          ) : null}
+          {job.script && (
+            <Flex vertical gap={6}>
+              <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
+                脚本
+              </Typography.Text>
+              <pre className="cron-job-script">{job.script}</pre>
+            </Flex>
+          )}
+        </Flex>
+      </Flex>
+    </Card>
+  );
+}
+
 function formatTime(iso?: string | null): string {
   if (!iso) return '—';
   const date = new Date(iso);
@@ -680,7 +756,7 @@ export function CronView({
                       </Flex>
                       <Flex>
                         <Tag variant="filled" icon={<InboxOutlined />} style={{ margin: 0 }}>
-                          WebUI 收件箱
+                          {deliveryTargetLabel(job.deliver)}
                         </Tag>
                       </Flex>
                       {job.promptPreview && (
@@ -998,7 +1074,7 @@ export function CronView({
             <PaneHeader
               icon={<UnorderedListOutlined />}
               title={selectedJob?.name ?? '运行记录'}
-              subtitle={selectedJob ? '只读运行轨迹' : '选择左侧任务查看运行记录'}
+              subtitle={selectedJob ? undefined : '选择左侧任务查看运行记录'}
               action={
                 <Tooltip title="刷新运行记录">
                   <Button
@@ -1040,71 +1116,85 @@ export function CronView({
                 <UiEmptyState
                   icon={<SelectOutlined />}
                   title="选择一个计划任务"
-                  description="从左侧选择任务，查看运行状态、只读会话与产出文件。"
-                />
-              </PaneState>
-            ) : runsLoading && runs.length === 0 ? (
-              <PaneState>
-                <UiLoadingState compact title="正在加载运行记录…" />
-              </PaneState>
-            ) : runs.length === 0 ? (
-              <PaneState>
-                <UiEmptyState
-                  icon={<UnorderedListOutlined />}
-                  title="还没有运行记录"
-                  description="任务触发后，这里会显示每次运行的状态、耗时与交付结果。"
-                  actions={
-                    <Button
-                      icon={<ReloadOutlined />}
-                      loading={runsLoading}
-                      onClick={() => void refreshRuns()}
-                    >
-                      刷新运行记录
-                    </Button>
-                  }
+                  description="从左侧选择任务，查看任务请求、运行状态、只读会话与产出文件。"
                 />
               </PaneState>
             ) : (
-              <List
-                dataSource={runs}
-                split={false}
+              <Flex
+                vertical
+                gap={12}
                 style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 16px 16px' }}
-                renderItem={(run) => (
-                  <List.Item style={{ padding: '5px 0', border: 0 }}>
-                    <Card
-                      size="small"
-                      hoverable
-                      style={{ width: '100%' }}
-                      styles={{ body: { padding: 12 } }}
-                      onClick={() => void loadRunDetail(run.id)}
-                    >
-                      <Flex vertical gap={6}>
-                        <Flex align="center" justify="space-between" gap={8}>
-                          <Tag
-                            color={runStatusColor(run.status)}
-                            variant="filled"
-                            icon={runStatusIcon(run.status)}
-                            style={{ margin: 0 }}
-                          >
-                            {runStatusLabel(run.status)}
-                          </Tag>
-                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                            {formatRelativeTime(run.claimedAt)}
-                          </Typography.Text>
-                        </Flex>
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                          {run.source} · {formatTime(run.startedAt ?? run.claimedAt)}
-                          {runDuration(run) ? ` · ${runDuration(run)}` : ''}
-                        </Typography.Text>
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                          交付：{deliveryLabel(run.deliveryOutcome)}
-                          {run.error ? ` · ${run.error}` : ''}
-                        </Typography.Text>
-                      </Flex>
-                    </Card>
-                  </List.Item>
+              >
+                {selectedJob && <JobDetailCard job={selectedJob} />}
+                <Flex align="center" justify="space-between" gap={8}>
+                  <Typography.Text strong>运行记录</Typography.Text>
+                  {runs.length > 0 && (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {runs.length} 条
+                    </Typography.Text>
+                  )}
+                </Flex>
+                {runsLoading && runs.length === 0 ? (
+                  <UiLoadingState compact title="正在加载运行记录…" />
+                ) : runs.length === 0 ? (
+                  <UiEmptyState
+                    compact
+                    icon={<UnorderedListOutlined />}
+                    title="还没有运行记录"
+                    description="任务触发后，这里会显示每次运行的状态、耗时与交付结果。"
+                    actions={
+                      <Button
+                        icon={<ReloadOutlined />}
+                        loading={runsLoading}
+                        onClick={() => void refreshRuns()}
+                      >
+                        刷新运行记录
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <List
+                    dataSource={runs}
+                    split={false}
+                    style={{ width: '100%' }}
+                    renderItem={(run) => (
+                      <List.Item style={{ padding: '5px 0', border: 0 }}>
+                        <Card
+                          size="small"
+                          hoverable
+                          style={{ width: '100%' }}
+                          styles={{ body: { padding: 12 } }}
+                          onClick={() => void loadRunDetail(run.id)}
+                        >
+                          <Flex vertical gap={6}>
+                            <Flex align="center" justify="space-between" gap={8}>
+                              <Tag
+                                color={runStatusColor(run.status)}
+                                variant="filled"
+                                icon={runStatusIcon(run.status)}
+                                style={{ margin: 0 }}
+                              >
+                                {runStatusLabel(run.status)}
+                              </Tag>
+                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                {formatRelativeTime(run.claimedAt)}
+                              </Typography.Text>
+                            </Flex>
+                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                              {run.source} · {formatTime(run.startedAt ?? run.claimedAt)}
+                              {runDuration(run) ? ` · ${runDuration(run)}` : ''}
+                            </Typography.Text>
+                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                              交付：{deliveryLabel(run.deliveryOutcome)}
+                              {run.error ? ` · ${run.error}` : ''}
+                            </Typography.Text>
+                          </Flex>
+                        </Card>
+                      </List.Item>
+                    )}
+                  />
                 )}
-              />
+              </Flex>
             )}
           </>
         )}

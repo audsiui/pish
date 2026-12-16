@@ -1869,6 +1869,7 @@ async fn run_turn_bridge(
                 status,
                 duration_ms,
                 preview: _,
+                image,
             } if started && name != "clarify" => {
                 let message_id = assistant_message_id
                     .clone()
@@ -1878,6 +1879,15 @@ async fn run_turn_bridge(
                     ToolStatus::Ok
                 } else {
                     ToolStatus::Error
+                };
+                let attachments = if name == "view_image" {
+                    image
+                        .into_iter()
+                        .map(|image| view::attachment_info_from_image(&session.id, &image))
+                        .filter(|attachment| !attachment.url.is_empty())
+                        .collect()
+                } else {
+                    Vec::new()
                 };
                 let todo_changed = ok && name == "todo_list";
                 state
@@ -1890,6 +1900,7 @@ async fn run_turn_bridge(
                             name,
                             status,
                             duration_ms,
+                            attachments,
                         },
                     )
                     .await;

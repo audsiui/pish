@@ -19,6 +19,7 @@ export type AssistantPart =
     }
   | {
       arguments: string;
+      attachments?: AttachmentInfo[];
       callId: string;
       durationMs?: number | null;
       index: number;
@@ -45,11 +46,11 @@ export type AssistantPart =
       state: ClarifyState;
       total: number;
     };
+export type AttachmentKind = "image" | "file";
 export type ToolStatus = "running" | "ok" | "error";
 export type NoticeTone = "info" | "warn" | "error";
 export type ClarifyReason = "answered" | "skipped" | "cancelled" | "timed_out";
 export type ClarifyState = "pending" | "settled";
-export type AttachmentKind = "image" | "file";
 export type ChatMessage = UserMessage | AssistantMessage | SystemMessage;
 export type UserRole = "user";
 export type AssistantRole = "assistant";
@@ -91,6 +92,7 @@ export type ConversationEvent =
       type: "tool_started";
     }
   | {
+      attachments?: AttachmentInfo[];
       callId: string;
       durationMs: number;
       messageId: string;
@@ -257,11 +259,6 @@ export interface ProtocolExport {
   upsert_payload: ConversationUpsertPayload;
   usage: UsageInfo;
 }
-export interface ClarifyChoiceInfo {
-  description?: string | null;
-  label: string;
-  preview?: string | null;
-}
 export interface AttachmentInfo {
   height?: number | null;
   id: string;
@@ -271,6 +268,11 @@ export interface AttachmentInfo {
   size: number;
   url: string;
   width?: number | null;
+}
+export interface ClarifyChoiceInfo {
+  description?: string | null;
+  label: string;
+  preview?: string | null;
 }
 export interface BackgroundProcessInfo {
   command: string;
@@ -479,9 +481,13 @@ export interface CronJobInfo {
   lastStatus?: string | null;
   name: string;
   nextRunAt?: string | null;
+  noAgent?: boolean;
   originChannel: string;
+  prompt: string;
   promptPreview: string;
   schedule: string;
+  script?: string | null;
+  skills?: string[];
   state: string;
 }
 export interface CronListResult {

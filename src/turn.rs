@@ -1,4 +1,4 @@
-use crate::attachments::StoredFile;
+use crate::attachments::{StoredFile, StoredImage};
 use crate::channel::ChannelRoute;
 use crate::usage::TokenUsage;
 
@@ -85,6 +85,7 @@ pub enum TurnEvent {
         status: String,
         duration_ms: u64,
         preview: String,
+        image: Option<StoredImage>,
     },
     /// The agent is blocked on a user answer. Surfaces render this as a
     /// picker; `index`/`total` say how many questions the call has.

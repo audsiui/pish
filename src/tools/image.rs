@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 use super::{ToolRuntime, parse_args, result_json};
+use crate::attachments::StoredImage;
 use crate::turn::ImageData;
 
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
@@ -56,14 +57,21 @@ async fn view_image_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         .next()
         .context("保存图片附件失败: 没有生成文件")?;
     let attachment = stored.reference();
+    let image = stored.clone();
     runtime.queue_image(stored);
     Ok(json!({
         "ok": true,
         "path": display,
         "mode": "main",
         "attachment": attachment,
+        "image": image,
         "note": "image attached; you can see it in the next message",
     }))
+}
+
+pub(crate) fn image_from_result(content: &str) -> Option<StoredImage> {
+    let value: Value = serde_json::from_str(content).ok()?;
+    serde_json::from_value(value.get("image")?.clone()).ok()
 }
 
 fn load_image(path: &Path) -> Result<ImageData> {

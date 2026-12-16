@@ -128,6 +128,9 @@ export function applyConversationEvent(
                 name: event.name,
                 status: event.status,
                 durationMs: event.durationMs,
+                attachments: event.attachments?.length
+                  ? event.attachments
+                  : (part.attachments ?? []),
               }
             : part,
         ),

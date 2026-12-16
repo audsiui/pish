@@ -128,6 +128,10 @@ pub fn cron_job_info(job: &CronJob) -> CronJobInfo {
         state: job.effective_state().to_string(),
         schedule: job.schedule_display.clone(),
         prompt_preview: job.prompt.split_whitespace().collect::<Vec<_>>().join(" "),
+        prompt: job.prompt.clone(),
+        skills: job.skills.clone(),
+        no_agent: job.no_agent,
+        script: job.script.clone(),
         origin_channel: job.origin_channel.clone(),
         deliver: job.delivery_target().as_str().to_string(),
         next_run_at: job.next_run_at.clone(),
@@ -311,7 +315,7 @@ pub fn attachment_info_from_file(session_id: &str, file: &StoredFile) -> Attachm
     }
 }
 
-fn attachment_info_from_image(session_id: &str, image: &StoredImage) -> AttachmentInfo {
+pub(crate) fn attachment_info_from_image(session_id: &str, image: &StoredImage) -> AttachmentInfo {
     let extension = match image.mime.as_str() {
         "image/jpeg" => "jpg",
         "image/webp" => "webp",
@@ -707,6 +711,35 @@ struct HistoryGroup {
     rows: Vec<Arc<MessageRow>>,
 }
 
+fn is_synthetic_image_row(row: &MessageRow) -> bool {
+    if row.role != "user" {
+        return false;
+    }
+    if row.finish_reason.as_deref() == Some("view_image") {
+        return true;
+    }
+    row.finish_reason.is_none()
+        && row.attachments_json.is_some()
+        && row.content.trim_start().starts_with("[image attached")
+}
+
+fn tool_image_info(
+    session_id: &str,
+    row: &MessageRow,
+    image_lookup: &std::collections::HashMap<String, StoredImage>,
+) -> Option<AttachmentInfo> {
+    if row.name.as_deref() != Some("view_image") {
+        return None;
+    }
+    let image = crate::tools::image::image_from_result(&row.content).or_else(|| {
+        let value: serde_json::Value = serde_json::from_str(&row.content).ok()?;
+        let reference = value.get("attachment")?.as_str()?;
+        image_lookup.get(reference).cloned()
+    })?;
+    let info = attachment_info_from_image(session_id, &image);
+    (!info.url.is_empty()).then_some(info)
+}
+
 fn history_groups(rows: &[Arc<MessageRow>]) -> Vec<HistoryGroup> {
     let mut groups: Vec<HistoryGroup> = Vec::new();
     let mut current: Option<HistoryGroup> = None;
@@ -714,7 +747,8 @@ fn history_groups(rows: &[Arc<MessageRow>]) -> Vec<HistoryGroup> {
         if row.is_preset {
             continue;
         }
-        let starts_new = matches!(row.role.as_str(), "user" | "summary");
+        let starts_new =
+            matches!(row.role.as_str(), "user" | "summary") && !is_synthetic_image_row(row);
         if starts_new || current.is_none() {
             if let Some(group) = current.take() {
                 groups.push(group);
@@ -776,9 +810,18 @@ pub fn history_messages(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
 fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
     let mut out: Vec<ChatMessage> = Vec::new();
     let mut current_assistant: Option<usize> = None;
+    let mut image_lookup = std::collections::HashMap::new();
+    for row in rows {
+        for image in crate::attachments::parse_stored_images(row.attachments_json.as_deref()) {
+            let reference = image.reference();
+            if !reference.is_empty() {
+                image_lookup.entry(reference).or_insert(image);
+            }
+        }
+    }
 
     for row in rows {
-        if row.is_preset {
+        if row.is_preset || is_synthetic_image_row(row) {
             continue;
         }
         match row.role.as_str() {
@@ -885,6 +928,7 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                             arguments: call.arguments,
                             index: call_index as u32 + 1,
                             total,
+                            attachments: Vec::new(),
                         });
                     }
                 }
@@ -932,12 +976,16 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                 if let Some(AssistantPart::Tool {
                     status: part_status,
                     duration_ms,
+                    attachments: part_attachments,
                     ..
                 }) = message.parts.iter_mut().find(
                     |part| matches!(part, AssistantPart::Tool { call_id: id, .. } if id == call_id),
                 ) {
                     *part_status = status;
                     *duration_ms = row.tool_duration_ms.map(|value| value.max(0) as u64);
+                    if let Some(attachment) = tool_image_info(&row.session_id, row, &image_lookup) {
+                        *part_attachments = vec![attachment];
+                    }
                 }
             }
             _ => {

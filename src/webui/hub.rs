@@ -277,6 +277,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
                 arguments: arguments.clone(),
                 index: *index,
                 total: *total,
+                attachments: Vec::new(),
             });
         }
         ConversationEvent::ToolCompleted {
@@ -284,6 +285,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
             name,
             status,
             duration_ms,
+            attachments,
             ..
         } => {
             let Some(live) = stream.live.as_mut() else {
@@ -294,6 +296,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
                 name: part_name,
                 status: part_status,
                 duration_ms: part_duration,
+                attachments: part_attachments,
                 ..
             }) = parts.iter_mut().find(
                 |part| matches!(part, AssistantPart::Tool { call_id: id, .. } if id == call_id),
@@ -305,6 +308,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
                     ToolStatus::Error
                 };
                 *part_duration = Some(*duration_ms);
+                *part_attachments = attachments.clone();
             }
         }
         ConversationEvent::ClarifyRequested { clarify, .. } => {
