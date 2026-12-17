@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { Avatar, Empty, Flex, Spin, Typography, theme } from 'antd';
 import { BrandMark } from './BrandMark';
 
@@ -85,6 +85,102 @@ export function UiEmptyState({
         </Flex>
       ) : null}
     </Empty>
+  );
+}
+
+export function UiSkeleton({
+  width,
+  height = 14,
+  radius,
+  className = '',
+  style,
+}: {
+  width?: CSSProperties['width'];
+  height?: CSSProperties['height'];
+  radius?: CSSProperties['borderRadius'];
+  className?: string;
+  style?: CSSProperties;
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      className={`ui-skeleton ${className}`}
+      style={{ width, height, borderRadius: radius, ...style }}
+    />
+  );
+}
+
+/** Layout-matched placeholder while a conversation switches. */
+export function UiChatSkeleton() {
+  return (
+    <div
+      className="ui-chat-skeleton ui-delayed-reveal"
+      role="status"
+      aria-live="polite"
+      aria-label="正在加载会话"
+    >
+      <div className="ui-chat-skel-row is-ai">
+        <span className="ui-skeleton ui-chat-skel-avatar" />
+        <div className="ui-chat-skel-bubble">
+          <UiSkeleton width="34%" height={12} />
+          <UiSkeleton width="94%" />
+          <UiSkeleton width="86%" />
+          <UiSkeleton width="58%" />
+        </div>
+      </div>
+      <div className="ui-chat-skel-row is-user">
+        <div className="ui-chat-skel-bubble is-user">
+          <UiSkeleton width="100%" height={14} />
+        </div>
+      </div>
+      <div className="ui-chat-skel-row is-ai">
+        <span className="ui-skeleton ui-chat-skel-avatar" />
+        <div className="ui-chat-skel-bubble">
+          <UiSkeleton width="42%" height={12} />
+          <UiSkeleton width="90%" />
+          <UiSkeleton width="72%" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Stacked card placeholders matched to settings / empty-list layouts. */
+export function UiCardsSkeleton({
+  cards = 2,
+  rows = 4,
+  className = 'ui-delayed-reveal',
+}: {
+  cards?: number;
+  rows?: number;
+  className?: string;
+}) {
+  return (
+    <div className={`ui-cards-skeleton ${className}`} aria-hidden="true">
+      {Array.from({ length: cards }, (_, card) => (
+        <div key={card} className="ui-skel-card">
+          <UiSkeleton width={card === 0 ? '26%' : '18%'} height={15} />
+          {Array.from({ length: rows }, (_, row) => (
+            <div key={row} className="ui-skel-field">
+              <UiSkeleton width="22%" height={11} />
+              <UiSkeleton width={row % 3 === 2 ? '54%' : '64%'} height={11} />
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function UiSettingsSkeleton() {
+  return (
+    <div className="ui-settings-skeleton ui-delayed-reveal" aria-hidden="true">
+      <div className="ui-skel-toolbar">
+        <UiSkeleton width={280} height={32} radius={10} />
+        <UiSkeleton width={168} height={30} radius={999} />
+      </div>
+      <UiCardsSkeleton cards={2} rows={5} className="" />
+    </div>
   );
 }
 

@@ -36,7 +36,7 @@ import {
 import { AttachmentGrid } from './AttachmentGrid';
 import { AssistantTurn } from './AssistantTurn';
 import { Markdown } from './Markdown';
-import { UiEmptyState, UiLoadingState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import { formatRelativeTime } from './format';
 import type {
   ChatMessage,
@@ -671,9 +671,9 @@ export function CronView({
           }
         />
         {jobsLoading && jobs.length === 0 ? (
-          <PaneState>
-            <UiLoadingState compact title="正在加载计划任务…" />
-          </PaneState>
+          <div className="cron-list-skeleton">
+            <UiCardsSkeleton cards={3} rows={3} />
+          </div>
         ) : jobs.length === 0 ? (
           <PaneState>
             <UiEmptyState
@@ -719,6 +719,7 @@ export function CronView({
           </PaneState>
         ) : (
           <List
+            className="cron-jobs-list cron-scroll ui-fade-in"
             dataSource={jobs}
             split={false}
             style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 12px 12px' }}
@@ -844,16 +845,26 @@ export function CronView({
             <Flex
               vertical
               gap={12}
+              className="cron-scroll ui-fade-in"
               style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}
             >
-              <Flex align="center" justify="space-between" gap={8} wrap="wrap">
-                <Button
-                  type="text"
-                  icon={<ArrowLeftOutlined />}
-                  onClick={() => setSessionViewOpen(false)}
-                >
-                  返回运行详情
-                </Button>
+              <Flex align="center" justify="space-between" gap={10} wrap="wrap" className="pane-nav">
+                <Flex align="center" gap={10} style={{ minWidth: 0 }}>
+                  <Tooltip title="返回运行详情">
+                    <Button
+                      className="header-back-btn"
+                      type="text"
+                      shape="circle"
+                      icon={<ArrowLeftOutlined />}
+                      aria-label="返回运行详情"
+                      onClick={() => setSessionViewOpen(false)}
+                    />
+                  </Tooltip>
+                  <span className="header-divider" aria-hidden="true" />
+                  <Typography.Text strong style={{ fontSize: 15 }}>
+                    运行会话
+                  </Typography.Text>
+                </Flex>
                 <Tag
                   color="warning"
                   variant="filled"
@@ -914,19 +925,34 @@ export function CronView({
             <Flex
               vertical
               gap={14}
+              className="cron-scroll ui-fade-in"
               style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}
             >
-              <Flex align="center" justify="space-between" gap={8}>
-                <Button
-                  type="text"
-                  icon={<ArrowLeftOutlined />}
-                  onClick={() => {
-                    setSessionViewOpen(false);
-                    setRunDetail(null);
-                  }}
-                >
-                  返回运行列表
-                </Button>
+              <Flex align="center" justify="space-between" gap={10} wrap="wrap" className="pane-nav">
+                <Flex align="center" gap={10} style={{ minWidth: 0 }}>
+                  <Tooltip title="返回运行列表">
+                    <Button
+                      className="header-back-btn"
+                      type="text"
+                      shape="circle"
+                      icon={<ArrowLeftOutlined />}
+                      aria-label="返回运行列表"
+                      onClick={() => {
+                        setSessionViewOpen(false);
+                        setRunDetail(null);
+                      }}
+                    />
+                  </Tooltip>
+                  <span className="header-divider" aria-hidden="true" />
+                  <Flex vertical gap={0} style={{ minWidth: 0 }}>
+                    <Typography.Text strong ellipsis style={{ fontSize: 14 }}>
+                      运行详情
+                    </Typography.Text>
+                    <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
+                      {runDetail.run.jobName}
+                    </Typography.Text>
+                  </Flex>
+                </Flex>
                 {runDetail.run.sessionId && (
                   <Button
                     type="primary"
@@ -1101,9 +1127,9 @@ export function CronView({
               }
             />
             {paneLoading ? (
-              <PaneState>
-                <UiLoadingState compact title="正在加载运行记录…" />
-              </PaneState>
+              <div className="cron-pane-skeleton">
+                <UiCardsSkeleton cards={2} rows={4} />
+              </div>
             ) : runUnavailable ? (
               <PaneState>
                 <UiEmptyState
@@ -1134,6 +1160,7 @@ export function CronView({
               <Flex
                 vertical
                 gap={12}
+                className="cron-scroll ui-fade-in"
                 style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 16px 16px' }}
               >
                 {selectedJob && <JobDetailCard job={selectedJob} />}
@@ -1146,7 +1173,7 @@ export function CronView({
                   )}
                 </Flex>
                 {runsLoading && visibleRuns.length === 0 ? (
-                  <UiLoadingState compact title="正在加载运行记录…" />
+                  <UiCardsSkeleton cards={1} rows={2} />
                 ) : visibleRuns.length === 0 ? (
                   <UiEmptyState
                     compact

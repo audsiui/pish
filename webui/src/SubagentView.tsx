@@ -24,7 +24,7 @@ import { AssistantTurn } from './AssistantTurn';
 import { AttachmentGrid } from './AttachmentGrid';
 import { Markdown } from './Markdown';
 import { SystemNoticeCard } from './SystemNoticeCard';
-import { UiEmptyState, UiLoadingState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import {
   cacheHitRate,
   formatCacheHitRate,
@@ -83,11 +83,20 @@ export function SubagentView({
       );
     }
     return (
-      <Flex flex={1} align="center" justify="center" className="center-state">
-        <UiLoadingState
-          title={loading ? '正在加载子代理…' : '准备子代理视图…'}
-          description="只读查看子代理状态与对话记录"
-        />
+      <Flex
+        vertical
+        flex={1}
+        className="subagent-view"
+        style={{ minHeight: 0 }}
+        role="status"
+        aria-live="polite"
+        aria-label={loading ? '正在加载子代理' : '正在准备子代理视图'}
+      >
+        <div className="subagent-view-scroll">
+          <div className="subagent-view-inner">
+            <UiCardsSkeleton cards={2} rows={5} />
+          </div>
+        </div>
       </Flex>
     );
   }
@@ -112,7 +121,7 @@ export function SubagentView({
       : null;
 
   return (
-    <Flex vertical flex={1} className="subagent-view" style={{ minHeight: 0 }}>
+    <Flex vertical flex={1} className="subagent-view ui-fade-in" style={{ minHeight: 0 }}>
       <div className="subagent-view-scroll">
         <Flex vertical gap={12} className="subagent-view-inner">
           <Card size="small" className="subagent-status-card">

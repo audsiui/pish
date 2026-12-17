@@ -21,7 +21,7 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
-import { UiEmptyState, UiLoadingState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState, UiLoadingState } from './UiState';
 import type { PresetMessageInfo, PresetsListResult } from './types';
 
 interface PairDraft {
@@ -204,7 +204,7 @@ export function PresetsSettingsView({
   };
 
   return (
-    <Flex vertical gap={14} className="settings-view">
+    <Flex vertical gap={14} className="settings-view ui-fade-in" key={data ? 'ready' : 'loading'}>
       <div className="settings-view-header">
         <div>
           <Typography.Title level={4} className="settings-view-title">
@@ -251,9 +251,7 @@ export function PresetsSettingsView({
           }
         />
       ) : !data && loading ? (
-        <Flex align="center" justify="center" style={{ minHeight: 220 }}>
-          <UiLoadingState title="正在读取预设…" description="presets 目录下的人格示例" />
-        </Flex>
+        <UiCardsSkeleton cards={2} rows={4} />
       ) : data ? (
         <>
           {error && (

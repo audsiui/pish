@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Typography } from 'antd';
 import {
   DatabaseOutlined,
@@ -48,6 +48,12 @@ const SECTIONS: Array<{
 
 export function SettingsPage({ backend }: { backend: GatewayBackend }) {
   const [section, setSection] = useState<SettingsSection>('config');
+  const mainRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const node = mainRef.current;
+    if (node) node.scrollTop = 0;
+  }, [section]);
 
   return (
     <div className="settings-shell">
@@ -72,7 +78,7 @@ export function SettingsPage({ backend }: { backend: GatewayBackend }) {
         ))}
       </nav>
 
-      <div className="settings-main">
+      <div className="settings-main" ref={mainRef}>
         <div className="settings-pane" hidden={section !== 'config'}>
           <SettingsConfigView backend={backend} onOpenRuntime={() => setSection('runtime')} />
         </div>

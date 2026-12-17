@@ -24,7 +24,7 @@ import {
   SaveOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
-import { UiEmptyState, UiLoadingState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import type { MemoryFileInfo, MemorySnapshot } from './types';
 
 type MemoryTargetKey = 'memory' | 'user';
@@ -443,7 +443,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
   };
 
   return (
-    <Flex vertical gap={14} className="settings-view">
+    <Flex vertical gap={14} className="settings-view ui-fade-in" key={snapshot ? 'ready' : 'loading'}>
       <div className="settings-view-header">
         <div>
           <Typography.Title level={4} className="settings-view-title">
@@ -475,9 +475,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           }
         />
       ) : !snapshot && loading ? (
-        <Flex align="center" justify="center" style={{ minHeight: 220 }}>
-          <UiLoadingState title="正在读取记忆…" description="MEMORY.md、USER.md 与记忆库" />
-        </Flex>
+        <UiCardsSkeleton cards={2} rows={5} />
       ) : snapshot ? (
         <>
           {error && (

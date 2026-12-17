@@ -447,7 +447,10 @@ export function SettingsDrawer({
                     }
                   />
                 ) : (
-                  <div style={{ maxHeight: 'min(38vh, 340px)', overflowY: 'auto', paddingRight: 4 }}>
+                  <div
+                    className="scroll-stable"
+                    style={{ maxHeight: 'min(38vh, 340px)', overflowY: 'auto', paddingRight: 4 }}
+                  >
                     <List
                       size="small"
                       dataSource={visibleSkills}

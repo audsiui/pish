@@ -23,7 +23,7 @@ import {
   SearchOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
-import { UiEmptyState, UiLoadingState } from './UiState';
+import { UiEmptyState, UiSettingsSkeleton } from './UiState';
 import type {
   SettingsField,
   SettingsGroup,
@@ -677,7 +677,7 @@ export function SettingsConfigView({
   };
 
   return (
-    <Flex vertical gap={14} className="settings-view">
+    <Flex vertical gap={14} className="settings-view ui-fade-in" key={settings ? 'ready' : 'loading'}>
       <div className="settings-view-header">
         <div>
           <Typography.Title level={4} className="settings-view-title">
@@ -747,9 +747,7 @@ export function SettingsConfigView({
           }
         />
       ) : !settings && settingsLoading ? (
-        <Flex align="center" justify="center" style={{ minHeight: 220 }}>
-          <UiLoadingState title="正在读取配置…" description="加载 config.json 与设置目录" />
-        </Flex>
+        <UiSettingsSkeleton />
       ) : settings ? (
         <>
           {settingsError && (

@@ -22,7 +22,7 @@ import {
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
 import { formatCost, formatTokens } from './format';
-import { UiEmptyState, UiLoadingState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiState';
 import { usePolling } from './usePolling';
 import type { RuntimeLogsResult, RuntimeStatus, UpdateStatusInfo } from './types';
 
@@ -278,7 +278,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
   ) : null;
 
   return (
-    <Flex vertical gap={14} className="settings-view">
+    <Flex vertical gap={14} className="settings-view ui-fade-in" key={status ? 'ready' : 'loading'}>
       <div className="settings-view-header">
         <div>
           <Typography.Title level={4} className="settings-view-title">
@@ -317,9 +317,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
           }
         />
       ) : !status && statusLoading ? (
-        <Flex align="center" justify="center" style={{ minHeight: 220 }}>
-          <UiLoadingState title="正在读取运行状态…" description="daemon 版本、会话与更新信息" />
-        </Flex>
+        <UiCardsSkeleton cards={1} rows={6} />
       ) : status ? (
         <Card
           size="small"
@@ -546,9 +544,17 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
               最后更新：{logs.updatedAt}
             </Typography.Text>
           )}
-          <pre className="runtime-log-pre">
-            {logs?.content || (logsLoading ? '正在读取日志…' : '暂无日志')}
-          </pre>
+          {logs ? (
+            <pre className="runtime-log-pre ui-fade-in">{logs.content || '暂无日志'}</pre>
+          ) : logsLoading ? (
+            <div className="runtime-log-skeleton ui-delayed-reveal" aria-hidden="true">
+              {['62%', '84%', '46%', '74%', '92%', '58%', '70%', '38%'].map((width, index) => (
+                <UiSkeleton key={index} width={width} height={10} />
+              ))}
+            </div>
+          ) : (
+            <pre className="runtime-log-pre">暂无日志</pre>
+          )}
         </Flex>
       </Card>
     </Flex>

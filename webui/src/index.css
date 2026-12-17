@@ -30,6 +30,14 @@
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 0.2, 1);
+  --dur-enter: 180ms;
+  --dur-exit: 120ms;
+  --scrollbar-thumb: rgba(100, 116, 139, 0.32);
+  --scrollbar-thumb-hover: rgba(71, 85, 105, 0.5);
+  --skeleton-base: #eef1f6;
+  --skeleton-sheen: rgba(255, 255, 255, 0.72);
 }
 
 [data-theme='dark'] {
@@ -58,6 +66,10 @@
   --danger-soft: rgba(248, 113, 113, 0.12);
   --warning-soft: rgba(251, 191, 36, 0.12);
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.26);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.46);
+  --skeleton-base: #1c232e;
+  --skeleton-sheen: rgba(255, 255, 255, 0.06);
 }
 
 *,
@@ -95,6 +107,34 @@ textarea {
 
 .ant-app {
   height: 100dvh;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .ant-app {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
+.ant-app ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.ant-app ::-webkit-scrollbar-track,
+.ant-app ::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.ant-app ::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background-color: var(--scrollbar-thumb);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.ant-app ::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
 }
 
 .ant-modal-content {
@@ -183,6 +223,7 @@ textarea {
   padding: 4px 10px 10px;
   gap: 2px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 .sidebar-conversations .ant-conversations-creation {
@@ -265,6 +306,11 @@ textarea {
   max-width: 900px;
   margin: 0 auto;
   min-height: 0;
+  animation: pish-content-in var(--dur-enter) var(--ease-out) both;
+}
+
+.chat-subtitle-pending {
+  animation: pish-subtitle-pulse 1.6s ease-in-out infinite;
 }
 
 .history-more {
@@ -279,6 +325,11 @@ textarea {
   min-height: 0;
   padding: 24px;
   overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.chat-body .empty-wrap {
+  animation: pish-content-in var(--dur-enter) var(--ease-out) both;
 }
 
 .pish-bubble-list.ant-bubble-list {
@@ -293,6 +344,7 @@ textarea {
   height: 100%;
   max-height: none !important;
   padding: 12px 12px 4px;
+  scrollbar-gutter: stable;
 }
 
 .pish-bubble-list .ant-bubble-list-scroll-content {
@@ -445,13 +497,49 @@ textarea {
 
 /* ============================ Subagents ============================ */
 
-.subagent-back-btn.ant-btn {
+.header-back-btn.ant-btn {
   flex: none;
-  height: 38px;
-  padding-inline: 8px;
-  border-radius: 999px;
-  font-size: 13px;
-  font-weight: 550;
+  width: 36px !important;
+  height: 36px !important;
+  min-width: 36px !important;
+  padding: 0 !important;
+  border-color: var(--border) !important;
+  background: var(--surface) !important;
+  color: var(--text-secondary) !important;
+  box-shadow: var(--shadow-sm);
+  transition:
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out),
+    transform 150ms var(--ease-out);
+}
+
+.header-back-btn.ant-btn:hover {
+  border-color: var(--border-strong) !important;
+  background: var(--surface-2) !important;
+  color: var(--text) !important;
+}
+
+.header-back-btn.ant-btn:active {
+  transform: scale(0.96);
+}
+
+.header-back-btn.ant-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.header-back-btn .anticon {
+  font-size: 15px;
+}
+
+.header-divider {
+  flex: none;
+  width: 1px;
+  height: 22px;
+  margin-inline: 3px;
+  border-radius: 1px;
+  background: var(--border-strong);
 }
 
 .subagents-btn.ant-btn,
@@ -508,6 +596,7 @@ textarea {
   min-height: 0;
   padding: 16px 24px 28px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 .subagent-view-inner {
@@ -1576,14 +1665,12 @@ textarea {
 }
 
 @media (max-width: 640px) {
-  .header-entry-label,
-  .subagent-back-label {
+  .header-entry-label {
     display: none;
   }
 
   .subagents-btn.ant-btn,
-  .processes-btn.ant-btn,
-  .subagent-back-btn.ant-btn {
+  .processes-btn.ant-btn {
     width: 38px;
     min-width: 38px;
     padding-inline: 0;
@@ -1704,8 +1791,10 @@ textarea {
 .settings-body.ant-layout-content {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  padding: 14px 18px calc(24px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
   background: var(--app-bg);
 }
 
@@ -1725,7 +1814,7 @@ textarea {
 }
 
 @media (max-width: 760px) {
-  .settings-body.ant-layout-content {
+  .settings-shell {
     padding: 8px 10px calc(20px + var(--safe-bottom));
   }
 }
@@ -1756,15 +1845,17 @@ textarea {
   align-items: flex-start;
   gap: 18px;
   width: 100%;
+  height: 100%;
   max-width: 1120px;
   min-width: 0;
   margin: 0 auto;
+  padding: 14px 18px calc(24px + var(--safe-bottom));
+  overflow: hidden;
 }
 
 .settings-rail {
-  position: sticky;
-  top: 0;
   flex: 0 0 220px;
+  align-self: flex-start;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1772,6 +1863,7 @@ textarea {
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 
 .settings-rail-caption {
@@ -1792,6 +1884,10 @@ textarea {
   color: var(--text-secondary);
   text-align: left;
   cursor: pointer;
+  transition:
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out);
 }
 
 .settings-rail-item:hover {
@@ -1816,6 +1912,9 @@ textarea {
   background: var(--surface-2);
   color: var(--text-secondary);
   font-size: 14px;
+  transition:
+    background-color 150ms var(--ease-out),
+    color 150ms var(--ease-out);
 }
 
 .settings-rail-item.is-active .settings-rail-icon {
@@ -1844,6 +1943,12 @@ textarea {
 .settings-main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  padding: 0 4px 8px 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .settings-pane[hidden] {
@@ -2003,14 +2108,21 @@ textarea {
   .settings-shell {
     flex-direction: column;
     align-items: stretch;
+    gap: 10px;
   }
 
   .settings-rail {
-    position: static;
+    flex: none;
     flex-direction: row;
     flex-wrap: wrap;
     width: 100%;
     padding: 6px;
+  }
+
+  .settings-main {
+    flex: 1;
+    height: auto;
+    padding-right: 0;
   }
 
   .settings-rail-caption,
@@ -2059,5 +2171,336 @@ textarea {
   .settings-field-desc,
   .settings-field-key {
     overflow-wrap: anywhere;
+  }
+}
+
+/* ============================ Scroll stability ============================ */
+
+.search-results,
+.notifications-list,
+.cron-scroll,
+.queue-list,
+.todo-panel-list,
+.settings-unused-list,
+.process-log-output,
+.runtime-log-pre,
+.cron-job-script,
+.scroll-stable,
+.ant-drawer-body {
+  scrollbar-gutter: stable;
+}
+
+.cron-scroll {
+  overscroll-behavior: contain;
+}
+
+/* ============================ Skeletons & loading continuity ============================ */
+
+.ui-skeleton {
+  display: block;
+  position: relative;
+  flex: none;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--skeleton-base);
+}
+
+.ui-skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, var(--skeleton-sheen), transparent);
+  animation: pish-skeleton-sweep 1.5s ease-in-out infinite;
+}
+
+@keyframes pish-skeleton-sweep {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes pish-delayed-reveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.ui-delayed-reveal {
+  animation: pish-delayed-reveal 220ms var(--ease-out) 140ms both;
+}
+
+@keyframes pish-fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.ui-fade-in {
+  animation: pish-fade-up 220ms var(--ease-out) both;
+}
+
+@keyframes pish-content-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pish-subtitle-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.ui-chat-skeleton {
+  flex: 1;
+  width: 100%;
+  max-width: 900px;
+  min-height: 0;
+  margin: 0 auto;
+  padding: 20px 24px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
+}
+
+.ui-chat-skel-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding-block: 6px;
+}
+
+.ui-chat-skel-row.is-user {
+  justify-content: flex-end;
+  padding-inline-start: 12%;
+}
+
+.ui-chat-skel-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+
+.ui-chat-skel-bubble {
+  flex: 1 1 auto;
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.ui-chat-skel-bubble.is-user {
+  flex: 0 1 280px;
+  padding: 12px 16px;
+  border-radius: 18px;
+  background: var(--surface-2);
+}
+
+.ui-cards-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ui-skel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.ui-skel-field {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.ui-settings-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ui-skel-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.cron-list-skeleton {
+  padding: 0 12px 12px;
+}
+
+.cron-pane-skeleton {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 16px 16px;
+  overflow: hidden;
+}
+
+.runtime-log-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-height: 220px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--code-bg);
+}
+
+.runtime-log-skeleton .ui-skeleton {
+  background: rgba(226, 232, 240, 0.14);
+}
+
+.runtime-log-skeleton .ui-skeleton::after {
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent);
+}
+
+.page-fallback {
+  flex: 1;
+  min-height: 0;
+  padding: 18px;
+  overflow: hidden;
+}
+
+/* ============================ View transitions ============================ */
+
+:root[data-pish-nav] .desktop-sidebar {
+  view-transition-name: pish-sidebar;
+}
+
+:root[data-pish-nav] .chat-header {
+  view-transition-name: pish-header;
+}
+
+:root[data-pish-nav] .pish-main > .ant-layout-content {
+  view-transition-name: pish-content;
+}
+
+::view-transition-group(root) {
+  animation-duration: var(--dur-enter);
+}
+
+::view-transition-group(pish-sidebar),
+::view-transition-group(pish-header),
+::view-transition-group(pish-content) {
+  animation: none;
+}
+
+::view-transition-old(pish-header),
+::view-transition-new(pish-header),
+::view-transition-old(pish-sidebar),
+::view-transition-new(pish-sidebar) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(pish-content),
+::view-transition-new(pish-content) {
+  width: 100%;
+  height: 100%;
+  overflow: clip;
+  object-fit: none;
+  object-position: top left;
+}
+
+::view-transition-old(pish-content) {
+  animation: pish-vt-out var(--dur-exit) var(--ease-exit) both;
+}
+
+::view-transition-new(pish-content) {
+  animation: pish-vt-in var(--dur-enter) var(--ease-out) both;
+}
+
+:root[data-pish-nav='forward']::view-transition-old(pish-content) {
+  animation-name: pish-vt-forward-out;
+}
+
+:root[data-pish-nav='forward']::view-transition-new(pish-content) {
+  animation-name: pish-vt-forward-in;
+}
+
+:root[data-pish-nav='back']::view-transition-old(pish-content) {
+  animation-name: pish-vt-back-out;
+}
+
+:root[data-pish-nav='back']::view-transition-new(pish-content) {
+  animation-name: pish-vt-back-in;
+}
+
+@keyframes pish-vt-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes pish-vt-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes pish-vt-forward-out {
+  to {
+    opacity: 0;
+    transform: translate3d(-8px, 0, 0);
+  }
+}
+
+@keyframes pish-vt-forward-in {
+  from {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0);
+  }
+}
+
+@keyframes pish-vt-back-out {
+  to {
+    opacity: 0;
+    transform: translate3d(8px, 0, 0);
+  }
+}
+
+@keyframes pish-vt-back-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-10px, 0, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-delayed-reveal {
+    animation: none !important;
+  }
+
+  :root[data-pish-nav] .desktop-sidebar,
+  :root[data-pish-nav] .chat-header,
+  :root[data-pish-nav] .pish-main > .ant-layout-content {
+    view-transition-name: none;
   }
 }
