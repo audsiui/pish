@@ -9,6 +9,7 @@ import {
   useOptimistic,
   useRef,
   useState,
+  type UIEvent,
 } from 'react';
 import {
   Alert,
@@ -33,9 +34,10 @@ import {
 import type { ThemeConfig } from 'antd';
 import { Bubble, Sender, XProvider } from '@ant-design/x';
 import type { BubbleItemType, BubbleListProps } from '@ant-design/x';
-import { AnimatePresence, MotionConfig, motion } from 'motion/react';
+import { AnimatePresence, MotionConfig, animate, motion } from 'motion/react';
 import {
   ApartmentOutlined,
+  ArrowDownOutlined,
   ArrowLeftOutlined,
   BellOutlined,
   CheckCircleFilled,
@@ -44,6 +46,7 @@ import {
   CloseOutlined,
   CodeOutlined,
   FileOutlined,
+  HistoryOutlined,
   MenuOutlined,
   PaperClipOutlined,
   ReloadOutlined,
@@ -69,6 +72,7 @@ import { SubagentStrip } from './SubagentStrip';
 import { SubagentsDrawer } from './SubagentsDrawer';
 import { TodoPanel } from './TodoPanel';
 import {
+  EASE_OUT,
   FADE_IN_TRANSITION,
   FADE_OUT_TRANSITION,
   MotionFlex,
@@ -140,13 +144,111 @@ interface ChatBubblesProps {
   messages: ChatMessage[];
   bubbleRole: NonNullable<BubbleListProps['role']>;
   onClarifyAnswer: (clarifyId: string, values: string[]) => Promise<void>;
+  hasMore: boolean;
+  loadingHistory: boolean;
+  onLoadOlder: () => void;
+}
+
+function lastMessageSignature(messages: ChatMessage[]): string {
+  const last = messages[messages.length - 1];
+  if (!last) return '0';
+  if (last.role === 'assistant') {
+    let size = 0;
+    for (const part of last.parts) {
+      if ('text' in part) size += part.text.length;
+      else if (part.kind === 'tool') {
+        size += part.arguments.length + (part.attachments?.length ?? 0);
+      } else if (part.kind === 'clarify') {
+        size += (part.detail?.length ?? 0) + part.question.length;
+      }
+    }
+    return `${messages.length}:${last.id}:${last.state}:${last.parts.length}:${size}`;
+  }
+  return `${messages.length}:${last.id}:${last.role}:${last.text.length}`;
 }
 
 const ChatBubbles = memo(function ChatBubbles({
   messages,
   bubbleRole,
   onClarifyAnswer,
+  hasMore,
+  loadingHistory,
+  onLoadOlder,
 }: ChatBubblesProps) {
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const scrollAnimationRef = useRef<{ stop: () => void } | null>(null);
+  const scrollingToBottomRef = useRef(false);
+  const atBottomRef = useRef(true);
+  const lastSignatureRef = useRef(lastMessageSignature(messages));
+  const [atBottom, setAtBottom] = useState(true);
+  const [hasNew, setHasNew] = useState(false);
+  const contentSignature = useMemo(() => lastMessageSignature(messages), [messages]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (lastSignatureRef.current !== contentSignature) {
+      lastSignatureRef.current = contentSignature;
+      if (!atBottomRef.current) {
+        queueMicrotask(() => {
+          if (!cancelled) setHasNew(true);
+        });
+      }
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [contentSignature]);
+
+  useEffect(
+    () => () => {
+      scrollAnimationRef.current?.stop();
+    },
+    [],
+  );
+
+  const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+    const box = event.currentTarget;
+    const bottom =
+      box.scrollHeight <= box.clientHeight + 4 || box.scrollTop > -24;
+    if (scrollingToBottomRef.current) {
+      if (!bottom) return;
+      scrollingToBottomRef.current = false;
+    }
+    atBottomRef.current = bottom;
+    setAtBottom((previous) => (previous === bottom ? previous : bottom));
+    if (bottom) setHasNew(false);
+  };
+
+  const scrollToBottom = () => {
+    const box = shellRef.current?.querySelector<HTMLElement>(
+      '.ant-bubble-list-scroll-box',
+    );
+    if (!box) return;
+    scrollAnimationRef.current?.stop();
+    atBottomRef.current = true;
+    setAtBottom(true);
+    setHasNew(false);
+    const from = box.scrollTop;
+    if (Math.abs(from) <= 0.5) {
+      box.scrollTop = 0;
+      return;
+    }
+    scrollingToBottomRef.current = true;
+    scrollAnimationRef.current = animate(from, 0, {
+      duration: 0.3,
+      ease: EASE_OUT,
+      onUpdate: (value) => {
+        box.scrollTop = value;
+      },
+      onComplete: () => {
+        scrollingToBottomRef.current = false;
+        atBottomRef.current = true;
+        setAtBottom(true);
+        setHasNew(false);
+      },
+    });
+  };
+
   const items = useMemo<BubbleItemType[]>(
     () =>
       messages.map((item) => {
@@ -196,12 +298,64 @@ const ChatBubbles = memo(function ChatBubbles({
     [messages, onClarifyAnswer],
   );
   return (
-    <Bubble.List
-      className="pish-bubble-list"
-      autoScroll
-      items={items}
-      role={bubbleRole}
-    />
+    <div className="chat-bubbles-shell" ref={shellRef}>
+      <Bubble.List
+        className="pish-bubble-list"
+        autoScroll
+        items={items}
+        role={bubbleRole}
+        onScroll={handleScroll}
+      />
+      <AnimatePresence initial={false}>
+        {hasMore && (
+          <motion.div
+            key="history-more"
+            className="chat-history-more"
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6, transition: FADE_OUT_TRANSITION }}
+            transition={PANE_TRANSITION}
+          >
+            <Button
+              size="small"
+              shape="round"
+              icon={<HistoryOutlined />}
+              loading={loadingHistory}
+              onClick={onLoadOlder}
+            >
+              加载更早消息
+            </Button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+      <AnimatePresence initial={false}>
+        {!atBottom && (
+          <motion.button
+            type="button"
+            key="jump-bottom"
+            className={`chat-jump-bottom${hasNew ? ' has-new' : ''}`}
+            initial={{ opacity: 0, y: 10, scale: 0.94 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 8, scale: 0.95, transition: FADE_OUT_TRANSITION }}
+            transition={PANE_TRANSITION}
+            whileTap={{ scale: 0.94 }}
+            onClick={scrollToBottom}
+            aria-label={hasNew ? '有新内容，回到底部' : '回到底部'}
+          >
+            <ArrowDownOutlined />
+            <span>{hasNew ? '有新内容' : '回到底部'}</span>
+            {hasNew && (
+              <motion.span
+                className="chat-jump-dot"
+                aria-hidden="true"
+                animate={{ scale: [1, 1.45, 1], opacity: [1, 0.55, 1] }}
+                transition={{ duration: 1.4, repeat: Infinity, ease: 'easeInOut' }}
+              />
+            )}
+          </motion.button>
+        )}
+      </AnimatePresence>
+    </div>
   );
 });
 
@@ -399,6 +553,15 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     },
     [message],
   );
+  const loadOlderRef = useRef<() => void>(() => undefined);
+  const onLoadOlder = useCallback(() => {
+    loadOlderRef.current();
+  }, []);
+  useEffect(() => {
+    loadOlderRef.current = () => {
+      void handleLoadOlder();
+    };
+  });
   const openNotificationRef = useRef<(item: NotificationInfo) => void>(() => undefined);
   const pendingSidebarActionRef = useRef<(() => void) | null>(null);
   const pendingSubagentsActionRef = useRef<(() => void) | null>(null);
@@ -1384,7 +1547,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
   };
 
-  const handleLoadOlder = async () => {
+  async function handleLoadOlder() {
     if (!activeId || !detail?.hasMore || detail.nextBeforeSeq == null || loadingHistory) return;
     setLoadingHistory(true);
     const conversationId = activeId;
@@ -1410,7 +1573,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     } finally {
       setLoadingHistory(false);
     }
-  };
+  }
 
   const handleModelChange = async (model: string) => {
     if (!activeId) return;
@@ -2039,21 +2202,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     transition={FADE_IN_TRANSITION}
                   >
                     <TodoPanel key={detail.meta.id} todos={detail.todos} running={detail.running} />
-                    {detail.hasMore && (
-                      <Flex justify="center" className="history-more">
-                        <Button
-                          size="small"
-                          loading={loadingHistory}
-                          onClick={() => void handleLoadOlder()}
-                        >
-                          加载更早消息
-                        </Button>
-                      </Flex>
-                    )}
                     <ChatBubbles
                       messages={detail.messages}
                       bubbleRole={bubbleRole}
                       onClarifyAnswer={handleClarifyAnswer}
+                      hasMore={detail.hasMore}
+                      loadingHistory={loadingHistory}
+                      onLoadOlder={onLoadOlder}
                     />
                   </MotionFlex>
                 )}
@@ -2075,125 +2230,215 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               }
             }}
           >
-            <SubagentStrip
-              subagents={subagents}
-              onOpenAll={handleOpenSubagents}
-              onSelect={handleSelectSubagent}
-            />
-            <ProcessStrip
-              processes={processes}
-              onOpenAll={handleOpenProcesses}
-              onSelect={handleSelectProcessFromStrip}
-            />
-            {detail.paused && (
-              <Alert
-                className="paused-banner"
-                type="warning"
-                showIcon
-                title="队列已暂停"
-                description="上一回合未正常结束，请先丢弃未知回合后再继续。"
-                action={
-                  <Button
-                    size="small"
-                    danger
-                    loading={discarding}
-                    onClick={() => void handleDiscard()}
-                  >
-                    丢弃未知回合
-                  </Button>
-                }
-              />
-            )}
-            {detail.queue.length > 0 && (
-              <Card
-                size="small"
-                className="queue-strip"
-                title={
-                  <Space size={6}>
-                    <ClockCircleOutlined />
-                    <span>排队中（{detail.queue.length}）</span>
-                  </Space>
-                }
-                extra={
-                  <Button
-                    type="link"
-                    size="small"
-                    onClick={() => void handleClearQueue()}
-                  >
-                    清空
-                  </Button>
-                }
-                styles={{ body: { padding: '6px 12px' } }}
-              >
-                <Flex vertical gap={4} className="queue-list">
-                  {detail.queue.map((item, index) => (
-                    <Flex align="center" gap={8} className="queue-item" key={item.id}>
-                      <Avatar size={20} shape="square" style={{ fontSize: 11, flex: 'none' }}>
-                        {index + 1}
-                      </Avatar>
-                      <Typography.Text
-                        ellipsis
-                        className="queue-text"
-                        title={item.text}
-                        style={{ flex: 1, minWidth: 0, fontSize: 12.5 }}
-                      >
-                        {item.text}
-                      </Typography.Text>
-                      <Button
-                        type="text"
-                        size="small"
-                        icon={<CloseOutlined />}
-                        aria-label="取消排队"
-                        onClick={() => void handleRemoveQueueItem(item.id)}
-                      />
-                    </Flex>
-                  ))}
-                </Flex>
-              </Card>
-            )}
-            {(stagedAttachments.length > 0 || uploading > 0) && (
-              <Flex wrap="wrap" gap={6} className="composer-attachments">
-                {stagedAttachments.map((attachment) => (
-                  <Tag
-                    key={attachment.id}
-                    closable
-                    icon={attachment.kind === 'image' ? undefined : <FileOutlined />}
-                    onClose={() =>
-                      setStagedAttachments((prev) =>
-                        prev.filter((item) => item.id !== attachment.id),
-                      )
-                    }
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      margin: 0,
-                      maxWidth: 260,
-                      paddingBlock: 4,
+            <div className="composer-dock">
+              <AnimatePresence initial={false}>
+                {runningSubagentCount > 0 && (
+                  <motion.div
+                    key="subagent-strip"
+                    className="composer-dock-item"
+                    initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{
+                      opacity: 0,
+                      y: 8,
+                      scale: 0.98,
+                      transition: FADE_OUT_TRANSITION,
                     }}
+                    transition={PANE_TRANSITION}
                   >
-                    {attachment.kind === 'image' ? (
-                      <Image
-                        src={attachment.url}
-                        alt={attachment.name}
-                        width={22}
-                        height={22}
-                        preview={false}
-                        style={{ objectFit: 'cover', borderRadius: 4 }}
-                      />
-                    ) : null}
-                    <Typography.Text ellipsis style={{ maxWidth: 170, fontSize: 12 }}>
-                      {attachment.name}
-                    </Typography.Text>
-                  </Tag>
-                ))}
-                {uploading > 0 && (
-                  <Tag icon={<Spin size="small" />} style={{ margin: 0 }}>
-                    上传中（{uploading}）
-                  </Tag>
+                    <SubagentStrip
+                      subagents={subagents}
+                      onOpenAll={handleOpenSubagents}
+                      onSelect={handleSelectSubagent}
+                    />
+                  </motion.div>
                 )}
-              </Flex>
-            )}
+              </AnimatePresence>
+              <AnimatePresence initial={false}>
+                {runningProcessCount > 0 && (
+                  <motion.div
+                    key="process-strip"
+                    className="composer-dock-item"
+                    initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{
+                      opacity: 0,
+                      y: 8,
+                      scale: 0.98,
+                      transition: FADE_OUT_TRANSITION,
+                    }}
+                    transition={PANE_TRANSITION}
+                  >
+                    <ProcessStrip
+                      processes={processes}
+                      onOpenAll={handleOpenProcesses}
+                      onSelect={handleSelectProcessFromStrip}
+                    />
+                  </motion.div>
+                )}
+              </AnimatePresence>
+              <AnimatePresence initial={false}>
+                {detail.paused && (
+                  <motion.div
+                    key="paused-banner"
+                    className="composer-dock-item"
+                    initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{
+                      opacity: 0,
+                      y: 8,
+                      scale: 0.98,
+                      transition: FADE_OUT_TRANSITION,
+                    }}
+                    transition={PANE_TRANSITION}
+                  >
+                    <Alert
+                      className="paused-banner"
+                      type="warning"
+                      showIcon
+                      title="队列已暂停"
+                      description="上一回合未正常结束，请先丢弃未知回合后再继续。"
+                      action={
+                        <Button
+                          size="small"
+                          danger
+                          loading={discarding}
+                          onClick={() => void handleDiscard()}
+                        >
+                          丢弃未知回合
+                        </Button>
+                      }
+                    />
+                  </motion.div>
+                )}
+              </AnimatePresence>
+              <AnimatePresence initial={false}>
+                {detail.queue.length > 0 && (
+                  <motion.div
+                    key="queue-strip"
+                    className="composer-dock-item"
+                    initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{
+                      opacity: 0,
+                      y: 8,
+                      scale: 0.98,
+                      transition: FADE_OUT_TRANSITION,
+                    }}
+                    transition={PANE_TRANSITION}
+                  >
+                    <Card
+                      size="small"
+                      className="queue-strip"
+                      title={
+                        <Space size={6}>
+                          <ClockCircleOutlined />
+                          <span>排队中（{detail.queue.length}）</span>
+                        </Space>
+                      }
+                      extra={
+                        <Button
+                          type="link"
+                          size="small"
+                          onClick={() => void handleClearQueue()}
+                        >
+                          清空
+                        </Button>
+                      }
+                      styles={{ body: { padding: '6px 12px' } }}
+                    >
+                      <Flex vertical gap={4} className="queue-list">
+                        {detail.queue.map((item, index) => (
+                          <Flex align="center" gap={8} className="queue-item" key={item.id}>
+                            <Avatar
+                              size={20}
+                              shape="square"
+                              style={{ fontSize: 11, flex: 'none' }}
+                            >
+                              {index + 1}
+                            </Avatar>
+                            <Typography.Text
+                              ellipsis
+                              className="queue-text"
+                              title={item.text}
+                              style={{ flex: 1, minWidth: 0, fontSize: 12.5 }}
+                            >
+                              {item.text}
+                            </Typography.Text>
+                            <Button
+                              type="text"
+                              size="small"
+                              icon={<CloseOutlined />}
+                              aria-label="取消排队"
+                              onClick={() => void handleRemoveQueueItem(item.id)}
+                            />
+                          </Flex>
+                        ))}
+                      </Flex>
+                    </Card>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+              <AnimatePresence initial={false}>
+                {(stagedAttachments.length > 0 || uploading > 0) && (
+                  <motion.div
+                    key="composer-attachments"
+                    className="composer-dock-item"
+                    initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{
+                      opacity: 0,
+                      y: 8,
+                      scale: 0.98,
+                      transition: FADE_OUT_TRANSITION,
+                    }}
+                    transition={PANE_TRANSITION}
+                  >
+                    <Flex wrap="wrap" gap={6} className="composer-attachments">
+                      {stagedAttachments.map((attachment) => (
+                        <Tag
+                          key={attachment.id}
+                          closable
+                          icon={attachment.kind === 'image' ? undefined : <FileOutlined />}
+                          onClose={() =>
+                            setStagedAttachments((prev) =>
+                              prev.filter((item) => item.id !== attachment.id),
+                            )
+                          }
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            margin: 0,
+                            maxWidth: 260,
+                            paddingBlock: 4,
+                          }}
+                        >
+                          {attachment.kind === 'image' ? (
+                            <Image
+                              src={attachment.url}
+                              alt={attachment.name}
+                              width={22}
+                              height={22}
+                              preview={false}
+                              style={{ objectFit: 'cover', borderRadius: 4 }}
+                            />
+                          ) : null}
+                          <Typography.Text ellipsis style={{ maxWidth: 170, fontSize: 12 }}>
+                            {attachment.name}
+                          </Typography.Text>
+                        </Tag>
+                      ))}
+                      {uploading > 0 && (
+                        <Tag icon={<Spin size="small" />} style={{ margin: 0 }}>
+                          上传中（{uploading}）
+                        </Tag>
+                      )}
+                    </Flex>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
             <div className="composer-inner">
               <input
                 ref={fileInputRef}

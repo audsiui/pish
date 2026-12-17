@@ -112,11 +112,20 @@ function MarkdownImage(props: ComponentProps) {
   );
 }
 
+function MarkdownTable({ children }: ComponentProps) {
+  return (
+    <div className="md-table-wrap" tabIndex={0} role="group" aria-label="表格，可横向滚动">
+      <table>{children}</table>
+    </div>
+  );
+}
+
 const COMPONENTS = {
   pre: MarkdownPre,
   code: MarkdownCode,
   a: MarkdownLink,
   img: MarkdownImage,
+  table: MarkdownTable,
 };
 
 function StreamingTail({ content }: { content?: string }) {

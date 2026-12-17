@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
   Avatar,
@@ -22,6 +22,7 @@ import {
   CloseCircleOutlined,
   DeleteOutlined,
   FileSearchOutlined,
+  HistoryOutlined,
   InboxOutlined,
   LockOutlined,
   MessageOutlined,
@@ -451,6 +452,8 @@ export function CronView({
   const [runDetailError, setRunDetailError] = useState<string | null>(null);
   const [runDetailTargetId, setRunDetailTargetId] = useState<string | null>(null);
   const [runHistoryLoading, setRunHistoryLoading] = useState(false);
+  const loadOlderButtonRef = useRef<HTMLButtonElement | null>(null);
+  const pendingOlderScrollRef = useRef(false);
   const [sessionViewOpen, setSessionViewOpen] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const runRequestRef = useRef(0);
@@ -615,12 +618,24 @@ export function CronView({
           nextBeforeSeq: page.nextBeforeSeq,
         };
       });
+      if (page.messages.length > 0) pendingOlderScrollRef.current = true;
     } catch (error) {
       onErrorRef.current(errorText(error));
     } finally {
       setRunHistoryLoading(false);
     }
   };
+
+  useLayoutEffect(() => {
+    if (!pendingOlderScrollRef.current) return;
+    pendingOlderScrollRef.current = false;
+    const button = loadOlderButtonRef.current;
+    const container = button?.closest<HTMLElement>('.cron-scroll');
+    if (!button || !container) return;
+    const delta =
+      button.getBoundingClientRect().top - container.getBoundingClientRect().top;
+    container.scrollTop = Math.max(0, container.scrollTop + delta - 12);
+  }, [runDetail?.messages.length]);
 
   const refreshRuns = async () => {
     if (!selectedJobId) return;
@@ -970,16 +985,20 @@ export function CronView({
                 </PaneState>
               ) : (
                 <>
-                  <Transcript messages={runDetail.messages} />
                   {runDetail.hasMore && (
                     <Button
+                      ref={loadOlderButtonRef}
+                      className="history-more-btn"
                       size="small"
+                      shape="round"
+                      icon={<HistoryOutlined />}
                       loading={runHistoryLoading}
                       onClick={() => void loadOlderRunMessages()}
                     >
                       加载更早消息
                     </Button>
                   )}
+                  <Transcript messages={runDetail.messages} />
                 </>
               )}
             </MotionFlex>
@@ -1157,16 +1176,20 @@ export function CronView({
                 />
               ) : (
                 <>
-                  <Transcript messages={runDetail.messages} />
                   {runDetail.hasMore && (
                     <Button
+                      ref={loadOlderButtonRef}
+                      className="history-more-btn"
                       size="small"
+                      shape="round"
+                      icon={<HistoryOutlined />}
                       loading={runHistoryLoading}
                       onClick={() => void loadOlderRunMessages()}
                     >
                       加载更早消息
                     </Button>
                   )}
+                  <Transcript messages={runDetail.messages} />
                 </>
               )}
             </MotionFlex>

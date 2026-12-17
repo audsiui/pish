@@ -384,8 +384,87 @@ textarea {
   white-space: nowrap;
 }
 
-.history-more {
-  padding-top: 10px;
+.chat-bubbles-shell {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  width: 100%;
+}
+
+.chat-bubbles-shell > .pish-bubble-list.ant-bubble-list {
+  flex: 1;
+  min-height: 0;
+}
+
+.chat-history-more {
+  position: absolute;
+  top: 8px;
+  right: 0;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.chat-history-more .ant-btn {
+  pointer-events: auto;
+  border-color: var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-sm), 0 8px 20px rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(8px);
+}
+
+.chat-history-more .ant-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.chat-jump-bottom {
+  position: absolute;
+  bottom: 12px;
+  right: 14px;
+  z-index: 7;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 13px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-sm), 0 8px 22px rgba(15, 23, 42, 0.12);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.chat-jump-bottom:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.chat-jump-bottom:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.chat-jump-bottom.has-new {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.chat-jump-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 
 .center-state {
@@ -730,6 +809,11 @@ textarea {
   outline-offset: 1px;
 }
 
+.process-log-body {
+  position: relative;
+  min-width: 0;
+}
+
 .process-log-output {
   max-height: 320px;
   margin: 0;
@@ -746,13 +830,110 @@ textarea {
   tab-size: 2;
 }
 
+.process-follow-btn.ant-btn {
+  padding-inline: 6px;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.process-follow-btn.ant-btn.is-following {
+  color: var(--accent);
+}
+
+.process-log-jump {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.process-log-jump:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.process-log-jump:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.history-more-btn.ant-btn {
+  align-self: center;
+  margin-bottom: 4px;
+  border-color: var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-sm);
+}
+
+.history-more-btn.ant-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
 /* ============================ Composer ============================ */
 
 .composer-area.ant-layout-footer {
+  position: relative;
+  z-index: 25;
   flex: none;
   width: 100%;
   padding: 6px 10px calc(8px + var(--safe-bottom));
   background: var(--chat-bg);
+}
+
+.composer-dock {
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-height: min(54vh, 480px);
+  padding: 18px 12px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  background: linear-gradient(to top, var(--chat-bg) 72%, transparent);
+  pointer-events: none;
+}
+
+.composer-dock:empty {
+  display: none;
+}
+
+.composer-dock-item {
+  flex: none;
+  width: 100%;
+  max-width: 860px;
+  margin-inline: auto;
+  pointer-events: auto;
+}
+
+.composer-dock-item > .subagent-strip.ant-card,
+.composer-dock-item > .process-strip.ant-card,
+.composer-dock-item > .queue-strip.ant-card,
+.composer-dock-item > .paused-banner.ant-alert,
+.composer-dock-item > .composer-attachments {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
 }
 
 .composer-inner {
@@ -1023,10 +1204,17 @@ textarea {
 
 .md-table-wrap {
   margin: 8px 0 12px;
+  max-width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border);
   border-radius: 12px;
+  scrollbar-gutter: stable;
+}
+
+.md-table-wrap:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .md table {
@@ -1627,6 +1815,10 @@ textarea {
 
   .composer-area.ant-layout-footer {
     padding: 8px 24px 18px;
+  }
+
+  .composer-dock {
+    padding: 20px 24px 8px;
   }
 
   .composer-inner,

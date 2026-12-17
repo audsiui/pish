@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type UIEvent } from 'react';
 import {
   App as AntdApp,
   Avatar,
@@ -16,6 +16,7 @@ import {
   theme,
 } from 'antd';
 import {
+  ArrowDownOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
   CodeOutlined,
@@ -23,8 +24,11 @@ import {
   ReloadOutlined,
   SendOutlined,
   StopOutlined,
+  VerticalAlignBottomOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
+import { AnimatePresence, motion } from 'motion/react';
+import { FADE_OUT_TRANSITION, PANE_TRANSITION } from './motionUi';
 import { UiEmptyState } from './UiState';
 import { usePolling } from './usePolling';
 import { GatewayBackend } from './gatewayBackend';
@@ -80,6 +84,7 @@ export function ProcessesDrawer({
   const { message } = AntdApp.useApp();
   const [log, setLog] = useState<ProcessLogResult | null>(null);
   const [logLoading, setLogLoading] = useState(false);
+  const [followLog, setFollowLog] = useState(true);
   const [stdin, setStdin] = useState('');
   const [stdinClosed, setStdinClosed] = useState(false);
   const [actionBusy, setActionBusy] = useState<'write' | 'close' | 'kill' | null>(null);
@@ -93,6 +98,7 @@ export function ProcessesDrawer({
     setStdinClosed(false);
     setLog(null);
     setLogLoading(false);
+    setFollowLog(true);
   }
   useEffect(() => {
     onErrorRef.current = onError;
@@ -106,9 +112,35 @@ export function ProcessesDrawer({
   }, [open, conversationId, processes, selectedId, onSelect]);
 
   useEffect(() => {
+    if (!followLog) return;
     const node = logRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [log?.output]);
+  }, [log?.output, followLog]);
+
+  const scrollLogToBottom = () => {
+    const node = logRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  };
+
+  const resumeLogFollow = () => {
+    setFollowLog(true);
+    scrollLogToBottom();
+  };
+
+  const handleToggleFollow = () => {
+    if (followLog) {
+      setFollowLog(false);
+      return;
+    }
+    resumeLogFollow();
+  };
+
+  const handleLogScroll = (event: UIEvent<HTMLPreElement>) => {
+    const node = event.currentTarget;
+    const atBottom =
+      node.scrollHeight - node.scrollTop - node.clientHeight <= 24;
+    setFollowLog(atBottom);
+  };
 
   usePolling(
     async (signal, attempt) => {
@@ -320,11 +352,53 @@ export function ProcessesDrawer({
                           <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
                             {log?.truncated ? '输出日志（仅显示末尾部分）' : '输出日志'}
                           </Typography.Text>
-                          {logLoading && <Spin size="small" />}
+                          <Flex align="center" gap={6}>
+                            {logLoading && <Spin size="small" />}
+                            <Button
+                              size="small"
+                              type="text"
+                              className={`process-follow-btn${followLog ? ' is-following' : ''}`}
+                              icon={<VerticalAlignBottomOutlined />}
+                              aria-pressed={followLog}
+                              onClick={handleToggleFollow}
+                            >
+                              {followLog ? '跟随最新' : '已暂停跟随'}
+                            </Button>
+                          </Flex>
                         </Flex>
-                        <pre ref={logRef} className="process-log-output">
-                          {log?.output || (logLoading ? '正在读取输出…' : '暂无输出')}
-                        </pre>
+                        <div className="process-log-body">
+                          <pre
+                            ref={logRef}
+                            className="process-log-output"
+                            onScroll={handleLogScroll}
+                          >
+                            {log?.output || (logLoading ? '正在读取输出…' : '暂无输出')}
+                          </pre>
+                          <AnimatePresence initial={false}>
+                            {!followLog && !logLoading && log !== null && (
+                              <motion.button
+                                type="button"
+                                key="log-jump-bottom"
+                                className="process-log-jump"
+                                initial={{ opacity: 0, y: 6, scale: 0.96 }}
+                                animate={{ opacity: 1, y: 0, scale: 1 }}
+                                exit={{
+                                  opacity: 0,
+                                  y: 4,
+                                  scale: 0.96,
+                                  transition: FADE_OUT_TRANSITION,
+                                }}
+                                transition={PANE_TRANSITION}
+                                whileTap={{ scale: 0.95 }}
+                                onClick={resumeLogFollow}
+                                aria-label="回到最新输出"
+                              >
+                                <ArrowDownOutlined />
+                                <span>回到底部</span>
+                              </motion.button>
+                            )}
+                          </AnimatePresence>
+                        </div>
                         {running && (
                           <Flex vertical gap={6}>
                             {stdinClosed ? (
