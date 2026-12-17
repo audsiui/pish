@@ -862,10 +862,62 @@ pub(crate) fn restart_required(paths: &PishPaths, running: &Config) -> bool {
     }
 }
 
+/// Collect dotted paths of keys in the on-disk config that are absent from
+/// the current `Config` schema. Unknown keys are reported at their topmost
+/// unknown segment; map-valued schema nodes (the default object is empty,
+/// such as `pricing`) are opaque so user-defined entries are never flagged.
+fn collect_unused_keys(value: &Value, schema: &Value, prefix: &str, out: &mut Vec<String>) {
+    let (Value::Object(map), Value::Object(schema_map)) = (value, schema) else {
+        return;
+    };
+    for (key, child) in map {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match schema_map.get(key) {
+            None => out.push(path),
+            Some(schema_child) => {
+                if let Value::Object(schema_fields) = schema_child
+                    && !schema_fields.is_empty()
+                    && child.is_object()
+                {
+                    collect_unused_keys(child, schema_child, &path, out);
+                }
+            }
+        }
+    }
+}
+
+fn prune_unused_keys(root: &mut Value, schema: &Value) {
+    let (Value::Object(map), Value::Object(schema_map)) = (root, schema) else {
+        return;
+    };
+    map.retain(|key, child| {
+        let Some(schema_child) = schema_map.get(key) else {
+            return false;
+        };
+        if let (Value::Object(_), Value::Object(schema_fields)) = (&*child, schema_child)
+            && !schema_fields.is_empty()
+        {
+            prune_unused_keys(child, schema_child);
+        }
+        true
+    });
+}
+
 pub(crate) fn snapshot(paths: &PishPaths, running: &Config) -> Result<SettingsSnapshot> {
     let raw = Config::load_raw(paths)?;
     let raw_root = serde_json::to_value(&raw)?;
+    let disk_text = std::fs::read_to_string(&paths.config)
+        .with_context(|| format!("未找到配置文件 {}", paths.config.display()))?;
+    let disk_root: Value = serde_json::from_str(&disk_text)
+        .with_context(|| format!("解析配置文件失败: {}", paths.config.display()))?;
     let default_root = serde_json::to_value(Config::default())?;
+    let mut unused_keys = Vec::new();
+    collect_unused_keys(&disk_root, &default_root, "", &mut unused_keys);
+    unused_keys.sort();
     Ok(SettingsSnapshot {
         groups: GROUPS
             .iter()
@@ -878,6 +930,7 @@ pub(crate) fn snapshot(paths: &PishPaths, running: &Config) -> Result<SettingsSn
         fields: build_fields(&raw, &raw_root, &default_root)?,
         config_path: paths.config.display().to_string(),
         restart_required: restart_required(paths, running),
+        unused_keys,
     })
 }
 
@@ -1102,6 +1155,51 @@ pub(crate) fn update(
     let canonical =
         serde_json::to_value(&candidate).map_err(|err| SettingsError::Internal(err.into()))?;
     overlay_known(&mut root, canonical);
+    let rendered =
+        serde_json::to_string_pretty(&root).map_err(|err| SettingsError::Internal(err.into()))?;
+    crate::paths::write_private(&paths.config, rendered.as_bytes())
+        .with_context(|| format!("写入配置文件失败: {}", paths.config.display()))
+        .map_err(SettingsError::Internal)?;
+    snapshot(paths, running).map_err(SettingsError::Internal)
+}
+
+/// Remove every key the current `Config` schema does not know from
+/// config.json. The remaining document is validated before writing, so a
+/// broken config is reported instead of being rewritten.
+pub(crate) fn prune(
+    paths: &PishPaths,
+    running: &Config,
+) -> std::result::Result<SettingsSnapshot, SettingsError> {
+    let _guard = SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let raw_text = std::fs::read_to_string(&paths.config)
+        .map_err(|err| SettingsError::Invalid(format!("读取配置文件失败: {err:#}")))?;
+    let mut root: Value = serde_json::from_str(&raw_text).map_err(|err| {
+        SettingsError::Invalid(format!(
+            "解析配置文件失败: {}: {err}",
+            paths.config.display()
+        ))
+    })?;
+    if !root.is_object() {
+        return Err(SettingsError::Invalid(format!(
+            "配置文件必须是 JSON 对象: {}",
+            paths.config.display()
+        )));
+    }
+    let default_root = serde_json::to_value(Config::default())
+        .map_err(|err| SettingsError::Internal(err.into()))?;
+    let mut unused_keys = Vec::new();
+    collect_unused_keys(&root, &default_root, "", &mut unused_keys);
+    if unused_keys.is_empty() {
+        return snapshot(paths, running).map_err(SettingsError::Internal);
+    }
+    prune_unused_keys(&mut root, &default_root);
+    let candidate: Config = serde_json::from_value(root.clone())
+        .map_err(|err| SettingsError::Invalid(format!("{err}")))?;
+    candidate
+        .validate_for_start(paths)
+        .map_err(|err| SettingsError::Invalid(format!("{err:#}")))?;
     let rendered =
         serde_json::to_string_pretty(&root).map_err(|err| SettingsError::Internal(err.into()))?;
     crate::paths::write_private(&paths.config, rendered.as_bytes())

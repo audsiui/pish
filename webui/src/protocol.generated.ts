@@ -880,6 +880,11 @@ export interface SettingsSnapshot {
   fields: SettingsField[];
   groups: SettingsGroup[];
   restartRequired: boolean;
+  /**
+   * Dot paths present in config.json that this version's `Config` no longer
+   * knows; `settings.prune` removes them.
+   */
+  unusedKeys: string[];
 }
 export interface SettingsUpdateParams {
   /**

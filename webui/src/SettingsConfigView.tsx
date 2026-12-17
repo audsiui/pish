@@ -237,7 +237,7 @@ export function SettingsConfigView({
   backend: GatewayBackend;
   onOpenRuntime: () => void;
 }) {
-  const { message } = AntdApp.useApp();
+  const { message, modal } = AntdApp.useApp();
   const { token } = theme.useToken();
   const [search, setSearch] = useState('');
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
@@ -247,6 +247,7 @@ export function SettingsConfigView({
   const [clearSecrets, setClearSecrets] = useState<string[]>([]);
   const [pricingDraft, setPricingDraft] = useState<SettingsPricingEntry[] | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pruning, setPruning] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [models, setModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -455,6 +456,46 @@ export function SettingsConfigView({
     setSaveError(null);
   };
 
+  const handlePruneUnused = () => {
+    if (!settings || pruning) return;
+    const keys = settings.unusedKeys;
+    if (keys.length === 0) return;
+    modal.confirm({
+      title: '清空无用配置项',
+      content: (
+        <Flex vertical gap={8}>
+          <Typography.Text>
+            以下 {keys.length} 项当前版本已不再读取，将从 config.json 中删除：
+          </Typography.Text>
+          <div className="settings-unused-list">
+            {keys.map((key) => (
+              <Typography.Text key={key} code style={{ fontSize: 11.5 }}>
+                {key}
+              </Typography.Text>
+            ))}
+          </div>
+        </Flex>
+      ),
+      okText: '清空',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      centered: true,
+      onOk: async () => {
+        setPruning(true);
+        try {
+          const next = await backend.pruneSettings();
+          if (disposedRef.current) return;
+          setSettings(next);
+          message.success('已清空无用配置项');
+        } catch (error) {
+          message.error(`清空失败：${describeError(error)}`);
+        } finally {
+          if (!disposedRef.current) setPruning(false);
+        }
+      },
+    });
+  };
+
   const scrollToGroup = (id: string) => {
     document
       .getElementById(`settings-group-${id}`)
@@ -657,6 +698,33 @@ export function SettingsConfigView({
           action={
             <Button size="small" onClick={onOpenRuntime}>
               前往运行与维护
+            </Button>
+          }
+        />
+      )}
+
+      {settings && settings.unusedKeys.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          title={`发现 ${settings.unusedKeys.length} 个无用配置项`}
+          description={
+            <Flex vertical gap={6}>
+              <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+                这些配置项来自旧版本，当前版本已不再读取；清理后会从 config.json 中删除。
+              </Typography.Text>
+              <div className="settings-unused-list">
+                {settings.unusedKeys.map((key) => (
+                  <Typography.Text key={key} code style={{ fontSize: 11.5 }}>
+                    {key}
+                  </Typography.Text>
+                ))}
+              </div>
+            </Flex>
+          }
+          action={
+            <Button size="small" danger loading={pruning} onClick={handlePruneUnused}>
+              清空无用配置项
             </Button>
           }
         />

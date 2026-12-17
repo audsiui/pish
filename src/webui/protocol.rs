@@ -1146,6 +1146,9 @@ pub struct SettingsSnapshot {
     pub fields: Vec<SettingsField>,
     pub config_path: String,
     pub restart_required: bool,
+    /// Dot paths present in config.json that this version's `Config` no longer
+    /// knows; `settings.prune` removes them.
+    pub unused_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

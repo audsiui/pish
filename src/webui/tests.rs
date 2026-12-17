@@ -1162,6 +1162,72 @@ async fn webui_settings_update_creates_missing_nested_memory_embedding() {
 }
 
 #[tokio::test]
+async fn webui_settings_lists_and_prunes_unused_config_keys() {
+    let dir = temp_webui_dir("settings-prune");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    state.config.save(&state.paths).unwrap();
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state.paths.config).unwrap()).unwrap();
+    let root = raw.as_object_mut().unwrap();
+    root.insert(
+        "legacy_feature".into(),
+        serde_json::json!({"enabled": true}),
+    );
+    root["cron"]
+        .as_object_mut()
+        .unwrap()
+        .insert("allow_agent_scheduling".into(), serde_json::json!(false));
+    root["telegram"]
+        .as_object_mut()
+        .unwrap()
+        .insert("legacy_token".into(), serde_json::json!("old"));
+    root["pricing"] = serde_json::json!({
+        "gpt-x": {
+            "input_per_million": 1.0,
+            "output_per_million": 2.0,
+            "cached_input_per_million": 0.5
+        }
+    });
+    std::fs::write(
+        &state.paths.config,
+        serde_json::to_string_pretty(&raw).unwrap(),
+    )
+    .unwrap();
+    let mut conn = gateway::ConnState::default();
+
+    let snapshot =
+        gateway::handle_request(&state, &mut conn, "settings.get", serde_json::json!({}))
+            .await
+            .unwrap();
+    assert_eq!(
+        snapshot["unusedKeys"],
+        serde_json::json!([
+            "cron.allow_agent_scheduling",
+            "legacy_feature",
+            "telegram.legacy_token"
+        ])
+    );
+
+    let pruned =
+        gateway::handle_request(&state, &mut conn, "settings.prune", serde_json::json!({}))
+            .await
+            .unwrap();
+    assert_eq!(pruned["unusedKeys"], serde_json::json!([]));
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state.paths.config).unwrap()).unwrap();
+    assert!(after.get("legacy_feature").is_none());
+    assert!(after["cron"].get("allow_agent_scheduling").is_none());
+    assert!(after["telegram"].get("legacy_token").is_none());
+    assert!(after["cron"].is_object());
+    assert!(after["telegram"].is_object());
+    assert!(after["pricing"].get("gpt-x").is_some());
+    assert!(after.get("model").is_some());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn webui_memory_and_entry_management_roundtrip() {
     let dir = temp_webui_dir("memory-manage");
     let (state, _trigger_rx) = test_webui_state(&dir).await;

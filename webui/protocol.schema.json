@@ -3557,13 +3557,21 @@
         },
         "restartRequired": {
           "type": "boolean"
+        },
+        "unusedKeys": {
+          "description": "Dot paths present in config.json that this version's `Config` no longer\nknows; `settings.prune` removes them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
         "groups",
         "fields",
         "configPath",
-        "restartRequired"
+        "restartRequired",
+        "unusedKeys"
       ]
     },
     "SettingsUpdateParams": {

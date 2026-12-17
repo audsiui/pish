@@ -63,6 +63,7 @@ const ASYNC_METHODS: &[&str] = &[
     "runtime.update.check",
     "settings.get",
     "settings.update",
+    "settings.prune",
     "memory.get",
     "memory.save",
     "memory.entry.get",
@@ -116,6 +117,7 @@ const METHODS: &[&str] = &[
     "notifications.mark_all_read",
     "settings.get",
     "settings.update",
+    "settings.prune",
     "memory.get",
     "memory.save",
     "memory.entry.get",
@@ -538,6 +540,7 @@ pub(crate) async fn handle_request(
         "notifications.mark_all_read" => mark_all_notifications_read(state).await,
         "settings.get" => settings_get(state).await,
         "settings.update" => settings_update(state, params).await,
+        "settings.prune" => settings_prune(state).await,
         "memory.get" => memory_get(state).await,
         "memory.save" => memory_save(state, params).await,
         "memory.entry.get" => memory_entry_get(state, params).await,
@@ -1290,6 +1293,21 @@ async fn settings_update(state: &Arc<AppState>, params: Value) -> Result<Value, 
             state.webui.invalidate_models();
             to_json(snapshot)
         }
+        Err(crate::webui::ops::SettingsError::Invalid(message)) => {
+            Err(gateway_error("invalid_params", message))
+        }
+        Err(crate::webui::ops::SettingsError::Internal(err)) => Err(internal_error(err)),
+    }
+}
+
+async fn settings_prune(state: &Arc<AppState>) -> Result<Value, GatewayError> {
+    let paths = state.paths.clone();
+    let config = state.config.clone();
+    let result = tokio::task::spawn_blocking(move || crate::webui::ops::prune(&paths, &config))
+        .await
+        .map_err(|err| gateway_error("settings_failed", err.to_string()))?;
+    match result {
+        Ok(snapshot) => to_json(snapshot),
         Err(crate::webui::ops::SettingsError::Invalid(message)) => {
             Err(gateway_error("invalid_params", message))
         }
