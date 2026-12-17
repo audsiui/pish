@@ -25,6 +25,7 @@ import {
 import type { GatewayBackend } from './gatewayBackend';
 import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiEmptyState, UiSettingsSkeleton } from './UiState';
+import { useUnsavedChangesGuard } from './unsavedGuard';
 import type {
   SettingsField,
   SettingsGroup,
@@ -392,6 +393,28 @@ export function SettingsConfigView({
 
   const pendingCount =
     Object.keys(draft).length + clearSecrets.length + (pricingDirty ? 1 : 0);
+
+  useUnsavedChangesGuard(pendingCount > 0);
+
+  const requestReloadAll = () => {
+    if (pendingCount > 0) {
+      modal.confirm({
+        title: '重新读取配置？',
+        content: '重新读取会放弃尚未保存的配置修改。',
+        okText: '重新读取',
+        cancelText: '继续编辑',
+        centered: true,
+        zIndex: 1200,
+        onOk: () => {
+          void loadSettings();
+          void loadModels(true);
+        },
+      });
+      return;
+    }
+    void loadSettings();
+    void loadModels(true);
+  };
 
   const handleSave = async () => {
     if (!settings || saving || pendingCount === 0) return;
@@ -791,10 +814,7 @@ export function SettingsConfigView({
                     icon={<ReloadOutlined />}
                     loading={settingsLoading || modelsLoading}
                     aria-label="刷新全部"
-                    onClick={() => {
-                      void loadSettings();
-                      void loadModels(true);
-                    }}
+                    onClick={requestReloadAll}
                   />
                 </Tooltip>
                 <Button

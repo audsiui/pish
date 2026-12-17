@@ -38,15 +38,19 @@ import {
   ApartmentOutlined,
   ArrowLeftOutlined,
   BellOutlined,
+  CheckCircleFilled,
   ClockCircleOutlined,
+  CloseCircleOutlined,
   CloseOutlined,
   CodeOutlined,
   FileOutlined,
   MenuOutlined,
   PaperClipOutlined,
+  ReloadOutlined,
   SendOutlined,
   SettingOutlined,
   StopOutlined,
+  SyncOutlined,
 } from '@ant-design/icons';
 import zhCN from 'antd/locale/zh_CN';
 import zhCNX from '@ant-design/x/locale/zh_CN';
@@ -68,12 +72,19 @@ import {
   FADE_IN_TRANSITION,
   FADE_OUT_TRANSITION,
   MotionFlex,
+  PANE_TRANSITION,
 } from './motionUi';
-import { UiCardsSkeleton, UiChatSkeleton, UiLoadingState } from './UiState';
+import {
+  UiCardsSkeleton,
+  UiChatSkeleton,
+  UiEmptyState,
+  UiLoadingState,
+} from './UiState';
 import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
 import { applyConversationEvent } from './conversationState';
-import { GatewayBackend } from './gatewayBackend';
+import { GatewayBackend, type GatewayConnectionStatus } from './gatewayBackend';
 import { LoginView } from './LoginView';
+import { hasUnsavedChanges } from './unsavedGuard';
 import type {
   AttachmentInfo,
   ChatMessage,
@@ -323,6 +334,15 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [activeId, setActiveId] = useState<string | null>(null);
   const [view, setView] = useState<'chat' | 'cron' | 'settings'>('chat');
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
+  const [detailError, setDetailError] = useState<{
+    conversationId: string;
+    message: string;
+  } | null>(null);
+  const [detailRetryToken, setDetailRetryToken] = useState(0);
+  const [connectionStatus, setConnectionStatus] = useState<GatewayConnectionStatus>(() =>
+    backend.getConnectionStatus(),
+  );
+  const [connectionRecovered, setConnectionRecovered] = useState(false);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [models, setModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -383,6 +403,73 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const pendingSidebarActionRef = useRef<(() => void) | null>(null);
   const pendingSubagentsActionRef = useRef<(() => void) | null>(null);
   const pendingNotificationsActionRef = useRef<(() => void) | null>(null);
+
+  const confirmDiscard = (action: () => void, title = '放弃未保存的修改？') => {
+    if (!hasUnsavedChanges()) {
+      action();
+      return;
+    }
+    modal.confirm({
+      title,
+      content: '离开后，尚未保存的修改将会丢失。',
+      okText: '放弃修改',
+      cancelText: '继续编辑',
+      okButtonProps: { danger: true },
+      centered: true,
+      zIndex: 1200,
+      onOk: action,
+    });
+  };
+
+  useEffect(() => {
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!hasUnsavedChanges()) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, []);
+
+  useEffect(() => {
+    let recovering = false;
+    let recoverTimer: number | null = null;
+    const clearRecoverTimer = () => {
+      if (recoverTimer !== null) {
+        window.clearTimeout(recoverTimer);
+        recoverTimer = null;
+      }
+    };
+    const unsubscribe = backend.onConnectionStatusChange((status) => {
+      setConnectionStatus(status);
+      if (status === 'reconnecting') {
+        recovering = true;
+        clearRecoverTimer();
+        setConnectionRecovered(false);
+        return;
+      }
+      if (status === 'connected') {
+        if (!recovering) return;
+        recovering = false;
+        setConnectionRecovered(true);
+        clearRecoverTimer();
+        recoverTimer = window.setTimeout(() => {
+          recoverTimer = null;
+          setConnectionRecovered(false);
+        }, 1800);
+        return;
+      }
+      if (status === 'disconnected') {
+        recovering = false;
+        clearRecoverTimer();
+        setConnectionRecovered(false);
+      }
+    });
+    return () => {
+      unsubscribe();
+      clearRecoverTimer();
+    };
+  }, []);
 
   useEffect(() => {
     activeIdRef.current = activeId;
@@ -556,14 +643,21 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleNotificationOpen = (item: NotificationInfo) => {
-    runAfterDrawerCloses(
-      notificationsOpen,
-      setNotificationsOpen,
-      pendingNotificationsActionRef,
-      () => {
-        void openNotificationTarget(item);
-      },
-    );
+    const openIt = () => {
+      runAfterDrawerCloses(
+        notificationsOpen,
+        setNotificationsOpen,
+        pendingNotificationsActionRef,
+        () => {
+          void openNotificationTarget(item);
+        },
+      );
+    };
+    const navigates =
+      Boolean(item.sourceSessionId) ||
+      (item.kind.startsWith('cron_') && Boolean(item.sourceRunId));
+    if (navigates) confirmDiscard(openIt);
+    else openIt();
   };
 
   useEffect(() => {
@@ -576,6 +670,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     backend.setAuthLostHandler(() => {
       if (!disposed) {
         setBooted(false);
+        setDetailError(null);
         setAuthState('login');
       }
     });
@@ -761,26 +856,33 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
 
   useEffect(() => {
     if (authState !== 'ready' || !activeId) return;
+    const conversationId = activeId;
     let disposed = false;
     let unsubscribe: () => void = () => undefined;
     void (async () => {
       try {
-        const loaded = await backend.getConversation(activeId);
+        const loaded = await backend.getConversation(conversationId);
         if (disposed) {
-          backend.releaseConversation(activeId);
+          backend.releaseConversation(conversationId);
           return;
         }
         setDetail(loaded);
-        unsubscribe = backend.subscribe(activeId, (event) => {
+        setDetailError(null);
+        unsubscribe = backend.subscribe(conversationId, (event) => {
           if (disposed) return;
           setDetail((prev) =>
-            prev && prev.meta.id === activeId ? applyConversationEvent(prev, event) : prev,
+            prev && prev.meta.id === conversationId ? applyConversationEvent(prev, event) : prev,
           );
         });
       } catch (error) {
         if (!disposed) {
           setDetail(null);
-          message.error(errorText(error));
+          setDetailError({
+            conversationId,
+            message: isNotFoundError(error)
+              ? '该会话不存在或已被删除，请从会话列表选择其他会话或新建会话。'
+              : errorText(error),
+          });
         }
       }
     })();
@@ -788,7 +890,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       disposed = true;
       unsubscribe();
     };
-  }, [authState, activeId, message]);
+  }, [authState, activeId, detailRetryToken]);
 
   usePolling(
     async (signal) => {
@@ -991,6 +1093,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     setActiveId(null);
     setView('chat');
     setDetail(null);
+    setDetailError(null);
     setConversations([]);
     setConversationsHasMore(false);
     setNotifications([]);
@@ -1031,7 +1134,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setSubagentsOpen(false);
       setProcessesOpen(false);
       setSelectedProcessId(null);
-      if (id === activeId) return;
+      if (id === activeId) {
+        if (detailError?.conversationId === id) {
+          setDetailError(null);
+          setDetailRetryToken((value) => value + 1);
+        }
+        return;
+      }
+      setDetailError(null);
       setProcesses([]);
       setInput('');
       setStagedAttachments([]);
@@ -1041,7 +1151,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setDetail(null);
       setActiveId(id);
     };
-    runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, apply);
+    confirmDiscard(() =>
+      runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, apply),
+    );
   };
 
   const handleNewConversation = () => {
@@ -1064,15 +1176,18 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setSettingsOpen(false);
         setSidebarOpen(false);
         setDetail(null);
+        setDetailError(null);
         setActiveId(meta.id);
         setBooted(true);
       } catch (error) {
         message.error(errorText(error));
       }
     };
-    runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, () => {
-      void createAndSwitch();
-    });
+    confirmDiscard(() =>
+      runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, () => {
+        void createAndSwitch();
+      }),
+    );
   };
 
   const handleSearchHit = (hit: SearchHit) => {
@@ -1098,10 +1213,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setUploading(0);
         setSettingsOpen(false);
         setDetail(null);
+        setDetailError(null);
         setActiveId(hit.sessionId);
       }
     };
-    runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, apply);
+    confirmDiscard(() =>
+      runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, apply),
+    );
   };
 
   const confirmDelete = (conversation: ConversationMeta) => {
@@ -1345,19 +1463,21 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleSelectView = (nextView: 'chat' | 'cron' | 'settings') => {
-    runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, () => {
-      if (nextView !== view) setView(nextView);
-      setSidebarOpen(false);
-      setSubagentsOpen(false);
-      setProcessesOpen(false);
-      if (nextView !== 'chat') {
-        setSettingsOpen(false);
-        setSelectedSubagentId(null);
-        setSubagentDetail(null);
-        setSubagentError(null);
-        setSelectedProcessId(null);
-      }
-    });
+    confirmDiscard(() =>
+      runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, () => {
+        if (nextView !== view) setView(nextView);
+        setSidebarOpen(false);
+        setSubagentsOpen(false);
+        setProcessesOpen(false);
+        if (nextView !== 'chat') {
+          setSettingsOpen(false);
+          setSelectedSubagentId(null);
+          setSubagentDetail(null);
+          setSubagentError(null);
+          setSelectedProcessId(null);
+        }
+      }),
+    );
   };
 
   const handleOpenSubagents = () => {
@@ -1383,15 +1503,17 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleSelectSubagent = (subagent: SubagentInfo) => {
-    runAfterDrawerCloses(subagentsOpen, setSubagentsOpen, pendingSubagentsActionRef, () => {
-      setView('chat');
-      setSelectedSubagentId(subagent.subagentId);
-      setSubagentDetail(null);
-      setSubagentError(null);
-      setSubagentLoading(true);
-      setSubagentsOpen(false);
+    confirmDiscard(() => {
+      runAfterDrawerCloses(subagentsOpen, setSubagentsOpen, pendingSubagentsActionRef, () => {
+        setView('chat');
+        setSelectedSubagentId(subagent.subagentId);
+        setSubagentDetail(null);
+        setSubagentError(null);
+        setSubagentLoading(true);
+        setSubagentsOpen(false);
+        setSidebarOpen(false);
+      });
     });
-    setSidebarOpen(false);
   };
 
   const handleBackToParent = () => {
@@ -1456,6 +1578,16 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     null;
   const activeConversationMeta =
     conversations.find((item) => item.id === activeId) ?? null;
+  const activeDetailError =
+    activeId && detailError?.conversationId === activeId ? detailError.message : null;
+  const connectionNotice =
+    authState === 'ready'
+      ? connectionStatus === 'reconnecting'
+        ? 'reconnecting'
+        : connectionStatus === 'connected' && connectionRecovered
+          ? 'recovered'
+          : null
+      : null;
   const headerBackLabel =
     view === 'settings' ? '返回会话' : viewingSubagent ? '返回父会话' : null;
   const handleHeaderBack = () => {
@@ -1608,6 +1740,20 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     {detail.paused ? ' · 队列已暂停' : detail.running ? ' · 运行中' : ''}
                   </Typography.Text>
                 </>
+              ) : activeId && activeDetailError ? (
+                <>
+                  <Typography.Title
+                    level={5}
+                    className="chat-title"
+                    ellipsis
+                    style={{ margin: 0 }}
+                  >
+                    {activeConversationMeta?.title || '新会话'}
+                  </Typography.Title>
+                  <Typography.Text type="danger" ellipsis style={{ fontSize: 11.5 }}>
+                    加载失败
+                  </Typography.Text>
+                </>
               ) : activeId ? (
                 <>
                   <Typography.Title
@@ -1741,6 +1887,41 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               )}
             </Space>
           </Flex>
+          <AnimatePresence initial={false} mode="wait">
+            {connectionNotice && (
+              <motion.div
+                key={connectionNotice}
+                className={`connection-pill${
+                  connectionNotice === 'recovered' ? ' is-recovered' : ''
+                }`}
+                role="status"
+                aria-live="polite"
+                initial={{ opacity: 0, y: -8, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -6, scale: 0.97, transition: FADE_OUT_TRANSITION }}
+                transition={PANE_TRANSITION}
+              >
+                {connectionNotice === 'reconnecting' ? (
+                  <>
+                    <motion.span
+                      className="connection-pill-icon"
+                      animate={{ rotate: 360 }}
+                      transition={{ repeat: Infinity, duration: 1.1, ease: 'linear' }}
+                      aria-hidden="true"
+                    >
+                      <SyncOutlined />
+                    </motion.span>
+                    <span>连接中断，正在重连…</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircleFilled className="connection-pill-icon" aria-hidden="true" />
+                    <span>已重新连接</span>
+                  </>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
         </Layout.Header>
 
         <Layout.Content className="pish-content">
@@ -1789,7 +1970,39 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     loadingOlder={subagentHistoryLoading}
                   />
                 ) : !detail ? (
-                  activeId || !booted ? (
+                  activeId && activeDetailError ? (
+                    <MotionFlex
+                      flex={1}
+                      align="center"
+                      justify="center"
+                      className="empty-wrap"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      transition={FADE_IN_TRANSITION}
+                    >
+                      <UiEmptyState
+                        tone="danger"
+                        icon={<CloseCircleOutlined />}
+                        title="会话加载失败"
+                        description={activeDetailError}
+                        actions={
+                          <>
+                            <Button
+                              type="primary"
+                              icon={<ReloadOutlined />}
+                              onClick={() => {
+                                setDetailError(null);
+                                setDetailRetryToken((value) => value + 1);
+                              }}
+                            >
+                              重新加载
+                            </Button>
+                            <Button onClick={() => handleNewConversation()}>新建会话</Button>
+                          </>
+                        }
+                      />
+                    </MotionFlex>
+                  ) : activeId || !booted ? (
                     <UiChatSkeleton />
                   ) : (
                     <MotionFlex

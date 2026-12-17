@@ -23,6 +23,7 @@ import {
 import type { GatewayBackend } from './gatewayBackend';
 import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState, UiLoadingState } from './UiState';
+import { useUnsavedChangesGuard } from './unsavedGuard';
 import type { PresetMessageInfo, PresetsListResult } from './types';
 
 interface PairDraft {
@@ -45,6 +46,12 @@ function pairsFromMessages(messages: PresetMessageInfo[]): PairDraft[] {
     });
   }
   return pairs.length > 0 ? pairs : [{ user: '', assistant: '', reasoning: '' }];
+}
+
+function pairsSignature(pairs: PairDraft[]): string {
+  return pairs
+    .map((pair) => `${pair.user}\u0000${pair.assistant}\u0000${pair.reasoning}`)
+    .join('\u0001');
 }
 
 function messagesFromPairs(pairs: PairDraft[]): PresetMessageInfo[] {
@@ -76,6 +83,10 @@ export function PresetsSettingsView({
   );
   const [nameDraft, setNameDraft] = useState('');
   const [pairs, setPairs] = useState<PairDraft[]>([]);
+  const [editorBaseline, setEditorBaseline] = useState<{
+    name: string;
+    pairs: string;
+  } | null>(null);
   const [editorLoading, setEditorLoading] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
@@ -112,9 +123,11 @@ export function PresetsSettingsView({
   }, [backend]);
 
   const openCreate = () => {
+    const initialPairs = [{ user: '', assistant: '', reasoning: '' }];
     setEditor({ mode: 'create' });
     setNameDraft('');
-    setPairs([{ user: '', assistant: '', reasoning: '' }]);
+    setPairs(initialPairs);
+    setEditorBaseline({ name: '', pairs: pairsSignature(initialPairs) });
     setEditorError(null);
   };
 
@@ -122,12 +135,15 @@ export function PresetsSettingsView({
     setEditor({ mode: 'edit', name });
     setNameDraft(name);
     setPairs([]);
+    setEditorBaseline(null);
     setEditorError(null);
     setEditorLoading(true);
     try {
       const detail = await backend.getPreset(name);
       if (disposedRef.current) return;
-      setPairs(pairsFromMessages(detail.messages));
+      const loadedPairs = pairsFromMessages(detail.messages);
+      setPairs(loadedPairs);
+      setEditorBaseline({ name, pairs: pairsSignature(loadedPairs) });
     } catch (err) {
       if (!disposedRef.current) setEditorError(describeError(err));
     } finally {
@@ -157,6 +173,7 @@ export function PresetsSettingsView({
       if (disposedRef.current) return;
       setData(next);
       setEditor(null);
+      setEditorBaseline(null);
       message.success('预设已保存');
     } catch (err) {
       if (!disposedRef.current) setEditorError(describeError(err));
@@ -202,6 +219,36 @@ export function PresetsSettingsView({
     setPairs((prev) =>
       prev.map((pair, current) => (current === index ? { ...pair, ...patch } : pair)),
     );
+  };
+
+  const editorDirty =
+    editor !== null &&
+    !editorLoading &&
+    editorBaseline !== null &&
+    (nameDraft !== editorBaseline.name || pairsSignature(pairs) !== editorBaseline.pairs);
+
+  useUnsavedChangesGuard(editorDirty);
+
+  const requestCloseEditor = () => {
+    if (editorSaving) return;
+    if (!editorDirty) {
+      setEditor(null);
+      setEditorBaseline(null);
+      return;
+    }
+    modal.confirm({
+      title: '放弃未保存的人格预设？',
+      content: '当前人格预设的修改尚未保存，关闭后将丢失。',
+      okText: '放弃修改',
+      cancelText: '继续编辑',
+      okButtonProps: { danger: true },
+      centered: true,
+      zIndex: 1200,
+      onOk: () => {
+        setEditor(null);
+        setEditorBaseline(null);
+      },
+    });
   };
 
   return (
@@ -387,14 +434,14 @@ export function PresetsSettingsView({
 
       <Drawer
         open={editor !== null}
-        onClose={() => setEditor(null)}
+        onClose={requestCloseEditor}
         placement="right"
         size="min(94vw, 680px)"
         rootClassName="preset-editor-drawer"
         title={editor?.mode === 'edit' ? `编辑预设：${editor.name}` : '新建人格预设'}
         extra={
           <Space size={8}>
-            <Button onClick={() => setEditor(null)}>取消</Button>
+            <Button onClick={requestCloseEditor}>取消</Button>
             <Button
               type="primary"
               loading={editorSaving}

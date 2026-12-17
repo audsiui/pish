@@ -439,13 +439,17 @@ export function CronView({
   const { token } = theme.useToken();
   const [jobs, setJobs] = useState<CronJobInfo[]>([]);
   const [jobsLoading, setJobsLoading] = useState(true);
+  const [jobsError, setJobsError] = useState<string | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [runs, setRuns] = useState<CronRunInfo[]>([]);
   const [runsJobId, setRunsJobId] = useState<string | null>(null);
   const [runsRefreshing, setRunsRefreshing] = useState(false);
+  const [runsError, setRunsError] = useState<{ jobId: string; message: string } | null>(null);
   const [runDetail, setRunDetail] = useState<CronRunDetailResult | null>(null);
   const [runLoading, setRunLoading] = useState(false);
   const [runUnavailable, setRunUnavailable] = useState<string | null>(null);
+  const [runDetailError, setRunDetailError] = useState<string | null>(null);
+  const [runDetailTargetId, setRunDetailTargetId] = useState<string | null>(null);
   const [runHistoryLoading, setRunHistoryLoading] = useState(false);
   const [sessionViewOpen, setSessionViewOpen] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
@@ -462,15 +466,20 @@ export function CronView({
   }, [onError, onOpenRunConsumed, onRunUnavailable]);
 
   const fetchJobs = async () => {
+    const hadJobs = jobs.length > 0;
+    setJobsError(null);
     try {
       const loaded = await backend.listCron();
       setJobs(loaded);
+      setJobsError(null);
       setSelectedJobId((current) => {
         if (current && loaded.some((job) => job.id === current)) return current;
         return loaded[0]?.id ?? null;
       });
     } catch (error) {
-      onErrorRef.current(errorText(error));
+      const detail = errorText(error);
+      setJobsError(detail);
+      if (hadJobs) onErrorRef.current(detail);
     } finally {
       setJobsLoading(false);
     }
@@ -498,13 +507,14 @@ export function CronView({
         if (!disposed && requestId === runsRequestRef.current) {
           setRuns(loaded);
           setRunsJobId(selectedJobId);
+          setRunsError(null);
         }
       })
       .catch((error: unknown) => {
         if (!disposed && requestId === runsRequestRef.current) {
           setRuns([]);
           setRunsJobId(selectedJobId);
-          onErrorRef.current(errorText(error));
+          setRunsError({ jobId: selectedJobId, message: errorText(error) });
         }
       });
     return () => {
@@ -522,6 +532,8 @@ export function CronView({
         if (disposed || requestId !== runRequestRef.current) return;
         setSessionViewOpen(false);
         setRunUnavailable(null);
+        setRunDetailError(null);
+        setRunDetailTargetId(null);
         setRunDetail(detail);
         setSelectedJobId(detail.run.jobId);
       })
@@ -530,10 +542,14 @@ export function CronView({
         setRunUnavailable(null);
         if (isNotFoundError(error)) {
           setRunDetail(null);
+          setRunDetailTargetId(null);
+          setRunDetailError(null);
           setRunUnavailable('该计划任务或运行记录已删除，无法查看本次运行。');
           unavailableRef.current?.();
         } else {
-          onErrorRef.current(errorText(error));
+          setRunDetail(null);
+          setRunDetailTargetId(openRunId);
+          setRunDetailError(errorText(error));
         }
       })
       .finally(() => {
@@ -553,9 +569,12 @@ export function CronView({
     try {
       setSessionViewOpen(false);
       setRunUnavailable(null);
+      setRunDetailError(null);
+      setRunDetailTargetId(id);
       const detail = await backend.getCronRun(id);
       if (requestId !== runRequestRef.current) return;
       setRunDetail(detail);
+      setRunDetailTargetId(null);
     } catch (error) {
       if (requestId !== runRequestRef.current) return;
       if (isNotFoundError(error)) {
@@ -563,7 +582,8 @@ export function CronView({
         setRunUnavailable('该计划任务或运行记录已删除，无法查看本次运行。');
         unavailableRef.current?.();
       } else {
-        onErrorRef.current(errorText(error));
+        setRunDetail(null);
+        setRunDetailError(errorText(error));
       }
     } finally {
       if (requestId === runRequestRef.current) setRunLoading(false);
@@ -606,15 +626,22 @@ export function CronView({
     if (!selectedJobId) return;
     const requestId = ++runsRequestRef.current;
     const jobId = selectedJobId;
+    const hadRuns = runsJobId === selectedJobId && runs.length > 0;
+    setRunsError(null);
     setRunsRefreshing(true);
     try {
       const loaded = await backend.listCronRuns(jobId, 50);
       if (requestId === runsRequestRef.current) {
         setRuns(loaded);
         setRunsJobId(jobId);
+        setRunsError(null);
       }
     } catch (error) {
-      if (requestId === runsRequestRef.current) onErrorRef.current(errorText(error));
+      if (requestId === runsRequestRef.current) {
+        const detail = errorText(error);
+        setRunsError({ jobId, message: detail });
+        if (hadRuns) onErrorRef.current(detail);
+      }
     } finally {
       setRunsRefreshing(false);
     }
@@ -631,6 +658,9 @@ export function CronView({
         setSessionViewOpen(false);
         setRunDetail(null);
         setRunUnavailable(null);
+        setRunDetailError(null);
+        setRunDetailTargetId(null);
+        setRunsError(null);
         setRuns([]);
       }
       await refreshJobs();
@@ -672,10 +702,30 @@ export function CronView({
             </Tooltip>
           }
         />
-        {jobsLoading && jobs.length === 0 ? (
+        {jobsLoading && jobs.length === 0 && !jobsError ? (
           <div className="cron-list-skeleton">
             <UiCardsSkeleton cards={3} rows={3} />
           </div>
+        ) : jobsError && jobs.length === 0 ? (
+          <PaneState>
+            <UiEmptyState
+              compact
+              tone="danger"
+              icon={<CloseCircleOutlined />}
+              title="未能加载计划任务"
+              description={jobsError}
+              actions={
+                <Button
+                  type="primary"
+                  icon={<ReloadOutlined />}
+                  loading={jobsLoading}
+                  onClick={() => void refreshJobs()}
+                >
+                  重试
+                </Button>
+              }
+            />
+          </PaneState>
         ) : jobs.length === 0 ? (
           <PaneState>
             <UiEmptyState
@@ -1163,12 +1213,47 @@ export function CronView({
                   }
                 />
               </PaneState>
+            ) : runDetailError ? (
+              <PaneState>
+                <UiEmptyState
+                  tone="danger"
+                  icon={<CloseCircleOutlined />}
+                  title="未能加载运行详情"
+                  description={runDetailError}
+                  actions={
+                    <>
+                      <Button
+                        type="primary"
+                        icon={<ReloadOutlined />}
+                        loading={runLoading}
+                        onClick={() => {
+                          if (runDetailTargetId) void loadRunDetail(runDetailTargetId);
+                        }}
+                      >
+                        重试
+                      </Button>
+                      <Button
+                        onClick={() => {
+                          setRunDetailError(null);
+                          setRunDetailTargetId(null);
+                        }}
+                      >
+                        返回运行列表
+                      </Button>
+                    </>
+                  }
+                />
+              </PaneState>
             ) : !selectedJobId ? (
               <PaneState>
                 <UiEmptyState
                   icon={<SelectOutlined />}
-                  title="选择一个计划任务"
-                  description="从左侧选择任务，查看任务请求、运行状态、只读会话与产出文件。"
+                  title={jobsError ? '运行记录待恢复' : '选择一个计划任务'}
+                  description={
+                    jobsError
+                      ? '计划任务列表加载失败，请先在左侧重试。'
+                      : '从左侧选择任务，查看任务请求、运行状态、只读会话与产出文件。'
+                  }
                 />
               </PaneState>
             ) : (
@@ -1192,6 +1277,23 @@ export function CronView({
                 </Flex>
                 {runsLoading && visibleRuns.length === 0 ? (
                   <UiCardsSkeleton cards={1} rows={2} />
+                ) : runsError?.jobId === selectedJobId && visibleRuns.length === 0 ? (
+                  <UiEmptyState
+                    compact
+                    tone="danger"
+                    icon={<CloseCircleOutlined />}
+                    title="未能加载运行记录"
+                    description={runsError.message}
+                    actions={
+                      <Button
+                        icon={<ReloadOutlined />}
+                        loading={runsRefreshing}
+                        onClick={() => void refreshRuns()}
+                      >
+                        重试
+                      </Button>
+                    }
+                  />
                 ) : visibleRuns.length === 0 ? (
                   <UiEmptyState
                     compact

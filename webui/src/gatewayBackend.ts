@@ -95,6 +95,13 @@ const PROTOCOL_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 60_000;
 const CONNECT_TIMEOUT_MS = 15_000;
 
+export type GatewayConnectionStatus =
+  | 'idle'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected';
+
 export class AuthRequiredError extends Error {
   constructor(message = '需要登录') {
     super(message);
@@ -178,12 +185,39 @@ export class GatewayBackend {
   private manualClose = false;
   private hasConnected = false;
   private authLostHandler: (() => void) | null = null;
+  private connectionStatus: GatewayConnectionStatus = 'idle';
+  private readonly connectionListeners = new Set<(status: GatewayConnectionStatus) => void>();
 
   setAuthLostHandler(handler: (() => void) | null): void {
     this.authLostHandler = handler;
   }
 
+  getConnectionStatus(): GatewayConnectionStatus {
+    return this.connectionStatus;
+  }
+
+  onConnectionStatusChange(listener: (status: GatewayConnectionStatus) => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => {
+      this.connectionListeners.delete(listener);
+    };
+  }
+
+  private setConnectionStatus(status: GatewayConnectionStatus): void {
+    if (this.connectionStatus === status) return;
+    this.connectionStatus = status;
+    for (const listener of this.connectionListeners) {
+      try {
+        listener(status);
+      } catch (error) {
+        console.error('connection status listener failed', error);
+      }
+    }
+  }
+
   private notifyAuthLost(): void {
+    this.hasConnected = false;
+    this.setConnectionStatus('disconnected');
     this.authLostHandler?.();
   }
 
@@ -218,6 +252,7 @@ export class GatewayBackend {
     this.manualClose = true;
     this.ready = false;
     this.hasConnected = false;
+    this.setConnectionStatus('disconnected');
     this.ws?.close(1000, 'logout');
     this.ws = null;
     this.rejectPending(new AuthRequiredError('已退出登录'));
@@ -238,6 +273,7 @@ export class GatewayBackend {
       this.reconnectTimer = null;
     }
     this.manualClose = false;
+    this.setConnectionStatus(this.hasConnected ? 'reconnecting' : 'connecting');
     const ticket = await this.fetchTicket();
     const url = new URL('/api/ws', window.location.origin);
     url.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -284,6 +320,7 @@ export class GatewayBackend {
           (hello) => {
             this.ready = true;
             this.reconnectAttempts = 0;
+            this.setConnectionStatus('connected');
             for (const meta of hello.snapshot?.conversations ?? []) {
               this.emitGlobal({ type: 'conversation_upsert', meta });
             }
@@ -321,6 +358,7 @@ export class GatewayBackend {
         }
         if (this.manualClose) return;
         if (event.code === 1000) return;
+        this.setConnectionStatus(this.hasConnected ? 'reconnecting' : 'disconnected');
         this.scheduleReconnect();
       };
     });

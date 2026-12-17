@@ -26,6 +26,7 @@ import {
 import type { GatewayBackend } from './gatewayBackend';
 import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState } from './UiState';
+import { useUnsavedChangesGuard } from './unsavedGuard';
 import type { MemoryFileInfo, MemorySnapshot } from './types';
 
 type MemoryTargetKey = 'memory' | 'user';
@@ -198,6 +199,11 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
     { mode: 'create' } | { mode: 'edit'; name: string } | null
   >(null);
   const [entryDraft, setEntryDraft] = useState({ name: '', description: '', content: '' });
+  const [entryBaseline, setEntryBaseline] = useState<{
+    name: string;
+    description: string;
+    content: string;
+  } | null>(null);
   const [entryLoading, setEntryLoading] = useState(false);
   const [entrySaving, setEntrySaving] = useState(false);
   const [entryError, setEntryError] = useState<string | null>(null);
@@ -272,24 +278,29 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
   };
 
   const openCreateEntry = () => {
+    const empty = { name: '', description: '', content: '' };
     setEntryEditor({ mode: 'create' });
-    setEntryDraft({ name: '', description: '', content: '' });
+    setEntryDraft(empty);
+    setEntryBaseline(empty);
     setEntryError(null);
   };
 
   const openEditEntry = async (name: string) => {
     setEntryEditor({ mode: 'edit', name });
     setEntryDraft({ name, description: '', content: '' });
+    setEntryBaseline(null);
     setEntryError(null);
     setEntryLoading(true);
     try {
       const detail = await backend.getMemoryEntry(name);
       if (disposedRef.current) return;
-      setEntryDraft({
+      const loaded = {
         name: detail.name,
         description: detail.description,
         content: detail.content,
-      });
+      };
+      setEntryDraft(loaded);
+      setEntryBaseline(loaded);
     } catch (err) {
       if (!disposedRef.current) setEntryError(describeError(err));
     } finally {
@@ -315,6 +326,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
       if (disposedRef.current) return;
       setSnapshot(next);
       setEntryEditor(null);
+      setEntryBaseline(null);
       message.success('记忆条目已保存');
     } catch (err) {
       if (!disposedRef.current) setEntryError(describeError(err));
@@ -443,6 +455,64 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
     );
   };
 
+  const fileDraftsDirty = snapshot
+    ? (['memory', 'user'] as const).some((target) => {
+        const pendingEntries = drafts[target];
+        if (!pendingEntries) return false;
+        return (
+          normalizeEntries(pendingEntries).join('\n§\n') !==
+          snapshot[target].entries.join('\n§\n')
+        );
+      })
+    : false;
+  const entryDirty =
+    entryEditor !== null &&
+    !entryLoading &&
+    entryBaseline !== null &&
+    (entryDraft.name !== entryBaseline.name ||
+      entryDraft.description !== entryBaseline.description ||
+      entryDraft.content !== entryBaseline.content);
+
+  useUnsavedChangesGuard(fileDraftsDirty || entryDirty);
+
+  const requestReloadMemory = () => {
+    if (fileDraftsDirty) {
+      modal.confirm({
+        title: '重新加载记忆？',
+        content: '刷新会放弃尚未保存的记忆修改。',
+        okText: '重新加载',
+        cancelText: '继续编辑',
+        centered: true,
+        zIndex: 1200,
+        onOk: () => void load(),
+      });
+      return;
+    }
+    void load();
+  };
+
+  const requestCloseEntryEditor = () => {
+    if (entrySaving) return;
+    if (!entryDirty) {
+      setEntryEditor(null);
+      setEntryBaseline(null);
+      return;
+    }
+    modal.confirm({
+      title: '放弃未保存的记忆条目？',
+      content: '当前条目的修改尚未保存，关闭后将丢失。',
+      okText: '放弃修改',
+      cancelText: '继续编辑',
+      okButtonProps: { danger: true },
+      centered: true,
+      zIndex: 1200,
+      onOk: () => {
+        setEntryEditor(null);
+        setEntryBaseline(null);
+      },
+    });
+  };
+
   return (
     <MotionFlex
       vertical
@@ -465,7 +535,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
         <Button
           icon={<ReloadOutlined />}
           loading={loading}
-          onClick={() => void load()}
+          onClick={requestReloadMemory}
         >
           刷新
         </Button>
@@ -526,14 +596,14 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
 
       <Drawer
         open={entryEditor !== null}
-        onClose={() => setEntryEditor(null)}
+        onClose={requestCloseEntryEditor}
         placement="right"
         size="min(94vw, 560px)"
         rootClassName="memory-entry-drawer"
         title={entryEditor?.mode === 'edit' ? `编辑条目：${entryEditor.name}` : '新建记忆条目'}
         extra={
           <Space size={8}>
-            <Button onClick={() => setEntryEditor(null)}>取消</Button>
+            <Button onClick={requestCloseEntryEditor}>取消</Button>
             <Button
               type="primary"
               loading={entrySaving}
