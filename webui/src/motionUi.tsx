@@ -20,10 +20,15 @@ export const PANE_TRANSITION: Transition = {
   ease: EASE_OUT,
 };
 
-export const SKELETON_REVEAL_TRANSITION: Transition = {
-  duration: 0.22,
-  ease: EASE_OUT,
-  delay: 0.14,
+export const SKELETON_PULSE = {
+  initial: { opacity: 0 },
+  animate: { opacity: [0.55, 1, 0.55] },
+  transition: {
+    duration: 1.6,
+    ease: 'easeInOut' as const,
+    repeat: Infinity,
+    delay: 0.14,
+  },
 };
 
 export const MotionFlex = motion.create(Flex);

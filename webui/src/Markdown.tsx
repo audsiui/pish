@@ -109,6 +109,7 @@ function MarkdownImage(props: ComponentProps) {
       loading="lazy"
       referrerPolicy="no-referrer"
       decoding="async"
+      fetchPriority="low"
     />
   );
 }

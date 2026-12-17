@@ -2,7 +2,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import { Avatar, Empty, Flex, Spin, Typography, theme } from 'antd';
 import { motion } from 'motion/react';
 import { BrandMark } from './BrandMark';
-import { SKELETON_REVEAL_TRANSITION } from './motionUi';
+import { SKELETON_PULSE } from './motionUi';
 
 type EmptyTone = 'neutral' | 'accent' | 'warning' | 'danger';
 
@@ -108,14 +108,7 @@ export function UiSkeleton({
       aria-hidden="true"
       className={`ui-skeleton ${className}`}
       style={{ width, height, borderRadius: radius, ...style }}
-    >
-      <motion.span
-        className="ui-skeleton-shimmer"
-        initial={{ x: '-100%' }}
-        animate={{ x: '100%' }}
-        transition={{ duration: 1.5, ease: 'easeInOut', repeat: Infinity }}
-      />
-    </span>
+    />
   );
 }
 
@@ -127,9 +120,9 @@ export function UiChatSkeleton() {
       role="status"
       aria-live="polite"
       aria-label="正在加载会话"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      transition={SKELETON_REVEAL_TRANSITION}
+      initial={SKELETON_PULSE.initial}
+      animate={SKELETON_PULSE.animate}
+      transition={SKELETON_PULSE.transition}
     >
       <div className="ui-chat-skel-row is-ai">
         <span className="ui-skeleton ui-chat-skel-avatar" />
@@ -173,9 +166,9 @@ export function UiCardsSkeleton({
     <motion.div
       className={`ui-cards-skeleton ${className}`}
       aria-hidden="true"
-      initial={reveal ? { opacity: 0 } : false}
-      animate={{ opacity: 1 }}
-      transition={reveal ? SKELETON_REVEAL_TRANSITION : { duration: 0 }}
+      initial={reveal ? SKELETON_PULSE.initial : false}
+      animate={reveal ? SKELETON_PULSE.animate : undefined}
+      transition={reveal ? SKELETON_PULSE.transition : undefined}
     >
       {Array.from({ length: cards }, (_, card) => (
         <div key={card} className="ui-skel-card">
@@ -197,9 +190,9 @@ export function UiSettingsSkeleton() {
     <motion.div
       className="ui-settings-skeleton"
       aria-hidden="true"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      transition={SKELETON_REVEAL_TRANSITION}
+      initial={SKELETON_PULSE.initial}
+      animate={SKELETON_PULSE.animate}
+      transition={SKELETON_PULSE.transition}
     >
       <div className="ui-skel-toolbar">
         <UiSkeleton width={280} height={32} radius={10} />

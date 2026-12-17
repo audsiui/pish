@@ -11,10 +11,9 @@
   --surface-3: #eef1f6;
   --text: #111827;
   --text-secondary: #5b6474;
-  --text-tertiary: #667085;
-  --border: #dfe3ea;
-  --border-strong: #b8c1cf;
-  --border-control: #7e8a9c;
+  --text-tertiary: #8a93a3;
+  --border: #e4e7ed;
+  --border-strong: #d5d9e2;
   --accent: #2563eb;
   --accent-soft: rgba(37, 99, 235, 0.1);
   --accent-softer: rgba(37, 99, 235, 0.06);
@@ -36,7 +35,6 @@
   --scrollbar-thumb: rgba(100, 116, 139, 0.32);
   --scrollbar-thumb-hover: rgba(71, 85, 105, 0.5);
   --skeleton-base: #eef1f6;
-  --skeleton-sheen: rgba(255, 255, 255, 0.72);
 }
 
 [data-theme='dark'] {
@@ -48,10 +46,9 @@
   --surface-3: #202734;
   --text: #e6e9ef;
   --text-secondary: #9ba6b8;
-  --text-tertiary: #8d99ab;
-  --border: #2a3341;
-  --border-strong: #3e4a5c;
-  --border-control: #5f6d82;
+  --text-tertiary: #6f7b8f;
+  --border: #242c38;
+  --border-strong: #303a49;
   --accent: #6d9bff;
   --accent-soft: rgba(109, 155, 255, 0.16);
   --accent-softer: rgba(109, 155, 255, 0.09);
@@ -69,7 +66,6 @@
   --scrollbar-thumb: rgba(148, 163, 184, 0.26);
   --scrollbar-thumb-hover: rgba(148, 163, 184, 0.46);
   --skeleton-base: #1c232e;
-  --skeleton-sheen: rgba(255, 255, 255, 0.06);
 }
 
 *,
@@ -413,7 +409,7 @@ textarea {
 
 .chat-history-more .ant-btn {
   pointer-events: auto;
-  border-color: var(--border-control);
+  border-color: var(--border);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -422,7 +418,7 @@ textarea {
 }
 
 .chat-history-more .ant-btn:hover {
-  border-color: var(--text-secondary);
+  border-color: var(--border-strong);
   color: var(--text);
 }
 
@@ -436,7 +432,7 @@ textarea {
   gap: 6px;
   height: 36px;
   padding: 0 13px;
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -447,7 +443,7 @@ textarea {
 }
 
 .chat-jump-bottom:hover {
-  border-color: var(--text-secondary);
+  border-color: var(--border-strong);
   color: var(--text);
 }
 
@@ -652,14 +648,14 @@ textarea {
   height: 36px !important;
   min-width: 36px !important;
   padding: 0 !important;
-  border-color: var(--border-control) !important;
+  border-color: var(--border) !important;
   background: var(--surface) !important;
   color: var(--text-secondary) !important;
   box-shadow: var(--shadow-sm);
 }
 
 .header-back-btn.ant-btn:hover {
-  border-color: var(--text-secondary) !important;
+  border-color: var(--border-strong) !important;
   background: var(--surface-2) !important;
   color: var(--text) !important;
 }
@@ -851,7 +847,7 @@ textarea {
   gap: 5px;
   height: 30px;
   padding: 0 10px;
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -862,7 +858,7 @@ textarea {
 }
 
 .process-log-jump:hover {
-  border-color: var(--text-secondary);
+  border-color: var(--border-strong);
   color: var(--text);
 }
 
@@ -874,7 +870,7 @@ textarea {
 .history-more-btn.ant-btn {
   align-self: center;
   margin-bottom: 4px;
-  border-color: var(--border-control);
+  border-color: var(--border);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -882,7 +878,7 @@ textarea {
 }
 
 .history-more-btn.ant-btn:hover {
-  border-color: var(--text-secondary);
+  border-color: var(--border-strong);
   color: var(--text);
 }
 
@@ -2169,7 +2165,7 @@ textarea {
   align-items: center;
   gap: 6px;
   padding: 5px 10px;
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -2438,10 +2434,16 @@ textarea {
   background: var(--skeleton-base);
 }
 
-.ui-skeleton-shimmer {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(90deg, transparent, var(--skeleton-sheen), transparent);
+.assistant-turn-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 640px;
+  padding: 8px 0;
+}
+
+.system-notice-fallback {
+  padding: 4px 0;
 }
 
 .ui-chat-skeleton {
@@ -2552,10 +2554,6 @@ textarea {
 
 .runtime-log-skeleton .ui-skeleton {
   background: rgba(226, 232, 240, 0.14);
-}
-
-.runtime-log-skeleton .ui-skeleton-shimmer {
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent);
 }
 
 .page-fallback {

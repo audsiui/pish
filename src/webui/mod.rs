@@ -419,7 +419,14 @@ async fn download_attachment(
     .await;
     match result {
         Ok(Ok((stored, data))) => {
-            file_response(&stored.name, &stored.mime, data, stored.is_image())
+            let mut response = file_response(&stored.name, &stored.mime, data, stored.is_image());
+            // Upload ids are generated once and never rewritten, so a URL
+            // always addresses the same bytes; cache privately in the browser.
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=31536000, immutable"),
+            );
+            response
         }
         Ok(Err(err)) => {
             log::warn!("下载附件失败: {err:#}");

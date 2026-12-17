@@ -59,17 +59,11 @@ import zhCN from 'antd/locale/zh_CN';
 import zhCNX from '@ant-design/x/locale/zh_CN';
 import { AttachmentGrid } from './AttachmentGrid';
 import { BrandMark } from './BrandMark';
-import { AssistantTurn } from './AssistantTurn';
 import { ConversationSidebar } from './ConversationSidebar';
 import { EmptyState, NoConversation } from './EmptyState';
-import { NotificationsDrawer } from './NotificationsDrawer';
 import { ProcessStrip } from './ProcessStrip';
-import { ProcessesDrawer } from './ProcessesDrawer';
-import { SystemNoticeCard } from './SystemNoticeCard';
-import { SettingsDrawer } from './SettingsDrawer';
 import { usePolling } from './usePolling';
 import { SubagentStrip } from './SubagentStrip';
-import { SubagentsDrawer } from './SubagentsDrawer';
 import { TodoPanel } from './TodoPanel';
 import {
   EASE_OUT,
@@ -77,12 +71,14 @@ import {
   FADE_OUT_TRANSITION,
   MotionFlex,
   PANE_TRANSITION,
+  SKELETON_PULSE,
 } from './motionUi';
 import {
   UiCardsSkeleton,
   UiChatSkeleton,
   UiEmptyState,
   UiLoadingState,
+  UiSkeleton,
 } from './UiState';
 import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
 import { applyConversationEvent } from './conversationState';
@@ -104,6 +100,26 @@ import type {
 } from './types';
 
 const backend = new GatewayBackend();
+const AssistantTurn = lazy(() =>
+  import('./AssistantTurn').then((module) => ({ default: module.AssistantTurn })),
+);
+const SystemNoticeCard = lazy(() =>
+  import('./SystemNoticeCard').then((module) => ({ default: module.SystemNoticeCard })),
+);
+const NotificationsDrawer = lazy(() =>
+  import('./NotificationsDrawer').then((module) => ({
+    default: module.NotificationsDrawer,
+  })),
+);
+const ProcessesDrawer = lazy(() =>
+  import('./ProcessesDrawer').then((module) => ({ default: module.ProcessesDrawer })),
+);
+const SettingsDrawer = lazy(() =>
+  import('./SettingsDrawer').then((module) => ({ default: module.SettingsDrawer })),
+);
+const SubagentsDrawer = lazy(() =>
+  import('./SubagentsDrawer').then((module) => ({ default: module.SubagentsDrawer })),
+);
 const CronView = lazy(() =>
   import('./CronView').then((module) => ({ default: module.CronView })),
 );
@@ -278,11 +294,19 @@ const ChatBubbles = memo(function ChatBubbles({
           return {
             key: item.id,
             role: 'system',
-            content: (
-              <div className="system-message-content" data-message-id={item.id}>
+          content: (
+            <div className="system-message-content" data-message-id={item.id}>
+              <Suspense
+                fallback={
+                  <div className="system-notice-fallback" aria-hidden="true">
+                    <UiSkeleton width="72%" height={14} />
+                  </div>
+                }
+              >
                 <SystemNoticeCard text={item.text} tone={item.tone} />
-              </div>
-            ),
+              </Suspense>
+            </div>
+          ),
           };
         }
         return {
@@ -290,7 +314,23 @@ const ChatBubbles = memo(function ChatBubbles({
           role: 'ai',
           content: (
             <div data-message-id={item.id}>
-              <AssistantTurn message={item} onClarifyAnswer={onClarifyAnswer} />
+              <Suspense
+                fallback={
+                  <motion.div
+                    className="assistant-turn-fallback"
+                    aria-hidden="true"
+                    initial={SKELETON_PULSE.initial}
+                    animate={SKELETON_PULSE.animate}
+                    transition={SKELETON_PULSE.transition}
+                  >
+                    <UiSkeleton width={180} height={12} />
+                    <UiSkeleton width="86%" />
+                    <UiSkeleton width="62%" />
+                  </motion.div>
+                }
+              >
+                <AssistantTurn message={item} onClarifyAnswer={onClarifyAnswer} />
+              </Suspense>
             </div>
           ),
         };
@@ -397,8 +437,6 @@ export default function App() {
       token: {
         colorPrimary: '#2563eb',
         colorInfo: '#2563eb',
-        colorBorder: dark ? '#5f6d82' : '#7e8a9c',
-        colorBorderSecondary: dark ? '#2a3341' : '#dfe3ea',
         borderRadius: 14,
         fontFamily: FONT_FAMILY,
         fontSize: 15,
@@ -532,6 +570,10 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsDrawerLoaded, setSettingsDrawerLoaded] = useState(false);
+  const [notificationsDrawerLoaded, setNotificationsDrawerLoaded] = useState(false);
+  const [subagentsDrawerLoaded, setSubagentsDrawerLoaded] = useState(false);
+  const [processesDrawerLoaded, setProcessesDrawerLoaded] = useState(false);
   const [renameTarget, setRenameTarget] = useState<ConversationMeta | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const notificationBase = useMemo(
@@ -1013,6 +1055,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       void import('./CronView');
       void import('./SettingsPage');
       void import('./SubagentView');
+      void import('./AssistantTurn');
+      void import('./SystemNoticeCard');
+      void import('./NotificationsDrawer');
+      void import('./ProcessesDrawer');
+      void import('./SettingsDrawer');
+      void import('./SubagentsDrawer');
     };
     if (typeof window.requestIdleCallback === 'function') {
       const id = window.requestIdleCallback(prefetch, { timeout: 2000 });
@@ -1649,11 +1697,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleOpenSubagents = () => {
+    setSubagentsDrawerLoaded(true);
     setSubagentsOpen(true);
     void refreshSubagents();
   };
 
   const handleOpenProcesses = () => {
+    setProcessesDrawerLoaded(true);
     setProcessesOpen(true);
     void refreshProcesses();
   };
@@ -1661,11 +1711,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const handleOpenSettings = () => {
     // The live subscription already keeps detail, usage and settings current;
     // re-subscribing here would replace loaded history with the latest page.
+    setSettingsDrawerLoaded(true);
     setSettingsOpen(true);
   };
 
   const handleSelectProcessFromStrip = (process: BackgroundProcessInfo) => {
     setSelectedProcessId(process.id);
+    setProcessesDrawerLoaded(true);
     setProcessesOpen(true);
     void refreshProcesses();
   };
@@ -2038,6 +2090,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   icon={<BellOutlined />}
                   aria-label="通知"
                   onClick={() => {
+                    setNotificationsDrawerLoaded(true);
                     setNotificationsOpen(true);
                     void refreshNotifications();
                   }}
@@ -2525,71 +2578,87 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           </Layout.Footer>
         )}
 
-        <SettingsDrawer
-          open={settingsOpen}
-          onClose={() => setSettingsOpen(false)}
-          detail={detail}
-          skills={skills}
-          models={models}
-          modelsLoading={modelsLoading}
-          modelsError={modelsError}
-          onRefreshModels={refreshModels}
-          onModelChange={handleModelChange}
-          onReasoningChange={handleReasoningChange}
-          onCompact={handleCompact}
-          onDelete={() => {
-            if (detail) {
-              setSettingsOpen(false);
-              confirmDelete(detail.meta);
-            }
-          }}
-        />
+        {settingsDrawerLoaded && (
+          <Suspense fallback={null}>
+            <SettingsDrawer
+              open={settingsOpen}
+              onClose={() => setSettingsOpen(false)}
+              detail={detail}
+              skills={skills}
+              models={models}
+              modelsLoading={modelsLoading}
+              modelsError={modelsError}
+              onRefreshModels={refreshModels}
+              onModelChange={handleModelChange}
+              onReasoningChange={handleReasoningChange}
+              onCompact={handleCompact}
+              onDelete={() => {
+                if (detail) {
+                  setSettingsOpen(false);
+                  confirmDelete(detail.meta);
+                }
+              }}
+            />
+          </Suspense>
+        )}
       </Layout>
 
-      <NotificationsDrawer
-        open={notificationsOpen}
-        onClose={() => setNotificationsOpen(false)}
-        afterOpenChange={(open) => {
-          if (!open) flushPendingDrawerAction(pendingNotificationsActionRef);
-        }}
-        notifications={notificationOverlay.notifications}
-        unreadCount={notificationOverlay.unreadCount}
-        hasMore={notificationsHasMore}
-        loadingMore={loadingMoreNotifications}
-        onRefresh={refreshNotifications}
-        onLoadMore={loadMoreNotifications}
-        onMarkRead={handleMarkRead}
-        onMarkAll={handleMarkAllRead}
-        onOpenNotification={handleNotificationOpen}
-      />
+      {notificationsDrawerLoaded && (
+        <Suspense fallback={null}>
+          <NotificationsDrawer
+            open={notificationsOpen}
+            onClose={() => setNotificationsOpen(false)}
+            afterOpenChange={(open) => {
+              if (!open) flushPendingDrawerAction(pendingNotificationsActionRef);
+            }}
+            notifications={notificationOverlay.notifications}
+            unreadCount={notificationOverlay.unreadCount}
+            hasMore={notificationsHasMore}
+            loadingMore={loadingMoreNotifications}
+            onRefresh={refreshNotifications}
+            onLoadMore={loadMoreNotifications}
+            onMarkRead={handleMarkRead}
+            onMarkAll={handleMarkAllRead}
+            onOpenNotification={handleNotificationOpen}
+          />
+        </Suspense>
+      )}
 
-      <SubagentsDrawer
-        open={subagentsOpen}
-        onClose={() => setSubagentsOpen(false)}
-        afterOpenChange={(open) => {
-          if (!open) flushPendingDrawerAction(pendingSubagentsActionRef);
-        }}
-        subagents={subagents}
-        runningCount={runningSubagentCount}
-        loading={subagentsLoading}
-        activeSubagentId={selectedSubagentId}
-        onSelect={handleSelectSubagent}
-        onRefresh={refreshSubagents}
-      />
+      {subagentsDrawerLoaded && (
+        <Suspense fallback={null}>
+          <SubagentsDrawer
+            open={subagentsOpen}
+            onClose={() => setSubagentsOpen(false)}
+            afterOpenChange={(open) => {
+              if (!open) flushPendingDrawerAction(pendingSubagentsActionRef);
+            }}
+            subagents={subagents}
+            runningCount={runningSubagentCount}
+            loading={subagentsLoading}
+            activeSubagentId={selectedSubagentId}
+            onSelect={handleSelectSubagent}
+            onRefresh={refreshSubagents}
+          />
+        </Suspense>
+      )}
 
-      <ProcessesDrawer
-        open={processesOpen}
-        onClose={() => setProcessesOpen(false)}
-        conversationId={activeId}
-        processes={processes}
-        runningCount={runningProcessCount}
-        loading={processesLoading}
-        selectedId={selectedProcessId}
-        onSelect={setSelectedProcessId}
-        onRefresh={refreshProcesses}
-        onError={(msg) => message.error(msg)}
-        backend={backend}
-      />
+      {processesDrawerLoaded && (
+        <Suspense fallback={null}>
+          <ProcessesDrawer
+            open={processesOpen}
+            onClose={() => setProcessesOpen(false)}
+            conversationId={activeId}
+            processes={processes}
+            runningCount={runningProcessCount}
+            loading={processesLoading}
+            selectedId={selectedProcessId}
+            onSelect={setSelectedProcessId}
+            onRefresh={refreshProcesses}
+            onError={(msg) => message.error(msg)}
+            backend={backend}
+          />
+        </Suspense>
+      )}
 
       <Modal
         open={renameTarget !== null}

@@ -296,6 +296,7 @@ export function ConversationSidebar({
             <Conversations
               items={items}
               activeKey={activeId ?? undefined}
+              styles={{ creation: { alignItems: 'center' } }}
               onActiveChange={(key) => onSelect(String(key))}
               creation={{
                 label: '新建会话',

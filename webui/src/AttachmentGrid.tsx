@@ -40,6 +40,10 @@ export function AttachmentGrid({
                   src={attachment.url}
                   alt={attachment.name}
                   width={compact ? 98 : 150}
+                  height={compact ? 98 : 150}
+                  loading="lazy"
+                  decoding="async"
+                  fetchPriority="low"
                   style={{ borderRadius: token.borderRadius, objectFit: 'cover' }}
                   preview={{ mask: '查看' }}
                 />

@@ -7,9 +7,46 @@ const backend = process.env.PISH_WEBUI_URL ?? 'http://127.0.0.1:8787'
 export default defineConfig({
   plugins: [react()],
   build: {
-    // The shared React + antd runtime is one cacheable chunk (~393 kB gzip);
-    // Cron/Settings/Subagent views are split into lazy chunks.
     chunkSizeWarningLimit: 1500,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: [
+            {
+              name: 'vendor-react',
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 40,
+            },
+            {
+              name: 'vendor-motion',
+              test: /[\\/]node_modules[\\/](motion|framer-motion|motion-dom|motion-utils)[\\/]/,
+              priority: 35,
+            },
+            {
+              name: 'vendor-markdown',
+              test: /[\\/]node_modules[\\/](@ant-design[\\/]x-markdown|marked|dompurify|html-react-parser|katex)[\\/]/,
+              priority: 30,
+            },
+            {
+              name: 'vendor-antdx',
+              test: /[\\/]node_modules[\\/]@ant-design[\\/]x[\\/]/,
+              priority: 25,
+            },
+            {
+              name: 'vendor-antd',
+              test: /[\\/]node_modules[\\/](antd|@ant-design|@rc-component|rc-[^\\/]+)[\\/]/,
+              priority: 20,
+            },
+            {
+              name: 'vendor',
+              test: /[\\/]node_modules[\\/]/,
+              priority: 10,
+            },
+          ],
+        },
+      },
+    },
   },
   server: {
     cors: false,

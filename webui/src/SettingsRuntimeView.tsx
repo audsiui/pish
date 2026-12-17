@@ -22,11 +22,7 @@ import {
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
 import { formatCost, formatDateTime, formatRelativeTime, formatTokens } from './format';
-import {
-  FADE_IN_TRANSITION,
-  MotionFlex,
-  SKELETON_REVEAL_TRANSITION,
-} from './motionUi';
+import { FADE_IN_TRANSITION, MotionFlex, SKELETON_PULSE } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiState';
 import { motion } from 'motion/react';
 import { usePolling } from './usePolling';
@@ -582,9 +578,9 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
             <motion.div
               className="runtime-log-skeleton"
               aria-hidden="true"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={SKELETON_REVEAL_TRANSITION}
+              initial={SKELETON_PULSE.initial}
+              animate={SKELETON_PULSE.animate}
+              transition={SKELETON_PULSE.transition}
             >
               {['62%', '84%', '46%', '74%', '92%', '58%', '70%', '38%'].map((width, index) => (
                 <UiSkeleton key={index} width={width} height={10} />
