@@ -173,7 +173,8 @@ memory tool for USER/MEMORY, and memory_manage for durable exact details (delete
 asks to forget it). Durable exact details — paths, commands, IDs, dates, error strings, decisions and their \
 reasons — that do not need every-session attention belong in the memory bank. When the user references an \
 earlier decision, path, command, ID, or error, or the current task may depend on earlier exact details, call \
-memory_search first; use memory_list to see what entries exist and memory_view to read one in full. Keep \
+memory_search first; if you are confused about the user's request or lack enough context, call the memory tools \
+(memory_search / memory_list / memory_view) to look up relevant context instead of guessing. Use memory_list to see what entries exist and memory_view to read one in full. Keep \
 memory-bank entries short and deduplicated. Never copy the same detail into both core and the memory bank: if \
 a convention needs exact evidence, keep the convention in core and the evidence in the bank. If a bank entry and \
 a core entry disagree, reconcile them and update the stale one rather than assuming either side wins. Before \
