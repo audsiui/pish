@@ -70,14 +70,14 @@ function UsageCard({
       styles={{ body: { padding: '10px 12px' } }}
     >
       <Flex vertical gap={4}>
-        <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
           {label}
         </Typography.Text>
         <Typography.Text strong style={{ fontSize: 18, lineHeight: 1.3 }}>
           {value}
         </Typography.Text>
         {sub ? (
-          <Typography.Text type="secondary" style={{ fontSize: 10.5 }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             {sub}
           </Typography.Text>
         ) : null}
@@ -250,7 +250,7 @@ export function SettingsDrawer({
                 />
                 <Flex align="center" justify="space-between" wrap="wrap" gap={8}>
                   <Flex align="baseline" gap={6} flex={1} style={{ minWidth: 220 }}>
-                    <Typography.Text type="secondary" style={{ fontSize: 11, flex: 'none' }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12, flex: 'none' }}>
                       当前生效
                     </Typography.Text>
                     <Typography.Text
@@ -260,7 +260,7 @@ export function SettingsDrawer({
                         minWidth: 0,
                         whiteSpace: 'normal',
                         overflowWrap: 'anywhere',
-                        fontSize: 11,
+                        fontSize: 12,
                       }}
                     >
                       {detail.meta.model}
@@ -527,12 +527,12 @@ export function SettingsDrawer({
                 删除会话
               </Button>
               <Flex align="center" gap={8} style={{ minWidth: 0 }}>
-                <Typography.Text type="secondary" style={{ fontSize: 11.5, flex: 'none' }}>
+                <Typography.Text type="secondary" style={{ fontSize: 12, flex: 'none' }}>
                   会话 ID
                 </Typography.Text>
                 <Typography.Text
                   code
-                  style={{ fontSize: 11, overflowWrap: 'anywhere', minWidth: 0 }}
+                  style={{ fontSize: 12, overflowWrap: 'anywhere', minWidth: 0 }}
                 >
                   {detail.meta.id}
                 </Typography.Text>

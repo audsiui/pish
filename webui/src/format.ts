@@ -47,3 +47,17 @@ export function formatRelativeTime(iso: string): string {
   if (diff < 48 * 3_600_000) return '昨天';
   return date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
 }
+
+export function formatDateTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}

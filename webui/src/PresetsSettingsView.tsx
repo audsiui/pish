@@ -22,7 +22,7 @@ import {
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
 import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
-import { UiCardsSkeleton, UiEmptyState, UiLoadingState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import { useUnsavedChangesGuard } from './unsavedGuard';
 import type { PresetMessageInfo, PresetsListResult } from './types';
 
@@ -473,15 +473,13 @@ export function PresetsSettingsView({
               placeholder="例如 default 或 concise"
               onChange={(event) => setNameDraft(event.target.value)}
             />
-            <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               只能包含 ASCII 字母、数字、- 和 _，最长 64 字符；对应 presets/&lt;name&gt;.json。
             </Typography.Text>
           </Flex>
 
           {editorLoading ? (
-            <Flex align="center" justify="center" style={{ minHeight: 160 }}>
-              <UiLoadingState title="正在读取预设内容…" />
-            </Flex>
+            <UiCardsSkeleton cards={1} rows={5} />
           ) : (
             <Flex vertical gap={10}>
               {pairs.map((pair, index) => (
@@ -507,7 +505,7 @@ export function PresetsSettingsView({
                 >
                   <Flex vertical gap={8}>
                     <Flex vertical gap={4}>
-                      <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                         用户消息
                       </Typography.Text>
                       <Input.TextArea
@@ -518,7 +516,7 @@ export function PresetsSettingsView({
                       />
                     </Flex>
                     <Flex vertical gap={4}>
-                      <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                         助手回复
                       </Typography.Text>
                       <Input.TextArea
@@ -529,7 +527,7 @@ export function PresetsSettingsView({
                       />
                     </Flex>
                     <Flex vertical gap={4}>
-                      <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                         思考过程（可选，仅 assistant）
                       </Typography.Text>
                       <Input.TextArea

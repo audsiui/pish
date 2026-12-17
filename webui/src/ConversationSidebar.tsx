@@ -119,7 +119,7 @@ export function ConversationSidebar({
               <Badge status="processing" />
             </span>
           )}
-          <Typography.Text type="secondary" style={{ flex: 'none', fontSize: 11 }}>
+          <Typography.Text type="secondary" style={{ flex: 'none', fontSize: 12 }}>
             {formatRelativeTime(conversation.updatedAt)}
           </Typography.Text>
         </Flex>

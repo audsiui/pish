@@ -162,7 +162,7 @@ export function SubagentView({
                     </Tag>
                     <Tag style={{ margin: 0 }}>任务 {subagent.taskIndex + 1}</Tag>
                     <Tag style={{ margin: 0 }}>只读</Tag>
-                    <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       {subagent.delegationId} · {subagent.subagentId}
                     </Typography.Text>
                   </Flex>
@@ -266,7 +266,7 @@ export function SubagentView({
                       </Typography.Text>
                     )}
                     {live.requests > 0 && (
-                      <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                         请求 {live.requests} 次
                       </Typography.Text>
                     )}
@@ -281,7 +281,7 @@ export function SubagentView({
                   )}
                   {live.lastText.trim() && (
                     <div className="subagent-live-output">
-                      <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                         实时输出（节选）
                       </Typography.Text>
                       <Typography.Paragraph
@@ -326,7 +326,7 @@ export function SubagentView({
                     />
                   )}
                   {result.summaryTruncated && (
-                    <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       摘要已截断
                       {result.summaryFullPath ? ` · 完整输出：${result.summaryFullPath}` : ''}
                     </Typography.Text>
@@ -340,7 +340,7 @@ export function SubagentView({
                     />
                   )}
                   {result.exitReason !== 'completed' && !result.error?.trim() && (
-                    <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       退出原因：{result.exitReason}
                     </Typography.Text>
                   )}

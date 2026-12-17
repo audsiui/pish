@@ -29,7 +29,7 @@ import {
 } from '@ant-design/icons';
 import { AnimatePresence, motion } from 'motion/react';
 import { FADE_OUT_TRANSITION, PANE_TRANSITION } from './motionUi';
-import { UiEmptyState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import { usePolling } from './usePolling';
 import { GatewayBackend } from './gatewayBackend';
 import {
@@ -254,7 +254,9 @@ export function ProcessesDrawer({
           </Tag>
           <Tag style={{ margin: 0 }}>共 {processes.length} 个</Tag>
         </Flex>
-        {processes.length === 0 ? (
+        {loading && processes.length === 0 ? (
+          <UiCardsSkeleton cards={3} rows={2} />
+        ) : processes.length === 0 ? (
           <UiEmptyState
             compact
             icon={<CodeOutlined />}
@@ -269,7 +271,6 @@ export function ProcessesDrawer({
         ) : (
           <List
             dataSource={processes}
-            loading={loading}
             split={false}
             rowKey={(item) => item.id}
             style={{ marginTop: 2 }}
@@ -305,26 +306,27 @@ export function ProcessesDrawer({
                         }}
                       />
                       <Flex vertical gap={4} style={{ flex: 1, minWidth: 0 }}>
-                        <Typography.Text
-                          strong
-                          ellipsis={{ tooltip: item.command }}
-                          style={{
-                            fontSize: 13,
-                            lineHeight: 1.45,
-                            fontFamily: 'var(--font-mono)',
+                        <button
+                          type="button"
+                          className="card-title-action card-title-action-mono"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onSelect(item.id);
                           }}
+                          aria-current={selected ? 'true' : undefined}
+                          title={item.command}
                         >
                           {item.command}
-                        </Typography.Text>
+                        </button>
                         <Flex wrap gap={6} align="center">
                           <Tag
                             color={processStatusColor(item.status, item.exitCode)}
                             icon={<ProcessStatusIcon status={item.status} />}
-                            style={{ margin: 0, fontSize: 11.5 }}
+                            style={{ margin: 0, fontSize: 12 }}
                           >
                             {processStatusLabel(item.status)}
                           </Tag>
-                          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                             {item.id}
                             {item.pid != null ? ` · PID ${item.pid}` : ''}
                             {item.exitCode != null ? ` · exit ${item.exitCode}` : ''}
@@ -333,7 +335,7 @@ export function ProcessesDrawer({
                       </Flex>
                       <Typography.Text
                         type="secondary"
-                        style={{ fontSize: 11.5, flex: 'none' }}
+                        style={{ fontSize: 12, flex: 'none' }}
                       >
                         {running
                           ? formatProcessRunningTime(item.startedAt)
@@ -349,7 +351,7 @@ export function ProcessesDrawer({
                         style={{ minWidth: 0 }}
                       >
                         <Flex align="center" justify="space-between" gap={8}>
-                          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                             {log?.truncated ? '输出日志（仅显示末尾部分）' : '输出日志'}
                           </Typography.Text>
                           <Flex align="center" gap={6}>

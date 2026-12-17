@@ -11,9 +11,10 @@
   --surface-3: #eef1f6;
   --text: #111827;
   --text-secondary: #5b6474;
-  --text-tertiary: #8a93a3;
-  --border: #e4e7ed;
-  --border-strong: #d5d9e2;
+  --text-tertiary: #667085;
+  --border: #dfe3ea;
+  --border-strong: #b8c1cf;
+  --border-control: #7e8a9c;
   --accent: #2563eb;
   --accent-soft: rgba(37, 99, 235, 0.1);
   --accent-softer: rgba(37, 99, 235, 0.06);
@@ -47,9 +48,10 @@
   --surface-3: #202734;
   --text: #e6e9ef;
   --text-secondary: #9ba6b8;
-  --text-tertiary: #6f7b8f;
-  --border: #242c38;
-  --border-strong: #303a49;
+  --text-tertiary: #8d99ab;
+  --border: #2a3341;
+  --border-strong: #3e4a5c;
+  --border-control: #5f6d82;
   --accent: #6d9bff;
   --accent-soft: rgba(109, 155, 255, 0.16);
   --accent-softer: rgba(109, 155, 255, 0.09);
@@ -379,7 +381,7 @@ textarea {
   min-width: 0;
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -411,7 +413,7 @@ textarea {
 
 .chat-history-more .ant-btn {
   pointer-events: auto;
-  border-color: var(--border);
+  border-color: var(--border-control);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -420,7 +422,7 @@ textarea {
 }
 
 .chat-history-more .ant-btn:hover {
-  border-color: var(--border-strong);
+  border-color: var(--text-secondary);
   color: var(--text);
 }
 
@@ -434,7 +436,7 @@ textarea {
   gap: 6px;
   height: 36px;
   padding: 0 13px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -445,7 +447,7 @@ textarea {
 }
 
 .chat-jump-bottom:hover {
-  border-color: var(--border-strong);
+  border-color: var(--text-secondary);
   color: var(--text);
 }
 
@@ -650,14 +652,14 @@ textarea {
   height: 36px !important;
   min-width: 36px !important;
   padding: 0 !important;
-  border-color: var(--border) !important;
+  border-color: var(--border-control) !important;
   background: var(--surface) !important;
   color: var(--text-secondary) !important;
   box-shadow: var(--shadow-sm);
 }
 
 .header-back-btn.ant-btn:hover {
-  border-color: var(--border-strong) !important;
+  border-color: var(--text-secondary) !important;
   background: var(--surface-2) !important;
   color: var(--text) !important;
 }
@@ -833,7 +835,7 @@ textarea {
 .process-follow-btn.ant-btn {
   padding-inline: 6px;
   color: var(--text-tertiary);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .process-follow-btn.ant-btn.is-following {
@@ -849,7 +851,7 @@ textarea {
   gap: 5px;
   height: 30px;
   padding: 0 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -860,7 +862,7 @@ textarea {
 }
 
 .process-log-jump:hover {
-  border-color: var(--border-strong);
+  border-color: var(--text-secondary);
   color: var(--text);
 }
 
@@ -872,7 +874,7 @@ textarea {
 .history-more-btn.ant-btn {
   align-self: center;
   margin-bottom: 4px;
-  border-color: var(--border);
+  border-color: var(--border-control);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -880,7 +882,7 @@ textarea {
 }
 
 .history-more-btn.ant-btn:hover {
-  border-color: var(--border-strong);
+  border-color: var(--text-secondary);
   color: var(--text);
 }
 
@@ -1169,7 +1171,7 @@ textarea {
   background: var(--code-head);
   color: #94a3b8;
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 18px;
 }
 
@@ -1371,7 +1373,7 @@ textarea {
 .tool-input-label,
 .tool-input-section-label,
 .tool-input-diff-label {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-tertiary);
 }
@@ -1413,7 +1415,7 @@ textarea {
   align-items: center;
   padding: 1px 7px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   background: var(--surface-3);
   color: var(--text-secondary);
@@ -1431,7 +1433,7 @@ textarea {
   background: var(--accent-soft);
   color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -1444,7 +1446,7 @@ textarea {
   background: var(--surface);
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -1492,7 +1494,7 @@ textarea {
   background: var(--surface);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .tool-input-items {
@@ -1565,7 +1567,7 @@ textarea {
 
 .tool-todo-meta {
   color: var(--text-tertiary);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .tool-input-diff {
@@ -1642,7 +1644,7 @@ textarea {
 
 .empty-prompts .ant-prompts-title {
   margin-bottom: 10px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-tertiary);
   letter-spacing: 0.04em;
@@ -2062,7 +2064,7 @@ textarea {
 
 .settings-rail-caption {
   padding: 4px 8px 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   letter-spacing: 0.04em;
 }
 
@@ -2122,7 +2124,7 @@ textarea {
 }
 
 .settings-rail-hint {
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--text-tertiary);
 }
@@ -2167,7 +2169,7 @@ textarea {
   align-items: center;
   gap: 6px;
   padding: 5px 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
@@ -2186,9 +2188,57 @@ textarea {
   border-radius: 999px;
   background: var(--accent);
   color: #fff;
-  font-size: 10.5px;
+  font-size: 12px;
   line-height: 16px;
   text-align: center;
+}
+
+.card-title-action {
+  display: block;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.card-title-action:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.card-title-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.card-title-action-mono {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.ant-card[role='button'] {
+  cursor: pointer;
+}
+
+.ant-card[role='button']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.settings-rail-item:focus-visible,
+.settings-group-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .memory-budget-card .ant-card-body,
@@ -2254,7 +2304,7 @@ textarea {
 }
 
 .settings-field-key {
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .settings-field-desc {
@@ -2263,7 +2313,7 @@ textarea {
 }
 
 .settings-field-meta {
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .pricing-card {

@@ -48,7 +48,7 @@ export function AttachmentGrid({
                     {attachment.name}
                   </Typography.Text>
                   {attachment.size > 0 && (
-                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       {formatBytes(attachment.size)}
                     </Typography.Text>
                   )}
@@ -81,7 +81,7 @@ export function AttachmentGrid({
                   <Typography.Text ellipsis={{ tooltip: attachment.name }} style={{ fontSize: 13 }}>
                     {attachment.name}
                   </Typography.Text>
-                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11 }}>
+                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 12 }}>
                     旧格式图片（无法预览）
                   </Typography.Text>
                 </Flex>
@@ -125,7 +125,7 @@ export function AttachmentGrid({
                   <Typography.Text ellipsis={{ tooltip: attachment.name }} style={{ fontSize: 13 }}>
                     {attachment.name}
                   </Typography.Text>
-                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11 }}>
+                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 12 }}>
                     {attachment.mime}
                     {attachment.size > 0 ? ` · ${formatBytes(attachment.size)}` : ''}
                   </Typography.Text>

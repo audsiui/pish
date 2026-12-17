@@ -381,6 +381,9 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute('content', dark ? '#0b0e13' : '#f3f5f9');
     try {
       window.localStorage.setItem('pish-theme', dark ? 'dark' : 'light');
     } catch {
@@ -394,6 +397,8 @@ export default function App() {
       token: {
         colorPrimary: '#2563eb',
         colorInfo: '#2563eb',
+        colorBorder: dark ? '#5f6d82' : '#7e8a9c',
+        colorBorderSecondary: dark ? '#2a3341' : '#dfe3ea',
         borderRadius: 14,
         fontFamily: FONT_FAMILY,
         fontSize: 15,
@@ -1861,7 +1866,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   >
                     {activeSubagent?.goal || '子代理'}
                   </Typography.Title>
-                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
+                      <Typography.Text type="secondary" ellipsis style={{ fontSize: 12 }}>
                     {activeSubagent ? subagentStatusLabel(activeSubagent.status) : '加载中'}
                     {activeSubagent?.model ? ` · ${activeSubagent.model}` : ''}
                   </Typography.Text>
@@ -1898,7 +1903,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   >
                     {detail.meta.title || '新会话'}
                   </Typography.Title>
-                  <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
+                      <Typography.Text type="secondary" ellipsis style={{ fontSize: 12 }}>
                     {detail.meta.model}
                     {detail.paused ? ' · 队列已暂停' : detail.running ? ' · 运行中' : ''}
                   </Typography.Text>
@@ -1913,7 +1918,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   >
                     {activeConversationMeta?.title || '新会话'}
                   </Typography.Title>
-                  <Typography.Text type="danger" ellipsis style={{ fontSize: 11.5 }}>
+                      <Typography.Text type="danger" ellipsis style={{ fontSize: 12 }}>
                     加载失败
                   </Typography.Text>
                 </>
@@ -2353,7 +2358,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                             <Avatar
                               size={20}
                               shape="square"
-                              style={{ fontSize: 11, flex: 'none' }}
+                              style={{ fontSize: 12, flex: 'none' }}
                             >
                               {index + 1}
                             </Avatar>
@@ -2502,7 +2507,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               <Typography.Text
                 type="secondary"
                 className="composer-hint"
-                style={{ display: 'block', marginTop: 6, fontSize: 11.5, textAlign: 'center' }}
+                style={{ display: 'block', marginTop: 6, fontSize: 12, textAlign: 'center' }}
               >
                 {detail.pendingClarify
                   ? '请先在上方卡片中回答或跳过'

@@ -203,7 +203,17 @@ export function NotificationsDrawer({
                             {formatRelativeTime(notification.createdAt)}
                           </Typography.Text>
                         </Flex>
-                        <Typography.Text strong>{notification.title}</Typography.Text>
+                        <button
+                          type="button"
+                          className="card-title-action"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void onOpenNotification(notification);
+                          }}
+                          style={{ fontSize: 15, whiteSpace: 'normal', overflow: 'visible' }}
+                        >
+                          {notification.title}
+                        </button>
                         <Typography.Paragraph
                           type="secondary"
                           ellipsis={{ rows: 3 }}

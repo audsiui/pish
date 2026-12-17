@@ -22,7 +22,7 @@ import {
   WarningOutlined,
 } from '@ant-design/icons';
 import type { ReactNode } from 'react';
-import { UiEmptyState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import {
   formatSubagentDuration,
   isSubagentActive,
@@ -64,8 +64,8 @@ function StatusIcon({ status }: { status: string }) {
 
 function Metric({ label, value }: { label: string; value: ReactNode }) {
   return (
-    <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-      {label} <Typography.Text style={{ fontSize: 11.5 }}>{value}</Typography.Text>
+    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+      {label} <Typography.Text style={{ fontSize: 12 }}>{value}</Typography.Text>
     </Typography.Text>
   );
 }
@@ -127,7 +127,9 @@ export function SubagentsDrawer({
           </Tag>
           <Tag style={{ margin: 0 }}>共 {subagents.length} 个</Tag>
         </Flex>
-        {subagents.length === 0 ? (
+        {loading && subagents.length === 0 ? (
+          <UiCardsSkeleton cards={3} rows={2} />
+        ) : subagents.length === 0 ? (
           <UiEmptyState
             compact
             icon={<ApartmentOutlined />}
@@ -137,7 +139,6 @@ export function SubagentsDrawer({
         ) : (
           <List
             dataSource={subagents}
-            loading={loading}
             split={false}
             rowKey={(item) => item.subagentId}
             style={{ marginTop: 2 }}
@@ -180,22 +181,28 @@ export function SubagentsDrawer({
                         }}
                       />
                       <Flex vertical gap={3} style={{ flex: 1, minWidth: 0 }}>
-                        <Typography.Text
-                          strong
-                          ellipsis={{ tooltip: item.goal }}
+                        <button
+                          type="button"
+                          className="card-title-action"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onSelect(item);
+                          }}
+                          aria-current={selected ? 'true' : undefined}
+                          title={item.goal}
                           style={{ fontSize: 13.5, lineHeight: 1.4 }}
                         >
                           {item.goal}
-                        </Typography.Text>
+                        </button>
                         <Flex wrap gap={6} align="center">
                           <Tag
                             color={subagentStatusColor(item.status)}
                             icon={<StatusIcon status={item.status} />}
-                            style={{ margin: 0, fontSize: 11.5 }}
+                            style={{ margin: 0, fontSize: 12 }}
                           >
                             {subagentStatusLabel(item.status)}
                           </Tag>
-                          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                             任务 {item.taskIndex + 1} · {item.delegationId}
                           </Typography.Text>
                         </Flex>
@@ -289,7 +296,7 @@ export function SubagentsDrawer({
                           <Metric label="费用" value={formatCost(result.costUsd)} />
                         </Flex>
                         {result.summaryTruncated && (
-                          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                             摘要已截断
                             {result.summaryFullPath ? ` · 完整输出：${result.summaryFullPath}` : ''}
                           </Typography.Text>

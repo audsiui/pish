@@ -80,7 +80,7 @@ function MemoryEntriesPanel({
           <Flex align="center" justify="space-between" gap={12} wrap="wrap">
             <Flex vertical gap={2} style={{ minWidth: 0 }}>
               <Typography.Text strong>{file.filename}</Typography.Text>
-              <Typography.Text code copyable style={{ fontSize: 11, wordBreak: 'break-all' }}>
+              <Typography.Text code copyable style={{ fontSize: 12, wordBreak: 'break-all' }}>
                 {file.path}
               </Typography.Text>
             </Flex>
@@ -121,7 +121,7 @@ function MemoryEntriesPanel({
             >
               <Flex vertical gap={6}>
                 <Flex align="center" justify="space-between" gap={8}>
-                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                     条目 {index + 1}
                   </Typography.Text>
                   <Button
@@ -369,7 +369,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
               ? '已配置 embedding，关键词与语义检索已启用。'
               : '未配置 embedding，当前仅关键词检索。'}
           </Typography.Text>
-          <Typography.Text code copyable style={{ fontSize: 11, wordBreak: 'break-all' }}>
+          <Typography.Text code copyable style={{ fontSize: 12, wordBreak: 'break-all' }}>
             {snapshot.dbPath}
           </Typography.Text>
         </Flex>
@@ -404,7 +404,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                     {entry.description || '（无描述）'}
                   </Typography.Text>
-                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                     {entry.bytes < 1024
                       ? `${entry.bytes} B`
                       : `${(entry.bytes / 1024).toFixed(1)} KB`}
@@ -637,7 +637,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
                 setEntryDraft((prev) => ({ ...prev, name: event.target.value }))
               }
             />
-            <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               小写字母或数字开头，只含小写字母、数字、. _ -，最长 64 字符。
             </Typography.Text>
           </Flex>

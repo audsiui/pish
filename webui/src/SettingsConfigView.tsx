@@ -169,7 +169,7 @@ function PricingEditor({
             </Button>
           </Flex>
           <Flex vertical gap={4}>
-            <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               模型名
             </Typography.Text>
             <Input
@@ -179,7 +179,7 @@ function PricingEditor({
           </Flex>
           <div className="pricing-inputs">
             <label className="pricing-input">
-              <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 输入价格 / 百万 token
               </Typography.Text>
               <Input
@@ -188,7 +188,7 @@ function PricingEditor({
               />
             </label>
             <label className="pricing-input">
-              <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 输出价格 / 百万 token
               </Typography.Text>
               <Input
@@ -197,7 +197,7 @@ function PricingEditor({
               />
             </label>
             <label className="pricing-input">
-              <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 缓存输入价格 / 百万 token
               </Typography.Text>
               <Input
@@ -493,7 +493,7 @@ export function SettingsConfigView({
           </Typography.Text>
           <div className="settings-unused-list">
             {keys.map((key) => (
-              <Typography.Text key={key} code style={{ fontSize: 11.5 }}>
+              <Typography.Text key={key} code style={{ fontSize: 12 }}>
                 {key}
               </Typography.Text>
             ))}
@@ -569,7 +569,7 @@ export function SettingsConfigView({
         {field.key === 'model' && (
           <Typography.Text
             type={modelsError ? 'warning' : 'secondary'}
-            style={{ fontSize: 11.5 }}
+            style={{ fontSize: 12 }}
           >
             {modelsLoading
               ? '正在从提供商 /models 刷新模型列表…'
@@ -692,7 +692,7 @@ export function SettingsConfigView({
           onChange={(event) => setFieldValue(field, event.target.value)}
         />
         {issue && field.key in draft && (
-          <Typography.Text type="danger" style={{ fontSize: 11.5 }}>
+          <Typography.Text type="danger" style={{ fontSize: 12 }}>
             {issue}
           </Typography.Text>
         )}
@@ -747,7 +747,7 @@ export function SettingsConfigView({
               </Typography.Text>
               <div className="settings-unused-list">
                 {settings.unusedKeys.map((key) => (
-                  <Typography.Text key={key} code style={{ fontSize: 11.5 }}>
+                  <Typography.Text key={key} code style={{ fontSize: 12 }}>
                     {key}
                   </Typography.Text>
                 ))}
@@ -849,7 +849,7 @@ export function SettingsConfigView({
           </div>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             配置文件：
-            <Typography.Text code copyable style={{ fontSize: 11.5 }}>
+            <Typography.Text code copyable style={{ fontSize: 12 }}>
               {settings.configPath}
             </Typography.Text>
             。标记“被环境变量覆盖”的项修改后不会立即生效。
@@ -859,6 +859,9 @@ export function SettingsConfigView({
               icon={<SearchOutlined />}
               title="没有匹配的设置项"
               description={`没有找到与“${search.trim()}”匹配的设置。`}
+              actions={
+                <Button onClick={() => setSearch('')}>清空搜索</Button>
+              }
             />
           ) : (
             <>
@@ -1014,7 +1017,7 @@ export function SettingsConfigView({
                                     onChange={setPricingDraft}
                                   />
                                   {pricingDirty && pricingIssue && (
-                                    <Typography.Text type="danger" style={{ fontSize: 11.5 }}>
+                                    <Typography.Text type="danger" style={{ fontSize: 12 }}>
                                       {pricingIssue}
                                     </Typography.Text>
                                   )}

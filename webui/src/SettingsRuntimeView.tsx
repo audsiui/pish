@@ -21,7 +21,7 @@ import {
   SyncOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
-import { formatCost, formatTokens } from './format';
+import { formatCost, formatDateTime, formatRelativeTime, formatTokens } from './format';
 import {
   FADE_IN_TRANSITION,
   MotionFlex,
@@ -75,7 +75,15 @@ function updateSummary(update: UpdateStatusInfo): ReactNode {
   return (
     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
       已是最新版本
-      {update.checkedAt ? `（${update.checkedAt}）` : ''}
+      {update.checkedAt ? (
+        <>
+          （检查于{' '}
+          <time dateTime={update.checkedAt} title={formatDateTime(update.checkedAt)}>
+            {formatRelativeTime(update.checkedAt) || formatDateTime(update.checkedAt)}
+          </time>
+          ）
+        </>
+      ) : null}
     </Typography.Text>
   );
 }
@@ -554,8 +562,11 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
       >
         <Flex vertical gap={8}>
           {logs?.updatedAt && (
-            <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-              最后更新：{logs.updatedAt}
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              最后更新：
+              <time dateTime={logs.updatedAt} title={formatDateTime(logs.updatedAt)}>
+                {formatRelativeTime(logs.updatedAt) || formatDateTime(logs.updatedAt)}
+              </time>
             </Typography.Text>
           )}
           {logs ? (

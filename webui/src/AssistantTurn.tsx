@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
+  App as AntdApp,
   Avatar,
   Button,
   Card,
@@ -146,13 +147,13 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
       <Typography.Text
         code
         ellipsis
-        style={{ fontSize: 11, minWidth: 0, flex: '0 1 auto' }}
+        style={{ fontSize: 12, minWidth: 0, flex: '0 1 auto' }}
       >
         {part.name}
       </Typography.Text>
       <Flex align="center" gap={6} style={{ marginLeft: 'auto', flex: 'none' }}>
         {duration && (
-          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             {duration}
           </Typography.Text>
         )}
@@ -444,6 +445,7 @@ const ClarifyCard = memo(function ClarifyCard({
 });
 
 const UsageFooter = memo(function UsageFooter({ message }: { message: AssistantMessage }) {
+  const { message: toast } = AntdApp.useApp();
   const [copied, setCopied] = useState(false);
   const usage = message.usage;
   if (!usage || message.state === 'streaming') return null;
@@ -460,7 +462,7 @@ const UsageFooter = memo(function UsageFooter({ message }: { message: AssistantM
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      // ignore clipboard errors in the mock prototype
+      toast.error('复制失败，请手动选择内容复制');
     }
   };
 
@@ -471,7 +473,7 @@ const UsageFooter = memo(function UsageFooter({ message }: { message: AssistantM
       <Typography.Text
         type="secondary"
         className="ai-usage"
-        style={{ fontSize: 11.5 }}
+        style={{ fontSize: 12 }}
         title={`本回合用量：输入 ${formatTokens(usage.promptTokens)}，缓存命中 ${formatTokens(
           cachedTokens,
         )}（${cacheRateLabel}），输出 ${formatTokens(

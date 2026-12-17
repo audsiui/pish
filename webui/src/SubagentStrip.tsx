@@ -89,14 +89,14 @@ export function SubagentStrip({ subagents, onOpenAll, onSelect }: SubagentStripP
                   </Typography.Text>
                   <Tag
                     color={subagentStatusColor(item.status)}
-                    style={{ margin: 0, flex: 'none', fontSize: 11 }}
+                    style={{ margin: 0, flex: 'none', fontSize: 12 }}
                   >
                     {subagentStatusLabel(item.status)}
                   </Tag>
                   {live && (
                     <Typography.Text
                       type="secondary"
-                      style={{ fontSize: 11.5, flex: 'none' }}
+                      style={{ fontSize: 12, flex: 'none' }}
                     >
                       {formatSubagentDuration(live.runningSeconds)}
                     </Typography.Text>
@@ -106,14 +106,14 @@ export function SubagentStrip({ subagents, onOpenAll, onSelect }: SubagentStripP
                   <Typography.Text
                     type="secondary"
                     ellipsis={{ tooltip: label }}
-                    style={{ fontSize: 11.5, flex: 1, minWidth: 0 }}
+                    style={{ fontSize: 12, flex: 1, minWidth: 0 }}
                   >
                     {label}
                   </Typography.Text>
                   {live && live.maxIterations > 0 && (
                     <Typography.Text
                       type="secondary"
-                      style={{ fontSize: 11, flex: 'none' }}
+                      style={{ fontSize: 12, flex: 'none' }}
                     >
                       第 {live.iteration}/{live.maxIterations} 轮
                     </Typography.Text>

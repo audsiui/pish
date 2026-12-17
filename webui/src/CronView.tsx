@@ -758,7 +758,7 @@ export function CronView({
                   <Flex vertical gap={4}>
                     <Typography.Text
                       type="secondary"
-                      style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em' }}
+                      style={{ fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.04em' }}
                     >
                       试试对它说
                     </Typography.Text>
@@ -798,6 +798,13 @@ export function CronView({
               style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 12px 12px' }}
             renderItem={(job) => {
               const selected = selectedJobId === job.id;
+              const selectJob = () => {
+                runRequestRef.current += 1;
+                setSessionViewOpen(false);
+                setSelectedJobId(job.id);
+                setRunDetail(null);
+                setRunUnavailable(null);
+              };
               return (
                 <List.Item style={{ padding: '5px 0', border: 0 }}>
                   <Card
@@ -808,19 +815,23 @@ export function CronView({
                       borderColor: selected ? token.colorPrimary : undefined,
                     }}
                     styles={{ body: { padding: 12 } }}
-                    onClick={() => {
-                      runRequestRef.current += 1;
-                      setSessionViewOpen(false);
-                      setSelectedJobId(job.id);
-                      setRunDetail(null);
-                      setRunUnavailable(null);
-                    }}
+                    onClick={selectJob}
                   >
                     <Flex vertical gap={8}>
                       <Flex align="center" justify="space-between" gap={8}>
-                        <Typography.Text strong ellipsis style={{ minWidth: 0, fontSize: 14 }}>
+                        <button
+                          type="button"
+                          className="card-title-action"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            selectJob();
+                          }}
+                          aria-current={selected ? 'true' : undefined}
+                          title={job.name}
+                          style={{ flex: '1 1 auto', fontSize: 14 }}
+                        >
                           {job.name}
-                        </Typography.Text>
+                        </button>
                         <Tag color={jobStatusColor(job.state)} variant="filled" style={{ margin: 0 }}>
                           {jobStateLabel(job.state)}
                         </Tag>
@@ -1032,7 +1043,7 @@ export function CronView({
                     <Typography.Text strong ellipsis style={{ fontSize: 14 }}>
                       运行详情
                     </Typography.Text>
-                    <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5 }}>
+                    <Typography.Text type="secondary" ellipsis style={{ fontSize: 12 }}>
                       {runDetail.run.jobName}
                     </Typography.Text>
                   </Flex>
@@ -1147,7 +1158,7 @@ export function CronView({
                       <Typography.Text
                         type="secondary"
                         style={{
-                          fontSize: 11.5,
+                          fontSize: 12,
                           fontWeight: 600,
                           letterSpacing: '0.04em',
                           textTransform: 'uppercase',
@@ -1271,11 +1282,19 @@ export function CronView({
               <PaneState>
                 <UiEmptyState
                   icon={<SelectOutlined />}
-                  title={jobsError ? '运行记录待恢复' : '选择一个计划任务'}
+                  title={
+                    jobsError
+                      ? '运行记录待恢复'
+                      : jobs.length === 0
+                        ? '暂无运行记录'
+                        : '选择一个计划任务'
+                  }
                   description={
                     jobsError
                       ? '计划任务列表加载失败，请先在左侧重试。'
-                      : '从左侧选择任务，查看任务请求、运行状态、只读会话与产出文件。'
+                      : jobs.length === 0
+                        ? '创建计划任务并运行后，这里会显示运行历史与只读会话。'
+                        : '从左侧选择任务，查看任务请求、运行状态、只读会话与产出文件。'
                   }
                 />
               </PaneState>
@@ -1343,9 +1362,18 @@ export function CronView({
                         <Card
                           size="small"
                           hoverable
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`查看运行详情：${runStatusLabel(run.status)}，${formatTime(run.startedAt ?? run.claimedAt)}`}
                           style={{ width: '100%' }}
                           styles={{ body: { padding: 12 } }}
                           onClick={() => void loadRunDetail(run.id)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' || event.key === ' ') {
+                              event.preventDefault();
+                              void loadRunDetail(run.id);
+                            }
+                          }}
                         >
                           <Flex vertical gap={6}>
                             <Flex align="center" justify="space-between" gap={8}>
@@ -1357,7 +1385,7 @@ export function CronView({
                               >
                                 {runStatusLabel(run.status)}
                               </Tag>
-                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                                 {formatRelativeTime(run.claimedAt)}
                               </Typography.Text>
                             </Flex>

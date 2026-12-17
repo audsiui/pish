@@ -1,5 +1,5 @@
 import { memo, useState } from 'react';
-import { Button } from 'antd';
+import { App as AntdApp, Button } from 'antd';
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
 import { motion } from 'motion/react';
 import XMarkdown, {
@@ -27,6 +27,7 @@ function domText(node: unknown): string {
 }
 
 function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+  const { message } = AntdApp.useApp();
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -34,7 +35,7 @@ function CodeBlock({ code, lang }: { code: string; lang?: string }) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      // Clipboard is unavailable in some embedded contexts; keep the UI quiet.
+      message.error('复制失败，请手动选择内容复制');
     }
   };
   return (
