@@ -142,7 +142,7 @@ pub(crate) async fn send_one_rich_or_fallback(
             Ok(id) => return Ok(id),
             Err(error) => {
                 log::warn!(
-                    "telegram rich send failed kind={:?} message={}",
+                    "Telegram 富文本发送失败: kind={:?} message={}",
                     error.kind,
                     error.message.chars().take(200).collect::<String>()
                 );
@@ -176,7 +176,7 @@ pub(crate) async fn send_formatted_or_plain(
         Err(err) => {
             let error = SendError::from_teloxide(&err);
             log::warn!(
-                "telegram markdown send failed kind={:?} message={}",
+                "Telegram Markdown 发送失败: kind={:?} message={}",
                 error.kind,
                 error.message.chars().take(200).collect::<String>()
             );

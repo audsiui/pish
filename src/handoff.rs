@@ -239,7 +239,7 @@ fn spawn_helper_systemd(paths: &PishPaths, parent_pid: u32) -> Result<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    log::info!("handoff helper started via systemd-run ({unit})");
+    log::info!("handoff helper 已通过 systemd-run 启动（{unit}）");
     Ok(())
 }
 
@@ -263,7 +263,7 @@ pub(crate) fn run_helper(paths: &PishPaths, rt: &Runtime, parent_pid: u32) -> Re
     if let Some(spec) = notify {
         send_telegram(rt, spec, &text);
     }
-    log::info!("handoff helper: {text}");
+    log::info!("handoff helper 记录: {text}");
     Ok(())
 }
 

@@ -332,6 +332,7 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
         }
         created.push(child.clone());
         seeds.push(RunSeed {
+            delegation_id: delegation_id.clone(),
             subagent_id,
             child,
             task_index,
@@ -366,6 +367,12 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
         });
     }
     let count = seeds.len();
+    log::info!(
+        "子代理批次已派发: 批次={} 父会话={} 子代理数={count} 子代理={}",
+        delegation_id,
+        parent.id,
+        subagent_ids.join(","),
+    );
     spawn_supervisor(
         state,
         delegation_id.clone(),

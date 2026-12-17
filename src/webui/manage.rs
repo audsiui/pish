@@ -71,6 +71,11 @@ pub(crate) async fn memory_save(
 ) -> Result<MemorySnapshot> {
     let target = MemoryTarget::parse(target)?;
     memory::replace_entries(paths, target, entries).map_err(memory_error)?;
+    log::info!(
+        "WebUI 保存记忆: 目标={} 条目数={}",
+        target.as_str(),
+        entries.len()
+    );
     memory_snapshot(bank, paths, embedding_enabled).await
 }
 
@@ -97,14 +102,18 @@ pub(crate) async fn memory_entry_save(
 ) -> Result<()> {
     if bank.exists(name).await {
         bank.edit(name, Some(description), content).await?;
+        log::info!("WebUI 编辑记忆条目: 名称={name}");
     } else {
         bank.create(name, description, content, None).await?;
+        log::info!("WebUI 创建记忆条目: 名称={name}");
     }
     Ok(())
 }
 
 pub(crate) async fn memory_entry_delete(bank: &MemoryBank, name: &str) -> Result<()> {
-    bank.delete(name).await
+    bank.delete(name).await?;
+    log::info!("WebUI 删除记忆条目: 名称={name}");
+    Ok(())
 }
 
 /// The preset configured on disk (what the next start will use), falling back

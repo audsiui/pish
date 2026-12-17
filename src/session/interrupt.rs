@@ -16,6 +16,7 @@ impl Session {
                 // A review normally belongs to a finished turn, but a timed-out
                 // preemption can leave one alive beside a live turn. Stop both.
                 self.cancel_review();
+                log::info!("回合已中断: 会话={} 回合={}", self.id, turn.turn_id);
                 InterruptOutcome::Interrupted {
                     turn_id: turn.turn_id,
                 }

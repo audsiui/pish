@@ -54,7 +54,7 @@ pub(crate) async fn read_album_image(path: &Path, mime: &str, images: &mut Vec<I
             mime: mime.to_string(),
             data,
         }),
-        Err(err) => log::warn!("telegram album read failed ({}): {err}", path.display()),
+        Err(err) => log::warn!("Telegram 相册读取失败（{}）: {err}", path.display()),
     }
 }
 
@@ -89,7 +89,7 @@ pub(crate) async fn flush_album(
             AlbumMedia::Photo(photo) => {
                 match download_photo(bot, &state.paths, &session, photo).await {
                     Ok(path) => read_album_image(&path, "image/jpeg", &mut images).await,
-                    Err(err) => log::warn!("telegram album download failed: {err:#}"),
+                    Err(err) => log::warn!("Telegram 相册下载失败: {err:#}"),
                 }
             }
             AlbumMedia::Document(document) => {
@@ -98,13 +98,13 @@ pub(crate) async fn flush_album(
                         Some(mime) => read_album_image(&path, mime, &mut images).await,
                         None => notes.push_str(&format!("\n[file: {}]", path.display())),
                     },
-                    Err(err) => log::warn!("telegram album download failed: {err:#}"),
+                    Err(err) => log::warn!("Telegram 相册下载失败: {err:#}"),
                 }
             }
             AlbumMedia::File { file, name, label } => {
                 match download_media_file(bot, &state.paths, &session, file, name).await {
                     Ok(path) => notes.push_str(&format!("\n[{label}: {}]", path.display())),
-                    Err(err) => log::warn!("telegram album download failed: {err:#}"),
+                    Err(err) => log::warn!("Telegram 相册下载失败: {err:#}"),
                 }
             }
         }

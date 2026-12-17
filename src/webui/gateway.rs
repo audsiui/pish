@@ -151,6 +151,7 @@ pub(crate) struct ConnState {
 
 pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
     let (mut sink, mut incoming) = socket.split();
+    log::debug!("WebUI WebSocket 已连接");
     let mut hub_rx = app.webui.subscribe_broadcast();
     let mut connected = false;
     let mut conn = ConnState::default();
@@ -188,9 +189,17 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                                         match handle_connect(&app, params).await {
                                             Ok(payload) => {
                                                 connected = true;
+                                                log::info!("WebUI WebSocket 握手成功");
                                                 Ok(payload)
                                             }
-                                            Err(error) => Err(error),
+                                            Err(error) => {
+                                                log::warn!(
+                                                    "WebUI WebSocket 握手失败: 代码={} 消息={}",
+                                                    error.code,
+                                                    error.message
+                                                );
+                                                Err(error)
+                                            }
                                         }
                                     };
                                     response_frame(id, result)
@@ -206,12 +215,26 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                                         let result =
                                             handle_request(&state, &mut scratch, &method, params)
                                                 .await;
+                                        if let Err(err) = &result {
+                                            log::warn!(
+                                                "WebUI 请求失败: 方法={method} 代码={} 消息={}",
+                                                err.code,
+                                                err.message
+                                            );
+                                        }
                                         response_frame(id, result)
                                     });
                                     continue;
                                 } else {
                                     let result =
                                         handle_request(&app, &mut conn, &method, params).await;
+                                    if let Err(err) = &result {
+                                        log::warn!(
+                                            "WebUI 请求失败: 方法={method} 代码={} 消息={}",
+                                            err.code,
+                                            err.message
+                                        );
+                                    }
                                     response_frame(id, result)
                                 }
                             }
@@ -297,7 +320,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                         }
                     }
                     Err(RecvError::Lagged(missed)) => {
-                        log::warn!("webui 事件广播落后，丢弃 {missed} 条；客户端将按序号缺口重新同步");
+                        log::warn!("WebUI 事件广播落后，丢弃 {missed} 条；客户端将按序号缺口重新同步");
                     }
                     Err(RecvError::Closed) => break,
                 }
@@ -309,7 +332,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                             break;
                         }
                     }
-                    Err(err) => log::warn!("webui 异步请求任务失败: {err}"),
+                    Err(err) => log::warn!("WebUI 异步请求任务失败: {err}"),
                 }
             }
             _ = tick.tick() => {
@@ -594,6 +617,7 @@ async fn create_conversation(state: &Arc<AppState>) -> Result<Value, GatewayErro
     let conversation = view::conversation_meta(state, &session)
         .await
         .map_err(internal_error)?;
+    log::info!("WebUI 会话已创建: 会话={}", session.id);
     state.webui.publish_upsert(conversation.clone());
     to_json(ConversationsCreateResult { conversation })
 }
@@ -605,6 +629,7 @@ async fn delete_conversation(state: &Arc<AppState>, params: Value) -> Result<Val
         .delete_session(&session.id)
         .await
         .map_err(internal_error)?;
+    log::info!("WebUI 会话已删除: 会话={}", session.id);
     to_json(OkResult { ok: true })
 }
 
@@ -1570,6 +1595,7 @@ async fn runtime_restart(state: &Arc<AppState>, params: Value) -> Result<Value, 
             format!("重启未执行：{err:#}\n旧 daemon 继续运行。"),
         ));
     }
+    log::info!("WebUI 请求重启运行时: 强制={}", params.force);
     schedule_shutdown(state);
     to_json(RuntimeRestartResult {
         started: true,
@@ -1649,6 +1675,11 @@ async fn runtime_update(state: &Arc<AppState>, params: Value) -> Result<Value, G
             format!("更新未执行：{err:#}\n旧 daemon 继续运行。"),
         ));
     }
+    log::info!(
+        "WebUI 请求更新运行时: 强制={} 目标={}",
+        params.force,
+        update.latest_version.as_deref().unwrap_or("?")
+    );
     schedule_shutdown(state);
     let target = update.latest_version.as_deref().unwrap_or("新版本");
     to_json(RuntimeUpdateResult {
@@ -1730,6 +1761,7 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         text
     };
     session.set_clarify_available(true);
+    let image_count = images.len();
     let input = TurnInput {
         text: text.clone(),
         images,
@@ -1743,6 +1775,13 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
     };
     let (events, rx) = crate::turn::turn_events();
     let cancel = CancellationToken::new();
+    log::info!(
+        "WebUI 会话发送消息: 会话={} 文本字符={} 附件={} 图片={}",
+        session.id,
+        text.chars().count(),
+        attachments.len(),
+        image_count,
+    );
     let outcome = daemon::submit_turn(
         state.clone(),
         session.clone(),
@@ -1809,6 +1848,7 @@ async fn interrupt_conversation(
         }
     };
     if ok {
+        log::info!("WebUI 会话中断请求: 会话={} 结果={:?}", session.id, outcome);
         publish_upsert(state, &session).await;
     }
     to_json(ConversationInterruptResult { ok, message })
@@ -1879,6 +1919,7 @@ async fn compact_conversation(state: &Arc<AppState>, params: Value) -> Result<Va
     let params: ConversationIdParams = parse_params(params)?;
     let session = require_conversation(state, &params.id).await?;
     let (events, rx) = crate::turn::turn_events();
+    log::info!("WebUI 请求压缩会话: 会话={}", session.id);
     let turn_id = crate::compression::start_compaction(state.clone(), session.clone(), events)
         .await
         .map_err(|error| GatewayError {
@@ -2053,7 +2094,7 @@ async fn run_turn_bridge(
             Ok(event) => event,
             Err(RecvError::Lagged(missed)) => {
                 log::warn!(
-                    "webui 回合事件流落后 {}（会话 {}），丢失 {missed} 条事件",
+                    "WebUI 回合事件流落后 {}（会话 {}），丢失 {missed} 条事件",
                     "turn",
                     session.id
                 );

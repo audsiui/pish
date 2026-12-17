@@ -75,6 +75,13 @@ pub async fn skill_manage(runtime: &ToolRuntime, args: Value) -> String {
     match manage(&runtime.paths, &args) {
         Ok(done) => {
             crate::skill_usage::record_manage(&runtime.paths, &done.name, &done.action);
+            log::info!(
+                "技能管理: 会话={} 操作={} 名称={} 路径={}",
+                runtime.session.id,
+                done.action,
+                done.name,
+                done.path,
+            );
             json!({
                 "success": true,
                 "action": done.action,

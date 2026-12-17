@@ -60,6 +60,31 @@ fn main() {
         eprintln!("{err:?}");
         std::process::exit(1);
     }
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_string();
+        log::error!("panic: 线程={thread} 位置={location} 消息={payload}");
+        eprintln!("panic: thread={thread} location={location} message={payload}");
+    }));
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -73,6 +98,7 @@ fn main() {
     };
 
     if let Err(err) = cli::run(cli, paths, &runtime) {
+        log::error!("pish 命令执行失败: 错误={err:#}");
         eprintln!("{err:?}");
         std::process::exit(1);
     }

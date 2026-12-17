@@ -175,9 +175,6 @@ impl ProcessRegistry {
             }
         };
         let pid = child.id();
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
         let info = ProcessInfo {
             id: id.clone(),
             command,
@@ -186,6 +183,18 @@ impl ProcessRegistry {
             exit_code: None,
             started_at: chrono::Local::now().to_rfc3339(),
         };
+        log::info!(
+            "后台进程启动: 编号={id} 会话={session_id} pid={pid:?} 目录={} 命令前缀={}",
+            cwd.display(),
+            info.command
+                .chars()
+                .take(120)
+                .collect::<String>()
+                .replace(['\n', '\r'], " "),
+        );
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         let state = Arc::new(Mutex::new(ProcessState {
             session_id,
             info: info.clone(),
@@ -665,6 +674,12 @@ async fn kill_state_locked(state: &mut ProcessState) -> bool {
     }
     state.info.status = ProcessStatus::Killed;
     state.info.exit_code = None;
+    log::info!(
+        "后台进程已终止: 编号={} 会话={} pid={:?}",
+        state.info.id,
+        state.session_id,
+        state.info.pid,
+    );
     if let Some(path) = state.script_path.take() {
         let _ = std::fs::remove_file(path);
     }
@@ -780,6 +795,13 @@ async fn watch_process(
         }
 
         if let Some((info, script_path)) = finished {
+            log::info!(
+                "后台进程已退出: 编号={} 会话={} 状态={:?} 退出码={:?}",
+                info.id,
+                session.id,
+                info.status,
+                info.exit_code,
+            );
             if let Some(path) = script_path {
                 let _ = std::fs::remove_file(path);
             }

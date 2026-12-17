@@ -45,12 +45,12 @@ pub async fn run_ticker(state: Arc<AppState>, mut trigger_rx: UnboundedReceiver<
             }
             _ = interval.tick() => {
                 if let Err(err) = tick(&state).await {
-                    log::warn!("cron tick 失败: {err:#}");
+                    log::warn!("定时任务 tick 失败: {err:#}");
                 }
             }
             Some(trigger) = trigger_rx.recv() => {
                 if let Err(err) = dispatch_trigger(&state, trigger).await {
-                    log::warn!("cron 手动触发失败: {err:#}");
+                    log::warn!("定时任务手动触发失败: {err:#}");
                 }
             }
         }
@@ -397,6 +397,12 @@ async fn dispatch_due(state: &Arc<AppState>, job: &CronJob) -> Result<bool> {
             return Err(err);
         }
     };
+    log::info!(
+        "定时任务派发: 任务={} 名称={} 执行={} 来源=tick 阶梯重试={ladder_rung}",
+        job.id,
+        job.name,
+        execution_id,
+    );
     tokio::spawn(run_and_finish(
         state.clone(),
         job.clone(),
@@ -463,6 +469,12 @@ pub async fn dispatch_trigger(state: &Arc<AppState>, trigger: CronTrigger) -> Re
         }
     };
     let prompt = trigger.prompt.clone();
+    log::info!(
+        "定时任务派发: 任务={} 名称={} 执行={} 来源={source} 手动=true",
+        job.id,
+        job.name,
+        execution_id,
+    );
     tokio::spawn(run_and_finish(
         state.clone(),
         job.clone(),
@@ -511,6 +523,7 @@ async fn run_and_finish(
         job_id: job.id.clone(),
         execution_id: execution_id.clone(),
     };
+    let started_at = std::time::Instant::now();
     let _ = cron.store.mark_running(&execution_id).await;
     let context = RunContext {
         execution_id: &execution_id,
@@ -529,8 +542,9 @@ async fn run_and_finish(
 
     let outcome = match result {
         Ok(outcome) => outcome,
-        Err(_) => {
-            log::error!("cron run panicked for job {}", job.id);
+        Err(payload) => {
+            let message = crate::daemon::panic_message(payload.as_ref());
+            log::error!("定时任务运行 panic，任务 {}: {message}", job.id);
             let _ = cron
                 .store
                 .finish_execution(
@@ -557,6 +571,17 @@ async fn run_and_finish(
     } else {
         "failed"
     };
+    log::info!(
+        "定时任务运行结束: 任务={} 执行={} 状态={status} 成功={} 已取消={} 耗时毫秒={} 错误={:?} 详情={:?} 投递={:?}",
+        job.id,
+        execution_id,
+        outcome.success,
+        outcome.cancelled,
+        started_at.elapsed().as_millis(),
+        outcome.error,
+        outcome.detail,
+        outcome.delivery_outcome,
+    );
     if let Err(err) = cron
         .store
         .finish_execution(

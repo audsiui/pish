@@ -24,6 +24,7 @@ pub(crate) async fn start_turn(
     // This bot renders `clarify` cards and answers them; the session's turns
     // snapshot that capability at start.
     session.set_clarify_available(true);
+    let session_id = session.id.clone();
     let (events, event_rx) = crate::turn::turn_events();
     let event_bot = bot.clone();
     // The event task renders the clarify card and records its message id, so the
@@ -54,6 +55,16 @@ pub(crate) async fn start_turn(
     .await
     {
         Ok(outcome) => {
+            log::info!(
+                "Telegram 回合已提交: 会话={} pish会话={} admission={} 已启动={} 已排队={} 暂停={} 位置={}",
+                chat_id.0,
+                session_id,
+                outcome.admission_id,
+                outcome.started,
+                outcome.queued,
+                outcome.paused,
+                outcome.position,
+            );
             if outcome.paused {
                 bot.send_message(chat_id, "上一回合结果未知：请先发送 /discard 再继续")
                     .await?;
@@ -63,6 +74,11 @@ pub(crate) async fn start_turn(
             }
         }
         Err(err) => {
+            log::warn!(
+                "Telegram 回合提交失败: 会话={} pish会话={} 错误={err}",
+                chat_id.0,
+                session_id,
+            );
             // No event stream will ever deliver a terminal state here, so the
             // 👍/👎 has to be set on this path too.
             if reactions {

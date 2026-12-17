@@ -60,7 +60,7 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
         .await
         .with_context(|| format!("绑定 WebUI 监听地址失败: {host}:{port}"))?;
     let addr = listener.local_addr()?;
-    log::info!("webui listening on http://{addr}");
+    log::info!("WebUI 监听 http://{addr}");
     if !loopback_bind {
         log::warn!("WebUI 正在监听非回环地址 {addr}，请确认网络可信并保护好登录 token");
     }
@@ -183,6 +183,7 @@ async fn auth_login(
     Json(body): Json<LoginRequest>,
 ) -> Response {
     if !state.auth.token_matches(&body.token) {
+        log::warn!("WebUI 登录被拒绝: token 无效");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid_token", "message": "token 不正确" })),
@@ -190,6 +191,10 @@ async fn auth_login(
             .into_response();
     }
     let session = state.auth.create_session();
+    log::info!(
+        "WebUI 登录成功: 会话前缀={}",
+        &session[..session.len().min(8)]
+    );
     let cookie = set_cookie_header(&session, request_is_https(&headers));
     with_set_cookie(Json(json!({ "ok": true })).into_response(), &cookie)
 }
@@ -197,6 +202,7 @@ async fn auth_login(
 async fn auth_logout(State(state): State<ServerState>, headers: HeaderMap) -> Response {
     if let Some(session) = session_cookie(&headers, &state.auth) {
         state.auth.remove_session(&session);
+        log::info!("WebUI 已登出");
     }
     let cookie = clear_cookie_header(request_is_https(&headers));
     with_set_cookie(Json(json!({ "ok": true })).into_response(), &cookie)
@@ -211,6 +217,7 @@ async fn auth_ws_ticket(State(state): State<ServerState>, headers: HeaderMap) ->
             .into_response();
     };
     let (ticket, ttl_seconds) = state.auth.mint_ticket();
+    log::debug!("WebUI 已签发 WebSocket ticket: 有效期秒数={ttl_seconds}");
     Json(json!({ "ticket": ticket, "ttlSeconds": ttl_seconds })).into_response()
 }
 
@@ -220,6 +227,7 @@ async fn ws_upgrade(
     ws: axum::extract::WebSocketUpgrade,
 ) -> Response {
     let Some(ticket) = query.ticket.as_deref() else {
+        log::warn!("WebUI WebSocket 升级被拒绝: 缺少 ticket");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing_ticket" })),
@@ -227,12 +235,14 @@ async fn ws_upgrade(
             .into_response();
     };
     if !state.auth.consume_ticket(ticket) {
+        log::warn!("WebUI WebSocket 升级被拒绝: ticket 无效或已过期");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid_ticket" })),
         )
             .into_response();
     }
+    log::debug!("WebUI WebSocket 升级已接受");
     let app = state.app.clone();
     ws.max_message_size(gateway::MAX_PAYLOAD_BYTES as usize)
         .max_frame_size(gateway::MAX_PAYLOAD_BYTES as usize)

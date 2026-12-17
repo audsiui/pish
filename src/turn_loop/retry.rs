@@ -279,10 +279,28 @@ where
 
         match decide(&err, attempt) {
             Decision::Fail { reason } => {
-                log::warn!("模型请求失败（{reason}）: {err}");
+                log::warn!(
+                    "模型请求失败（{reason}）: session={} turn={} model={} attempt={}/{MAX_API_ATTEMPTS} emitted={} status={:?}: {err}",
+                    ctx.session.id,
+                    ctx.turn_id,
+                    ctx.session.model(),
+                    attempt,
+                    err.emitted,
+                    err.status,
+                );
                 return Err(err);
             }
             Decision::Retry { delay_ms, reason } => {
+                log::warn!(
+                    "模型请求重试: session={} turn={} model={} attempt={}/{} delay_ms={delay_ms} reason={reason} status={:?} emitted={}",
+                    ctx.session.id,
+                    ctx.turn_id,
+                    ctx.session.model(),
+                    attempt,
+                    MAX_API_ATTEMPTS,
+                    err.status,
+                    err.emitted,
+                );
                 super::emit(
                     ctx,
                     crate::turn::TurnEvent::Retrying {

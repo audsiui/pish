@@ -21,6 +21,6 @@ pub fn init(paths: &PishPaths, component: &str) -> Result<()> {
         )
         .format_for_files(flexi_logger::detailed_format)
         .start()?;
-    log::info!("{component} starting");
+    log::info!("{component} 启动中");
     Ok(())
 }

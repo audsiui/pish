@@ -17,7 +17,7 @@ pub(crate) use notices::{
 pub(crate) use queue::{
     restore_queued_admissions, spawn_run_queue, start_next_queued, submit_turn,
 };
-pub(crate) use turn::run_turn_once;
+pub(crate) use turn::{panic_message, run_turn_once};
 
 #[cfg(test)]
 pub(crate) use queue::run_queue;
@@ -210,6 +210,7 @@ impl AppState {
     /// through here: removing the rows underneath a running child loses its work
     /// and leaves a process nobody can stop.
     pub(crate) async fn delete_session(&self, session_id: &str) -> Result<()> {
+        log::info!("请求删除会话: 会话={session_id}");
         // Refuse before cancelling anything when the session has its own turn
         // running: the delete would fail anyway, and the children would have
         // been killed for nothing.
@@ -306,7 +307,7 @@ pub(crate) fn tool_payload_for(
     #[cfg(test)]
     crate::perf::bump_tool_payload_build();
     let definitions = crate::tools::definitions_for(toolsets, excluded).unwrap_or_else(|err| {
-        log::warn!("toolset 解析失败，回退到全部工具: {err}");
+        log::warn!("工具集解析失败，回退到全部工具: {err}");
         crate::tools::definitions_for(None, excluded).unwrap_or_default()
     });
     let tokens = match serde_json::to_string(&definitions) {
@@ -378,14 +379,36 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     // the explicit reset for the startup contract.
     store.clear_all_turn_leases().await?;
     let recovery = store.recover_turn_runtime().await?;
+    log::info!(
+        "daemon 启动: 版本={} pid={} 主目录={} 配置={} 工作区={} 模型={} telegram={} webui={} 定时任务并发={:?}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        paths.home.display(),
+        paths.config.display(),
+        config.workspace.display(),
+        config.model,
+        config.telegram.enabled(),
+        config.webui.enabled(),
+        config.cron.max_parallel_jobs,
+    );
     if !recovery.paused_sessions.is_empty() {
         log::warn!(
-            "已将 {} 个会话标记为待 /discard（上一回合未完成）",
-            recovery.paused_sessions.len()
+            "已将 {} 个会话标记为待 /discard（上一回合未完成）: sessions={}",
+            recovery.paused_sessions.len(),
+            recovery.paused_sessions.join(","),
         );
     }
     if !recovery.queued.is_empty() {
-        log::info!("恢复 {} 个排队的回合", recovery.queued.len());
+        log::info!(
+            "恢复 {} 个排队的回合: sessions={}",
+            recovery.queued.len(),
+            recovery
+                .queued
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
     }
     let (notice_tx, notice_rx) = mpsc::unbounded_channel::<SessionNotice>();
     let processes = ProcessRegistry::with_notice_sender(notice_tx.clone());
@@ -499,11 +522,11 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         log::warn!("写入 daemon.pid 失败: {err:#}");
     }
     println!("pish daemon listening ({})", paths.home.display());
-    log::info!("daemon listening on {}", paths.home.display());
+    log::info!("daemon 监听中: {}", paths.home.display());
 
     if state.config.telegram.enabled() {
         if let Err(err) = crate::telegram::outbox::recover_on_start(&state).await {
-            log::warn!("telegram outbox recovery failed: {err:#}");
+            log::warn!("Telegram outbox 恢复失败: {err:#}");
         }
         tokio::spawn(crate::telegram::outbox::run_worker(state.clone()));
     }
@@ -518,7 +541,7 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
                     telegram_state.set_telegram_health("stopped", None);
                 }
                 Err(err) => {
-                    log::error!("telegram adapter stopped: {err:#}");
+                    log::error!("Telegram 适配器停止: {err:#}");
                     telegram_state.set_telegram_health("error", Some(format!("{err:#}")));
                 }
             }
@@ -529,7 +552,7 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         let webui_state = state.clone();
         tokio::spawn(async move {
             if let Err(err) = crate::webui::serve(webui_state).await {
-                log::error!("webui server stopped: {err:#}");
+                log::error!("WebUI 服务停止: {err:#}");
             }
         });
     }
@@ -543,17 +566,22 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
                         let state = state.clone();
                         tokio::spawn(async move {
                             if let Err(err) = handle_connection(connection, state).await {
-                                log::warn!("client connection ended: {err:#}");
+                                log::warn!("客户端连接结束: {err:#}");
                             }
                         });
                     }
-                    Err(err) => log::warn!("accept failed: {err}"),
+                    Err(err) => log::warn!("接受连接失败: {err}"),
                 }
             }
         }
     }
 
-    log::info!("daemon stopped");
+    log::info!(
+        "daemon 已停止: 交接请求={} 定时任务运行中={} 忙碌会话={}",
+        state.handoff_requested.load(Ordering::SeqCst),
+        state.cron.running_ids().len(),
+        state.sessions.busy_sessions().len(),
+    );
     // Ask every live child to stop. Anything that cannot finish is marked
     // `unknown` by the next startup's recovery, not re-run.
     state.subagents.cancel_all().await;

@@ -147,7 +147,7 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
         pruned += 1;
         reclaimed = reclaimed.saturating_add(candidate.reclaim);
         log::debug!(
-            "pruned tool result {} ({} chars, index {})",
+            "已裁剪工具结果 {}（{} 字符，索引 {}）",
             candidate.message_id,
             candidate.content.chars().count(),
             candidate.index
@@ -164,6 +164,12 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
         pruned,
     };
     if pruned > 0 {
+        log::info!(
+            "工具结果已裁剪: 会话={} 条数={} 回收 tokens={}",
+            session.id,
+            pruned,
+            reclaimed,
+        );
         emit_compaction(
             events,
             turn_id,

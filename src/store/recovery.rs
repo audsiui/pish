@@ -95,6 +95,12 @@ impl Store {
         .await?;
 
         tx.commit().await?;
+        log::info!(
+            "回合运行态已恢复: 未知启动={} 暂停会话={} 排队={}",
+            started.len(),
+            paused_sessions.len(),
+            queued.len(),
+        );
         Ok(RecoveryReport {
             paused_sessions,
             queued,

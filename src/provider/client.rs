@@ -101,7 +101,10 @@ impl Provider {
 
     pub(crate) fn mark_reasoning_unsupported(&self) {
         self.reasoning_unsupported.store(true, Ordering::Relaxed);
-        log::info!("模型端点拒绝 reasoning_effort，后续请求不再携带该字段");
+        log::info!(
+            "模型端点拒绝 reasoning_effort，后续请求不再携带该字段: model={}",
+            self.model
+        );
     }
 
     pub(crate) fn stream_options_unsupported(&self) -> bool {
@@ -111,7 +114,10 @@ impl Provider {
     pub(crate) fn mark_stream_options_unsupported(&self) {
         self.stream_options_unsupported
             .store(true, Ordering::Relaxed);
-        log::info!("模型端点拒绝 stream_options，后续请求不再携带该字段");
+        log::info!(
+            "模型端点拒绝 stream_options，后续请求不再携带该字段: model={}",
+            self.model
+        );
     }
 
     #[expect(
@@ -140,6 +146,9 @@ impl Provider {
         {
             builder.tools(tools.to_vec());
         }
+        let reasoning_label = reasoning
+            .as_ref()
+            .map_or_else(|| "-".to_string(), |value| format!("{value:?}"));
         if let Some(reasoning) = reasoning {
             builder.reasoning_effort(reasoning);
         }
@@ -164,6 +173,21 @@ impl Provider {
             emitted: *emitted,
             usage: None,
         })?;
+        let tool_count = tools.map_or(0, |tools| tools.len());
+        let message_count = parameters.messages.len();
+        log::info!(
+            "模型请求: 模型={} 消息数={} 工具数={} 最大输出={} 思考强度={}",
+            self.model,
+            message_count,
+            tool_count,
+            max_tokens.map_or_else(|| "-".to_string(), |value| value.to_string()),
+            reasoning_label,
+        );
+        log::info!(
+            "模型请求消息: 模型={} 角色分布={}",
+            self.model,
+            summarize_roles(&parameters.messages),
+        );
         let chat = self.client.chat();
         let mut stream = tokio::select! {
             _ = cancel.cancelled() => return Err(ChatError::interrupted()),
@@ -171,6 +195,10 @@ impl Provider {
                 match result {
                     Ok(result) => result.map_err(|err| chat_error(err, *emitted))?,
                     Err(_) => {
+                        log::warn!(
+                            "模型请求超时: 模型={} 阶段=响应 已等待毫秒=120000 已输出={emitted}",
+                            self.model,
+                        );
                         return Err(ChatError {
                             kind: ChatErrorKind::Timeout,
                             message: "等待模型响应超时（120s）".to_string(),
@@ -254,6 +282,13 @@ impl Provider {
                         }
                         Ok(None) => break,
                         Err(_) => {
+                            log::warn!(
+                                "模型流空闲超时: 模型={} 空闲毫秒=180000 已输出={emitted} 文本字符={} 思考字符={} 工具调用数={}",
+                                self.model,
+                                text.chars().count(),
+                                reasoning_text.chars().count(),
+                                calls.len(),
+                            );
                             return Err(ChatError {
                                 kind: ChatErrorKind::Timeout,
                                 message: "模型流空闲超时（180s）".to_string(),
@@ -275,6 +310,13 @@ impl Provider {
         // `tool_calls_complete = false`, so the truncation policy retries the
         // turn instead of executing half-written arguments.
         if finish_reason.is_none() && !calls.iter().any(|call| !call.name.is_empty()) {
+            log::warn!(
+                "模型流在 finish_reason 前结束: 模型={} 已输出={emitted} 文本字符={} 思考字符={} 工具调用数={}",
+                self.model,
+                text.chars().count(),
+                reasoning_text.chars().count(),
+                calls.len(),
+            );
             return Err(ChatError {
                 kind: ChatErrorKind::Stream,
                 message: "模型流在 finish_reason 之前结束".to_string(),
@@ -313,6 +355,32 @@ impl Provider {
         } else {
             Some(reasoning_carrier.unwrap_or(ReasoningCarrier::Content))
         };
+        let finish_label = finish_reason
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |reason| format!("{reason:?}"));
+        log::info!(
+            "模型响应: 模型={} 结束原因={} 文本字符={} 思考字符={} 工具调用数={} 工具名={} 用量={}",
+            self.model,
+            finish_label,
+            text.chars().count(),
+            reasoning_text.chars().count(),
+            calls.len(),
+            calls
+                .iter()
+                .map(|call| call.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            usage.map_or_else(
+                || "none".to_string(),
+                |usage| format!(
+                    "prompt={} completion={} cached={} reasoning={}",
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.cached_tokens,
+                    usage.reasoning_tokens,
+                )
+            ),
+        );
 
         Ok(AssistantTurn {
             text,
@@ -351,4 +419,21 @@ impl Provider {
         self.stream_chat(messages, None, None, None, cancel, |_| {}, |_, _| {})
             .await
     }
+}
+
+fn summarize_roles(messages: &[ChatMessage]) -> String {
+    let mut user = 0usize;
+    let mut assistant = 0usize;
+    let mut tool = 0usize;
+    let mut system = 0usize;
+    for message in messages {
+        match message {
+            ChatMessage::System { .. } => system += 1,
+            ChatMessage::User { .. } => user += 1,
+            ChatMessage::Assistant { .. } => assistant += 1,
+            ChatMessage::Tool { .. } => tool += 1,
+            _ => {}
+        }
+    }
+    format!("system={system} user={user} assistant={assistant} tool={tool}")
 }

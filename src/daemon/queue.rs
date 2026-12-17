@@ -37,8 +37,12 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
         ))
         .catch_unwind()
         .await;
-        if outcome.is_err() {
-            log::error!("run_queue panicked for session {}", session.id);
+        if let Err(payload) = &outcome {
+            log::error!(
+                "队列运行 panic，会话 {}: {}",
+                session.id,
+                super::turn::panic_message(payload.as_ref())
+            );
             let _ = state
                 .sessions
                 .store()
@@ -144,6 +148,14 @@ pub(crate) async fn submit_turn(
                 } => (receiver_count > 0, turn_id),
                 _ => (false, row.turn_id.clone().unwrap_or_default()),
             };
+        log::info!(
+            "重复提交回合: 会话={} admission={} 状态={} 类型={} 来源={} 已附着={already_attached}",
+            session.id,
+            row.id,
+            row.status,
+            kind.as_str(),
+            origin_wire.as_deref().unwrap_or("-"),
+        );
         return Ok(SubmitOutcome {
             admission_id: row.id.clone(),
             turn_id: attached_turn,
@@ -168,6 +180,14 @@ pub(crate) async fn submit_turn(
     };
     match session.begin_or_enqueue(prompt, placement, state.config.max_queued_prompts) {
         Ok(StartOutcome::Started(prompt)) => {
+            log::info!(
+                "回合提交: 会话={} admission={} 回合={} 结果=已启动 类型={} 来源={}",
+                session.id,
+                row.id,
+                turn_id,
+                kind.as_str(),
+                origin_wire.as_deref().unwrap_or("-"),
+            );
             spawn_run_queue(state, session.clone(), *prompt);
             Ok(SubmitOutcome {
                 admission_id: row.id,
@@ -181,18 +201,36 @@ pub(crate) async fn submit_turn(
                 status: "started".to_string(),
             })
         }
-        Ok(StartOutcome::Queued) => Ok(SubmitOutcome {
-            admission_id: row.id,
-            turn_id,
-            started: false,
-            queued: true,
-            paused,
-            position: session.queued_len(),
-            attached: true,
-            already_attached: false,
-            status: "queued".to_string(),
-        }),
+        Ok(StartOutcome::Queued) => {
+            log::info!(
+                "回合提交: 会话={} admission={} 回合={} 结果=已排队 位置={} 暂停={} 类型={} 来源={}",
+                session.id,
+                row.id,
+                turn_id,
+                session.queued_len(),
+                paused,
+                kind.as_str(),
+                origin_wire.as_deref().unwrap_or("-"),
+            );
+            Ok(SubmitOutcome {
+                admission_id: row.id,
+                turn_id,
+                started: false,
+                queued: true,
+                paused,
+                position: session.queued_len(),
+                attached: true,
+                already_attached: false,
+                status: "queued".to_string(),
+            })
+        }
         Err(err) => {
+            log::warn!(
+                "回合提交被拒绝: 会话={} admission={} 类型={} 原因={err}",
+                session.id,
+                row.id,
+                kind.as_str(),
+            );
             let _ = state
                 .sessions
                 .store()

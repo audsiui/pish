@@ -56,7 +56,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
 pub async fn run(state: Arc<AppState>, config: TelegramConfig) -> Result<()> {
     let bot = state.telegram_client()?.bot.clone();
     state.set_telegram_health("running", None);
-    log::info!("telegram long-poll starting");
+    log::info!("Telegram 长轮询启动");
     register_commands(&bot, config.allowed_user_id.is_none()).await;
 
     let handler = teloxide::dptree::entry()
@@ -80,7 +80,7 @@ pub(crate) async fn on_message(
     let chat_id = msg.chat.id;
     let reply_bot = bot.clone();
     if let Err(err) = handle_message(state, config, bot, msg).await {
-        log::warn!("telegram message failed: {err:#}");
+        log::warn!("Telegram 消息处理失败: {err:#}");
         let _ = reply_bot
             .send_message(
                 chat_id,
@@ -101,7 +101,7 @@ pub(crate) async fn on_callback(
     if let Err(err) =
         crate::telegram::interaction::handle_callback(state, config, bot.clone(), query).await
     {
-        log::warn!("telegram callback failed: {err:#}");
+        log::warn!("Telegram 回调处理失败: {err:#}");
         // A handler that fails before answering leaves the button spinning
         // until Telegram gives up; stop it here.
         let _ = bot.answer_callback_query(query_id).await;
@@ -117,7 +117,7 @@ pub(crate) async fn register_commands(bot: &Bot, allow_id: bool) {
         .collect::<Vec<_>>();
     let count = commands.len();
     match bot.set_my_commands(commands).await {
-        Ok(_) => log::info!("telegram command menu registered ({count} commands)"),
-        Err(err) => log::warn!("telegram set_my_commands failed: {err}"),
+        Ok(_) => log::info!("Telegram 命令菜单已注册（{count} 个命令）"),
+        Err(err) => log::warn!("Telegram 设置命令菜单失败: {err}"),
     }
 }

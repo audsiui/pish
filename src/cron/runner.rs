@@ -100,7 +100,7 @@ pub async fn execute(
             log::warn!("保存 monitor 状态失败（{}）: {err:#}", job.id);
         }
         if outcome.first_run {
-            log::debug!("monitor baseline recorded for cron job {}", job.id);
+            log::debug!("已记录定时任务 {} 的 monitor 基线", job.id);
         }
         monitor_block = outcome.context_block;
     }

@@ -24,7 +24,16 @@ pub struct ServiceStatus {
 }
 
 pub fn install(paths: &PishPaths) -> Result<()> {
-    platform_install(paths)
+    log::info!(
+        "请求安装服务: 主目录={} 服务={}",
+        paths.home.display(),
+        service_name(paths),
+    );
+    let result = platform_install(paths);
+    if let Err(err) = &result {
+        log::warn!("服务安装失败: {err:#}");
+    }
+    result
 }
 
 pub fn installed(paths: &PishPaths) -> bool {
@@ -41,8 +50,10 @@ pub fn status(paths: &PishPaths) -> ServiceStatus {
 
 pub fn start(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     if is_running(paths, rt) {
+        log::info!("跳过服务启动: daemon 已在运行");
         return Ok(());
     }
+    log::info!("服务启动: 主目录={}", paths.home.display());
     if let Some(pid) = pid_file(paths).filter(|pid| process_is_our_daemon(*pid, paths)) {
         bail!("pish daemon 进程 {pid} 存在但不响应；请先运行 `pish stop`");
     }
@@ -56,6 +67,7 @@ pub fn start(paths: &PishPaths, rt: &Runtime) -> Result<()> {
 
 pub fn stop(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     let pid = daemon_pid(paths, rt);
+    log::info!("服务停止: pid={pid:?}");
     let _ = rt.block_on(async {
         tokio::time::timeout(PROBE_TIMEOUT, async {
             let mut client = IpcClient::connect(paths).await?;
@@ -79,6 +91,7 @@ pub fn stop(paths: &PishPaths, rt: &Runtime) -> Result<()> {
 }
 
 pub fn restart(paths: &PishPaths, rt: &Runtime) -> Result<()> {
+    log::info!("服务重启: 主目录={}", paths.home.display());
     stop(paths, rt)?;
     if installed(paths) {
         platform_start(paths)?;

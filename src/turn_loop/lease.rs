@@ -49,7 +49,7 @@ impl TurnLeaseGuard {
         };
 
         log::debug!(
-            "turn lease acquired for {} (gen {}) until {}",
+            "已获取回合租约: {}（代次 {}，截止 {}）",
             lease.session_id,
             lease.generation,
             lease.expires_at
@@ -71,13 +71,13 @@ impl TurnLeaseGuard {
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        log::warn!("turn lease lost for session {}", heartbeat_lease.session_id);
+                        log::warn!("回合租约丢失，会话 {}", heartbeat_lease.session_id);
                         set_reason(&cancel_reason, "lease_lost");
                         heartbeat_cancel.cancel();
                         break;
                     }
                     Err(err) => {
-                        log::warn!("turn lease refresh failed: {err:#}");
+                        log::warn!("回合租约刷新失败: {err:#}");
                         set_reason(&cancel_reason, "lease_lost");
                         heartbeat_cancel.cancel();
                         break;

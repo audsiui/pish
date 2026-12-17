@@ -152,6 +152,11 @@ async fn flush_one_with(
             {
                 log::warn!("标记 Telegram 投递成功失败: {err:#}");
             }
+            log::info!(
+                "Telegram outbox 已投递: 编号={id} 会话={} 消息编号={message_id:?} 尝试次数={}",
+                row.chat_id,
+                row.attempts + 1,
+            );
             true
         }
         Err(err) => {

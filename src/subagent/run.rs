@@ -21,6 +21,7 @@ use super::{SubagentResult, SubagentTokens, delivery};
 
 /// Everything one child needs, assembled by the dispatcher.
 pub(crate) struct RunSeed {
+    pub delegation_id: String,
     pub subagent_id: String,
     pub child: Arc<Session>,
     pub task_index: usize,
@@ -137,6 +138,12 @@ pub(crate) async fn supervise(
     } else {
         "failed"
     };
+    log::info!(
+        "子代理批次已结束: 批次={} 父会话={} 状态={status} 结果数={}",
+        delegation_id,
+        parent.id,
+        results.len(),
+    );
     if let Err(err) = store
         .finish_subagent_delegation(&delegation_id, status)
         .await
@@ -271,6 +278,21 @@ async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) ->
         .map(str::to_string);
     let (status, exit_reason, truncated, summary, error) =
         classify(outcome.status, outcome.exit_reason, final_response, &after);
+    log::info!(
+        "子代理已结束: 批次={} 子代理={} 任务={} 状态={} 结束原因={} API调用={} 耗时秒={:.2} 输入tokens={} 输出tokens={} 成本美元={:.6}",
+        seed.delegation_id,
+        seed.subagent_id,
+        seed.task_index,
+        status,
+        exit_reason,
+        outcome.iterations,
+        duration_seconds,
+        after.prompt_tokens.saturating_sub(before.prompt_tokens),
+        after
+            .completion_tokens
+            .saturating_sub(before.completion_tokens),
+        (after.estimated_cost_usd - before.estimated_cost_usd).max(0.0),
+    );
     let result = SubagentResult {
         task_index: seed.task_index,
         subagent_id: seed.subagent_id.clone(),

@@ -237,7 +237,7 @@ pub(crate) async fn telegram_events(
             }
             _ = typing.tick(), if started => {
                 if let Err(err) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
-                    log::debug!("telegram typing failed: {err}");
+                    log::debug!("Telegram typing 发送失败: {err}");
                 }
             }
             event = rx.recv() => {
@@ -278,7 +278,7 @@ pub(crate) async fn telegram_events(
                     TurnEvent::Started { .. } => {
                         started = true;
                         if let Err(err) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
-                            log::debug!("telegram typing failed: {err}");
+                            log::debug!("Telegram typing 发送失败: {err}");
                         }
                         typing.reset();
                         progress =
@@ -372,7 +372,7 @@ pub(crate) async fn telegram_events(
                                 // No buttons is survivable; an invisible
                                 // question is not. Re-ask as plain text so the
                                 // numbered reply path still works.
-                                log::warn!("telegram clarify card failed: {err:#}");
+                                log::warn!("Telegram clarify 卡片发送失败: {err:#}");
                                 let fallback =
                                     crate::telegram::interaction::clarify_card_text(&pending);
                                 match crate::telegram::interaction::send_plain_clarify_card(
@@ -389,7 +389,7 @@ pub(crate) async fn telegram_events(
                                             .insert(clarify_id, (message_id, question));
                                     }
                                     Err(err) => {
-                                        log::warn!("telegram clarify fallback failed: {err:#}")
+                                        log::warn!("Telegram clarify 纯文本回退失败: {err:#}")
                                     }
                                 }
                             }
@@ -640,7 +640,7 @@ pub(crate) async fn deliver_text(
         Ok(true) => DeliveryOutcome::Sent,
         Ok(false) => DeliveryOutcome::Queued,
         Err(err) => {
-            log::warn!("telegram outbox enqueue failed, direct fallback: {err:#}");
+            log::warn!("Telegram outbox 入队失败，使用直接发送回退: {err:#}");
             match state.telegram_client() {
                 Ok(client) => {
                     match send_text_with_id(
@@ -655,13 +655,13 @@ pub(crate) async fn deliver_text(
                         Ok(Some(_)) => DeliveryOutcome::Sent,
                         Ok(None) => DeliveryOutcome::Lost,
                         Err(err) => {
-                            log::warn!("telegram direct fallback failed: {err:#}");
+                            log::warn!("Telegram 直接发送回退失败: {err:#}");
                             DeliveryOutcome::Lost
                         }
                     }
                 }
                 Err(err) => {
-                    log::warn!("telegram direct fallback unavailable: {err:#}");
+                    log::warn!("Telegram 直接发送回退不可用: {err:#}");
                     DeliveryOutcome::Lost
                 }
             }

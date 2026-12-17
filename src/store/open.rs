@@ -16,6 +16,7 @@ impl Store {
             .busy_timeout(Duration::from_secs(5))
             .foreign_keys(true);
 
+        log::info!("打开存储: 数据库={}", paths.db.display());
         // WAL lets readers run while one writer commits. Four connections keep
         // status/search/subagent reads from queueing behind a turn's writes;
         // writes themselves still serialize on SQLite's write lock.
@@ -29,6 +30,7 @@ impl Store {
             .run(&pool)
             .await
             .context("运行数据库迁移失败")?;
+        log::info!("存储迁移已应用: 数据库={}", paths.db.display());
         crate::paths::restrict_path(&paths.db);
 
         let store = Self { pool };

@@ -39,6 +39,25 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     let store = state_handle.sessions.store().clone();
     let config = state_handle.config.clone();
     let turn_id = ctx.turn_id.clone();
+    let started_at = Instant::now();
+    log::info!(
+        "回合开始: 会话={} 回合={} admission={} 类型={} 来源={} 模型={} 输入字符={} 图片={} 附件={} 最大轮次={} 后台={}",
+        session.id,
+        turn_id,
+        ctx.admission_id.as_deref().unwrap_or("-"),
+        session.info().kind,
+        ctx.input
+            .origin
+            .as_ref()
+            .map(ChannelRoute::as_wire)
+            .unwrap_or_else(|| "-".to_string()),
+        session.model(),
+        ctx.input.text.chars().count(),
+        ctx.input.images.len(),
+        ctx.input.attachments.len(),
+        ctx.options.max_iterations,
+        ctx.input.background,
+    );
     let mut state = TurnState::new(
         turn_id.clone(),
         ctx.admission_id.clone(),
@@ -639,6 +658,21 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         guard.release().await;
     }
     let outcome = finalize::finish(&ctx, &mut state, exit, exit_reason, Some(&runtime)).await;
+    log::info!(
+        "回合结束: 会话={} 回合={} 状态={:?} 原因={} 迭代={} 耗时毫秒={} 消息={} prompt_tokens={} completion_tokens={} cached_tokens={} reasoning_tokens={} 成本美元={:.6}",
+        session.id,
+        turn_id,
+        outcome.status,
+        outcome.exit_reason.as_str(),
+        outcome.iterations,
+        started_at.elapsed().as_millis(),
+        outcome.message_id.as_deref().unwrap_or("-"),
+        outcome.usage.prompt_tokens,
+        outcome.usage.completion_tokens,
+        outcome.usage.cached_tokens,
+        outcome.usage.reasoning_tokens,
+        outcome.estimated_cost_usd,
+    );
     // The review is a detached task: the user's turn is already complete, and
     // the queue must be free to start the next prompt. It owns its own cancel
     // token and snapshots history before this return.

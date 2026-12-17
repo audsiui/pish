@@ -828,7 +828,18 @@ impl MemoryBank {
             return None;
         }
         let hits = match self.search(&query, RECALL_TOP_K, embedding, rerank).await {
-            Ok(hits) => hits,
+            Ok(hits) => {
+                log::debug!(
+                    "记忆召回: 查询字符={} 命中={} 条目={}",
+                    query.chars().count(),
+                    hits.len(),
+                    hits.iter()
+                        .map(|hit| hit.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+                hits
+            }
             Err(err) => {
                 log::warn!("记忆库自动召回失败: {err:#}");
                 return None;
@@ -963,6 +974,7 @@ impl MemoryBank {
         }
         if total > 0 {
             self.bump_generation();
+            log::info!("记忆 embedding 已更新: 模型={model} 条目={total}");
         }
         Ok(total)
     }

@@ -219,7 +219,7 @@ pub(crate) async fn record_compaction_usage(
     outcome: &compression::CompressionOutcome,
 ) {
     log::debug!(
-        "compaction {} -> {} tokens in {} attempt(s)",
+        "压缩 {} -> {} tokens，尝试 {} 次",
         outcome.before_tokens,
         outcome.after_tokens,
         outcome.attempts

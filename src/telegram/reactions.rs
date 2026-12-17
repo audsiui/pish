@@ -29,7 +29,7 @@ pub(crate) async fn set_reaction(
         .reaction(reaction)
         .await
     {
-        log::debug!("telegram set_message_reaction failed ({emoji:?}): {err}");
+        log::debug!("Telegram 设置消息表情反应失败（{emoji:?}）: {err}");
     }
 }
 

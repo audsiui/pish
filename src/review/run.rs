@@ -53,6 +53,13 @@ pub(super) fn review_tool_payload(
 }
 
 pub(super) async fn run_review_task(input: ReviewInput) {
+    let started_at = Instant::now();
+    log::info!(
+        "后台自审开始: 会话={} 类型={:?} 模型={}",
+        input.session.id,
+        input.kind,
+        input.model,
+    );
     let mut actions = Vec::new();
     let max_seconds = input.state.config.review.max_seconds;
     let work = async {
@@ -67,7 +74,7 @@ pub(super) async fn run_review_task(input: ReviewInput) {
             {
                 Ok(result) => result,
                 Err(_) => {
-                    log::warn!("background review exceeded {max_seconds}s; stopping");
+                    log::warn!("后台自审超过 {max_seconds} 秒，正在停止");
                     Ok(())
                 }
             }
@@ -76,11 +83,22 @@ pub(super) async fn run_review_task(input: ReviewInput) {
     match AssertUnwindSafe(work).catch_unwind().await {
         Ok(Ok(())) => {}
         Ok(Err(err)) if input.cancel.is_cancelled() => {
-            log::debug!("background review cancelled: {err:#}");
+            log::info!("后台自审已取消: 会话={} 错误={err:#}", input.session.id);
         }
-        Ok(Err(err)) => log::warn!("background review failed: {err:#}"),
-        Err(_) => log::error!("background review panicked"),
+        Ok(Err(err)) => log::warn!("后台自审失败: 会话={} 错误={err:#}", input.session.id),
+        Err(payload) => log::error!(
+            "后台自审 panic: 会话={} panic={}",
+            input.session.id,
+            crate::daemon::panic_message(payload.as_ref()),
+        ),
     }
+    log::info!(
+        "后台自审结束: 会话={} 类型={:?} 操作数={} 耗时毫秒={}",
+        input.session.id,
+        input.kind,
+        actions.len(),
+        started_at.elapsed().as_millis(),
+    );
     // A preempted/cancelled review did not get its learning pass; leave the
     // due counter pending so the next turn retries instead of waiting another
     // whole interval. Completed reviews (including no-op/failure/timeout)
@@ -262,7 +280,7 @@ async fn run_review(input: &ReviewInput, actions: &mut Vec<String>) -> anyhow::R
     }
     if total.total_tokens > 0 {
         log::info!(
-            "background review usage: prompt={} completion={} cost=${:.6}",
+            "后台自审用量: 提示={} 补全={} 成本美元=${:.6}",
             total.prompt_tokens,
             total.completion_tokens,
             total_cost
@@ -288,7 +306,7 @@ async fn record_review_usage(
         .add_usage(input.state.sessions.store(), &call_usage, cost)
         .await
     {
-        log::warn!("background review usage 记账失败: {err:#}");
+        log::warn!("后台自审用量记账失败: {err:#}");
     }
 }
 
@@ -429,7 +447,7 @@ pub(super) async fn review_call(
                 viewed.insert((key, file.to_string()));
             }
         } else if succeeded {
-            log::debug!("review skill_view returned a partial page; waiting for the final page");
+            log::debug!("自审中的 skill_view 返回了分页结果，等待最终页");
         }
     }
     if name == "memory_view" {
@@ -446,7 +464,7 @@ pub(super) async fn review_call(
             .map(|value| value.get("error").is_some())
             .unwrap_or(true);
         if !failed {
-            log::info!("background review {name} write succeeded");
+            log::info!("后台自审写入 {name} 成功");
         }
     }
     content

@@ -285,7 +285,11 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
                     max_attempts,
                     Some(&format!("压缩超时（{timeout_seconds}s）")),
                 );
-                log::warn!("自动压缩超时（{timeout_seconds}s），本轮继续不压缩");
+                log::warn!(
+                    "自动压缩超时（{timeout_seconds}s），本轮继续不压缩: session={} phase={}",
+                    session.id,
+                    phase.as_str(),
+                );
                 return Ok(CompressionOutcome::timed_out(tokens));
             }
         }
@@ -497,11 +501,15 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     });
     let cost = summary_usage.estimated_cost_usd(&price);
     log::info!(
-        "compressed session {}: {} -> {} tokens, kept {} messages",
+        "会话已压缩 {}: {} -> {} tokens，保留消息数={}，阶段={}，模型={}，尝试={}，保留参数={}",
         session.id,
         tokens,
         after_tokens,
-        messages.len()
+        messages.len(),
+        phase.as_str(),
+        model,
+        attempt,
+        keep_last,
     );
     Ok(CompressionOutcome {
         compressed: true,

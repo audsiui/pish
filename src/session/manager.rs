@@ -257,6 +257,18 @@ impl SessionManager {
         if !title.is_empty() {
             session.set_title(&self.store, title).await?;
         }
+        log::info!(
+            "会话已创建: 编号={} 类型={} 渠道={} 模型={} 工作区={} 工具集={}",
+            session.id,
+            kind,
+            channel,
+            model,
+            session.workspace().display(),
+            session
+                .toolsets()
+                .as_ref()
+                .map_or_else(|| "all".to_string(), |list| list.join(",")),
+        );
         Ok(session)
     }
 
@@ -332,6 +344,10 @@ impl SessionManager {
             ),
             None => None,
         };
+        let message_count = messages.len();
+        let channel = row.channel.clone();
+        let kind = row.kind.clone();
+        let model = row.model.clone();
         let session = Arc::new(Session::from_row_with(
             row,
             messages,
@@ -340,6 +356,9 @@ impl SessionManager {
             toolsets,
         ));
         self.cache_session(session.clone());
+        log::debug!(
+            "会话从数据库恢复: 编号={id} 类型={kind} 渠道={channel} 模型={model} 消息数={message_count}"
+        );
         Ok(session)
     }
 
@@ -574,6 +593,7 @@ impl SessionManager {
             }
         }
         self.cleanup_deleted_dirs(id, &child_ids);
+        log::info!("会话已删除: 编号={} 子会话数={}", id, child_ids.len());
         Ok(child_ids)
     }
 
@@ -599,6 +619,8 @@ impl SessionManager {
     }
 
     pub async fn set_route(&self, route: &str, session_id: &str) -> Result<()> {
-        self.store.set_route(route, session_id).await
+        self.store.set_route(route, session_id).await?;
+        log::info!("路由已切换: 路由={route} 会话={session_id}");
+        Ok(())
     }
 }

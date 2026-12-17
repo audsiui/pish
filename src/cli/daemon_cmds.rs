@@ -114,6 +114,10 @@ fn print_service(service: &crate::service::ServiceStatus) {
 
 pub(crate) fn start(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     let was_running = crate::service::is_running(paths, rt);
+    log::info!(
+        "CLI 启动 daemon: 主目录={} 原本运行={was_running}",
+        paths.home.display()
+    );
     crate::service::start(paths, rt)?;
     if was_running {
         println!("pish daemon 已在运行。");
@@ -124,12 +128,14 @@ pub(crate) fn start(paths: &PishPaths, rt: &Runtime) -> Result<()> {
 }
 
 pub(crate) fn stop(paths: &PishPaths, rt: &Runtime) -> Result<()> {
+    log::info!("CLI 停止 daemon: 主目录={}", paths.home.display());
     crate::service::stop(paths, rt)?;
     println!("已停止 pish daemon。");
     Ok(())
 }
 
 pub(crate) fn restart(paths: &PishPaths, rt: &Runtime) -> Result<()> {
+    log::info!("CLI 重启 daemon: 主目录={}", paths.home.display());
     crate::service::restart(paths, rt)?;
     println!("pish daemon 已重启。");
     Ok(())
@@ -159,6 +165,7 @@ pub(crate) fn update(paths: &PishPaths, rt: &Runtime, check_only: bool, force: b
     }
 
     crate::update::ensure_managed_install(force).context("拒绝从开发构建更新")?;
+    log::info!("CLI 更新: 仓库={repo} 仅检查={check_only} 强制={force}");
     let was_running = crate::service::is_running(paths, rt);
     if was_running && !force {
         let busy = busy_sessions(paths, rt).context("查询忙碌会话失败")?;
@@ -178,6 +185,7 @@ pub(crate) fn update(paths: &PishPaths, rt: &Runtime, check_only: bool, force: b
         Ok(updated) => {
             if let Some(version) = updated {
                 crate::update::record_installed(paths, &version).ok();
+                log::info!("CLI 更新已完成: 版本={version}");
                 println!("已更新到 {version}。");
             } else {
                 println!("已是最新版本（{}）。", env!("CARGO_PKG_VERSION"));

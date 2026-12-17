@@ -425,6 +425,12 @@ fn write_file_ctx(
     guard_write_size(&path, bytes.len())?;
     write_atomic(&path, &bytes).with_context(|| format!("写入文件失败: {}", path.display()))?;
     session.mark_written(&path, content_hash(&bytes));
+    log::info!(
+        "写入文件: 会话={} 路径={} 已存在={existed} 字节数={}",
+        session.id,
+        path.display(),
+        bytes.len(),
+    );
     let old_text = old_text.as_ref().map(|(text, _)| text.as_str());
     let syntax_error = syntax_error(&path, old_text, &content);
     Ok(json!({
@@ -495,6 +501,13 @@ fn patch_ctx(workspace: &Path, session: &crate::session::Session, args: Value) -
     // The model now holds a patched view, not the full file: it must read the
     // file again before write_file may overwrite it.
     session.clear_read(&path);
+    log::info!(
+        "文件补丁: 会话={} 路径={} 替换次数={} 全部替换={}",
+        session.id,
+        path.display(),
+        patch.replacements,
+        args.replace_all.unwrap_or(false),
+    );
 
     Ok(json!({
         "path": path.display().to_string(),

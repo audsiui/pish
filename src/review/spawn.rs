@@ -130,7 +130,7 @@ pub(crate) fn maybe_spawn(ctx: &TurnContext, state: &TurnState, outcome: &TurnOu
     );
     if !session.install_review(run.clone()) {
         log::warn!(
-            "background review not scheduled for session {}: another review is running or the session is closing",
+            "未调度后台自审，会话 {}: 另一个自审正在运行或会话正在关闭",
             session.id
         );
         return;
@@ -146,7 +146,7 @@ pub(crate) fn maybe_spawn(ctx: &TurnContext, state: &TurnState, outcome: &TurnOu
         cancel: run.cancel_token(),
     };
     log::info!(
-        "background review scheduled: {kind:?} (session {}, memory_turns={user_turns}, tool_rounds={tool_rounds})",
+        "后台自审已调度: {kind:?}（会话 {}，记忆回合={user_turns}，工具轮次={tool_rounds}）",
         session.id
     );
     tokio::spawn(async move {

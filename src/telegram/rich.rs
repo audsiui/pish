@@ -368,9 +368,7 @@ fn greedy(lines: &[String], budget: usize) -> Vec<Vec<String>> {
             for piece in cut.chunks(budget) {
                 groups.push(vec![piece.iter().collect()]);
             }
-            log::warn!(
-                "telegram rich part: a {width}-char line exceeds the {budget}-char cap; cut mid-line"
-            );
+            log::warn!("Telegram 富文本分段: {width} 字符的行超过 {budget} 字符上限，已在行中截断");
             continue;
         }
         let separator = usize::from(!current.is_empty());
@@ -540,19 +538,19 @@ async fn send_rich_message_to(
     if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
         let id = parsed.pointer("/result/message_id").and_then(Value::as_i64);
         let Some(id) = id else {
-            log::warn!("telegram sendRichMessage returned no message_id; delivery unknown");
+            log::warn!("Telegram sendRichMessage 未返回 message_id，投递状态未知");
             return Ok(None);
         };
         return match i32::try_from(id) {
             Ok(id) => {
                 log::info!(
-                    "telegram rich send ok chat_id={chat_id} chars={}",
+                    "Telegram 富文本发送成功 会话={chat_id} 字符={}",
                     markdown.chars().count()
                 );
                 Ok(Some(id))
             }
             Err(_) => {
-                log::warn!("telegram sendRichMessage returned an out-of-range message_id {id}");
+                log::warn!("Telegram sendRichMessage 返回了越界 message_id {id}");
                 Ok(None)
             }
         };
@@ -582,7 +580,7 @@ async fn send_rich_message_to(
         SendErrorKind::Lost
     };
     if kind == SendErrorKind::Unsupported && !RICH_DISABLED.swap(true, Ordering::Relaxed) {
-        log::warn!("telegram sendRichMessage unsupported; falling back to MarkdownV2");
+        log::warn!("Telegram sendRichMessage 不受支持，回退到 MarkdownV2");
     }
     Err(SendError {
         kind,

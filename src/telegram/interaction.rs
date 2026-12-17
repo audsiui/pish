@@ -262,7 +262,7 @@ async fn edit_card(
     if let Err(err) = result {
         // Editing fails for a message older than 48 hours or deleted by the
         // user; the toast already told them the outcome.
-        log::debug!("telegram edit_message_text failed: {err}");
+        log::debug!("Telegram 编辑消息文本失败: {err}");
     }
 }
 

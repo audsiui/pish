@@ -208,6 +208,12 @@ async fn memory_manage_inner(runtime: &ToolRuntime, args: Value) -> Result<Value
         _ => unreachable!("action was validated above"),
     }
     memory_bank::spawn_embed(bank, &runtime.state.config.memory.embedding);
+    log::info!(
+        "记忆库管理: 会话={} 操作={} 名称={}",
+        runtime.session.id,
+        action,
+        name,
+    );
     Ok(json!({
         "success": true,
         "action": action,

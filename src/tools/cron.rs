@@ -292,7 +292,16 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 interpreter: None,
             };
             match jobs::create_job(&cron.jobs, new, telegram_configured) {
-                Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
+                Ok(job) => {
+                    log::info!(
+                        "定时任务管理创建: 会话={} 任务={} 名称={} 计划={}",
+                        runtime.session.id,
+                        job.id,
+                        job.name,
+                        job.schedule_display,
+                    );
+                    tool_ok(json!({"job": jobs::public_job(&job)}))
+                }
                 Err(err) => tool_error(format!("{err:#}")),
             }
         }
@@ -371,7 +380,15 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 run_at: args.run_at.clone(),
             };
             match jobs::update_job(&cron.jobs, telegram_configured, &job.id, patch) {
-                Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
+                Ok(job) => {
+                    log::info!(
+                        "定时任务管理更新: 会话={} 任务={} 名称={}",
+                        runtime.session.id,
+                        job.id,
+                        job.name,
+                    );
+                    tool_ok(json!({"job": jobs::public_job(&job)}))
+                }
                 Err(err) => tool_error(format!("{err:#}")),
             }
         }
@@ -385,7 +402,14 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
             };
             let reason = args.reason.clone().or_else(|| args.paused_reason.clone());
             match jobs::pause_job(&cron.jobs, &job.id, reason) {
-                Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
+                Ok(job) => {
+                    log::info!(
+                        "定时任务管理暂停: 会话={} 任务={}",
+                        runtime.session.id,
+                        job.id
+                    );
+                    tool_ok(json!({"job": jobs::public_job(&job)}))
+                }
                 Err(err) => tool_error(format!("{err:#}")),
             }
         }
@@ -411,7 +435,14 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 jobs::resume_job(&cron.jobs, &job.id)
             };
             match resumed {
-                Ok(job) => tool_ok(json!({"job": jobs::public_job(&job)})),
+                Ok(job) => {
+                    log::info!(
+                        "定时任务管理恢复: 会话={} 任务={}",
+                        runtime.session.id,
+                        job.id
+                    );
+                    tool_ok(json!({"job": jobs::public_job(&job)}))
+                }
                 Err(err) => tool_error(format!("{err:#}")),
             }
         }
@@ -424,7 +455,14 @@ pub async fn cronjob_manage(runtime: &ToolRuntime, args: Value) -> String {
                 Err(err) => return tool_error(err),
             };
             match runtime.state.delete_cron_job(&removed.id).await {
-                Ok(()) => tool_ok(json!({"removed": removed.id})),
+                Ok(()) => {
+                    log::info!(
+                        "定时任务管理删除: 会话={} 任务={}",
+                        runtime.session.id,
+                        removed.id
+                    );
+                    tool_ok(json!({"removed": removed.id}))
+                }
                 Err(err) => tool_error(format!("{err:#}")),
             }
         }

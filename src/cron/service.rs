@@ -109,7 +109,7 @@ impl CronService {
         };
         if let Some(in_flight) = removed {
             log::debug!(
-                "cron job {job_id} finished (execution {})",
+                "定时任务 {job_id} 已结束（执行 {}）",
                 in_flight.execution_id
             );
             in_flight.done.notify_waiters();

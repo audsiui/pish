@@ -118,10 +118,24 @@ pub(crate) async fn handle_message(
 
     let chat_id = msg.chat.id;
     let route = format!("telegram:{}", chat_id.0);
+    log::debug!(
+        "Telegram 收到消息: 会话={} 消息={} 字符={} 媒体={} 命令={}",
+        chat_id.0,
+        msg.id.0,
+        text.chars().count(),
+        message_has_media(&msg),
+        text.starts_with('/'),
+    );
 
     // Commands are dispatched before any intake gate or media work so /stop
     // and status commands stay responsive while an upload is in flight.
     if text.starts_with('/') {
+        log::info!(
+            "Telegram 收到命令: 会话={} 消息={} 命令={}",
+            chat_id.0,
+            msg.id.0,
+            text.split_whitespace().next().unwrap_or(""),
+        );
         return handle_command(state, &bot, chat_id, &route, &text, msg.id).await;
     }
 

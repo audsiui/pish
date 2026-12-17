@@ -136,18 +136,40 @@ pub(crate) async fn execute(
             let futures = batch.into_iter().map(|(_, name, _, args)| async move {
                 let budget = tools::timeout_budget(&name, &args, runtime.clarify_timeout);
                 let started = Instant::now();
+                let args_preview = serde_json::to_string(&args)
+                    .unwrap_or_else(|_| "{}".to_string())
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+                    .replace(['\n', '\r'], " ");
                 let outcome =
                     tokio::time::timeout(budget, tools::execute(runtime, &name, args)).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
                 match outcome {
-                    Ok(content) => (content, duration_ms, false),
-                    Err(_) => (timed_out_payload(budget), duration_ms, true),
+                    Ok(content) => (content, duration_ms, false, args_preview),
+                    Err(_) => (timed_out_payload(budget), duration_ms, true, args_preview),
                 }
             });
             let executed = futures::future::join_all(futures).await;
-            for (offset, (content, duration_ms, timed_out)) in executed.into_iter().enumerate() {
+            for (offset, (content, duration_ms, timed_out, args_preview)) in
+                executed.into_iter().enumerate()
+            {
                 let call = &calls[index + offset];
                 let status = tool_status(&call.name, &content, timed_out);
+                if status == ToolStatus::Ok {
+                    log::info!(
+                        "工具成功: 会话={} 回合={turn_id} 名称={} 耗时毫秒={duration_ms} 参数={args_preview}",
+                        runtime.session.id,
+                        call.name,
+                    );
+                } else {
+                    log::warn!(
+                        "工具失败: 会话={} 回合={turn_id} 名称={} 状态={} 耗时毫秒={duration_ms} 参数={args_preview}",
+                        runtime.session.id,
+                        call.name,
+                        status.as_str(),
+                    );
+                }
                 let record = ToolResultRecord {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -170,6 +192,12 @@ pub(crate) async fn execute(
         let budget = tools::timeout_budget(&name, &call.args, runtime.clarify_timeout);
         // Serial tools include the large `write_file` payloads: hand the parsed
         // arguments to the executor instead of deep-cloning the whole tree.
+        let args_preview = serde_json::to_string(&call.args)
+            .unwrap_or_else(|_| "{}".to_string())
+            .chars()
+            .take(200)
+            .collect::<String>()
+            .replace(['\n', '\r'], " ");
         let args = std::mem::take(&mut call.args);
         let started = Instant::now();
         let (content, timed_out) =
@@ -179,6 +207,18 @@ pub(crate) async fn execute(
             };
         let duration_ms = started.elapsed().as_millis() as u64;
         let status = tool_status(&name, &content, timed_out);
+        if status == ToolStatus::Ok {
+            log::info!(
+                "工具成功: 会话={} 回合={turn_id} 名称={name} 耗时毫秒={duration_ms} 参数={args_preview}",
+                runtime.session.id,
+            );
+        } else {
+            log::warn!(
+                "工具失败: 会话={} 回合={turn_id} 名称={name} 状态={} 耗时毫秒={duration_ms} 参数={args_preview}",
+                runtime.session.id,
+                status.as_str(),
+            );
+        }
         let record = ToolResultRecord {
             id,
             name,

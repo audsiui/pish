@@ -822,62 +822,74 @@ impl Config {
     }
 
     fn apply_env(&mut self) {
+        let mut applied = Vec::new();
         if let Ok(value) = std::env::var("PISH_API_BASE")
             && !value.trim().is_empty()
         {
             self.api_base = value;
+            applied.push("PISH_API_BASE");
         }
         if let Ok(value) = std::env::var("PISH_API_KEY")
             && !value.trim().is_empty()
         {
             self.api_key = value;
+            applied.push("PISH_API_KEY");
         }
         if let Ok(value) = std::env::var("PISH_MODEL")
             && !value.trim().is_empty()
         {
             self.model = value;
+            applied.push("PISH_MODEL");
         }
         if let Ok(value) = std::env::var("PISH_WORKSPACE")
             && !value.trim().is_empty()
         {
             self.workspace = PathBuf::from(value);
+            applied.push("PISH_WORKSPACE");
         }
         if let Ok(value) = std::env::var("PISH_CONTEXT_WINDOW")
             && let Ok(n) = value.trim().parse::<u64>()
             && n > 0
         {
             self.context_window = n;
+            applied.push("PISH_CONTEXT_WINDOW");
         }
         if let Ok(value) = std::env::var("PISH_TELEGRAM_TOKEN")
             && !value.trim().is_empty()
         {
             self.telegram.bot_token = value;
+            applied.push("PISH_TELEGRAM_TOKEN");
         }
         if let Ok(value) = std::env::var("PISH_TELEGRAM_USER_ID")
             && let Ok(id) = value.trim().parse::<u64>()
         {
             self.telegram.allowed_user_id = Some(id);
+            applied.push("PISH_TELEGRAM_USER_ID");
         }
         if let Ok(value) = std::env::var("PISH_WEBUI_TOKEN")
             && !value.trim().is_empty()
         {
             self.webui.token = value.trim().to_string();
+            applied.push("PISH_WEBUI_TOKEN");
         }
         if let Ok(value) = std::env::var("PISH_WEBUI_HOST")
             && !value.trim().is_empty()
         {
             self.webui.host = value.trim().to_string();
+            applied.push("PISH_WEBUI_HOST");
         }
         if let Ok(value) = std::env::var("PISH_WEBUI_PORT")
             && let Ok(port) = value.trim().parse::<u16>()
             && port > 0
         {
             self.webui.port = port;
+            applied.push("PISH_WEBUI_PORT");
         }
         if let Ok(value) = std::env::var("PISH_UPDATE_REPO")
             && !value.trim().is_empty()
         {
             self.update_repo = Some(value.trim().to_string());
+            applied.push("PISH_UPDATE_REPO");
         }
         if let Ok(value) = std::env::var("PISH_MAX_TURN_ITERATIONS")
             && let Ok(n) = value.trim().parse::<u32>()
@@ -938,8 +950,14 @@ impl Config {
             && !value.trim().is_empty()
         {
             match crate::reasoning::ReasoningLevel::parse(&value) {
-                Ok(level) if level.is_auto() => self.reasoning_effort = None,
-                Ok(level) => self.reasoning_effort = Some(level),
+                Ok(level) if level.is_auto() => {
+                    self.reasoning_effort = None;
+                    applied.push("PISH_REASONING_EFFORT");
+                }
+                Ok(level) => {
+                    self.reasoning_effort = Some(level);
+                    applied.push("PISH_REASONING_EFFORT");
+                }
                 Err(err) => log::warn!("忽略 PISH_REASONING_EFFORT: {err}"),
             }
         }
@@ -957,31 +975,40 @@ impl Config {
             && let Some(enabled) = parse_bool_value(&value)
         {
             self.delegation.enabled = enabled;
+            applied.push("PISH_DELEGATION_ENABLED");
         }
         if let Ok(value) = std::env::var("PISH_DELEGATION_MAX_CHILDREN")
             && let Ok(n) = value.trim().parse::<usize>()
         {
             self.delegation.max_concurrent_children = n;
+            applied.push("PISH_DELEGATION_MAX_CHILDREN");
         }
         if let Ok(value) = std::env::var("PISH_DELEGATION_MAX_TASKS")
             && let Ok(n) = value.trim().parse::<usize>()
         {
             self.delegation.max_tasks = n;
+            applied.push("PISH_DELEGATION_MAX_TASKS");
         }
         if let Ok(value) = std::env::var("PISH_DELEGATION_MAX_ITERATIONS")
             && let Ok(n) = value.trim().parse::<u32>()
         {
             self.delegation.max_iterations = n;
+            applied.push("PISH_DELEGATION_MAX_ITERATIONS");
         }
         if let Ok(value) = std::env::var("PISH_DELEGATION_MAX_SUMMARY_CHARS")
             && let Ok(n) = value.trim().parse::<usize>()
         {
             self.delegation.max_summary_chars = n;
+            applied.push("PISH_DELEGATION_MAX_SUMMARY_CHARS");
         }
         if let Ok(value) = std::env::var("PISH_DELEGATION_CHILD_TIMEOUT")
             && let Ok(n) = value.trim().parse::<u64>()
         {
             self.delegation.child_timeout_seconds = n;
+            applied.push("PISH_DELEGATION_CHILD_TIMEOUT");
+        }
+        if !applied.is_empty() {
+            log::info!("配置环境变量覆盖已生效: {}", applied.join(","));
         }
     }
 

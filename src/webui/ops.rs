@@ -1160,6 +1160,10 @@ pub(crate) fn update(
     crate::paths::write_private(&paths.config, rendered.as_bytes())
         .with_context(|| format!("写入配置文件失败: {}", paths.config.display()))
         .map_err(SettingsError::Internal)?;
+    log::info!(
+        "设置已更新: 配置项={}",
+        changes.keys().cloned().collect::<Vec<_>>().join(",")
+    );
     snapshot(paths, running).map_err(SettingsError::Internal)
 }
 
@@ -1205,6 +1209,7 @@ pub(crate) fn prune(
     crate::paths::write_private(&paths.config, rendered.as_bytes())
         .with_context(|| format!("写入配置文件失败: {}", paths.config.display()))
         .map_err(SettingsError::Internal)?;
+    log::info!("已清理无用设置项: 数量={}", unused_keys.len());
     snapshot(paths, running).map_err(SettingsError::Internal)
 }
 

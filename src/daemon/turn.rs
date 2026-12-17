@@ -34,19 +34,27 @@ pub(crate) async fn run_turn_once(
         .catch_unwind()
         .await;
     match result {
-        Ok(outcome) => {
-            log::debug!(
-                "turn {turn_id} finished: status={:?} exit={:?} message={:?}",
-                outcome.status,
-                outcome.exit_reason,
-                outcome.message_id
+        Ok(outcome) => outcome,
+        Err(payload) => {
+            let message = panic_message(payload.as_ref());
+            log::error!(
+                "回合 {turn_id} panic: 会话={} admission={} panic={message}",
+                session.id,
+                admission_id.as_deref().unwrap_or("-"),
             );
-            outcome
-        }
-        Err(_) => {
-            log::error!("turn {turn_id} panicked");
             finish_turn_panic(&state, &session, &turn_id, admission_id.as_deref(), &events).await
         }
+    }
+}
+
+/// Render a caught panic payload as text for logs without requiring `'static`.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_string()
     }
 }
 

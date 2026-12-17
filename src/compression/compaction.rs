@@ -100,9 +100,9 @@ pub(crate) async fn start_compaction(
                     log::warn!("累计手动压缩 usage 失败: {err:#}");
                 }
             }
-            Ok(Err(err)) => log::warn!("手动压缩失败: {err:#}"),
+            Ok(Err(err)) => log::warn!("手动压缩失败: session={} error={err:#}", session2.id),
             Err(_) => {
-                log::error!("compaction panicked for session {}", session2.id);
+                log::error!("压缩任务 panic，会话 {}", session2.id);
                 let _ = events2.send(TurnEvent::Compaction {
                     turn_id: turn_id2.clone(),
                     phase: "manual".to_string(),
