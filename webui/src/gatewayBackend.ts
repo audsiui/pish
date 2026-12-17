@@ -131,8 +131,8 @@ function parseErrorCode(error: unknown): string {
   return error instanceof GatewayRequestError ? error.code : '';
 }
 
-/** Merge adjacent stream deltas for the same message; everything else keeps
- * arrival order so terminal and snapshot events cannot be reordered. */
+/** Merge adjacent stream deltas while no listener is attached yet; everything
+ * else keeps arrival order so terminal and snapshot events cannot be reordered. */
 function appendCoalescedEvent(list: ConversationEvent[], event: ConversationEvent): void {
   const last = list[list.length - 1];
   if (
@@ -170,10 +170,6 @@ export class GatewayBackend {
     Set<(event: ConversationEvent) => void>
   >();
   private readonly bufferedEvents = new Map<string, ConversationEvent[]>();
-  /** Events waiting for the next animation frame, coalesced per conversation. */
-  private readonly pendingEvents = new Map<string, ConversationEvent[]>();
-  private flushFrame: number | null = null;
-  private flushTimer: number | null = null;
   /** Active server-side conversation subscriptions, id -> last delivered seq. */
   private readonly subscriptions = new Map<string, number>();
   private readonly resyncing = new Set<string>();
@@ -451,7 +447,6 @@ export class GatewayBackend {
       if (payload?.id) {
         this.subscriptions.delete(payload.id);
         this.bufferedEvents.delete(payload.id);
-        this.pendingEvents.delete(payload.id);
         this.emitGlobal({ type: 'conversation_removed', id: payload.id });
       }
       return;
@@ -495,44 +490,9 @@ export class GatewayBackend {
   }
 
   private deliverConversationEvent(conversationId: string, event: ConversationEvent): void {
-    let queue = this.pendingEvents.get(conversationId);
-    if (!queue) {
-      queue = [];
-      this.pendingEvents.set(conversationId, queue);
-    }
-    appendCoalescedEvent(queue, event);
-    this.scheduleFlush();
-  }
-
-  private scheduleFlush(): void {
-    if (this.flushFrame !== null || this.flushTimer !== null) return;
-    const flush = () => {
-      this.flushFrame = null;
-      this.flushTimer = null;
-      this.flushPendingEvents();
-    };
-    if (
-      typeof window !== 'undefined' &&
-      typeof window.requestAnimationFrame === 'function'
-    ) {
-      this.flushFrame = window.requestAnimationFrame(flush);
-    } else {
-      this.flushTimer = window.setTimeout(flush, 16);
-    }
-  }
-
-  private flushPendingEvents(): void {
-    if (this.pendingEvents.size === 0) return;
-    const entries = [...this.pendingEvents.entries()];
-    this.pendingEvents.clear();
-    for (const [conversationId, events] of entries) {
-      for (const event of events) {
-        this.dispatchConversationEvent(conversationId, event);
-      }
-    }
-  }
-
-  private dispatchConversationEvent(conversationId: string, event: ConversationEvent): void {
+    // The stream reaches the UI as it arrives; smooth playback is the
+    // renderer's job (Ant Design X Markdown typewriter), not a custom frame
+    // coalescer here.
     const listeners = this.conversationListeners.get(conversationId);
     if (listeners && listeners.size > 0) {
       for (const listener of [...listeners]) {
@@ -635,7 +595,6 @@ export class GatewayBackend {
       this.conversationListeners.delete(conversationId);
       this.subscriptions.delete(conversationId);
       this.bufferedEvents.delete(conversationId);
-      this.pendingEvents.delete(conversationId);
       if (this.ready) {
         void this.sendFrame<OkResult>('conversation.unsubscribe', {
           id: conversationId,
@@ -650,7 +609,6 @@ export class GatewayBackend {
     if ((this.conversationListeners.get(conversationId)?.size ?? 0) > 0) return;
     this.subscriptions.delete(conversationId);
     this.bufferedEvents.delete(conversationId);
-    this.pendingEvents.delete(conversationId);
     if (this.ready) {
       void this.sendFrame<OkResult>('conversation.unsubscribe', {
         id: conversationId,
@@ -688,7 +646,6 @@ export class GatewayBackend {
   async getConversation(id: string): Promise<ConversationDetail> {
     await this.connect();
     this.bufferedEvents.delete(id);
-    this.pendingEvents.delete(id);
     const result = await this.sendFrame<ConversationSubscribeResult>(
       'conversation.subscribe',
       { id, sinceSeq: null } satisfies ConversationSubscribeParams,
@@ -949,6 +906,10 @@ export class GatewayBackend {
     return this.request<SettingsSnapshot>('settings.update', {
       changes,
     } satisfies SettingsUpdateParams);
+  }
+
+  async pruneSettings(): Promise<SettingsSnapshot> {
+    return this.request<SettingsSnapshot>('settings.prune');
   }
 
   async getMemory(): Promise<MemorySnapshot> {

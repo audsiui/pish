@@ -429,8 +429,9 @@ textarea {
   mask-image: linear-gradient(to bottom, #000 62%, transparent 100%);
 }
 
-.system-notice-body .md {
+.system-notice-body .md.x-markdown {
   font-size: 13.5px;
+  line-height: 22px;
 }
 
 .user-message-content {
@@ -702,10 +703,17 @@ textarea {
 .md {
   min-width: 0;
   font-size: 15.5px;
-  line-height: 1.65;
+  line-height: 26px;
   color: var(--text);
   word-break: break-word;
   overflow-wrap: anywhere;
+}
+
+/* Ant Design X Markdown ships its own root rules; keep integer-pixel line
+   heights on top of any stylesheet order so streaming growth stays stable. */
+.md.x-markdown {
+  line-height: 26px;
+  width: auto;
 }
 
 .md > :first-child {
@@ -723,27 +731,42 @@ textarea {
 .md h1,
 .md h2,
 .md h3,
-.md h4 {
+.md h4,
+.md h5,
+.md h6 {
   margin: 14px 0 8px;
   font-weight: 650;
-  line-height: 1.35;
   color: var(--text);
 }
 
 .md h1 {
   font-size: 19px;
+  line-height: 26px;
 }
 
 .md h2 {
   font-size: 17px;
+  line-height: 23px;
 }
 
 .md h3 {
   font-size: 15.5px;
+  line-height: 21px;
 }
 
 .md h4 {
   font-size: 15px;
+  line-height: 20px;
+}
+
+.md h5,
+.md h6 {
+  font-size: 15px;
+  line-height: 20px;
+}
+
+.md em {
+  font-style: italic;
 }
 
 .md ul,
@@ -819,6 +842,7 @@ textarea {
   color: #94a3b8;
   font-family: var(--font-mono);
   font-size: 11.5px;
+  line-height: 18px;
 }
 
 .md-copy-btn.ant-btn {
@@ -833,19 +857,21 @@ textarea {
   color: #ffffff !important;
 }
 
-.md-code pre {
+.md .md-code pre {
   margin: 0;
   padding: 12px 14px;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
 }
 
-.md-code code {
+.md .md-code pre code {
   color: var(--code-text);
   font-family: var(--font-mono);
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 21px;
   white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
 }
 
 .md-table-wrap {
@@ -869,6 +895,7 @@ textarea {
   border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: top;
+  line-height: 20px;
 }
 
 .md th {
@@ -876,6 +903,7 @@ textarea {
   color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 600;
+  line-height: 18px;
   white-space: nowrap;
 }
 
@@ -883,17 +911,18 @@ textarea {
   border-bottom: none;
 }
 
-.md-streaming > p:last-child::after,
-.md-streaming > ul:last-child::after,
-.md-streaming > ol:last-child::after {
-  content: '';
+.md .xmd-tail {
   display: inline-block;
   width: 7px;
-  height: 1.05em;
+  height: 18px;
   margin-left: 3px;
-  vertical-align: -0.16em;
+  overflow: hidden;
   border-radius: 2px;
   background: var(--accent);
+  color: transparent;
+  font-size: 0;
+  line-height: 0;
+  vertical-align: -3px;
   animation: pish-blink 0.9s steps(2, start) infinite;
 }
 
@@ -934,7 +963,7 @@ textarea {
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 13px;
-  line-height: 1.65;
+  line-height: 21px;
   color: var(--text-secondary);
 }
 
@@ -1612,6 +1641,7 @@ textarea {
 
 .clarify-question .md {
   font-size: 14px;
+  line-height: 23px;
 }
 
 .clarify-choice {
@@ -1642,11 +1672,13 @@ textarea {
 
 .clarify-choice-label .md {
   font-size: 14px;
+  line-height: 23px;
 }
 
 .clarify-choice-desc .md,
 .clarify-choice-preview .md {
   font-size: 12.5px;
+  line-height: 21px;
   color: var(--text-secondary);
 }
 
@@ -1699,6 +1731,14 @@ textarea {
 }
 
 /* ============================ Global settings layout ============================ */
+
+.settings-unused-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 120px;
+  overflow-y: auto;
+}
 
 .settings-toolbar {
   position: sticky;
