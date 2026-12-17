@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Typography } from 'antd';
+import { motion } from 'motion/react';
 import {
   DatabaseOutlined,
   IdcardOutlined,
@@ -11,6 +12,7 @@ import { SettingsConfigView } from './SettingsConfigView';
 import { SettingsRuntimeView } from './SettingsRuntimeView';
 import { MemorySettingsView } from './MemorySettingsView';
 import { PresetsSettingsView } from './PresetsSettingsView';
+import { FADE_IN_TRANSITION } from './motionUi';
 
 type SettingsSection = 'config' | 'memory' | 'presets' | 'runtime';
 
@@ -62,35 +64,65 @@ export function SettingsPage({ backend }: { backend: GatewayBackend }) {
           设置分类
         </Typography.Text>
         {SECTIONS.map((item) => (
-          <button
+          <motion.button
             key={item.key}
             type="button"
             className={`settings-rail-item${section === item.key ? ' is-active' : ''}`}
             aria-current={section === item.key ? 'page' : undefined}
             onClick={() => setSection(item.key)}
+            whileTap={{ scale: 0.985 }}
+            transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
           >
             <span className="settings-rail-icon">{item.icon}</span>
             <span className="settings-rail-text">
               <span className="settings-rail-label">{item.label}</span>
               <span className="settings-rail-hint">{item.hint}</span>
             </span>
-          </button>
+          </motion.button>
         ))}
       </nav>
 
       <div className="settings-main" ref={mainRef}>
-        <div className="settings-pane" hidden={section !== 'config'}>
+        <motion.div
+          className="settings-pane"
+          role="tabpanel"
+          style={{ display: section === 'config' ? 'block' : 'none' }}
+          initial={false}
+          animate={{ opacity: section === 'config' ? 1 : 0 }}
+          transition={FADE_IN_TRANSITION}
+        >
           <SettingsConfigView backend={backend} onOpenRuntime={() => setSection('runtime')} />
-        </div>
-        <div className="settings-pane" hidden={section !== 'memory'}>
+        </motion.div>
+        <motion.div
+          className="settings-pane"
+          role="tabpanel"
+          style={{ display: section === 'memory' ? 'block' : 'none' }}
+          initial={false}
+          animate={{ opacity: section === 'memory' ? 1 : 0 }}
+          transition={FADE_IN_TRANSITION}
+        >
           <MemorySettingsView backend={backend} />
-        </div>
-        <div className="settings-pane" hidden={section !== 'presets'}>
+        </motion.div>
+        <motion.div
+          className="settings-pane"
+          role="tabpanel"
+          style={{ display: section === 'presets' ? 'block' : 'none' }}
+          initial={false}
+          animate={{ opacity: section === 'presets' ? 1 : 0 }}
+          transition={FADE_IN_TRANSITION}
+        >
           <PresetsSettingsView backend={backend} onOpenRuntime={() => setSection('runtime')} />
-        </div>
-        <div className="settings-pane" hidden={section !== 'runtime'}>
+        </motion.div>
+        <motion.div
+          className="settings-pane"
+          role="tabpanel"
+          style={{ display: section === 'runtime' ? 'block' : 'none' }}
+          initial={false}
+          animate={{ opacity: section === 'runtime' ? 1 : 0 }}
+          transition={FADE_IN_TRANSITION}
+        >
           <SettingsRuntimeView backend={backend} />
-        </div>
+        </motion.div>
       </div>
     </div>
   );

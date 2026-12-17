@@ -227,7 +227,12 @@ export function ProcessesDrawer({
             compact
             icon={<CodeOutlined />}
             title="暂无后台进程"
-            description="当 AI 使用 terminal background=true 启动后台命令后，可在这里查看输出、状态并管理进程。"
+            description={
+              <>
+                当 AI 使用 <Typography.Text code>terminal background=true</Typography.Text>{' '}
+                启动后台命令后，可在这里查看输出、状态并管理进程。
+              </>
+            }
           />
         ) : (
           <List
@@ -252,7 +257,6 @@ export function ProcessesDrawer({
                     borderRadius: 14,
                     border: `1px solid ${selected ? token.colorPrimary : token.colorBorderSecondary}`,
                     background: selected ? token.colorPrimaryBg : token.colorBgContainer,
-                    transition: 'border-color 160ms ease, background 160ms ease',
                   }}
                 >
                   <Flex vertical gap={8} style={{ minWidth: 0 }}>

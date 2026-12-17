@@ -41,6 +41,7 @@ import type { SubagentInfo } from './types';
 interface SubagentsDrawerProps {
   open: boolean;
   onClose: () => void;
+  afterOpenChange?: (open: boolean) => void;
   subagents: SubagentInfo[];
   runningCount: number;
   loading?: boolean;
@@ -72,6 +73,7 @@ function Metric({ label, value }: { label: string; value: ReactNode }) {
 export function SubagentsDrawer({
   open,
   onClose,
+  afterOpenChange,
   subagents,
   runningCount,
   loading = false,
@@ -85,6 +87,7 @@ export function SubagentsDrawer({
     <Drawer
       open={open}
       onClose={onClose}
+      afterOpenChange={afterOpenChange}
       destroyOnHidden
       placement="right"
       size="min(92vw, 460px)"
@@ -161,7 +164,6 @@ export function SubagentsDrawer({
                     borderRadius: 14,
                     border: `1px solid ${selected ? token.colorPrimary : token.colorBorderSecondary}`,
                     background: selected ? token.colorPrimaryBg : token.colorBgContainer,
-                    transition: 'border-color 160ms ease, background 160ms ease',
                   }}
                 >
                   <Flex vertical gap={7} style={{ minWidth: 0 }}>

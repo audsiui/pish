@@ -23,6 +23,7 @@ import {
   SearchOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
+import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiEmptyState, UiSettingsSkeleton } from './UiState';
 import type {
   SettingsField,
@@ -677,7 +678,15 @@ export function SettingsConfigView({
   };
 
   return (
-    <Flex vertical gap={14} className="settings-view ui-fade-in" key={settings ? 'ready' : 'loading'}>
+    <MotionFlex
+      vertical
+      gap={14}
+      className="settings-view"
+      key={settings ? 'ready' : 'loading'}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={FADE_IN_TRANSITION}
+    >
       <div className="settings-view-header">
         <div>
           <Typography.Title level={4} className="settings-view-title">
@@ -959,7 +968,7 @@ export function SettingsConfigView({
                                       <Button
                                         type="link"
                                         size="small"
-                                        style={{ padding: 0, height: 'auto' }}
+                                        className="settings-reset-btn"
                                         onClick={() => resetToDefault(field)}
                                       >
                                         恢复默认
@@ -1010,6 +1019,6 @@ export function SettingsConfigView({
           description="请检查配置文件是否存在，或点击上方重试。"
         />
       )}
-    </Flex>
+    </MotionFlex>
   );
 }

@@ -1,6 +1,8 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { Avatar, Empty, Flex, Spin, Typography, theme } from 'antd';
+import { motion } from 'motion/react';
 import { BrandMark } from './BrandMark';
+import { SKELETON_REVEAL_TRANSITION } from './motionUi';
 
 type EmptyTone = 'neutral' | 'accent' | 'warning' | 'danger';
 
@@ -106,18 +108,28 @@ export function UiSkeleton({
       aria-hidden="true"
       className={`ui-skeleton ${className}`}
       style={{ width, height, borderRadius: radius, ...style }}
-    />
+    >
+      <motion.span
+        className="ui-skeleton-shimmer"
+        initial={{ x: '-100%' }}
+        animate={{ x: '100%' }}
+        transition={{ duration: 1.5, ease: 'easeInOut', repeat: Infinity }}
+      />
+    </span>
   );
 }
 
 /** Layout-matched placeholder while a conversation switches. */
 export function UiChatSkeleton() {
   return (
-    <div
-      className="ui-chat-skeleton ui-delayed-reveal"
+    <motion.div
+      className="ui-chat-skeleton"
       role="status"
       aria-live="polite"
       aria-label="正在加载会话"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={SKELETON_REVEAL_TRANSITION}
     >
       <div className="ui-chat-skel-row is-ai">
         <span className="ui-skeleton ui-chat-skel-avatar" />
@@ -141,7 +153,7 @@ export function UiChatSkeleton() {
           <UiSkeleton width="72%" />
         </div>
       </div>
-    </div>
+    </motion.div>
   );
 }
 
@@ -149,14 +161,22 @@ export function UiChatSkeleton() {
 export function UiCardsSkeleton({
   cards = 2,
   rows = 4,
-  className = 'ui-delayed-reveal',
+  reveal = true,
+  className = '',
 }: {
   cards?: number;
   rows?: number;
+  reveal?: boolean;
   className?: string;
 }) {
   return (
-    <div className={`ui-cards-skeleton ${className}`} aria-hidden="true">
+    <motion.div
+      className={`ui-cards-skeleton ${className}`}
+      aria-hidden="true"
+      initial={reveal ? { opacity: 0 } : false}
+      animate={{ opacity: 1 }}
+      transition={reveal ? SKELETON_REVEAL_TRANSITION : { duration: 0 }}
+    >
       {Array.from({ length: cards }, (_, card) => (
         <div key={card} className="ui-skel-card">
           <UiSkeleton width={card === 0 ? '26%' : '18%'} height={15} />
@@ -168,19 +188,25 @@ export function UiCardsSkeleton({
           ))}
         </div>
       ))}
-    </div>
+    </motion.div>
   );
 }
 
 export function UiSettingsSkeleton() {
   return (
-    <div className="ui-settings-skeleton ui-delayed-reveal" aria-hidden="true">
+    <motion.div
+      className="ui-settings-skeleton"
+      aria-hidden="true"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={SKELETON_REVEAL_TRANSITION}
+    >
       <div className="ui-skel-toolbar">
         <UiSkeleton width={280} height={32} radius={10} />
         <UiSkeleton width={168} height={30} radius={999} />
       </div>
-      <UiCardsSkeleton cards={2} rows={5} className="" />
-    </div>
+      <UiCardsSkeleton cards={2} rows={5} reveal={false} />
+    </motion.div>
   );
 }
 

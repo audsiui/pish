@@ -30,6 +30,7 @@ import type { NotificationInfo } from './types';
 interface NotificationsDrawerProps {
   open: boolean;
   onClose: () => void;
+  afterOpenChange?: (open: boolean) => void;
   notifications: NotificationInfo[];
   unreadCount: number;
   hasMore?: boolean;
@@ -54,6 +55,7 @@ function isFailureKind(kind: string): boolean {
 export function NotificationsDrawer({
   open,
   onClose,
+  afterOpenChange,
   notifications,
   unreadCount,
   hasMore = false,
@@ -117,6 +119,7 @@ export function NotificationsDrawer({
     <Drawer
       open={open}
       onClose={onClose}
+      afterOpenChange={afterOpenChange}
       destroyOnHidden
       placement="right"
       size="min(92vw, 420px)"

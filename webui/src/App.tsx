@@ -33,6 +33,7 @@ import {
 import type { ThemeConfig } from 'antd';
 import { Bubble, Sender, XProvider } from '@ant-design/x';
 import type { BubbleItemType, BubbleListProps } from '@ant-design/x';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   ApartmentOutlined,
   ArrowLeftOutlined,
@@ -63,8 +64,12 @@ import { usePolling } from './usePolling';
 import { SubagentStrip } from './SubagentStrip';
 import { SubagentsDrawer } from './SubagentsDrawer';
 import { TodoPanel } from './TodoPanel';
+import {
+  FADE_IN_TRANSITION,
+  FADE_OUT_TRANSITION,
+  MotionFlex,
+} from './motionUi';
 import { UiCardsSkeleton, UiChatSkeleton, UiLoadingState } from './UiState';
-import { startPishViewTransition } from './viewTransition';
 import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
 import { applyConversationEvent } from './conversationState';
 import { GatewayBackend } from './gatewayBackend';
@@ -239,7 +244,9 @@ export default function App() {
   return (
     <XProvider locale={{ ...zhCN, ...zhCNX }} theme={themeConfig}>
       <AntdApp>
-        <PishApp dark={dark} onToggleDark={() => setDark((value) => !value)} />
+        <MotionConfig reducedMotion="user" transition={FADE_IN_TRANSITION}>
+          <PishApp dark={dark} onToggleDark={() => setDark((value) => !value)} />
+        </MotionConfig>
       </AntdApp>
     </XProvider>
   );
@@ -255,6 +262,28 @@ interface PendingFocus {
 interface NotificationOverlay {
   notifications: NotificationInfo[];
   unreadCount: number;
+}
+
+type PendingActionRef = { current: (() => void) | null };
+
+function runAfterDrawerCloses(
+  open: boolean,
+  setOpen: (open: boolean) => void,
+  pending: PendingActionRef,
+  action: () => void,
+) {
+  if (!open) {
+    action();
+    return;
+  }
+  pending.current = action;
+  setOpen(false);
+}
+
+function flushPendingDrawerAction(pending: PendingActionRef) {
+  const action = pending.current;
+  pending.current = null;
+  action?.();
 }
 
 type NotificationReadAction = { id: string } | 'all';
@@ -280,6 +309,12 @@ function applyNotificationRead(
 
 function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => void }) {
   const { message, modal, notification: toast } = AntdApp.useApp();
+  const touchInput = useMemo(
+    () =>
+      typeof window !== 'undefined' &&
+      window.matchMedia('(hover: none), (pointer: coarse)').matches,
+    [],
+  );
   const [authState, setAuthState] = useState<'checking' | 'login' | 'ready'>('checking');
   const [booted, setBooted] = useState(false);
   const [conversations, setConversations] = useState<ConversationMeta[]>([]);
@@ -344,9 +379,10 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     },
     [message],
   );
-  const openNotificationRef = useRef<(item: NotificationInfo) => Promise<void>>(
-    async () => undefined,
-  );
+  const openNotificationRef = useRef<(item: NotificationInfo) => void>(() => undefined);
+  const pendingSidebarActionRef = useRef<(() => void) | null>(null);
+  const pendingSubagentsActionRef = useRef<(() => void) | null>(null);
+  const pendingNotificationsActionRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     activeIdRef.current = activeId;
@@ -467,7 +503,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     });
   };
 
-  const handleNotificationOpen = async (item: NotificationInfo) => {
+  const openNotificationTarget = async (item: NotificationInfo) => {
     if (!item.read) {
       try {
         await backend.markNotificationRead(item.id);
@@ -485,7 +521,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         message.error(errorText(error));
       }
     }
-    setNotificationsOpen(false);
     if (item.kind.startsWith('cron_') && item.sourceRunId) {
       const runId = item.sourceRunId;
       setSelectedSubagentId(null);
@@ -493,10 +528,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setSubagentError(null);
       setProcessesOpen(false);
       setSelectedProcessId(null);
-      startPishViewTransition(() => {
-        setView('cron');
-        setPendingCronRunId(runId);
-      }, 'forward');
+      setView('cron');
+      setPendingCronRunId(runId);
       setSidebarOpen(false);
       return;
     }
@@ -507,7 +540,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setSubagentError(null);
       setProcessesOpen(false);
       setSelectedProcessId(null);
-      startPishViewTransition(() => setView('chat'), 'back');
+      setView('chat');
       setSidebarOpen(false);
       setSettingsOpen(false);
       if (activeIdRef.current !== sessionId) {
@@ -520,6 +553,17 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setActiveId(sessionId);
       }
     }
+  };
+
+  const handleNotificationOpen = (item: NotificationInfo) => {
+    runAfterDrawerCloses(
+      notificationsOpen,
+      setNotificationsOpen,
+      pendingNotificationsActionRef,
+      () => {
+        void openNotificationTarget(item);
+      },
+    );
   };
 
   useEffect(() => {
@@ -997,14 +1041,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setDetail(null);
       setActiveId(id);
     };
-    if (view !== 'chat') startPishViewTransition(apply, 'back');
-    else apply();
+    runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, apply);
   };
 
-  const handleNewConversation = async () => {
-    try {
-      const meta = await backend.createConversation();
-      const apply = () => {
+  const handleNewConversation = () => {
+    const createAndSwitch = async () => {
+      try {
+        const meta = await backend.createConversation();
         setView('chat');
         setSubagents([]);
         setSubagentsOpen(false);
@@ -1023,12 +1066,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setDetail(null);
         setActiveId(meta.id);
         setBooted(true);
-      };
-      if (view !== 'chat') startPishViewTransition(apply, 'forward');
-      else apply();
-    } catch (error) {
-      message.error(errorText(error));
-    }
+      } catch (error) {
+        message.error(errorText(error));
+      }
+    };
+    runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, () => {
+      void createAndSwitch();
+    });
   };
 
   const handleSearchHit = (hit: SearchHit) => {
@@ -1057,8 +1101,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setActiveId(hit.sessionId);
       }
     };
-    if (view !== 'chat') startPishViewTransition(apply, 'back');
-    else apply();
+    runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, apply);
   };
 
   const confirmDelete = (conversation: ConversationMeta) => {
@@ -1302,22 +1345,19 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleSelectView = (nextView: 'chat' | 'cron' | 'settings') => {
-    if (nextView !== view) {
-      startPishViewTransition(
-        () => setView(nextView),
-        nextView === 'chat' && view !== 'chat' ? 'back' : 'sibling',
-      );
-    }
-    setSidebarOpen(false);
-    setSubagentsOpen(false);
-    setProcessesOpen(false);
-    if (nextView !== 'chat') {
-      setSettingsOpen(false);
-      setSelectedSubagentId(null);
-      setSubagentDetail(null);
-      setSubagentError(null);
-      setSelectedProcessId(null);
-    }
+    runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, () => {
+      if (nextView !== view) setView(nextView);
+      setSidebarOpen(false);
+      setSubagentsOpen(false);
+      setProcessesOpen(false);
+      if (nextView !== 'chat') {
+        setSettingsOpen(false);
+        setSelectedSubagentId(null);
+        setSubagentDetail(null);
+        setSubagentError(null);
+        setSelectedProcessId(null);
+      }
+    });
   };
 
   const handleOpenSubagents = () => {
@@ -1343,24 +1383,22 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleSelectSubagent = (subagent: SubagentInfo) => {
-    startPishViewTransition(() => {
+    runAfterDrawerCloses(subagentsOpen, setSubagentsOpen, pendingSubagentsActionRef, () => {
       setView('chat');
       setSelectedSubagentId(subagent.subagentId);
       setSubagentDetail(null);
       setSubagentError(null);
       setSubagentLoading(true);
       setSubagentsOpen(false);
-    }, 'forward');
+    });
     setSidebarOpen(false);
   };
 
   const handleBackToParent = () => {
-    startPishViewTransition(() => {
-      setSelectedSubagentId(null);
-      setSubagentDetail(null);
-      setSubagentError(null);
-      setSubagentsOpen(false);
-    }, 'back');
+    setSelectedSubagentId(null);
+    setSubagentDetail(null);
+    setSubagentError(null);
+    setSubagentsOpen(false);
   };
 
   const handleLoadOlderSubagent = async () => {
@@ -1404,6 +1442,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const viewingSubagent = view === 'chat' && selectedSubagentId !== null;
+  const viewPaneKey =
+    view === 'chat'
+      ? viewingSubagent
+        ? `subagent:${selectedSubagentId ?? 'pending'}`
+        : 'chat'
+      : view;
   const activeSubagent =
     (subagentDetail && subagentDetail.subagent.subagentId === selectedSubagentId
       ? subagentDetail.subagent
@@ -1412,12 +1456,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     null;
   const activeConversationMeta =
     conversations.find((item) => item.id === activeId) ?? null;
-  const headerBack =
-    view === 'settings'
-      ? { label: '返回会话', onClick: () => handleSelectView('chat') }
-      : viewingSubagent
-        ? { label: '返回父会话', onClick: handleBackToParent }
-        : null;
+  const headerBackLabel =
+    view === 'settings' ? '返回会话' : viewingSubagent ? '返回父会话' : null;
+  const handleHeaderBack = () => {
+    if (view === 'settings') handleSelectView('chat');
+    else handleBackToParent();
+  };
   const runningSubagentCount = subagents.filter(
     (item) => isSubagentActive(item.status) || Boolean(item.live),
   ).length;
@@ -1454,6 +1498,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         placement="left"
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
+        afterOpenChange={(open) => {
+          if (!open) flushPendingDrawerAction(pendingSidebarActionRef);
+        }}
         destroyOnHidden
         closable={false}
         size="min(86vw, 320px)"
@@ -1493,16 +1540,16 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               aria-label="打开会话列表"
               onClick={() => setSidebarOpen(true)}
             />
-            {headerBack && (
+            {headerBackLabel && (
               <>
-                <Tooltip title={headerBack.label}>
+                <Tooltip title={headerBackLabel}>
                   <Button
                     className="header-back-btn"
                     type="text"
                     shape="circle"
                     icon={<ArrowLeftOutlined />}
-                    aria-label={headerBack.label}
-                    onClick={headerBack.onClick}
+                    aria-label={headerBackLabel}
+                    onClick={handleHeaderBack}
                   />
                 </Tooltip>
                 <span className="header-divider" aria-hidden="true" />
@@ -1571,14 +1618,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   >
                     {activeConversationMeta?.title || '新会话'}
                   </Typography.Title>
-                  <Typography.Text
-                    type="secondary"
-                    ellipsis
+                  <motion.span
                     className="chat-subtitle-pending"
-                    style={{ fontSize: 11.5 }}
+                    animate={{ opacity: [0.55, 1, 0.55] }}
+                    transition={{ duration: 1.6, ease: 'easeInOut', repeat: Infinity }}
                   >
                     正在加载会话…
-                  </Typography.Text>
+                  </motion.span>
                 </>
               ) : (
                 <>
@@ -1697,78 +1743,110 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           </Flex>
         </Layout.Header>
 
-        <Layout.Content
-          className={
-            view === 'settings'
-              ? 'settings-body'
-              : view === 'cron'
-                ? 'cron-body'
-                : 'chat-body'
-          }
-        >
-          <Suspense
-            fallback={
-              <div className="page-fallback">
-                <UiCardsSkeleton cards={2} rows={5} />
-              </div>
-            }
-          >
-            {view === 'settings' ? (
-              <SettingsPage backend={backend} />
-            ) : view === 'cron' ? (
-              <CronView
-                backend={backend}
-                openRunId={pendingCronRunId}
-                onOpenRunConsumed={() => setPendingCronRunId(null)}
-                onJobRemoved={() => void refreshNotifications()}
-                onRunUnavailable={() => void refreshNotifications()}
-                onOpenChat={() => handleSelectView('chat')}
-                onError={(msg) => message.error(msg)}
-              />
-            ) : viewingSubagent ? (
-              <SubagentView
-                detail={subagentDetail}
-                loading={subagentLoading}
-                error={subagentError}
-                onBack={handleBackToParent}
-                onOpenList={handleOpenSubagents}
-                onLoadOlder={handleLoadOlderSubagent}
-                loadingOlder={subagentHistoryLoading}
-              />
-            ) : !detail ? (
-              activeId || !booted ? (
-                <UiChatSkeleton />
-              ) : (
-                <Flex flex={1} align="center" justify="center" className="empty-wrap">
-                  <NoConversation onNew={() => void handleNewConversation()} />
-                </Flex>
-              )
-            ) : detail.messages.length === 0 ? (
-              <Flex flex={1} align="center" justify="center" className="empty-wrap">
-                <EmptyState onPrompt={(prompt) => void sendText(prompt)} />
-              </Flex>
-            ) : (
-              <Flex vertical flex={1} className="chat-inner">
-                <TodoPanel key={detail.meta.id} todos={detail.todos} running={detail.running} />
-                {detail.hasMore && (
-                  <Flex justify="center" className="history-more">
-                    <Button
-                      size="small"
-                      loading={loadingHistory}
-                      onClick={() => void handleLoadOlder()}
+        <Layout.Content className="pish-content">
+          <AnimatePresence initial={false}>
+            <motion.div
+              key={viewPaneKey}
+              className={`pish-view-pane ${
+                view === 'settings'
+                  ? 'settings-body'
+                  : view === 'cron'
+                    ? 'cron-body'
+                    : 'chat-body'
+              }`}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0, transition: FADE_OUT_TRANSITION }}
+              transition={FADE_IN_TRANSITION}
+            >
+              <Suspense
+                fallback={
+                  <div className="page-fallback">
+                    <UiCardsSkeleton cards={2} rows={5} />
+                  </div>
+                }
+              >
+                {view === 'settings' ? (
+                  <SettingsPage backend={backend} />
+                ) : view === 'cron' ? (
+                  <CronView
+                    backend={backend}
+                    openRunId={pendingCronRunId}
+                    onOpenRunConsumed={() => setPendingCronRunId(null)}
+                    onJobRemoved={() => void refreshNotifications()}
+                    onRunUnavailable={() => void refreshNotifications()}
+                    onOpenChat={() => handleSelectView('chat')}
+                    onError={(msg) => message.error(msg)}
+                  />
+                ) : viewingSubagent ? (
+                  <SubagentView
+                    detail={subagentDetail}
+                    loading={subagentLoading}
+                    error={subagentError}
+                    onBack={handleBackToParent}
+                    onOpenList={handleOpenSubagents}
+                    onLoadOlder={handleLoadOlderSubagent}
+                    loadingOlder={subagentHistoryLoading}
+                  />
+                ) : !detail ? (
+                  activeId || !booted ? (
+                    <UiChatSkeleton />
+                  ) : (
+                    <MotionFlex
+                      flex={1}
+                      align="center"
+                      justify="center"
+                      className="empty-wrap"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      transition={FADE_IN_TRANSITION}
                     >
-                      加载更早消息
-                    </Button>
-                  </Flex>
+                      <NoConversation onNew={() => void handleNewConversation()} />
+                    </MotionFlex>
+                  )
+                ) : detail.messages.length === 0 ? (
+                  <MotionFlex
+                    flex={1}
+                    align="center"
+                    justify="center"
+                    className="empty-wrap"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    transition={FADE_IN_TRANSITION}
+                  >
+                    <EmptyState onPrompt={(prompt) => void sendText(prompt)} />
+                  </MotionFlex>
+                ) : (
+                  <MotionFlex
+                    vertical
+                    flex={1}
+                    className="chat-inner"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    transition={FADE_IN_TRANSITION}
+                  >
+                    <TodoPanel key={detail.meta.id} todos={detail.todos} running={detail.running} />
+                    {detail.hasMore && (
+                      <Flex justify="center" className="history-more">
+                        <Button
+                          size="small"
+                          loading={loadingHistory}
+                          onClick={() => void handleLoadOlder()}
+                        >
+                          加载更早消息
+                        </Button>
+                      </Flex>
+                    )}
+                    <ChatBubbles
+                      messages={detail.messages}
+                      bubbleRole={bubbleRole}
+                      onClarifyAnswer={handleClarifyAnswer}
+                    />
+                  </MotionFlex>
                 )}
-                <ChatBubbles
-                  messages={detail.messages}
-                  bubbleRole={bubbleRole}
-                  onClarifyAnswer={handleClarifyAnswer}
-                />
-              </Flex>
-            )}
-          </Suspense>
+              </Suspense>
+            </motion.div>
+          </AnimatePresence>
         </Layout.Content>
 
         {view === 'chat' && detail && !viewingSubagent && (
@@ -1976,7 +2054,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                       ? '队列已暂停 · 请先丢弃未知回合'
                       : detail.running
                         ? '回合运行中 · 新消息会进入排队'
-                        : 'Enter 发送 · Shift+Enter 换行 · 支持拖拽/粘贴图片和文件'}
+                        : touchInput
+                          ? '点 + 添加图片/文件，支持粘贴'
+                          : 'Enter 发送 · Shift+Enter 换行 · 支持拖拽/粘贴图片和文件'}
               </Typography.Text>
             </div>
           </Layout.Footer>
@@ -2006,6 +2086,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       <NotificationsDrawer
         open={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
+        afterOpenChange={(open) => {
+          if (!open) flushPendingDrawerAction(pendingNotificationsActionRef);
+        }}
         notifications={notificationOverlay.notifications}
         unreadCount={notificationOverlay.unreadCount}
         hasMore={notificationsHasMore}
@@ -2020,6 +2103,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       <SubagentsDrawer
         open={subagentsOpen}
         onClose={() => setSubagentsOpen(false)}
+        afterOpenChange={(open) => {
+          if (!open) flushPendingDrawerAction(pendingSubagentsActionRef);
+        }}
         subagents={subagents}
         runningCount={runningSubagentCount}
         loading={subagentsLoading}

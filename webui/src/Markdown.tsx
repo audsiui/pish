@@ -1,6 +1,7 @@
 import { memo, useState } from 'react';
 import { Button } from 'antd';
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
+import { motion } from 'motion/react';
 import XMarkdown, {
   type ComponentProps,
   type StreamingOption,
@@ -118,6 +119,24 @@ const COMPONENTS = {
   img: MarkdownImage,
 };
 
+function StreamingTail({ content }: { content?: string }) {
+  return (
+    <motion.span
+      className="md-tail"
+      aria-hidden="true"
+      animate={{ opacity: [1, 0.15, 1] }}
+      transition={{
+        duration: 0.9,
+        times: [0, 0.5, 1],
+        repeat: Infinity,
+        ease: 'linear',
+      }}
+    >
+      {content ?? '▋'}
+    </motion.span>
+  );
+}
+
 /**
  * Streaming configuration passed to Ant Design X Markdown while a turn is
  * still receiving deltas. Typewriter pacing and incremental sectioning are
@@ -129,7 +148,7 @@ const STREAMING: StreamingOption = {
   incremental: true,
   incompleteMarkdown: 'complete',
   typewriter: true,
-  tail: true,
+  tail: { content: '▋', component: StreamingTail },
 };
 
 /**

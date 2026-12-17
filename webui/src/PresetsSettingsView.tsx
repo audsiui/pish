@@ -21,6 +21,7 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
+import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState, UiLoadingState } from './UiState';
 import type { PresetMessageInfo, PresetsListResult } from './types';
 
@@ -204,7 +205,15 @@ export function PresetsSettingsView({
   };
 
   return (
-    <Flex vertical gap={14} className="settings-view ui-fade-in" key={data ? 'ready' : 'loading'}>
+    <MotionFlex
+      vertical
+      gap={14}
+      className="settings-view"
+      key={data ? 'ready' : 'loading'}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={FADE_IN_TRANSITION}
+    >
       <div className="settings-view-header">
         <div>
           <Typography.Title level={4} className="settings-view-title">
@@ -500,6 +509,6 @@ export function PresetsSettingsView({
           )}
         </Flex>
       </Drawer>
-    </Flex>
+    </MotionFlex>
   );
 }

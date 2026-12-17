@@ -24,6 +24,7 @@ import { AssistantTurn } from './AssistantTurn';
 import { AttachmentGrid } from './AttachmentGrid';
 import { Markdown } from './Markdown';
 import { SystemNoticeCard } from './SystemNoticeCard';
+import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import {
   cacheHitRate,
@@ -121,7 +122,15 @@ export function SubagentView({
       : null;
 
   return (
-    <Flex vertical flex={1} className="subagent-view ui-fade-in" style={{ minHeight: 0 }}>
+    <MotionFlex
+      vertical
+      flex={1}
+      className="subagent-view"
+      style={{ minHeight: 0 }}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={FADE_IN_TRANSITION}
+    >
       <div className="subagent-view-scroll">
         <Flex vertical gap={12} className="subagent-view-inner">
           <Card size="small" className="subagent-status-card">
@@ -464,6 +473,6 @@ export function SubagentView({
           )}
         </Flex>
       </div>
-    </Flex>
+    </MotionFlex>
   );
 }

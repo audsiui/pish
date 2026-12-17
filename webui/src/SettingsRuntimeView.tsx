@@ -22,7 +22,13 @@ import {
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
 import { formatCost, formatTokens } from './format';
+import {
+  FADE_IN_TRANSITION,
+  MotionFlex,
+  SKELETON_REVEAL_TRANSITION,
+} from './motionUi';
 import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiState';
+import { motion } from 'motion/react';
 import { usePolling } from './usePolling';
 import type { RuntimeLogsResult, RuntimeStatus, UpdateStatusInfo } from './types';
 
@@ -278,7 +284,15 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
   ) : null;
 
   return (
-    <Flex vertical gap={14} className="settings-view ui-fade-in" key={status ? 'ready' : 'loading'}>
+    <MotionFlex
+      vertical
+      gap={14}
+      className="settings-view"
+      key={status ? 'ready' : 'loading'}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={FADE_IN_TRANSITION}
+    >
       <div className="settings-view-header">
         <div>
           <Typography.Title level={4} className="settings-view-title">
@@ -545,18 +559,31 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
             </Typography.Text>
           )}
           {logs ? (
-            <pre className="runtime-log-pre ui-fade-in">{logs.content || '暂无日志'}</pre>
+            <motion.pre
+              className="runtime-log-pre"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={FADE_IN_TRANSITION}
+            >
+              {logs.content || '暂无日志'}
+            </motion.pre>
           ) : logsLoading ? (
-            <div className="runtime-log-skeleton ui-delayed-reveal" aria-hidden="true">
+            <motion.div
+              className="runtime-log-skeleton"
+              aria-hidden="true"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={SKELETON_REVEAL_TRANSITION}
+            >
               {['62%', '84%', '46%', '74%', '92%', '58%', '70%', '38%'].map((width, index) => (
                 <UiSkeleton key={index} width={width} height={10} />
               ))}
-            </div>
+            </motion.div>
           ) : (
             <pre className="runtime-log-pre">暂无日志</pre>
           )}
         </Flex>
       </Card>
-    </Flex>
+    </MotionFlex>
   );
 }

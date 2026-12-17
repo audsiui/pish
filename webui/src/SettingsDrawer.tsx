@@ -16,6 +16,7 @@ import {
   Typography,
   theme,
 } from 'antd';
+import { motion } from 'motion/react';
 import {
   ApartmentOutlined,
   CompressOutlined,
@@ -216,11 +217,19 @@ export function SettingsDrawer({
               <Flex vertical gap={8}>
                 <Flex align="center" gap={6}>
                   <Typography.Text strong>模型</Typography.Text>
-                  <Tooltip title="支持搜索或直接输入任意模型名；只影响当前会话，不修改全局默认值。">
-                    <InfoCircleOutlined
-                      style={{ color: token.colorTextTertiary }}
+                  <Tooltip
+                    title="支持搜索或直接输入任意模型名；只影响当前会话，不修改全局默认值。"
+                    trigger={['hover', 'focus', 'click']}
+                  >
+                    <motion.button
+                      type="button"
+                      className="field-help-btn"
                       aria-label="模型说明"
-                    />
+                      whileTap={{ scale: 0.92 }}
+                      transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
+                    >
+                      <InfoCircleOutlined />
+                    </motion.button>
                   </Tooltip>
                 </Flex>
                 <AutoComplete
@@ -289,11 +298,19 @@ export function SettingsDrawer({
               <Flex vertical gap={8}>
                 <Flex align="center" gap={6}>
                   <Typography.Text strong>思考等级</Typography.Text>
-                  <Tooltip title="仅对支持 reasoning_effort 的模型生效；此处调整当前会话的思考强度。">
-                    <InfoCircleOutlined
-                      style={{ color: token.colorTextTertiary }}
+                  <Tooltip
+                    title="仅对支持 reasoning_effort 的模型生效；此处调整当前会话的思考强度。"
+                    trigger={['hover', 'focus', 'click']}
+                  >
+                    <motion.button
+                      type="button"
+                      className="field-help-btn"
                       aria-label="思考等级说明"
-                    />
+                      whileTap={{ scale: 0.92 }}
+                      transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
+                    >
+                      <InfoCircleOutlined />
+                    </motion.button>
                   </Tooltip>
                 </Flex>
                 <Select

@@ -33,9 +33,11 @@ import {
   UserOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
+import { motion } from 'motion/react';
 import { AttachmentGrid } from './AttachmentGrid';
 import { AssistantTurn } from './AssistantTurn';
 import { Markdown } from './Markdown';
+import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import { formatRelativeTime } from './format';
 import type {
@@ -718,11 +720,17 @@ export function CronView({
             />
           </PaneState>
         ) : (
-          <List
-            className="cron-jobs-list cron-scroll ui-fade-in"
-            dataSource={jobs}
-            split={false}
-            style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 12px 12px' }}
+          <motion.div
+            style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={FADE_IN_TRANSITION}
+          >
+            <List
+              className="cron-jobs-list cron-scroll"
+              dataSource={jobs}
+              split={false}
+              style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 12px 12px' }}
             renderItem={(job) => {
               const selected = selectedJobId === job.id;
               return (
@@ -831,7 +839,8 @@ export function CronView({
                 </List.Item>
               );
             }}
-          />
+            />
+          </motion.div>
         )}
       </Card>
 
@@ -842,11 +851,14 @@ export function CronView({
       >
         {runDetail ? (
           sessionViewOpen ? (
-            <Flex
+            <MotionFlex
               vertical
               gap={12}
-              className="cron-scroll ui-fade-in"
+              className="cron-scroll"
               style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={FADE_IN_TRANSITION}
             >
               <Flex align="center" justify="space-between" gap={10} wrap="wrap" className="pane-nav">
                 <Flex align="center" gap={10} style={{ minWidth: 0 }}>
@@ -920,13 +932,16 @@ export function CronView({
                   )}
                 </>
               )}
-            </Flex>
+            </MotionFlex>
           ) : (
-            <Flex
+            <MotionFlex
               vertical
               gap={14}
-              className="cron-scroll ui-fade-in"
+              className="cron-scroll"
               style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={FADE_IN_TRANSITION}
             >
               <Flex align="center" justify="space-between" gap={10} wrap="wrap" className="pane-nav">
                 <Flex align="center" gap={10} style={{ minWidth: 0 }}>
@@ -1104,7 +1119,7 @@ export function CronView({
                   )}
                 </>
               )}
-            </Flex>
+            </MotionFlex>
           )
         ) : (
           <>
@@ -1157,11 +1172,14 @@ export function CronView({
                 />
               </PaneState>
             ) : (
-              <Flex
+              <MotionFlex
                 vertical
                 gap={12}
-                className="cron-scroll ui-fade-in"
+                className="cron-scroll"
                 style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 16px 16px' }}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={FADE_IN_TRANSITION}
               >
                 {selectedJob && <JobDetailCard job={selectedJob} />}
                 <Flex align="center" justify="space-between" gap={8}>
@@ -1232,7 +1250,7 @@ export function CronView({
                     )}
                   />
                 )}
-              </Flex>
+              </MotionFlex>
             )}
           </>
         )}
