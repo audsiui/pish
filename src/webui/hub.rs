@@ -2,14 +2,24 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{RwLock, broadcast};
 
 use crate::webui::protocol::{
     AssistantMessage, AssistantPart, AssistantRole, AssistantState, ClarifyState,
-    ConversationEvent, ConversationEventPayload, ConversationMeta, EventFrame, EventFrameType,
+    ConversationEvent, ConversationEventPayload, ConversationMeta, EventFrameType,
     NotificationInfo, PendingClarify, SequencedEvent, ToolStatus, UserMessage,
 };
+
+#[derive(Serialize)]
+struct BorrowedEventFrame<'a> {
+    #[serde(rename = "type")]
+    kind: EventFrameType,
+    event: &'static str,
+    payload: &'a ConversationEventPayload,
+    seq: Option<u64>,
+}
 
 const RING_CAPACITY: usize = 512;
 /// Cap replay history by bytes as well as event count: a single tool event can
@@ -170,10 +180,10 @@ impl WebuiHub {
                 seq,
                 event,
             };
-            let frame = EventFrame {
+            let frame = BorrowedEventFrame {
                 kind: EventFrameType::Event,
-                event: "conversation.event".to_string(),
-                payload: serde_json::to_value(payload).ok(),
+                event: "conversation.event",
+                payload: &payload,
                 seq: Some(seq),
             };
             let frame_json = serde_json::to_string(&frame).unwrap_or_default();

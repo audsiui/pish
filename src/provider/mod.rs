@@ -12,9 +12,10 @@ mod tests;
 pub use client::Provider;
 pub use errors::{ChatError, ChatErrorKind, FinishReason};
 pub(crate) use errors::{rejects_reasoning_effort, rejects_stream_options};
+pub(crate) use messages::user_message_with_image_urls;
 pub use messages::{
     assistant_message, assistant_tool_calls_message, system_message, tool_message, user_message,
-    user_message_with_image_refs, user_message_with_images,
+    user_message_with_images,
 };
 pub use types::{AssistantTurn, ToolCall};
 

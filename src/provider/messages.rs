@@ -28,6 +28,34 @@ pub fn user_message_with_images(text: impl Into<String>, images: &[ImageData]) -
     user_message_with_image_refs(text, &images)
 }
 
+/// Build a user message from image data URLs that were encoded once at cache
+/// insertion time, avoiding repeated base64 work on every request rebuild.
+pub(crate) fn user_message_with_image_urls(text: impl Into<String>, urls: &[&str]) -> ChatMessage {
+    if urls.is_empty() {
+        return user_message(text);
+    }
+
+    let mut parts = Vec::with_capacity(urls.len() + 1);
+    parts.push(ChatMessageContentPart::Text(ChatMessageTextContentPart {
+        r#type: "text".to_string(),
+        text: text.into(),
+    }));
+    for url in urls {
+        parts.push(ChatMessageContentPart::Image(ChatMessageImageContentPart {
+            r#type: "image_url".to_string(),
+            image_url: ImageUrlType {
+                url: (*url).to_string(),
+                detail: None,
+            },
+        }));
+    }
+
+    ChatMessage::User {
+        content: ChatMessageContent::ContentPart(parts),
+        name: None,
+    }
+}
+
 /// Same as [`user_message_with_images`] over borrowed images, so a caller that
 /// already holds the pixels (a replay cache) never copies them to build a part.
 pub fn user_message_with_image_refs(text: impl Into<String>, images: &[&ImageData]) -> ChatMessage {

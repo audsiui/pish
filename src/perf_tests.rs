@@ -274,3 +274,133 @@ fn perf_transcript_review_parses_nothing_and_copies_once_per_row() {
     assert_eq!(twice.api_message_builds, history.len() as u64 * 2);
     assert_eq!(first.len(), second.len());
 }
+
+#[test]
+fn perf_token_estimate_ascii_fast_path() {
+    let _perf = crate::perf::guard();
+    let text = format!(
+        "{}中文😀",
+        "the quick brown fox jumps over 1234567890 ".repeat(20_000)
+    );
+    fn legacy_estimate(text: &str) -> usize {
+        let mut narrow = 0usize;
+        let mut wide = 0usize;
+        for ch in text.chars() {
+            if matches!(
+                ch as u32,
+                0x1100..=0x11ff
+                    | 0x2e80..=0x303f
+                    | 0x3040..=0x30ff
+                    | 0x3400..=0x4dbf
+                    | 0x4e00..=0x9fff
+                    | 0xa960..=0xa97f
+                    | 0xac00..=0xd7af
+                    | 0xd7b0..=0xd7ff
+                    | 0xf900..=0xfaff
+                    | 0xfe30..=0xfe4f
+                    | 0xff00..=0xffef
+                    | 0x20000..=0x3ffff
+            ) {
+                wide += 1;
+            } else {
+                narrow += ch.len_utf8();
+            }
+        }
+        wide + narrow.div_ceil(4)
+    }
+    let legacy_start = Instant::now();
+    let expected = legacy_estimate(&text);
+    let legacy_elapsed = legacy_start.elapsed();
+    let new_start = Instant::now();
+    let actual = estimate_tokens_rough(&text);
+    let new_elapsed = new_start.elapsed();
+    println!(
+        "token estimate: legacy {legacy_elapsed:?} | byte fast path {new_elapsed:?}; tokens {expected}"
+    );
+    assert_eq!(actual, expected);
+    if !cfg!(debug_assertions) {
+        assert!(
+            new_elapsed * 2 < legacy_elapsed,
+            "fast path must be 2x faster: {new_elapsed:?} vs {legacy_elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn perf_summary_transcript_is_bounded_and_matches_legacy() {
+    let _perf = crate::perf::guard();
+    let messages: Vec<MessageRow> = (0..60)
+        .map(|index| {
+            let role = if index % 2 == 0 { "user" } else { "tool" };
+            let content = if index == 59 {
+                format!("END{}", "x".repeat(80_000))
+            } else {
+                format!("m{index}:{}", "y".repeat(4_000))
+            };
+            row(index as i64 + 1, role, &content)
+        })
+        .collect();
+
+    let legacy_start = Instant::now();
+    let mut raw = String::new();
+    for message in &messages {
+        raw.push('[');
+        raw.push_str(&message.role);
+        raw.push_str("]\n");
+        raw.push_str(&message.content);
+        if let Some(calls) = &message.tool_calls {
+            raw.push_str("\n[tool_calls] ");
+            raw.push_str(calls);
+        }
+        raw.push('\n');
+    }
+    let expected = crate::compress::bound_summary_input(&raw);
+    let legacy_elapsed = legacy_start.elapsed();
+
+    let new_start = Instant::now();
+    let actual = crate::compress::transcript(&messages);
+    let new_elapsed = new_start.elapsed();
+    println!(
+        "summary transcript: legacy {legacy_elapsed:?} | bounded {new_elapsed:?}; chars {} vs {}",
+        expected.chars().count(),
+        actual.chars().count()
+    );
+    assert_eq!(actual, expected);
+    assert!(raw.len() > actual.len(), "bounded output must be smaller");
+    assert!(
+        actual.chars().count() <= crate::compress::SUMMARY_INPUT_MAX_CHARS + 200,
+        "bounded transcript grew over the ceiling"
+    );
+}
+
+#[test]
+fn perf_telegram_chunk_long_plain_and_pathological_backticks() {
+    use crate::telegram::chunk::{split_formatted_markdown, utf16_len};
+
+    let no_space = "x".repeat(200_000);
+    let start = Instant::now();
+    let chunks = split_formatted_markdown(&no_space, 4_096);
+    let plain_elapsed = start.elapsed();
+    assert!(chunks.len() > 1);
+    assert!(chunks.iter().all(|chunk| utf16_len(chunk) <= 4_096));
+    assert_eq!(chunks.concat(), no_space);
+    println!(
+        "chunk long plain: {} chunks in {plain_elapsed:?}",
+        chunks.len()
+    );
+
+    let mut pathological = String::new();
+    for width in 1..=500 {
+        pathological.push_str(&"`".repeat(width));
+        pathological.push('a');
+    }
+    let start = Instant::now();
+    let pieces = split_formatted_markdown(&pathological, 512);
+    let pathological_elapsed = start.elapsed();
+    assert!(pieces.len() > 1);
+    assert_eq!(pieces.concat(), pathological);
+    println!(
+        "chunk pathological backticks: {} pieces in {pathological_elapsed:?}",
+        pieces.len()
+    );
+}

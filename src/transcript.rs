@@ -6,13 +6,14 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::attachments::ImageReplayPlan;
+use crate::attachments::{ImageReplayPlan, ReplayImage};
 use crate::provider::{
     ToolCall, assistant_message, assistant_tool_calls_message, system_message, tool_message,
-    user_message, user_message_with_image_refs,
+    user_message, user_message_with_image_urls,
 };
 use crate::reasoning::ReasoningCarrier;
 use crate::store::MessageRow;
+#[cfg(test)]
 use crate::turn::ImageData;
 
 pub(crate) const MISSING_TOOL_RESULT_NOTICE: &str =
@@ -83,7 +84,7 @@ pub(crate) fn build_api_messages(
     system_prompt: &str,
     history: &[Arc<MessageRow>],
     request_hint: Option<&str>,
-    images: &HashMap<String, Arc<Vec<ImageData>>>,
+    images: &HashMap<String, Arc<Vec<ReplayImage>>>,
     replay: ImageReplayPlan,
     calls: &ToolCallCache,
 ) -> Result<Vec<ChatMessage>> {
@@ -104,7 +105,7 @@ pub(crate) fn build_repaired_api_messages(
     system_prompt: &str,
     repaired: &[Arc<MessageRow>],
     request_hint: Option<&str>,
-    images: &HashMap<String, Arc<Vec<ImageData>>>,
+    images: &HashMap<String, Arc<Vec<ReplayImage>>>,
     replay: ImageReplayPlan,
     calls: &ToolCallCache,
 ) -> Result<Vec<ChatMessage>> {
@@ -129,7 +130,7 @@ pub(crate) fn build_repaired_api_messages(
                         file.name, path
                     ));
                 }
-                let mut attached: Vec<&ImageData> = Vec::new();
+                let mut attached: Vec<&str> = Vec::new();
                 let stored =
                     crate::attachments::parse_stored_images(row.attachments_json.as_deref());
                 for (index, item) in stored.iter().enumerate() {
@@ -141,7 +142,7 @@ pub(crate) fn build_repaired_api_messages(
                         continue;
                     }
                     match images.get(&row.id).and_then(|list| list.get(index)) {
-                        Some(image) => attached.push(image),
+                        Some(image) => attached.push(image.data_url.as_str()),
                         None => {
                             // The plan asked for these pixels and they are not
                             // there: say so instead of silently dropping the
@@ -157,7 +158,7 @@ pub(crate) fn build_repaired_api_messages(
                 if attached.is_empty() {
                     messages.push(user_message(&content));
                 } else {
-                    messages.push(user_message_with_image_refs(&content, &attached));
+                    messages.push(user_message_with_image_urls(&content, &attached));
                 }
                 last_visible_role = Some("user");
             }
@@ -580,7 +581,7 @@ mod tests {
         Arc::new(row)
     }
 
-    fn no_images() -> HashMap<String, Arc<Vec<ImageData>>> {
+    fn no_images() -> HashMap<String, Arc<Vec<ReplayImage>>> {
         HashMap::new()
     }
 
@@ -902,11 +903,13 @@ mod tests {
         Arc::new(row)
     }
 
-    fn image_map(row: &MessageRow, count: usize) -> HashMap<String, Arc<Vec<ImageData>>> {
+    fn image_map(row: &MessageRow, count: usize) -> HashMap<String, Arc<Vec<ReplayImage>>> {
         let images = (0..count)
-            .map(|index| ImageData {
-                mime: "image/png".to_string(),
-                data: vec![index as u8; 4],
+            .map(|index| {
+                ReplayImage::new(ImageData {
+                    mime: "image/png".to_string(),
+                    data: vec![index as u8; 4],
+                })
             })
             .collect::<Vec<_>>();
         let mut map = HashMap::new();

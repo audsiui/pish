@@ -11,11 +11,16 @@
 //! piece, so each piece is a valid message on its own and the reader sees the
 //! same text they would have seen unsplit.
 
+use std::collections::HashMap;
+
 /// Below this a chunk cannot hold even the reopen markers; treat the reply as
 /// one (oversized) message instead of producing empty fragments.
 const MIN_SPLIT_BUDGET: usize = 32;
 
 pub(crate) fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
     text.chars().map(char::len_utf16).sum()
 }
 
@@ -42,13 +47,13 @@ struct Unit<'a> {
 }
 
 #[derive(Debug, Clone, Default)]
-struct State {
+struct State<'a> {
     open: Vec<&'static str>,
-    fence: Option<String>,
+    fence: Option<&'a str>,
 }
 
-impl State {
-    fn apply(&mut self, sig: Sig<'_>) {
+impl<'a> State<'a> {
+    fn apply(&mut self, sig: Sig<'a>) {
         match sig {
             Sig::Delim(mark) => {
                 if self.open.last() == Some(&mark) {
@@ -57,7 +62,7 @@ impl State {
                     self.open.push(mark);
                 }
             }
-            Sig::FenceOpen(lang) => self.fence = Some(lang.to_string()),
+            Sig::FenceOpen(lang) => self.fence = Some(lang),
             Sig::FenceClose => self.fence = None,
             Sig::Plain | Sig::Escaped | Sig::Code => {}
         }
@@ -96,49 +101,96 @@ impl State {
     }
 }
 
-/// Decompose the rendered text into atomic units and note which ones change
-/// entity state. Everything outside a unit is a literal character.
-fn parse_units(text: &str) -> Vec<Unit<'_>> {
-    let bytes = text.as_bytes();
-    let mut units = Vec::new();
-    let mut fence: Option<String> = None;
-    let mut line_start = true;
+fn flush_plain<'a>(units: &mut Vec<Unit<'a>>, plain_start: &mut Option<usize>, end: usize) {
+    if let Some(start) = plain_start.take()
+        && start < end
+    {
+        units.push(Unit {
+            start,
+            end,
+            sig: Sig::Plain,
+        });
+    }
+}
+
+/// Precompute each backtick run's next run of the same width in one pass.
+/// Previously every unmatched run rescanned to the end of the text, which is
+/// superlinear on adversarial input.
+fn backtick_matches(bytes: &[u8]) -> HashMap<usize, usize> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        let at_fence = text[i..].starts_with("```");
-        if line_start && at_fence {
-            match &fence {
-                Some(_) => {
-                    units.push(Unit {
-                        start: i,
-                        end: i + 3,
-                        sig: Sig::FenceClose,
-                    });
-                    fence = None;
-                    i += 3;
+        if bytes[i] == b'`' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            runs.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    let mut next_end: HashMap<usize, usize> = HashMap::new();
+    let mut matches = HashMap::new();
+    for (start, end) in runs.into_iter().rev() {
+        let width = end - start;
+        if let Some(&close_end) = next_end.get(&width) {
+            matches.insert(start, close_end);
+        }
+        next_end.insert(width, end);
+    }
+    matches
+}
+
+/// Decompose the rendered text into atomic units and note which ones change
+/// entity state. Consecutive plain characters share one unit; the splitter may
+/// cut inside it at any character boundary.
+fn parse_units(text: &str) -> Vec<Unit<'_>> {
+    let bytes = text.as_bytes();
+    let backticks = backtick_matches(bytes);
+    let mut units = Vec::new();
+    let mut fence_open = false;
+    let mut line_start = true;
+    let mut plain_start: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if line_start && text[i..].starts_with("```") {
+            flush_plain(&mut units, &mut plain_start, i);
+            if fence_open {
+                units.push(Unit {
+                    start: i,
+                    end: i + 3,
+                    sig: Sig::FenceClose,
+                });
+                fence_open = false;
+                i += 3;
+            } else {
+                let mut end = i + 3;
+                while end < bytes.len() && bytes[end] != b'\n' {
+                    end += 1;
                 }
-                None => {
-                    let mut end = i + 3;
-                    while end < bytes.len() && bytes[end] != b'\n' {
-                        end += 1;
-                    }
-                    let lang = &text[i + 3..end];
-                    let end = (end + 1).min(bytes.len());
-                    units.push(Unit {
-                        start: i,
-                        end,
-                        sig: Sig::FenceOpen(lang),
-                    });
-                    fence = Some(lang.to_string());
-                    i = end;
-                }
+                let lang = &text[i + 3..end];
+                let end = (end + 1).min(bytes.len());
+                units.push(Unit {
+                    start: i,
+                    end,
+                    sig: Sig::FenceOpen(lang),
+                });
+                fence_open = true;
+                i = end;
             }
             line_start = true;
             continue;
         }
-        let ch = text[i..].chars().next().expect("char boundary");
-        let width = ch.len_utf8();
+        let (ch, width) = if bytes[i] < 0x80 {
+            (bytes[i] as char, 1usize)
+        } else {
+            let ch = text[i..].chars().next().expect("char boundary");
+            (ch, ch.len_utf8())
+        };
         if ch == '\\' {
+            flush_plain(&mut units, &mut plain_start, i);
             let end = match text[i + width..].chars().next() {
                 Some(next) => i + width + next.len_utf8(),
                 None => i + width,
@@ -152,15 +204,15 @@ fn parse_units(text: &str) -> Vec<Unit<'_>> {
             line_start = false;
             continue;
         }
-        if fence.is_none() && ch == '`' {
-            let mut end = i;
-            while end < bytes.len() && bytes[end] == b'`' {
-                end += 1;
+        if !fence_open && ch == '`' {
+            flush_plain(&mut units, &mut plain_start, i);
+            let mut run_end = i;
+            while run_end < bytes.len() && bytes[run_end] == b'`' {
+                run_end += 1;
             }
-            let run = end - i;
-            let (span_end, closed) = match closing_backticks(bytes, end, run) {
+            let (span_end, closed) = match backticks.get(&i).copied() {
                 Some(pos) => (pos, true),
-                None => (end, false),
+                None => (run_end, false),
             };
             units.push(Unit {
                 start: i,
@@ -171,16 +223,19 @@ fn parse_units(text: &str) -> Vec<Unit<'_>> {
             line_start = false;
             continue;
         }
-        let delim: Option<&'static str> = match ch {
-            '*' => Some("*"),
-            '_' => Some("_"),
-            '~' => Some("~"),
-            '|' if text[i..].starts_with("||") => Some("||"),
-            _ => None,
+        let delim: Option<&'static str> = if fence_open {
+            None
+        } else {
+            match ch {
+                '*' => Some("*"),
+                '_' => Some("_"),
+                '~' => Some("~"),
+                '|' if bytes[i..].starts_with(b"||") => Some("||"),
+                _ => None,
+            }
         };
-        if fence.is_none()
-            && let Some(mark) = delim
-        {
+        if let Some(mark) = delim {
+            flush_plain(&mut units, &mut plain_start, i);
             let end = i + mark.len();
             units.push(Unit {
                 start: i,
@@ -191,35 +246,14 @@ fn parse_units(text: &str) -> Vec<Unit<'_>> {
             line_start = false;
             continue;
         }
-        units.push(Unit {
-            start: i,
-            end: i + width,
-            sig: Sig::Plain,
-        });
+        if plain_start.is_none() {
+            plain_start = Some(i);
+        }
         i += width;
         line_start = ch == '\n';
     }
+    flush_plain(&mut units, &mut plain_start, i);
     units
-}
-
-/// Byte position just past the closing run of `run` backticks, if any.
-fn closing_backticks(bytes: &[u8], from: usize, run: usize) -> Option<usize> {
-    let mut i = from;
-    while i < bytes.len() {
-        if bytes[i] != b'`' {
-            i += 1;
-            continue;
-        }
-        let mut end = i;
-        while end < bytes.len() && bytes[end] == b'`' {
-            end += 1;
-        }
-        if end - i == run {
-            return Some(end);
-        }
-        i = end;
-    }
-    None
 }
 
 /// One message piece: the reopen markers, the body taken verbatim from the
@@ -271,67 +305,154 @@ fn split_pieces(formatted: &str, max_utf16: usize) -> Vec<Piece> {
         return whole();
     }
     let mut out: Vec<Piece> = Vec::new();
-    let mut pos = 0usize;
-    let mut state = State::default();
-    while pos < units.len() {
+    let mut state: State<'_> = State::default();
+    let mut unit_idx = 0usize;
+    let mut byte_cursor = 0usize;
+    while unit_idx < units.len() {
         let prefix = state.reopen();
         let mut len = utf16_len(&prefix);
-        let mut scanned = state.clone();
-        let mut accepted = state.clone();
-        let mut j = pos;
+        let state_at_start = state.clone();
+        let start_unit_idx = unit_idx;
+        let start_byte = byte_cursor;
+        let mut scan_unit = unit_idx;
+        let mut scan_byte = byte_cursor;
+        let mut accepted_state = state.clone();
+        let mut cut_byte = start_byte;
         let mut unsplittable = false;
-        while j < units.len() {
-            scanned.apply(units[j].sig);
-            let unit_len = utf16_len(&formatted[units[j].start..units[j].end]);
-            let projected = len + unit_len + scanned.close_len();
-            if projected > max_utf16 && j > pos {
+        let mut last_boundary: Option<usize> = None;
+        loop {
+            if scan_unit >= units.len() {
                 break;
             }
-            len += unit_len;
-            accepted = scanned.clone();
-            j += 1;
-            if projected > max_utf16 {
-                // One unit is bigger than the whole budget: give it its own
-                // piece and tell the caller it cannot be sent as a message.
-                unsplittable = true;
-                break;
+            let unit = &units[scan_unit];
+            if scan_byte >= unit.end {
+                scan_unit += 1;
+                if scan_unit < units.len() {
+                    scan_byte = units[scan_unit].start;
+                }
+                continue;
+            }
+            match unit.sig {
+                Sig::Plain => {
+                    let room = max_utf16.saturating_sub(len + accepted_state.close_len());
+                    let slice = &formatted[scan_byte..unit.end];
+                    let mut consumed_utf16 = 0usize;
+                    let mut consumed_bytes = 0usize;
+                    let mut local_boundary: Option<usize> = None;
+                    if room > 0 {
+                        for (offset, ch) in slice.char_indices() {
+                            let ch_units = ch.len_utf16();
+                            if consumed_utf16 + ch_units > room {
+                                break;
+                            }
+                            consumed_utf16 += ch_units;
+                            consumed_bytes = offset + ch.len_utf8();
+                            if ch == '\n' || ch == ' ' {
+                                local_boundary = Some(scan_byte + consumed_bytes);
+                            }
+                        }
+                    }
+                    if consumed_bytes > 0 {
+                        len += consumed_utf16;
+                        let consumed_end = scan_byte + consumed_bytes;
+                        cut_byte = consumed_end;
+                        scan_byte = consumed_end;
+                        if let Some(boundary) = local_boundary {
+                            last_boundary = Some(boundary);
+                        }
+                        if consumed_end < unit.end {
+                            break;
+                        }
+                        scan_unit += 1;
+                        continue;
+                    }
+                    if cut_byte > start_byte {
+                        break;
+                    }
+                    // Even one character exceeds the budget; emit it alone and
+                    // let the sender fall back to a document for it.
+                    let first = slice.chars().next().expect("non-empty plain slice");
+                    let end = scan_byte + first.len_utf8();
+                    len += first.len_utf16();
+                    cut_byte = end;
+                    if first == '\n' || first == ' ' {
+                        last_boundary = Some(end);
+                    }
+                    unsplittable = true;
+                    break;
+                }
+                Sig::Escaped | Sig::Code | Sig::Delim(_) | Sig::FenceOpen(_) | Sig::FenceClose => {
+                    let unit_text = &formatted[unit.start..unit.end];
+                    let unit_len = utf16_len(unit_text);
+                    let mut next_state = accepted_state.clone();
+                    next_state.apply(unit.sig);
+                    let projected = len + unit_len + next_state.close_len();
+                    if projected > max_utf16 && cut_byte > start_byte {
+                        break;
+                    }
+                    len += unit_len;
+                    accepted_state = next_state;
+                    cut_byte = unit.end;
+                    scan_byte = unit.end;
+                    if unit_text.ends_with('\n') || unit_text.ends_with(' ') {
+                        last_boundary = Some(unit.end);
+                    }
+                    if projected > max_utf16 {
+                        unsplittable = true;
+                        break;
+                    }
+                    scan_unit += 1;
+                    continue;
+                }
             }
         }
-        let mut cut = j;
-        if j < units.len() {
-            let preferred = prefer_boundary(formatted, &units, pos, j);
-            if preferred != j {
-                let preferred_state = state_after(&state, &units[pos..preferred]);
-                if utf16_len(&prefix)
-                    + utf16_len(&formatted[units[pos].start..units[preferred - 1].end])
-                    + preferred_state.close_len()
-                    <= max_utf16
-                {
-                    cut = preferred;
-                    accepted = preferred_state;
+        if let Some(boundary) = last_boundary
+            && boundary > start_byte
+            && boundary < cut_byte
+            && cut_byte < formatted.len()
+        {
+            let budget_used = utf16_len(&formatted[start_byte..cut_byte]);
+            let kept = utf16_len(&formatted[start_byte..boundary]);
+            if kept * 5 >= budget_used * 3 {
+                let candidate_state =
+                    state_before_byte(state_at_start.clone(), &units, start_unit_idx, boundary);
+                if utf16_len(&prefix) + kept + candidate_state.close_len() <= max_utf16 {
+                    cut_byte = boundary;
+                    accepted_state = candidate_state;
                     unsplittable = false;
                 }
             }
         }
         out.push(Piece {
             prefix,
-            body: formatted[units[pos].start..units[cut - 1].end].to_string(),
-            suffix: accepted.close(),
+            body: formatted[start_byte..cut_byte].to_string(),
+            suffix: accepted_state.close(),
             unsplittable,
         });
-        state = accepted;
-        pos = cut;
+        state = accepted_state;
+        let mut next_unit = start_unit_idx;
+        while next_unit < units.len() && units[next_unit].end <= cut_byte {
+            next_unit += 1;
+        }
+        unit_idx = next_unit;
+        byte_cursor = cut_byte;
     }
     out
 }
 
-/// The entity state after taking `units` on from `state`.
-fn state_after(state: &State, units: &[Unit<'_>]) -> State {
-    let mut next = state.clone();
-    for unit in units {
-        next.apply(unit.sig);
+/// The entity state after taking every unit that ends at or before `cut_byte`.
+fn state_before_byte<'a>(
+    mut state: State<'a>,
+    units: &[Unit<'a>],
+    from_unit: usize,
+    cut_byte: usize,
+) -> State<'a> {
+    let mut index = from_unit;
+    while index < units.len() && units[index].end <= cut_byte {
+        state.apply(units[index].sig);
+        index += 1;
     }
-    next
+    state
 }
 
 /// Split rendered MarkdownV2 into pieces of at most `max_utf16` UTF-16 units.
@@ -345,31 +466,6 @@ pub(crate) fn split_formatted_markdown(formatted: &str, max_utf16: usize) -> Vec
         .into_iter()
         .map(|piece| piece.render())
         .collect()
-}
-
-/// Prefer cutting after a newline or space when that keeps most of the budget;
-/// a hard cut is better than a tiny piece on text that has no whitespace (CJK).
-fn prefer_boundary(formatted: &str, units: &[Unit<'_>], pos: usize, j: usize) -> usize {
-    if j <= pos + 1 {
-        return j;
-    }
-    let budget_used = utf16_len(&formatted[units[pos].start..units[j - 1].end]);
-    let mut cut = j;
-    while cut > pos + 1 {
-        let text = &formatted[units[cut - 1].start..units[cut - 1].end];
-        if text.ends_with('\n') || text.ends_with(' ') {
-            break;
-        }
-        cut -= 1;
-    }
-    if cut <= pos + 1 {
-        return j;
-    }
-    let kept = utf16_len(&formatted[units[pos].start..units[cut - 1].end]);
-    if kept * 5 < budget_used * 3 {
-        return j;
-    }
-    cut
 }
 
 #[cfg(test)]
@@ -523,6 +619,42 @@ mod tests {
         let formatted = to_markdown_v2("*bold* and `code` and 中文");
         let chunks = split_formatted_markdown(&formatted, 4096);
         assert_eq!(chunks, vec![formatted]);
+    }
+
+    #[test]
+    fn long_plain_run_splits_without_unsplittable_piece() {
+        let formatted = "x".repeat(5_000);
+        let pieces = split_pieces(&formatted, 100);
+        assert!(pieces.len() > 1);
+        assert!(pieces.iter().all(|piece| !piece.unsplittable));
+        assert!(pieces.iter().all(|piece| utf16_len(&piece.render()) <= 100));
+        let bodies = pieces
+            .iter()
+            .map(|piece| piece.body.as_str())
+            .collect::<String>();
+        assert_eq!(bodies, formatted);
+        let chunks = split_formatted_markdown(&formatted, 100);
+        assert_eq!(chunks.concat(), formatted);
+        assert!(chunks.iter().all(|chunk| utf16_len(chunk) <= 100));
+    }
+
+    #[test]
+    fn unmatched_backtick_runs_stay_plain_and_split() {
+        let mut text = String::new();
+        for width in 1..=120 {
+            text.push_str(&"`".repeat(width));
+            text.push('a');
+        }
+        let pieces = split_pieces(&text, 256);
+        assert!(pieces.len() > 1);
+        let bodies = pieces
+            .iter()
+            .map(|piece| piece.body.as_str())
+            .collect::<String>();
+        assert_eq!(bodies, text);
+        for piece in &pieces {
+            assert!(utf16_len(&piece.render()) <= 256, "{:?}", piece.body);
+        }
     }
 }
 

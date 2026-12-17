@@ -2,7 +2,6 @@ use super::model::SessionActivity;
 use super::*;
 use crate::store::MessageRow;
 use crate::store::Store;
-use crate::turn::ImageData;
 use anyhow::Context;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -229,8 +228,8 @@ impl Session {
         paths: &crate::paths::PishPaths,
         history: &[Arc<MessageRow>],
         plan: crate::attachments::ImageReplayPlan,
-    ) -> HashMap<String, Arc<Vec<ImageData>>> {
-        let mut out: HashMap<String, Arc<Vec<ImageData>>> = HashMap::new();
+    ) -> HashMap<String, Arc<Vec<crate::attachments::ReplayImage>>> {
+        let mut out: HashMap<String, Arc<Vec<crate::attachments::ReplayImage>>> = HashMap::new();
         let mut wanted: Vec<(String, String, String)> = Vec::new();
         {
             let mut cache = self.image_cache.lock().expect("lock poisoned");
@@ -262,7 +261,13 @@ impl Session {
             let mut loaded = Vec::with_capacity(wanted.len());
             for (id, session_id, json) in wanted {
                 match crate::attachments::load_images(&attachments, &session_id, Some(&json)) {
-                    Ok(images) if !images.is_empty() => loaded.push((id, images)),
+                    Ok(images) if !images.is_empty() => loaded.push((
+                        id,
+                        images
+                            .into_iter()
+                            .map(crate::attachments::ReplayImage::new)
+                            .collect::<Vec<_>>(),
+                    )),
                     Ok(_) => {}
                     Err(err) => log::warn!("加载图片附件失败: {err:#}"),
                 }

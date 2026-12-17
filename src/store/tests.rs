@@ -8,6 +8,49 @@ use std::time::Duration;
 use std::path::Path;
 
 #[tokio::test]
+async fn load_messages_latest_returns_tail_oldest_first() {
+    let dir = std::env::temp_dir().join(format!("pish-store-latest-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session_with_kind_channel("s1", "Latest", "mock", "system", "user", "webui")
+        .await
+        .unwrap();
+    for index in 1..=5 {
+        store
+            .insert_message(
+                &format!("m{index}"),
+                "s1",
+                NewMessage {
+                    role: "user",
+                    content: &format!("message {index}"),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let latest = store.load_messages_latest("s1", 3).await.unwrap();
+    assert_eq!(
+        latest
+            .iter()
+            .map(|row| row.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["message 3", "message 4", "message 5"]
+    );
+    assert_eq!(store.load_messages_latest("s1", 10).await.unwrap().len(), 5);
+    assert!(
+        store
+            .load_messages_latest("s1", 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn synthetic_view_image_rows_are_hidden_from_previews_and_visibility() {
     let dir = std::env::temp_dir().join(format!("pish-store-synthetic-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

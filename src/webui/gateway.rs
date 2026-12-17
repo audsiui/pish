@@ -1022,14 +1022,14 @@ async fn get_cron_run(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
 }
 
 async fn require_webui_parent(state: &AppState, id: &str) -> Result<(), GatewayError> {
-    let row = state
+    let surface = state
         .sessions
         .store()
-        .get_session(id)
+        .session_surface(id)
         .await
         .map_err(internal_error)?
         .ok_or_else(|| not_found(id))?;
-    if row.channel != "webui" || row.kind == "cron" {
+    if surface.0 != "webui" || surface.1 == "cron" {
         return Err(not_found(id));
     }
     Ok(())
@@ -1047,25 +1047,38 @@ async fn list_subagents(state: &Arc<AppState>, params: Value) -> Result<Value, G
         .list_subagent_delegations(&params.conversation_id)
         .await
         .map_err(internal_error)?;
-    let mut entries = Vec::with_capacity(delegations.len());
-    for delegation in delegations {
-        let runs = store
-            .list_subagent_runs(&delegation.delegation_id)
-            .await
-            .map_err(internal_error)?;
-        entries.push((delegation, runs));
+    let all_runs = store
+        .list_subagent_runs_for_parent(&params.conversation_id)
+        .await
+        .map_err(internal_error)?;
+    let mut runs_by_delegation: std::collections::HashMap<String, Vec<_>> =
+        std::collections::HashMap::new();
+    let mut child_ids = Vec::with_capacity(all_runs.len());
+    for run in all_runs {
+        child_ids.push(run.child_session_id.clone());
+        runs_by_delegation
+            .entry(run.delegation_id.clone())
+            .or_default()
+            .push(run);
     }
+    let cached_tokens = store
+        .subagent_child_cached_tokens_map(&child_ids)
+        .await
+        .map_err(internal_error)?;
     let live = state.subagents.list(&params.conversation_id);
     let mut subagents = Vec::new();
-    for (delegation, runs) in entries {
+    for delegation in delegations {
+        let runs = runs_by_delegation
+            .remove(&delegation.delegation_id)
+            .unwrap_or_default();
         for run in runs {
             let snapshot = live
                 .iter()
                 .find(|snapshot| snapshot.subagent_id == run.subagent_id);
-            let cached_fallback = store
-                .subagent_child_cached_tokens(&run.child_session_id)
-                .await
-                .map_err(internal_error)?;
+            let cached_fallback = cached_tokens
+                .get(&run.child_session_id)
+                .copied()
+                .unwrap_or(0);
             subagents.push(view::subagent_info(
                 &run,
                 &delegation,

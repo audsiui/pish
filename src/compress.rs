@@ -42,14 +42,26 @@ pub fn estimate_tokens_rough(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
+    let bytes = text.as_bytes();
     let mut narrow = 0usize;
     let mut wide = 0usize;
-    for ch in text.chars() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] < 0x80 {
+            let start = i;
+            while i < bytes.len() && bytes[i] < 0x80 {
+                i += 1;
+            }
+            narrow += i - start;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("char boundary");
         if is_wide_char(ch) {
             wide += 1;
         } else {
             narrow += ch.len_utf8();
         }
+        i += ch.len_utf8();
     }
     wide + narrow.div_ceil(4)
 }
@@ -97,12 +109,17 @@ pub fn message_tokens(message: &MessageRow) -> usize {
             message.tool_calls.as_deref(),
         ),
     };
+    text.saturating_add(message_image_tokens(message))
+}
+
+/// Attachment part of [`message_tokens`], without cloning the row.
+pub fn message_image_tokens(message: &MessageRow) -> usize {
     let images = if message.image_count > 0 {
         message.image_count as usize
     } else {
         crate::attachments::count_images(message.attachments_json.as_deref())
     };
-    text.saturating_add(images.saturating_mul(IMAGE_TOKEN_ESTIMATE))
+    images.saturating_mul(IMAGE_TOKEN_ESTIMATE)
 }
 
 /// Trigger point: the window minus the reserved output budget, scaled by the
@@ -244,13 +261,115 @@ pub fn summary_seq_range<M: MessageRef>(
     ))
 }
 
+fn char_prefix_len(text: &str, chars: usize) -> usize {
+    if text.is_ascii() {
+        return chars.min(text.len());
+    }
+    text.char_indices()
+        .nth(chars)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+/// Incrementally keeps the first 45% and last 55% of the summary input so the
+/// transcript never has to materialize an unbounded string first.
+struct BoundedTranscript {
+    head: String,
+    head_chars: usize,
+    head_limit: usize,
+    tail: String,
+    tail_start: usize,
+    tail_chars: usize,
+    tail_limit: usize,
+    total: usize,
+}
+
+impl BoundedTranscript {
+    fn new(max_chars: usize) -> Self {
+        let head_limit = max_chars * 45 / 100;
+        let tail_limit = max_chars - head_limit;
+        Self {
+            head: String::with_capacity(head_limit.min(8192)),
+            head_chars: 0,
+            head_limit,
+            tail: String::with_capacity(tail_limit.min(8192)),
+            tail_start: 0,
+            tail_chars: 0,
+            tail_limit,
+            total: 0,
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut remaining = text;
+        let mut remaining_chars = if remaining.is_ascii() {
+            remaining.len()
+        } else {
+            remaining.chars().count()
+        };
+        self.total = self.total.saturating_add(remaining_chars);
+        if self.head_chars < self.head_limit {
+            let take = remaining_chars.min(self.head_limit - self.head_chars);
+            let cut = char_prefix_len(remaining, take);
+            self.head.push_str(&remaining[..cut]);
+            self.head_chars += take;
+            remaining = &remaining[cut..];
+            remaining_chars -= take;
+        }
+        if remaining_chars == 0 {
+            return;
+        }
+        if remaining_chars >= self.tail_limit {
+            let skip = remaining_chars - self.tail_limit;
+            let cut = char_prefix_len(remaining, skip);
+            self.tail.clear();
+            self.tail_start = 0;
+            self.tail.push_str(&remaining[cut..]);
+            self.tail_chars = self.tail_limit;
+            return;
+        }
+        self.tail.push_str(remaining);
+        self.tail_chars += remaining_chars;
+        if self.tail_chars > self.tail_limit {
+            let drop = self.tail_chars - self.tail_limit;
+            let cut = char_prefix_len(&self.tail[self.tail_start..], drop);
+            self.tail_start += cut;
+            self.tail_chars -= drop;
+            if self.tail_start > 64 * 1024 || self.tail_start * 2 > self.tail.len() {
+                self.tail.drain(..self.tail_start);
+                self.tail_start = 0;
+            }
+        }
+    }
+
+    fn finish(self) -> String {
+        let max_chars = self.head_limit + self.tail_limit;
+        let tail = &self.tail[self.tail_start..];
+        if self.total <= max_chars {
+            let mut out = self.head;
+            out.push_str(tail);
+            return out;
+        }
+        let omitted = self.total.saturating_sub(max_chars);
+        let mut out = self.head;
+        out.push_str("\n\n...[summary input truncated: omitted ");
+        out.push_str(&omitted.to_string());
+        out.push_str(" chars from the middle to keep compression prompt bounded]...\n\n");
+        out.push_str(tail);
+        out
+    }
+}
+
 /// Build the summary transcript; the result is bounded to `SUMMARY_INPUT_MAX_CHARS`
 /// without ever splitting a UTF-8 sequence.
 pub fn transcript<M: MessageRef>(messages: &[M]) -> String {
-    let mut out = String::new();
+    let mut out = BoundedTranscript::new(SUMMARY_INPUT_MAX_CHARS);
     for message in messages {
         let message = message.message();
-        out.push('[');
+        out.push_str("[");
         out.push_str(&message.role);
         out.push_str("]\n");
         out.push_str(&message.content);
@@ -258,14 +377,17 @@ pub fn transcript<M: MessageRef>(messages: &[M]) -> String {
             out.push_str("\n[tool_calls] ");
             out.push_str(calls);
         }
-        out.push('\n');
+        out.push_str("\n");
     }
-    bound_summary_input(&out)
+    out.finish()
 }
 
 /// Keep the head and tail of an oversized summary input; the omitted middle is
 /// reported in a marker so the model knows the transcript is partial.
 pub fn bound_summary_input(content: &str) -> String {
+    if content.len() <= SUMMARY_INPUT_MAX_CHARS {
+        return content.to_string();
+    }
     let total = content.chars().count();
     if total <= SUMMARY_INPUT_MAX_CHARS {
         return content.to_string();
@@ -354,6 +476,88 @@ mod tests {
         assert_eq!(message_tokens(&base), text_only + 3 * IMAGE_TOKEN_ESTIMATE);
         base.attachments_json = Some("not-json".to_string());
         assert_eq!(message_tokens(&base), text_only + IMAGE_TOKEN_ESTIMATE);
+    }
+
+    fn legacy_estimate_tokens_rough(text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let mut narrow = 0usize;
+        let mut wide = 0usize;
+        for ch in text.chars() {
+            if is_wide_char(ch) {
+                wide += 1;
+            } else {
+                narrow += ch.len_utf8();
+            }
+        }
+        wide + narrow.div_ceil(4)
+    }
+
+    #[test]
+    fn estimate_tokens_rough_matches_character_reference() {
+        let repeated_ascii = "x".repeat(10_000);
+        let repeated_mixed = "中文abcéñ😀".repeat(3_000);
+        for sample in [
+            "",
+            "plain ascii text 12345",
+            "中文字符 mixed with ascii and é ñ 😀",
+            repeated_ascii.as_str(),
+            repeated_mixed.as_str(),
+        ] {
+            assert_eq!(
+                estimate_tokens_rough(sample),
+                legacy_estimate_tokens_rough(sample)
+            );
+        }
+    }
+
+    fn legacy_transcript<M: MessageRef>(messages: &[M]) -> String {
+        let mut out = String::new();
+        for message in messages {
+            let message = message.message();
+            out.push('[');
+            out.push_str(&message.role);
+            out.push_str("]\n");
+            out.push_str(&message.content);
+            if let Some(calls) = &message.tool_calls {
+                out.push_str("\n[tool_calls] ");
+                out.push_str(calls);
+            }
+            out.push('\n');
+        }
+        bound_summary_input(&out)
+    }
+
+    #[test]
+    fn transcript_matches_legacy_bounded_output() {
+        let mut messages = Vec::new();
+        for index in 0..40 {
+            let role = if index % 2 == 0 { "user" } else { "tool" };
+            let mut row = message(index as i64, role, None);
+            let content = if index == 39 {
+                format!("TAIL{}中", "x".repeat(100_000))
+            } else {
+                format!("body-{index} {}", "y中".repeat(2_500))
+            };
+            set_content(&mut row, content);
+            if index % 5 == 0 {
+                row.tool_calls = Some("[{\"id\":\"c\"}]".to_string());
+            }
+            messages.push(row);
+        }
+        let expected = legacy_transcript(&messages);
+        let actual = transcript(&messages);
+        assert_eq!(actual, expected);
+        assert!(actual.contains("summary input truncated"));
+        assert!(actual.chars().count() <= SUMMARY_INPUT_MAX_CHARS + 200);
+        assert!(actual.starts_with("TAIL") || actual.starts_with("[user]"));
+
+        let small = vec![
+            message(0, "user", None),
+            message(1, "assistant", Some("tc")),
+        ];
+        assert_eq!(transcript(&small), legacy_transcript(&small));
     }
 
     #[test]

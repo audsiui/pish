@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, bail};
+use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use crate::paths::PishPaths;
 use crate::turn::ImageData;
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoredImage {
     pub mime: String,
     #[serde(default)]
@@ -19,6 +20,25 @@ pub struct StoredImage {
     /// Legacy rows only; new rows never write a path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+/// One replay image with its data URL encoded once when it enters the cache.
+#[derive(Debug, Clone)]
+pub(crate) struct ReplayImage {
+    pub(crate) image: ImageData,
+    pub(crate) data_url: String,
+}
+
+impl ReplayImage {
+    pub(crate) fn new(image: ImageData) -> Self {
+        let encoded_len = image.data.len().div_ceil(3) * 4;
+        let mut data_url = String::with_capacity(22 + image.mime.len() + encoded_len);
+        data_url.push_str("data:");
+        data_url.push_str(&image.mime);
+        data_url.push_str(";base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(&image.data, &mut data_url);
+        Self { image, data_url }
+    }
 }
 
 impl StoredImage {
@@ -146,11 +166,14 @@ fn probe_jpeg(data: &[u8]) -> Option<(u32, u32)> {
 ///
 /// An image already inside both limits is returned untouched: decoding and
 /// re-encoding costs milliseconds per picture and changes the bytes for no gain.
-pub fn prepare_image(image: ImageData) -> Result<ImageData> {
-    if image.data.len() <= MAX_IMAGE_BYTES
+fn image_within_limits(image: &ImageData) -> bool {
+    image.data.len() <= MAX_IMAGE_BYTES
         && probe_dimensions(&image.data)
             .is_some_and(|(width, height)| width.max(height) <= MAX_IMAGE_SIDE)
-    {
+}
+
+pub fn prepare_image(image: ImageData) -> Result<ImageData> {
+    if image_within_limits(&image) {
         return Ok(image);
     }
     let format =
@@ -283,8 +306,12 @@ pub fn save_images(
 ) -> Result<Vec<StoredImage>> {
     let mut stored = Vec::with_capacity(images.len());
     for image in images {
-        let image = prepare_image(image.clone())?;
-        stored.push(store_image(paths, session_id, &image)?);
+        if image_within_limits(image) {
+            stored.push(store_image(paths, session_id, image)?);
+        } else {
+            let prepared = prepare_image(image.clone())?;
+            stored.push(store_image(paths, session_id, &prepared)?);
+        }
     }
     Ok(stored)
 }
@@ -299,13 +326,15 @@ pub fn parse_stored_images(json: Option<&str>) -> Vec<StoredImage> {
     if trimmed.is_empty() || trimmed == "[]" {
         return Vec::new();
     }
-    match serde_json::from_str::<serde_json::Value>(trimmed) {
-        Ok(serde_json::Value::Array(items)) => items
-            .into_iter()
-            .map(|item| serde_json::from_value(item).unwrap_or_default())
-            .collect(),
-        Ok(_) => vec![StoredImage::default()],
-        Err(_) => vec![StoredImage::default()],
+    match serde_json::from_str::<Vec<StoredImage>>(trimmed) {
+        Ok(items) => items,
+        Err(_) => match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(serde_json::Value::Array(items)) => items
+                .into_iter()
+                .map(|item| serde_json::from_value(item).unwrap_or_default())
+                .collect(),
+            Ok(_) | Err(_) => vec![StoredImage::default()],
+        },
     }
 }
 
@@ -357,6 +386,27 @@ fn load_by_sha_in(attachments_dir: &Path, session_id: &str, sha: &str) -> Result
         bail!("图片附件哈希非法: {sha}");
     }
     let dir = image_dir(attachments_dir, session_id);
+    let lower = sha.to_ascii_lowercase();
+    let load_verified = |path: &Path, mime: &str| -> Result<ImageData> {
+        let data =
+            std::fs::read(path).with_context(|| format!("读取图片附件失败: {}", path.display()))?;
+        if sha256_hex(&data) != lower {
+            bail!("图片附件损坏: {}", path.display());
+        }
+        #[cfg(test)]
+        crate::perf::bump_image_load(data.len() as u64);
+        Ok(ImageData {
+            mime: mime.to_string(),
+            data,
+        })
+    };
+    for extension in ["png", "jpg", "jpeg", "webp", "gif"] {
+        let path = dir.join(format!("{lower}.{extension}"));
+        if path.is_file() {
+            let mime = mime_for_extension(extension).unwrap_or("image/png");
+            return load_verified(&path, mime);
+        }
+    }
     let entries = std::fs::read_dir(&dir)
         .with_context(|| format!("图片附件目录不存在: {}", dir.display()))?;
     for entry in entries {
@@ -369,19 +419,8 @@ fn load_by_sha_in(attachments_dir: &Path, session_id: &str, sha: &str) -> Result
         if !stem.eq_ignore_ascii_case(sha) {
             continue;
         }
-        let path = entry.path();
-        let data = std::fs::read(&path)
-            .with_context(|| format!("读取图片附件失败: {}", path.display()))?;
-        if sha256_hex(&data) != sha.to_ascii_lowercase() {
-            bail!("图片附件损坏: {}", path.display());
-        }
         let mime = mime_for_extension(&name).unwrap_or("image/png");
-        #[cfg(test)]
-        crate::perf::bump_image_load(data.len() as u64);
-        return Ok(ImageData {
-            mime: mime.to_string(),
-            data,
-        });
+        return load_verified(&entry.path(), mime);
     }
     bail!("图片附件不存在: {sha}")
 }
@@ -416,6 +455,7 @@ pub fn load_images(
         return Ok(Vec::new());
     }
     let mut images = Vec::with_capacity(stored.len());
+    let mut expected_dir: Option<PathBuf> = None;
     for item in stored {
         if !item.sha256.is_empty() {
             images.push(load_by_sha_in(attachments_dir, session_id, &item.sha256)?);
@@ -424,14 +464,19 @@ pub fn load_images(
         let Some(path) = &item.path else {
             bail!("图片附件缺少定位信息");
         };
-        let expected = image_dir(attachments_dir, session_id);
-        let expected = expected
-            .canonicalize()
-            .with_context(|| format!("图片附件目录不存在: {}", expected.display()))?;
+        if expected_dir.is_none() {
+            let expected = image_dir(attachments_dir, session_id);
+            expected_dir = Some(
+                expected
+                    .canonicalize()
+                    .with_context(|| format!("图片附件目录不存在: {}", expected.display()))?,
+            );
+        }
+        let expected = expected_dir.as_ref().expect("expected dir initialized");
         let canonical = PathBuf::from(path)
             .canonicalize()
             .with_context(|| format!("图片附件不存在: {path}"))?;
-        if !canonical.starts_with(&expected) {
+        if !canonical.starts_with(expected) {
             bail!("图片附件路径越界: {path}");
         }
         let data =
@@ -898,6 +943,29 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.data, data);
         assert_eq!(prepared.mime, "image/png");
+    }
+
+    #[test]
+    fn parse_stored_images_keeps_bad_element_placeholder() {
+        let json = r#"[{"mime":"image/png","sha256":"abc","bytes":4}, 5]"#;
+        let stored = parse_stored_images(Some(json));
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].sha256, "abc");
+        assert_eq!(stored[1], StoredImage::default());
+        assert_eq!(parse_stored_images(Some("not-json")).len(), 1);
+        assert_eq!(parse_stored_images(Some("[]")).len(), 0);
+        assert_eq!(parse_stored_images(Some(r#"[{}]"#))[0].mime, "");
+    }
+
+    #[test]
+    fn replay_image_encodes_data_url_once() {
+        let image = ReplayImage::new(ImageData {
+            mime: "image/png".to_string(),
+            data: b"abc".to_vec(),
+        });
+        assert_eq!(image.data_url, "data:image/png;base64,YWJj");
+        assert_eq!(image.image.mime, "image/png");
+        assert_eq!(image.image.data, b"abc");
     }
 
     #[test]

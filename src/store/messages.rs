@@ -114,6 +114,31 @@ impl Store {
         Ok(rows)
     }
 
+    /// Latest active rows (including presets) for one session, oldest-first.
+    pub async fn load_messages_latest(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count,
+                    is_preset, files_json
+             FROM messages WHERE session_id = ? AND archived = 0
+             ORDER BY seq DESC, id DESC LIMIT ?",
+        )
+        .bind(session_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     /// Rewrite a message body together with its cached rough token count, so a
     /// request budget never has to fall back to re-encoding the row.
     pub async fn update_message_content(

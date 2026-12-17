@@ -170,6 +170,44 @@ impl Store {
         Ok(rows)
     }
 
+    pub async fn list_subagent_runs_for_parent(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<SubagentRunRow>> {
+        let rows = sqlx::query_as::<_, SubagentRunRow>(
+            "SELECT r.subagent_id, r.delegation_id, r.child_session_id, r.task_index, r.goal, r.status,
+                    r.result_json, r.created_at, r.updated_at
+             FROM subagent_runs r
+             JOIN subagent_delegations d ON d.delegation_id = r.delegation_id
+             WHERE d.parent_session_id = ?
+             ORDER BY d.created_at DESC, d.delegation_id DESC, r.task_index",
+        )
+        .bind(parent_session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn subagent_child_cached_tokens_map(
+        &self,
+        child_session_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, u64>> {
+        let mut tokens = std::collections::HashMap::with_capacity(child_session_ids.len());
+        if child_session_ids.is_empty() {
+            return Ok(tokens);
+        }
+        let placeholders = vec!["?"; child_session_ids.len()].join(", ");
+        let sql = format!("SELECT id, cached_tokens FROM sessions WHERE id IN ({placeholders})");
+        let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql.as_str()));
+        for id in child_session_ids {
+            query = query.bind(id);
+        }
+        for (id, cached) in query.fetch_all(&self.pool).await? {
+            tokens.insert(id, cached.max(0) as u64);
+        }
+        Ok(tokens)
+    }
+
     pub async fn subagent_child_cached_tokens(&self, child_session_id: &str) -> Result<u64> {
         let cached: Option<i64> =
             sqlx::query_scalar("SELECT cached_tokens FROM sessions WHERE id = ?")

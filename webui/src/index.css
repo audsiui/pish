@@ -640,6 +640,13 @@ textarea {
   min-width: 0;
 }
 
+.user-message-content,
+.system-message-content,
+.assistant-message-content {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
 /* ============================ Subagents ============================ */
 
 .header-back-btn.ant-btn {

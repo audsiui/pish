@@ -48,10 +48,10 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
     struct Candidate {
         index: usize,
         message_id: String,
-        content: String,
         stub: String,
         stub_rough: usize,
         reclaim: usize,
+        chars: usize,
     }
     let archive_dir = state.paths.attachments.join(&session.id).join("pruned");
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -63,7 +63,14 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
         if message.name.as_deref() == Some("skill_view") {
             continue;
         }
-        let chars = message.content.chars().count();
+        if message.content.len() < compress::PRUNE_MIN_RESULT_CHARS {
+            continue;
+        }
+        let chars = if message.content.is_ascii() {
+            message.content.len()
+        } else {
+            message.content.chars().count()
+        };
         if chars < compress::PRUNE_MIN_RESULT_CHARS {
             continue;
         }
@@ -88,21 +95,16 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
             archive_path.display()
         );
         let old_tokens = compress::message_tokens(message);
-        let mut stub_row = message.clone();
-        stub_row.content = stub.clone();
-        stub_row.rough_text_tokens = Some(compress::estimate_message_rough(
-            &stub_row.role,
-            &stub,
-            stub_row.tool_calls.as_deref(),
-        ) as i64);
-        let new_tokens = compress::message_tokens(&stub_row);
+        let stub_rough =
+            compress::estimate_message_rough(&message.role, &stub, message.tool_calls.as_deref());
+        let new_tokens = stub_rough.saturating_add(compress::message_image_tokens(message));
         candidates.push(Candidate {
             index,
             message_id: message.id.clone(),
-            content: message.content.clone(),
-            stub_rough: stub_row.rough_text_tokens.unwrap_or(0).max(0) as usize,
             stub,
+            stub_rough,
             reclaim: old_tokens.saturating_sub(new_tokens),
+            chars,
         });
     }
     let reclaim_total = candidates
@@ -124,7 +126,8 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
             break;
         }
         let archive_path = archive_dir.join(format!("{}.txt", candidate.message_id));
-        if let Err(err) = crate::paths::write_private(&archive_path, candidate.content.as_bytes()) {
+        let content = &history[candidate.index].message().content;
+        if let Err(err) = crate::paths::write_private(&archive_path, content.as_bytes()) {
             log::warn!(
                 "归档被裁剪的工具结果失败 {}: {err:#}",
                 archive_path.display()
@@ -149,7 +152,7 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
         log::debug!(
             "已裁剪工具结果 {}（{} 字符，索引 {}）",
             candidate.message_id,
-            candidate.content.chars().count(),
+            candidate.chars,
             candidate.index
         );
     }

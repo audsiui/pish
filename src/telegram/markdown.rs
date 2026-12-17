@@ -24,7 +24,7 @@ pub fn to_markdown_v2(input: &str) -> String {
     let mut at_line_start = true;
     let mut first_table_cell = true;
 
-    for event in Parser::new_ext(&input, options) {
+    for event in Parser::new_ext(input.as_ref(), options) {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {}
@@ -41,7 +41,7 @@ pub fn to_markdown_v2(input: &str) -> String {
                     in_code_block = true;
                     out.push_str("```");
                     if let CodeBlockKind::Fenced(lang) = kind {
-                        out.push_str(&escape_code(&lang));
+                        push_escape_code(&mut out, &lang);
                     }
                     out.push('\n');
                     at_line_start = true;
@@ -141,7 +141,7 @@ pub fn to_markdown_v2(input: &str) -> String {
                 TagEnd::Link | TagEnd::Image => {
                     let url = links.pop().unwrap_or_default();
                     out.push_str("](");
-                    out.push_str(&escape_url(&url));
+                    push_escape_url(&mut out, &url);
                     out.push(')');
                     at_line_start = false;
                 }
@@ -155,26 +155,27 @@ pub fn to_markdown_v2(input: &str) -> String {
             },
             Event::Text(text) => {
                 if in_code_block {
-                    out.push_str(&escape_code(&text));
+                    push_escape_code(&mut out, &text);
                 } else {
                     // MarkdownV2 has no math and no spoiler syntax of its own.
                     let prose = crate::telegram::latex::normalize_latex_mdv2(&text);
-                    out.push_str(&escape_with_spoilers(&prose));
+                    push_escaped_with_spoilers(&mut out, &prose);
                 }
                 at_line_start = text.ends_with('\n');
             }
             Event::Code(code) => {
                 out.push('`');
-                out.push_str(&escape_code(&code));
+                push_escape_code(&mut out, &code);
                 out.push('`');
                 at_line_start = false;
             }
             Event::Html(html) | Event::InlineHtml(html) => {
-                out.push_str(&escape_v2(&html));
+                push_escaped_v2(&mut out, &html);
                 at_line_start = false;
             }
             Event::FootnoteReference(name) => {
-                out.push_str(&escape_v2(&format!("[^{name}]")));
+                let label = format!("[^{name}]");
+                push_escaped_v2(&mut out, &label);
                 at_line_start = false;
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -196,52 +197,83 @@ pub fn to_markdown_v2(input: &str) -> String {
         }
     }
 
-    let mut result = out.trim().to_string();
-    while result.contains("\n\n\n") {
-        result = result.replace("\n\n\n", "\n\n");
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() && !out.contains("\n\n\n") {
+        return out;
+    }
+    let mut result = String::with_capacity(trimmed.len());
+    let mut newlines = 0usize;
+    for ch in trimmed.chars() {
+        if ch == '\n' {
+            newlines += 1;
+            if newlines <= 2 {
+                result.push(ch);
+            }
+        } else {
+            newlines = 0;
+            result.push(ch);
+        }
     }
     result
 }
 
-fn escape_v2(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
+fn is_v2_special(ch: char) -> bool {
+    matches!(
+        ch,
+        '\\' | '_'
+            | '*'
+            | '['
+            | ']'
+            | '('
+            | ')'
+            | '~'
+            | '`'
+            | '>'
+            | '#'
+            | '+'
+            | '-'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '.'
+            | '!'
+    )
+}
+
+fn push_escaped_v2(out: &mut String, text: &str) {
+    if !text
+        .bytes()
+        .any(|byte| byte < 0x80 && is_v2_special(byte as char))
+    {
+        out.push_str(text);
+        return;
+    }
     for ch in text.chars() {
-        if matches!(
-            ch,
-            '\\' | '_'
-                | '*'
-                | '['
-                | ']'
-                | '('
-                | ')'
-                | '~'
-                | '`'
-                | '>'
-                | '#'
-                | '+'
-                | '-'
-                | '='
-                | '|'
-                | '{'
-                | '}'
-                | '.'
-                | '!'
-        ) {
+        if is_v2_special(ch) {
             out.push('\\');
         }
         out.push(ch);
     }
-    out
+}
+
+fn push_escaped_chars(out: &mut String, chars: &[char]) {
+    for &ch in chars {
+        if is_v2_special(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
 }
 
 /// Escape prose, keeping paired `||...||` as the spoiler entity Telegram
 /// understands. An unpaired `||` is an ordinary escaped pipe.
-fn escape_with_spoilers(text: &str) -> String {
+fn push_escaped_with_spoilers(out: &mut String, text: &str) {
     if !text.contains("||") {
-        return escape_v2(text);
+        push_escaped_v2(out, text);
+        return;
     }
     let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len() + 8);
     let mut plain_start = 0usize;
     let mut i = 0usize;
     while i < chars.len() {
@@ -255,9 +287,9 @@ fn escape_with_spoilers(text: &str) -> String {
                 end += 1;
             }
             if end + 1 < chars.len() && end > i + 2 {
-                out.push_str(&escape_v2(&collect(&chars[plain_start..i])));
+                push_escaped_chars(out, &chars[plain_start..i]);
                 out.push_str("||");
-                out.push_str(&escape_v2(&collect(&chars[i + 2..end])));
+                push_escaped_chars(out, &chars[i + 2..end]);
                 out.push_str("||");
                 i = end + 2;
                 plain_start = i;
@@ -266,20 +298,33 @@ fn escape_with_spoilers(text: &str) -> String {
         }
         i += 1;
     }
-    out.push_str(&escape_v2(&collect(&chars[plain_start..])));
-    out
+    push_escaped_chars(out, &chars[plain_start..]);
 }
 
-fn collect(chars: &[char]) -> String {
-    chars.iter().collect()
+fn push_escape_code(out: &mut String, text: &str) {
+    if !text.contains(['\\', '`']) {
+        out.push_str(text);
+        return;
+    }
+    for ch in text.chars() {
+        if ch == '\\' || ch == '`' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
 }
 
-fn escape_code(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('`', "\\`")
-}
-
-fn escape_url(url: &str) -> String {
-    url.replace('\\', "\\\\").replace(')', "\\)")
+fn push_escape_url(out: &mut String, url: &str) {
+    if !url.contains(['\\', ')']) {
+        out.push_str(url);
+        return;
+    }
+    for ch in url.chars() {
+        if ch == '\\' || ch == ')' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
 }
 
 /// Every character MarkdownV2 escapes with a leading backslash.

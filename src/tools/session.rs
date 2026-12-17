@@ -222,18 +222,19 @@ async fn session_search_inner_with_channel(
                     "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
                 }));
             }
-            let messages = store.load_messages(&session_id).await?;
-            let start = messages.len().saturating_sub(limit);
-            let has_more = start > 0;
-            let rows = messages[start..]
-                .iter()
-                .map(message_json)
-                .collect::<Vec<_>>();
+            let mut messages = store
+                .load_messages_latest(&session_id, limit.saturating_add(1))
+                .await?;
+            let has_more = messages.len() > limit;
+            if has_more {
+                messages.remove(0);
+            }
+            let rows = messages.iter().map(message_json).collect::<Vec<_>>();
             Ok(json!({
                 "mode": "recent",
                 "session_id": session_id,
                 "messages": rows,
-                "oldest_seq": messages.get(start).map(|message| message.seq),
+                "oldest_seq": messages.first().map(|message| message.seq),
                 "has_more": has_more,
             }))
         }

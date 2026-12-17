@@ -59,6 +59,18 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function sameProcessLog(prev: ProcessLogResult | null, next: ProcessLogResult): boolean {
+  return (
+    prev !== null &&
+    prev.output === next.output &&
+    prev.truncated === next.truncated &&
+    prev.process.id === next.process.id &&
+    prev.process.status === next.process.status &&
+    prev.process.exitCode === next.process.exitCode &&
+    prev.process.pid === next.process.pid
+  );
+}
+
 function ProcessStatusIcon({ status }: { status: string }) {
   const { token } = theme.useToken();
   if (status === 'running') return <LoadingOutlined spin style={{ color: token.colorPrimary }} />;
@@ -149,7 +161,7 @@ export function ProcessesDrawer({
       try {
         const result = await backend.getProcessLog(conversationId, selectedId, 1000);
         if (signal.aborted) return null;
-        setLog(result);
+        setLog((prev) => (sameProcessLog(prev, result) ? prev : result));
         setLogLoading(false);
         return result.process.status === 'running' ? 900 : null;
       } catch (error) {

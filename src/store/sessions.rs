@@ -232,10 +232,21 @@ impl Store {
         Ok(kind)
     }
 
+    /// Authorization surface check: `(channel, kind)` without reading the
+    /// large `system_prompt` column or running the last-seq subquery.
+    pub async fn session_surface(&self, id: &str) -> Result<Option<(String, String)>> {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT channel, kind FROM sessions WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row)
+    }
+
     pub async fn last_message_preview(&self, session_id: &str) -> Result<String> {
         let visible = super::messages::not_synthetic_image_row_sql("");
         let sql = format!(
-            "SELECT content FROM messages
+            "SELECT substr(content, 1, 1000) FROM messages
              WHERE session_id = ? AND archived = 0 AND is_preset = 0
                AND role IN ('user', 'assistant')
                AND {visible}

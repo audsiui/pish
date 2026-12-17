@@ -3,6 +3,7 @@
 //! MarkdownV2 has no table syntax: Telegram either refuses a `| a | b |` block
 //! (`can't parse entities`) or shows escaped pipes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -141,12 +142,12 @@ pub(crate) fn split_row(line: &str) -> Vec<String> {
 }
 
 /// Rewrite every pipe table outside fenced code into bold-heading bullet groups.
-pub(crate) fn wrap_tables(input: &str) -> String {
+pub(crate) fn wrap_tables(input: &str) -> Cow<'_, str> {
     if !input.contains('|') || !input.contains('-') {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let lines: Vec<&str> = input.split('\n').collect();
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Option<String> = None;
     let mut fence: Option<Fence> = None;
     let mut i = 0usize;
     while i < lines.len() {
@@ -171,14 +172,33 @@ pub(crate) fn wrap_tables(input: &str) -> String {
             while j < lines.len() && is_row(lines[j]) {
                 j += 1;
             }
-            out.push(render_block(&lines[i..j]));
+            let block = render_block(&lines[i..j]);
+            let out = out.get_or_insert_with(|| {
+                let mut prefix = String::with_capacity(input.len() + 32);
+                for (index, line) in lines[..i].iter().enumerate() {
+                    if index > 0 {
+                        prefix.push('\n');
+                    }
+                    prefix.push_str(line);
+                }
+                prefix
+            });
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&block);
             i = j;
         } else {
-            out.push(line.to_string());
+            if let Some(out) = out.as_mut() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(line);
+            }
             i += 1;
         }
     }
-    out.join("\n")
+    out.map_or(Cow::Borrowed(input), Cow::Owned)
 }
 
 /// One table block (header, separator, data rows) as heading + bullet groups.
@@ -191,9 +211,12 @@ fn render_block(block: &[&str]) -> String {
     if headers.len() < 2 {
         return block.join("\n");
     }
-    let has_row_label_col = split_row(block[2]).len() == headers.len() + 1;
+    let data_rows = &block[2..];
+    let has_row_label_col = data_rows
+        .first()
+        .is_some_and(|row| split_row(row).len() == headers.len() + 1);
     let mut groups: Vec<String> = Vec::new();
-    for (index, row) in block[2..].iter().enumerate() {
+    for (index, row) in data_rows.iter().enumerate() {
         let cells = split_row(row);
         let (heading, data_cells) = if has_row_label_col {
             let heading = cells

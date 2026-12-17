@@ -1,5 +1,5 @@
 use super::*;
-use crate::turn::ImageData;
+use crate::attachments::ReplayImage;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// image per session instead of one per request.
 #[derive(Default)]
 pub(super) struct ImageCache {
-    pub(super) entries: HashMap<String, (Arc<Vec<ImageData>>, usize)>,
+    pub(super) entries: HashMap<String, (Arc<Vec<ReplayImage>>, usize)>,
     pub(super) order: VecDeque<String>,
     pub(super) bytes: usize,
 }
@@ -20,7 +20,7 @@ pub(super) const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const IMAGE_CACHE_MAX_ENTRIES: usize = 64;
 
 impl ImageCache {
-    pub(super) fn get(&mut self, id: &str) -> Option<Arc<Vec<ImageData>>> {
+    pub(super) fn get(&mut self, id: &str) -> Option<Arc<Vec<ReplayImage>>> {
         let (images, _) = self.entries.get(id)?;
         let images = images.clone();
         self.order.retain(|key| key != id);
@@ -28,8 +28,11 @@ impl ImageCache {
         Some(images)
     }
 
-    pub(super) fn insert(&mut self, id: String, images: Vec<ImageData>) -> Arc<Vec<ImageData>> {
-        let size = images.iter().map(|image| image.data.len()).sum::<usize>();
+    pub(super) fn insert(&mut self, id: String, images: Vec<ReplayImage>) -> Arc<Vec<ReplayImage>> {
+        let size = images
+            .iter()
+            .map(|image| image.image.data.len() + image.data_url.len())
+            .sum::<usize>();
         if let Some((old, old_size)) = self.entries.remove(&id) {
             self.bytes = self.bytes.saturating_sub(old_size);
             drop(old);

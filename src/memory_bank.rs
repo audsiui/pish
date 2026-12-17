@@ -2,7 +2,7 @@
 //! semantic + keyword search. Replaces the old on-demand `refs/` file layer;
 //! the always-injected core memory (`MEMORY.md` / `USER.md`) stays untouched.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -88,6 +88,9 @@ AFTER UPDATE OF name, description, content ON memory_entries BEGIN
     INSERT INTO memory_entries_fts(rowid, name, description, content)
     VALUES (new.id, new.name, new.description, new.content);
 END;
+CREATE INDEX IF NOT EXISTS idx_memory_entries_embed
+    ON memory_entries(embed_model, embed_dim)
+    WHERE embedding IS NOT NULL;
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -159,6 +162,7 @@ struct Inner {
     write_lock: tokio::sync::Mutex<()>,
     embed_lock: tokio::sync::Mutex<()>,
     generation: std::sync::atomic::AtomicU64,
+    vector_cache: std::sync::Mutex<Option<VectorCache>>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,7 +217,21 @@ pub struct RecallReport {
 
 struct Ranked {
     entry: MemoryEntry,
-    score: f64,
+}
+
+#[derive(Debug)]
+struct CachedVector {
+    id: i64,
+    name: String,
+    vector: Vec<f32>,
+}
+
+#[derive(Debug)]
+struct VectorCache {
+    generation: u64,
+    model: String,
+    dim: usize,
+    entries: Arc<Vec<CachedVector>>,
 }
 
 impl MemoryBank {
@@ -230,6 +248,7 @@ impl MemoryBank {
                 write_lock: tokio::sync::Mutex::new(()),
                 embed_lock: tokio::sync::Mutex::new(()),
                 generation: std::sync::atomic::AtomicU64::new(0),
+                vector_cache: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -278,7 +297,11 @@ impl MemoryBank {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
             .busy_timeout(Duration::from_secs(5))
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .pragma("cache_size", "-8192")
+            .pragma("temp_store", "MEMORY")
+            .pragma("mmap_size", "268435456")
+            .optimize_on_close(true, 400);
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
@@ -328,17 +351,18 @@ impl MemoryBank {
     pub async fn list(&self) -> Result<Vec<MemorySummary>> {
         let pool = self.pool().await?;
         let rows = sqlx::query(
-            "SELECT name, description, content, updated_at FROM memory_entries ORDER BY name ASC",
+            "SELECT name, description, length(CAST(content AS BLOB)) AS bytes, updated_at
+             FROM memory_entries ORDER BY name ASC",
         )
         .fetch_all(pool)
         .await?;
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
-            let content: String = row.try_get("content")?;
+            let bytes: i64 = row.try_get("bytes")?;
             entries.push(MemorySummary {
                 name: row.try_get("name")?,
                 description: row.try_get("description")?,
-                bytes: content.len() as u64,
+                bytes: bytes.max(0) as u64,
                 updated_at: row.try_get("updated_at")?,
             });
         }
@@ -692,6 +716,7 @@ impl MemoryBank {
         .execute(pool)
         .await?;
         set_embedding_dim(pool, &key, observed_dim).await?;
+        self.bump_generation();
         Ok(())
     }
 
@@ -714,10 +739,8 @@ impl MemoryBank {
                 Ok(rows) if !rows.is_empty() => {
                     let mut hits = Vec::with_capacity(rows.len());
                     for row in rows {
-                        let rank: f64 = row.try_get("rank").unwrap_or(0.0);
                         hits.push(Ranked {
                             entry: entry_from_row(&row)?,
-                            score: -rank,
                         });
                     }
                     return Ok(hits);
@@ -753,7 +776,6 @@ impl MemoryBank {
         for row in rows {
             hits.push(Ranked {
                 entry: entry_from_row(&row)?,
-                score: 0.0,
             });
         }
         Ok(hits)
@@ -766,43 +788,95 @@ impl MemoryBank {
         model: &str,
         limit: i64,
     ) -> Result<Vec<Ranked>> {
-        let rows = sqlx::query(
-            "SELECT id, name, description, content, created_at, updated_at, embedding
-             FROM memory_entries
-             WHERE embedding IS NOT NULL AND embed_model = ? AND embed_dim = ?",
-        )
-        .bind(model)
-        .bind(query_vector.len() as i64)
-        .fetch_all(pool)
-        .await?;
-        let mut scored = Vec::with_capacity(rows.len());
-        for row in rows {
-            let bytes: Option<Vec<u8>> = row.try_get("embedding")?;
-            let Some(bytes) = bytes else {
-                continue;
-            };
-            let vector = decode_embedding(&bytes);
-            if vector.len() != query_vector.len() {
-                continue;
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let generation = self.generation();
+        let cached_entries = {
+            let cache = self.inner.vector_cache.lock().expect("lock poisoned");
+            cache.as_ref().and_then(|cache| {
+                (cache.generation == generation
+                    && cache.model == model
+                    && cache.dim == query_vector.len())
+                .then(|| Arc::clone(&cache.entries))
+            })
+        };
+        let entries = match cached_entries {
+            Some(entries) => entries,
+            None => {
+                // Decode every embedding once per memory generation; search then
+                // only touches cached vectors and fetches full rows for the top-K.
+                let rows = sqlx::query(
+                    "SELECT id, name, embedding FROM memory_entries
+                     WHERE embedding IS NOT NULL AND embed_model = ? AND embed_dim = ?",
+                )
+                .bind(model)
+                .bind(query_vector.len() as i64)
+                .fetch_all(pool)
+                .await?;
+                let mut entries = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let id: i64 = row.try_get("id")?;
+                    let name: String = row.try_get("name")?;
+                    let bytes: Option<Vec<u8>> = row.try_get("embedding")?;
+                    let Some(bytes) = bytes else {
+                        continue;
+                    };
+                    let vector = decode_embedding(&bytes);
+                    if vector.len() == query_vector.len() {
+                        entries.push(CachedVector { id, name, vector });
+                    }
+                }
+                let entries = Arc::new(entries);
+                *self.inner.vector_cache.lock().expect("lock poisoned") = Some(VectorCache {
+                    generation,
+                    model: model.to_string(),
+                    dim: query_vector.len(),
+                    entries: Arc::clone(&entries),
+                });
+                entries
             }
-            let similarity = cosine_similarity(query_vector, &vector);
-            if similarity < MIN_SIMILARITY {
-                continue;
+        };
+        let mut scored: Vec<(f64, i64, String)> = Vec::with_capacity(entries.len());
+        for cached in entries.iter() {
+            let similarity = cosine_similarity(query_vector, &cached.vector);
+            if similarity >= MIN_SIMILARITY {
+                scored.push((f64::from(similarity), cached.id, cached.name.clone()));
             }
-            scored.push(Ranked {
-                entry: entry_from_row(&row)?,
-                score: f64::from(similarity),
-            });
         }
         scored.sort_by(|left, right| {
             right
-                .score
-                .partial_cmp(&left.score)
+                .0
+                .partial_cmp(&left.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left.entry.name.cmp(&right.entry.name))
+                .then_with(|| left.2.cmp(&right.2))
         });
-        scored.truncate(limit.max(0) as usize);
-        Ok(scored)
+        scored.truncate(limit as usize);
+        if scored.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; scored.len()].join(", ");
+        let sql = format!(
+            "SELECT id, name, description, content, created_at, updated_at
+             FROM memory_entries WHERE id IN ({placeholders})"
+        );
+        let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        for (_, id, _) in &scored {
+            statement = statement.bind(id);
+        }
+        let rows = statement.fetch_all(pool).await?;
+        let mut entries = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let entry = entry_from_row(row)?;
+            entries.insert(entry.id, entry);
+        }
+        let mut hits = Vec::with_capacity(scored.len());
+        for (_, id, _) in scored {
+            if let Some(entry) = entries.remove(&id) {
+                hits.push(Ranked { entry });
+            }
+        }
+        Ok(hits)
     }
 
     /// Automatic per-turn recall block plus the entries included in it, or
@@ -1393,19 +1467,59 @@ async fn select_fts_tokens(pool: &SqlitePool, tokens: Vec<String>) -> Vec<String
     if tokens.len() <= FTS_MAX_TERMS {
         return tokens;
     }
+    let mut frequencies: HashMap<String, i64> = HashMap::new();
+    let mut sql = String::from(
+        "SELECT ? AS token, COUNT(*) AS hits FROM memory_entries_fts
+         WHERE memory_entries_fts MATCH ?",
+    );
+    for _ in 1..tokens.len() {
+        sql.push_str(
+            " UNION ALL SELECT ?, COUNT(*) FROM memory_entries_fts
+             WHERE memory_entries_fts MATCH ?",
+        );
+    }
+    let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+    for token in &tokens {
+        let expression = quote_fts_token(token);
+        statement = statement.bind(token).bind(expression);
+    }
+    match statement.fetch_all(pool).await {
+        Ok(rows) => {
+            for row in rows {
+                let Ok(token) = row.try_get::<String, _>("token") else {
+                    continue;
+                };
+                let Ok(hits) = row.try_get::<i64, _>("hits") else {
+                    continue;
+                };
+                frequencies.insert(token, hits);
+            }
+        }
+        Err(err) => {
+            log::debug!("记忆库 FTS 词频批量查询失败，回退逐词查询: {err:#}");
+            for token in &tokens {
+                let expression = quote_fts_token(token);
+                match sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM memory_entries_fts WHERE memory_entries_fts MATCH ?",
+                )
+                .bind(expression)
+                .fetch_one(pool)
+                .await
+                {
+                    Ok(count) => {
+                        frequencies.insert(token.clone(), count);
+                    }
+                    Err(err) => log::debug!("记忆库 FTS 词频查询失败，跳过词 {token}: {err:#}"),
+                }
+            }
+        }
+    }
     let mut matched: Vec<(i64, usize)> = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
-        let expression = quote_fts_token(token);
-        match sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM memory_entries_fts WHERE memory_entries_fts MATCH ?",
-        )
-        .bind(expression)
-        .fetch_one(pool)
-        .await
+        if let Some(&count) = frequencies.get(token)
+            && count > 0
         {
-            Ok(count) if count > 0 => matched.push((count, index)),
-            Ok(_) => {}
-            Err(err) => log::debug!("记忆库 FTS 词频查询失败，跳过词 {token}: {err:#}"),
+            matched.push((count, index));
         }
     }
     if matched.is_empty() {
@@ -2673,21 +2787,17 @@ mod tests {
         let vector = vec![
             Ranked {
                 entry: entry("shared"),
-                score: 0.9,
             },
             Ranked {
                 entry: entry("vector-only"),
-                score: 0.8,
             },
         ];
         let fts = vec![
             Ranked {
                 entry: entry("fts-only"),
-                score: 5.0,
             },
             Ranked {
                 entry: entry("shared"),
-                score: 4.0,
             },
         ];
         let hits = fuse_hits(vector, fts, 10);

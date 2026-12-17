@@ -207,7 +207,7 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
         );
         return Ok(CompressionOutcome::skipped(tokens));
     }
-    let transcript = compress::bound_summary_input(&compress::transcript(&new_turns));
+    let transcript = compress::transcript(&new_turns);
     let budget = summary_budget(&transcript);
     let bounded_previous = previous_summary
         .as_deref()

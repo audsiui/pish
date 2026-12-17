@@ -43,8 +43,12 @@ impl Jobs {
     pub fn update<R>(&self, action: impl FnOnce(&mut Vec<CronJob>) -> Result<R>) -> Result<R> {
         let _lock = lock_file(&self.lock_path)?;
         let mut file = self.load_unlocked()?;
+        let before = serde_json::to_string(&file)?;
         let result = action(&mut file.jobs)?;
-        self.save_unlocked(&file)?;
+        let after = serde_json::to_string(&file)?;
+        if after != before {
+            self.save_unlocked(&file)?;
+        }
         Ok(result)
     }
 

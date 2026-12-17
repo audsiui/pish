@@ -165,6 +165,11 @@ interface ChatBubblesProps {
   onLoadOlder: () => void;
 }
 
+const bubbleItemCache = new WeakMap<
+  ChatMessage,
+  { onClarifyAnswer: ChatBubblesProps['onClarifyAnswer']; item: BubbleItemType }
+>();
+
 function lastMessageSignature(messages: ChatMessage[]): string {
   const last = messages[messages.length - 1];
   if (!last) return '0';
@@ -195,13 +200,17 @@ const ChatBubbles = memo(function ChatBubbles({
   const scrollAnimationRef = useRef<{ stop: () => void } | null>(null);
   const scrollingToBottomRef = useRef(false);
   const atBottomRef = useRef(true);
-  const lastSignatureRef = useRef(lastMessageSignature(messages));
+  const lastSignatureRef = useRef<string | null>(null);
   const [atBottom, setAtBottom] = useState(true);
   const [hasNew, setHasNew] = useState(false);
   const contentSignature = useMemo(() => lastMessageSignature(messages), [messages]);
 
   useEffect(() => {
     let cancelled = false;
+    if (lastSignatureRef.current === null) {
+      lastSignatureRef.current = contentSignature;
+      return;
+    }
     if (lastSignatureRef.current !== contentSignature) {
       lastSignatureRef.current = contentSignature;
       if (!atBottomRef.current) {
@@ -265,35 +274,38 @@ const ChatBubbles = memo(function ChatBubbles({
     });
   };
 
-  const items = useMemo<BubbleItemType[]>(
-    () =>
-      messages.map((item) => {
-        if (item.role === 'user') {
-          return {
-            key: item.id,
-            role: 'user',
-            content: (
-              <Flex
-                vertical
-                gap={6}
-                className="user-message-content"
-                data-message-id={item.id}
+  const items = useMemo<BubbleItemType[]>(() => {
+    return messages.map((item) => {
+      const cached = bubbleItemCache.get(item);
+      if (cached && cached.onClarifyAnswer === onClarifyAnswer) {
+        return cached.item;
+      }
+      let bubble: BubbleItemType;
+      if (item.role === 'user') {
+        bubble = {
+          key: item.id,
+          role: 'user',
+          content: (
+            <Flex
+              vertical
+              gap={6}
+              className="user-message-content"
+              data-message-id={item.id}
+            >
+              <Typography.Text
+                className="user-message-text"
+                style={{ color: 'inherit', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
               >
-                <Typography.Text
-                  className="user-message-text"
-                  style={{ color: 'inherit', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
-                >
-                  {item.text}
-                </Typography.Text>
-                <AttachmentGrid attachments={item.attachments} compact />
-              </Flex>
-            ),
-          };
-        }
-        if (item.role === 'system') {
-          return {
-            key: item.id,
-            role: 'system',
+                {item.text}
+              </Typography.Text>
+              <AttachmentGrid attachments={item.attachments} compact />
+            </Flex>
+          ),
+        };
+      } else if (item.role === 'system') {
+        bubble = {
+          key: item.id,
+          role: 'system',
           content: (
             <div className="system-message-content" data-message-id={item.id}>
               <Suspense
@@ -307,13 +319,13 @@ const ChatBubbles = memo(function ChatBubbles({
               </Suspense>
             </div>
           ),
-          };
-        }
-        return {
+        };
+      } else {
+        bubble = {
           key: item.id,
           role: 'ai',
           content: (
-            <div data-message-id={item.id}>
+            <div className="assistant-message-content" data-message-id={item.id}>
               <Suspense
                 fallback={
                   <motion.div
@@ -334,9 +346,11 @@ const ChatBubbles = memo(function ChatBubbles({
             </div>
           ),
         };
-      }),
-    [messages, onClarifyAnswer],
-  );
+      }
+      bubbleItemCache.set(item, { onClarifyAnswer, item: bubble });
+      return bubble;
+    });
+  }, [messages, onClarifyAnswer]);
   return (
     <div className="chat-bubbles-shell" ref={shellRef}>
       <Bubble.List
@@ -515,6 +529,96 @@ function applyNotificationRead(
   return { notifications, unreadCount: Math.max(0, state.unreadCount - 1) };
 }
 
+interface ComposerInputProps {
+  pendingClarify: boolean;
+  running: boolean;
+  hasStagedAttachments: boolean;
+  uploading: number;
+  onSend: (raw: string, clearAfter?: boolean) => Promise<boolean>;
+  onFiles: (files: FileList | File[]) => Promise<void> | void;
+}
+
+const ComposerInput = memo(function ComposerInput({
+  pendingClarify,
+  running,
+  hasStagedAttachments,
+  uploading,
+  onSend,
+  onFiles,
+}: ComposerInputProps) {
+  const [input, setInput] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const submit = async (raw: string) => {
+    const sent = await onSend(raw, true);
+    if (sent) setInput('');
+  };
+
+  return (
+    <>
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(event) => {
+          if (event.target.files && event.target.files.length > 0) {
+            void onFiles(event.target.files);
+          }
+          event.target.value = '';
+        }}
+      />
+      <Sender
+        className="pish-sender"
+        value={input}
+        onChange={setInput}
+        onSubmit={(value) => void submit(value)}
+        onPasteFile={(files) => void onFiles(files)}
+        submitType="enter"
+        autoSize={{ minRows: 1, maxRows: 5 }}
+        placeholder={
+          pendingClarify
+            ? '请先回答上方的问题…'
+            : running
+              ? '回合运行中，输入消息将进入队列…'
+              : hasStagedAttachments
+                ? '添加说明，或直接发送附件…'
+                : '给 pish 发消息…'
+        }
+        disabled={pendingClarify}
+        prefix={
+          <Button
+            className="attach-btn"
+            type="text"
+            shape="circle"
+            icon={<PaperClipOutlined />}
+            aria-label="添加附件"
+            disabled={pendingClarify}
+            onClick={() => fileInputRef.current?.click()}
+          />
+        }
+        suffix={(actionNode) => (
+          <>
+            {actionNode}
+            {hasStagedAttachments && !input.trim() ? (
+              <Button
+                className="send-attachments-btn"
+                type="primary"
+                shape="circle"
+                icon={<SendOutlined />}
+                aria-label="发送附件"
+                loading={uploading > 0}
+                disabled={uploading > 0 || pendingClarify}
+                onClick={() => void submit('')}
+              />
+            ) : null}
+          </>
+        )}
+      />
+    </>
+  );
+});
+
 function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => void }) {
   const { message, modal, notification: toast } = AntdApp.useApp();
   const touchInput = useMemo(
@@ -562,7 +666,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [processesLoading, setProcessesLoading] = useState(false);
   const [processesOpen, setProcessesOpen] = useState(false);
   const [selectedProcessId, setSelectedProcessId] = useState<string | null>(null);
-  const [input, setInput] = useState('');
   const [stagedAttachments, setStagedAttachments] = useState<AttachmentInfo[]>([]);
   const [uploading, setUploading] = useState(0);
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -584,7 +687,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     NotificationOverlay,
     NotificationReadAction
   >(notificationBase, applyNotificationRead);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const focusLoadingRef = useRef(false);
   const detailRunning = Boolean(detail?.running);
@@ -842,7 +944,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setSettingsOpen(false);
       if (activeIdRef.current !== sessionId) {
         setProcesses([]);
-        setInput('');
         setStagedAttachments([]);
         setUploading(0);
         setPendingFocus(null);
@@ -1050,27 +1151,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   }, [authState]);
 
   useEffect(() => {
-    if (authState !== 'ready') return;
-    const prefetch = () => {
-      void import('./CronView');
-      void import('./SettingsPage');
-      void import('./SubagentView');
-      void import('./AssistantTurn');
-      void import('./SystemNoticeCard');
-      void import('./NotificationsDrawer');
-      void import('./ProcessesDrawer');
-      void import('./SettingsDrawer');
-      void import('./SubagentsDrawer');
-    };
-    if (typeof window.requestIdleCallback === 'function') {
-      const id = window.requestIdleCallback(prefetch, { timeout: 2000 });
-      return () => window.cancelIdleCallback(id);
-    }
-    const timer = window.setTimeout(prefetch, 600);
-    return () => window.clearTimeout(timer);
-  }, [authState]);
-
-  useEffect(() => {
     if (authState !== 'ready' || !activeId) return;
     const conversationId = activeId;
     let disposed = false;
@@ -1114,7 +1194,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       try {
         const result = await backend.listSubagents(activeId);
         if (signal.aborted) return null;
-        setSubagents(result.subagents);
+        setSubagents((prev) =>
+          JSON.stringify(prev) === JSON.stringify(result.subagents)
+            ? prev
+            : result.subagents,
+        );
         setSubagentsLoading(false);
         const active =
           result.runningCount > 0 ||
@@ -1141,7 +1225,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       try {
         const result = await backend.listProcesses(activeId);
         if (signal.aborted) return null;
-        setProcesses(result.processes);
+        setProcesses((prev) =>
+          JSON.stringify(prev) === JSON.stringify(result.processes)
+            ? prev
+            : result.processes,
+        );
         const active =
           result.runningCount > 0 ||
           result.processes.some((item) => item.status === 'running');
@@ -1359,7 +1447,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       }
       setDetailError(null);
       setProcesses([]);
-      setInput('');
       setStagedAttachments([]);
       setUploading(0);
       setPendingFocus(null);
@@ -1385,7 +1472,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setProcesses([]);
         setProcessesOpen(false);
         setSelectedProcessId(null);
-        setInput('');
         setStagedAttachments([]);
         setUploading(0);
         setPendingFocus(null);
@@ -1424,7 +1510,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setSelectedProcessId(null);
       if (activeId !== hit.sessionId) {
         setProcesses([]);
-        setInput('');
         setStagedAttachments([]);
         setUploading(0);
         setSettingsOpen(false);
@@ -1460,7 +1545,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             setProcessesOpen(false);
             setProcesses([]);
             setSelectedProcessId(null);
-            setInput('');
             setStagedAttachments([]);
             setUploading(0);
             setPendingFocus(null);
@@ -1526,14 +1610,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
   };
 
-  const sendText = async (raw: string, clearAfter = false) => {
-    if (!activeId) return;
+  const sendText = async (raw: string, clearAfter = false): Promise<boolean> => {
+    if (!activeId) return false;
     const text = raw.trim();
     const pending = stagedAttachments;
-    if (!text && pending.length === 0) return;
+    if (!text && pending.length === 0) return false;
     if (uploading > 0) {
       message.info('附件仍在上传，请稍候');
-      return;
+      return false;
     }
     try {
       const result = await backend.sendMessage(
@@ -1542,7 +1626,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         pending.map((item) => item.id),
       );
       if (clearAfter) {
-        setInput('');
         setStagedAttachments([]);
       }
       if (result.paused) {
@@ -1550,8 +1633,10 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       } else if (result.queued) {
         message.info(`已排队（第 ${result.position ?? 1} 位）`);
       }
+      return true;
     } catch (error) {
       message.error(errorText(error));
+      return false;
     }
   };
 
@@ -2498,64 +2583,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               </AnimatePresence>
             </div>
             <div className="composer-inner">
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                hidden
-                onChange={(event) => {
-                  if (event.target.files && event.target.files.length > 0) {
-                    void handleFiles(event.target.files);
-                  }
-                  event.target.value = '';
-                }}
-              />
-              <Sender
-                className="pish-sender"
-                value={input}
-                onChange={(value) => setInput(value)}
-                onSubmit={(value) => void sendText(value, true)}
-                onPasteFile={(files) => void handleFiles(files)}
-                submitType="enter"
-                autoSize={{ minRows: 1, maxRows: 5 }}
-                placeholder={
-                  detail.pendingClarify
-                    ? '请先回答上方的问题…'
-                    : detail.running
-                      ? '回合运行中，输入消息将进入队列…'
-                      : stagedAttachments.length > 0
-                        ? '添加说明，或直接发送附件…'
-                        : '给 pish 发消息…'
-                }
-                disabled={Boolean(detail.pendingClarify)}
-                prefix={
-                  <Button
-                    className="attach-btn"
-                    type="text"
-                    shape="circle"
-                    icon={<PaperClipOutlined />}
-                    aria-label="添加附件"
-                    disabled={Boolean(detail.pendingClarify)}
-                    onClick={() => fileInputRef.current?.click()}
-                  />
-                }
-                suffix={(actionNode) => (
-                  <>
-                    {actionNode}
-                    {stagedAttachments.length > 0 && !input.trim() ? (
-                      <Button
-                        className="send-attachments-btn"
-                        type="primary"
-                        shape="circle"
-                        icon={<SendOutlined />}
-                        aria-label="发送附件"
-                        loading={uploading > 0}
-                        disabled={uploading > 0 || Boolean(detail.pendingClarify)}
-                        onClick={() => void sendText('', true)}
-                      />
-                    ) : null}
-                  </>
-                )}
+              <ComposerInput
+                key={activeId ?? 'composer'}
+                pendingClarify={Boolean(detail.pendingClarify)}
+                running={detail.running}
+                hasStagedAttachments={stagedAttachments.length > 0}
+                uploading={uploading}
+                onSend={sendText}
+                onFiles={handleFiles}
               />
               <Typography.Text
                 type="secondary"

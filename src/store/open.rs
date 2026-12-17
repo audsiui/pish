@@ -14,7 +14,14 @@ impl Store {
             // relax this to NORMAL without an explicit product decision.
             .synchronous(SqliteSynchronous::Full)
             .busy_timeout(Duration::from_secs(5))
-            .foreign_keys(true);
+            .foreign_keys(true)
+            // Read-mostly server workload: keep more pages hot per pooled
+            // connection, sort FTS/listing work in memory, and let SQLite
+            // optimize statistics when the pool closes.
+            .pragma("cache_size", "-8192")
+            .pragma("temp_store", "MEMORY")
+            .pragma("mmap_size", "268435456")
+            .optimize_on_close(true, 400);
 
         log::info!("打开存储: 数据库={}", paths.db.display());
         // WAL lets readers run while one writer commits. Four connections keep

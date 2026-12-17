@@ -257,7 +257,9 @@ struct UploadQuery {
 
 async fn session_is_webui_surface(state: &ServerState, id: &str) -> bool {
     let store = state.app.sessions.store();
-    if store.session_channel(id).await.ok().flatten().as_deref() == Some("webui") {
+    if let Ok(Some((channel, _))) = store.session_surface(id).await
+        && channel == "webui"
+    {
         return true;
     }
     // WebUI-created subagent transcripts borrow their parent's surface for
@@ -273,10 +275,10 @@ async fn session_is_webui_surface(state: &ServerState, id: &str) -> bool {
 
 async fn session_is_webui_conversation(state: &ServerState, id: &str) -> bool {
     let store = state.app.sessions.store();
-    if store.session_channel(id).await.ok().flatten().as_deref() != Some("webui") {
-        return false;
-    }
-    store.session_kind(id).await.ok().flatten().as_deref() != Some("cron")
+    matches!(
+        store.session_surface(id).await,
+        Ok(Some((channel, kind))) if channel == "webui" && kind != "cron"
+    )
 }
 
 async fn upload_attachment(

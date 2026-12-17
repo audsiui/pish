@@ -50,7 +50,18 @@ const SECTIONS: Array<{
 
 export function SettingsPage({ backend }: { backend: GatewayBackend }) {
   const [section, setSection] = useState<SettingsSection>('config');
+  const [visited, setVisited] = useState<Set<SettingsSection>>(() => new Set(['config']));
   const mainRef = useRef<HTMLDivElement | null>(null);
+
+  const selectSection = (next: SettingsSection) => {
+    setSection(next);
+    setVisited((prev) => {
+      if (prev.has(next)) return prev;
+      const updated = new Set(prev);
+      updated.add(next);
+      return updated;
+    });
+  };
 
   useLayoutEffect(() => {
     const node = mainRef.current;
@@ -69,7 +80,7 @@ export function SettingsPage({ backend }: { backend: GatewayBackend }) {
             type="button"
             className={`settings-rail-item${section === item.key ? ' is-active' : ''}`}
             aria-current={section === item.key ? 'page' : undefined}
-            onClick={() => setSection(item.key)}
+            onClick={() => selectSection(item.key)}
             whileTap={{ scale: 0.985 }}
             transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
           >
@@ -83,46 +94,54 @@ export function SettingsPage({ backend }: { backend: GatewayBackend }) {
       </nav>
 
       <div className="settings-main" ref={mainRef}>
-        <motion.div
-          className="settings-pane"
-          role="tabpanel"
-          style={{ display: section === 'config' ? 'block' : 'none' }}
-          initial={false}
-          animate={{ opacity: section === 'config' ? 1 : 0 }}
-          transition={FADE_IN_TRANSITION}
-        >
-          <SettingsConfigView backend={backend} onOpenRuntime={() => setSection('runtime')} />
-        </motion.div>
-        <motion.div
-          className="settings-pane"
-          role="tabpanel"
-          style={{ display: section === 'memory' ? 'block' : 'none' }}
-          initial={false}
-          animate={{ opacity: section === 'memory' ? 1 : 0 }}
-          transition={FADE_IN_TRANSITION}
-        >
-          <MemorySettingsView backend={backend} />
-        </motion.div>
-        <motion.div
-          className="settings-pane"
-          role="tabpanel"
-          style={{ display: section === 'presets' ? 'block' : 'none' }}
-          initial={false}
-          animate={{ opacity: section === 'presets' ? 1 : 0 }}
-          transition={FADE_IN_TRANSITION}
-        >
-          <PresetsSettingsView backend={backend} onOpenRuntime={() => setSection('runtime')} />
-        </motion.div>
-        <motion.div
-          className="settings-pane"
-          role="tabpanel"
-          style={{ display: section === 'runtime' ? 'block' : 'none' }}
-          initial={false}
-          animate={{ opacity: section === 'runtime' ? 1 : 0 }}
-          transition={FADE_IN_TRANSITION}
-        >
-          <SettingsRuntimeView backend={backend} />
-        </motion.div>
+        {visited.has('config') && (
+          <motion.div
+            className="settings-pane"
+            role="tabpanel"
+            style={{ display: section === 'config' ? 'block' : 'none' }}
+            initial={false}
+            animate={{ opacity: section === 'config' ? 1 : 0 }}
+            transition={FADE_IN_TRANSITION}
+          >
+            <SettingsConfigView backend={backend} onOpenRuntime={() => selectSection('runtime')} />
+          </motion.div>
+        )}
+        {visited.has('memory') && (
+          <motion.div
+            className="settings-pane"
+            role="tabpanel"
+            style={{ display: section === 'memory' ? 'block' : 'none' }}
+            initial={false}
+            animate={{ opacity: section === 'memory' ? 1 : 0 }}
+            transition={FADE_IN_TRANSITION}
+          >
+            <MemorySettingsView backend={backend} />
+          </motion.div>
+        )}
+        {visited.has('presets') && (
+          <motion.div
+            className="settings-pane"
+            role="tabpanel"
+            style={{ display: section === 'presets' ? 'block' : 'none' }}
+            initial={false}
+            animate={{ opacity: section === 'presets' ? 1 : 0 }}
+            transition={FADE_IN_TRANSITION}
+          >
+            <PresetsSettingsView backend={backend} onOpenRuntime={() => selectSection('runtime')} />
+          </motion.div>
+        )}
+        {visited.has('runtime') && (
+          <motion.div
+            className="settings-pane"
+            role="tabpanel"
+            style={{ display: section === 'runtime' ? 'block' : 'none' }}
+            initial={false}
+            animate={{ opacity: section === 'runtime' ? 1 : 0 }}
+            transition={FADE_IN_TRANSITION}
+          >
+            <SettingsRuntimeView backend={backend} />
+          </motion.div>
+        )}
       </div>
     </div>
   );
