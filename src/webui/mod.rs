@@ -4,6 +4,7 @@ pub(crate) mod hub;
 mod manage;
 pub(crate) mod ops;
 pub(crate) mod protocol;
+mod skills;
 #[cfg(test)]
 mod tests;
 pub(crate) mod view;

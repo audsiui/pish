@@ -1395,6 +1395,12 @@ async fn webui_memory_and_entry_management_roundtrip() {
     assert_eq!(saved["entries"][0]["name"], "deploy");
     assert_eq!(saved["entries"][0]["description"], "发布流程");
     assert!(saved["entries"][0]["bytes"].as_u64().unwrap() > 0);
+    assert!(
+        saved["entries"][0]["updatedAt"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "memory entries must expose their updated timestamp"
+    );
 
     let detail = gateway::handle_request(
         &state,
@@ -1406,6 +1412,12 @@ async fn webui_memory_and_entry_management_roundtrip() {
     .unwrap();
     assert_eq!(detail["description"], "发布流程");
     assert_eq!(detail["content"], "先跑测试，再发布。");
+    assert!(
+        detail["updatedAt"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "memory entry detail must expose its updated timestamp"
+    );
 
     let error = gateway::handle_request(
         &state,
@@ -1428,6 +1440,158 @@ async fn webui_memory_and_entry_management_roundtrip() {
     assert_eq!(deleted["entries"], serde_json::json!([]));
     assert!(state.paths.memory_db().is_file());
     assert!(state.memory_bank.get("deploy").await.unwrap().is_none());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_skill_management_roundtrip() {
+    let dir = temp_webui_dir("skill-manage");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    state.config.save(&state.paths).unwrap();
+    let mut conn = gateway::ConnState::default();
+    let content = "---\nname: demo-skill\ndescription: \"演示技能\"\n---\n\n# Demo\n\nSteps.\n";
+
+    let created = gateway::handle_request(
+        &state,
+        &mut conn,
+        "skills.create",
+        serde_json::json!({
+            "name": "demo-skill",
+            "category": "devops/ci",
+            "content": content
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["key"], "devops/ci/demo-skill");
+    assert_eq!(created["name"], "demo-skill");
+    assert_eq!(created["category"], "devops/ci");
+    assert_eq!(created["available"], true);
+    assert_eq!(created["autoLoad"], false);
+    assert_eq!(created["content"], content);
+
+    let catalog =
+        gateway::handle_request(&state, &mut conn, "skills.catalog", serde_json::json!({}))
+            .await
+            .unwrap();
+    assert_eq!(catalog["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["skills"][0]["key"], "devops/ci/demo-skill");
+    assert_eq!(catalog["skills"][0]["usage"]["viewCount"], 0);
+
+    // Support files are written and read back through the same containment rules.
+    let saved = gateway::handle_request(
+        &state,
+        &mut conn,
+        "skills.save",
+        serde_json::json!({
+            "name": "devops/ci/demo-skill",
+            "filePath": "references/guide.md",
+            "content": "# Guide\n\nStep one."
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["files"][0]["path"], "references/guide.md");
+    assert_eq!(saved["files"][0]["group"], "references");
+    let file = gateway::handle_request(
+        &state,
+        &mut conn,
+        "skills.file",
+        serde_json::json!({
+            "name": "devops/ci/demo-skill",
+            "filePath": "references/guide.md"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(file["content"], "# Guide\n\nStep one.");
+    assert_eq!(file["binary"], false);
+    assert_eq!(file["truncated"], false);
+
+    for file_path in ["../secret.md", "docs/readme.md", "/etc/passwd"] {
+        let error = gateway::handle_request(
+            &state,
+            &mut conn,
+            "skills.file",
+            serde_json::json!({
+                "name": "devops/ci/demo-skill",
+                "filePath": file_path
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.code, "invalid_params",
+            "path {file_path} must be rejected"
+        );
+    }
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "skills.save",
+        serde_json::json!({
+            "name": "devops/ci/demo-skill",
+            "content": "---\nname: other\ndescription: \"x\"\n---\nbody"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("skills/devops/ci/demo-skill/SKILL.md")).unwrap(),
+        content,
+        "an invalid edit must leave SKILL.md untouched"
+    );
+
+    let updated = gateway::handle_request(
+        &state,
+        &mut conn,
+        "skills.save",
+        serde_json::json!({
+            "name": "devops/ci/demo-skill",
+            "content": "---\nname: demo-skill\ndescription: \"更新后的描述\"\n---\n\n# Demo v2\n"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["description"], "更新后的描述");
+    assert_eq!(updated["files"][0]["path"], "references/guide.md");
+
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "settings.update",
+        serde_json::json!({"changes": {"skills.auto_load": ["demo-skill"]}}),
+    )
+    .await
+    .unwrap();
+    let catalog =
+        gateway::handle_request(&state, &mut conn, "skills.catalog", serde_json::json!({}))
+            .await
+            .unwrap();
+    assert_eq!(catalog["skills"][0]["autoLoad"], true);
+
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "skills.delete",
+        serde_json::json!({"name": "devops/ci/demo-skill"}),
+    )
+    .await
+    .unwrap();
+    assert!(!dir.join("skills/devops/ci/demo-skill").exists());
+    let raw = std::fs::read_to_string(&state.paths.config).unwrap();
+    let disk: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(disk["skills"]["auto_load"], serde_json::json!([]));
+
+    let catalog =
+        gateway::handle_request(&state, &mut conn, "skills.catalog", serde_json::json!({}))
+            .await
+            .unwrap();
+    assert_eq!(catalog["skills"], serde_json::json!([]));
 
     drop(state);
     let _ = std::fs::remove_dir_all(dir);

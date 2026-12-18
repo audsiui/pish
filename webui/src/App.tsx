@@ -86,6 +86,7 @@ import { applyConversationEvent } from './conversationState';
 import { GatewayBackend, type GatewayConnectionStatus } from './gatewayBackend';
 import { LoginView } from './LoginView';
 import { hasUnsavedChanges } from './unsavedGuard';
+import type { SettingsSection } from './SettingsPage';
 import type {
   AttachmentInfo,
   ChatMessage,
@@ -636,6 +637,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [view, setView] = useState<'chat' | 'cron' | 'settings'>('chat');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('config');
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [detailError, setDetailError] = useState<{
     conversationId: string;
@@ -1833,6 +1835,18 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     setSettingsOpen(true);
   };
 
+  const handleOpenSettingsSection = (section: SettingsSection) => {
+    setSettingsSection(section);
+    handleSelectView('settings');
+  };
+
+  const refreshSkillsList = () => {
+    void backend
+      .listSkills()
+      .then((loaded) => setSkills(loaded))
+      .catch(() => undefined);
+  };
+
   const handleSelectProcessFromStrip = (process: BackgroundProcessInfo) => {
     setSelectedProcessId(process.id);
     setProcessesDrawerLoaded(true);
@@ -2287,7 +2301,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 }
               >
                 {view === 'settings' ? (
-                  <SettingsPage backend={backend} />
+                  <SettingsPage
+                    backend={backend}
+                    section={settingsSection}
+                    onSectionChange={setSettingsSection}
+                    onSkillsChanged={refreshSkillsList}
+                  />
                 ) : view === 'cron' ? (
                   <CronView
                     backend={backend}
@@ -2660,6 +2679,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               onModelChange={handleModelChange}
               onReasoningChange={handleReasoningChange}
               onCompact={handleCompact}
+              onOpenSkills={() => handleOpenSettingsSection('skills')}
               onDelete={() => {
                 if (detail) {
                   setSettingsOpen(false);

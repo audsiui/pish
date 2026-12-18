@@ -3,6 +3,7 @@ import { Typography } from 'antd';
 import { motion } from 'motion/react';
 import {
   DatabaseOutlined,
+  ExperimentOutlined,
   IdcardOutlined,
   SettingOutlined,
   ToolOutlined,
@@ -12,9 +13,10 @@ import { SettingsConfigView } from './SettingsConfigView';
 import { SettingsRuntimeView } from './SettingsRuntimeView';
 import { MemorySettingsView } from './MemorySettingsView';
 import { PresetsSettingsView } from './PresetsSettingsView';
+import { SkillsSettingsView } from './SkillsSettingsView';
 import { FADE_IN_TRANSITION } from './motionUi';
 
-type SettingsSection = 'config' | 'memory' | 'presets' | 'runtime';
+export type SettingsSection = 'config' | 'skills' | 'memory' | 'presets' | 'runtime';
 
 const SECTIONS: Array<{
   key: SettingsSection;
@@ -27,6 +29,12 @@ const SECTIONS: Array<{
     label: '通用设置',
     hint: '模型、上下文、通道与预算',
     icon: <SettingOutlined />,
+  },
+  {
+    key: 'skills',
+    label: '技能管理',
+    hint: '技能库与自动加载',
+    icon: <ExperimentOutlined />,
   },
   {
     key: 'memory',
@@ -48,13 +56,23 @@ const SECTIONS: Array<{
   },
 ];
 
-export function SettingsPage({ backend }: { backend: GatewayBackend }) {
-  const [section, setSection] = useState<SettingsSection>('config');
-  const [visited, setVisited] = useState<Set<SettingsSection>>(() => new Set(['config']));
+export function SettingsPage({
+  backend,
+  section,
+  onSectionChange,
+  onSkillsChanged,
+}: {
+  backend: GatewayBackend;
+  section: SettingsSection;
+  onSectionChange: (section: SettingsSection) => void;
+  onSkillsChanged?: () => void;
+}) {
+  const [visited, setVisited] = useState<Set<SettingsSection>>(() => new Set([section]));
+  const [settingsSyncVersion, setSettingsSyncVersion] = useState(0);
   const mainRef = useRef<HTMLDivElement | null>(null);
 
   const selectSection = (next: SettingsSection) => {
-    setSection(next);
+    onSectionChange(next);
     setVisited((prev) => {
       if (prev.has(next)) return prev;
       const updated = new Set(prev);
@@ -103,7 +121,28 @@ export function SettingsPage({ backend }: { backend: GatewayBackend }) {
             animate={{ opacity: section === 'config' ? 1 : 0 }}
             transition={FADE_IN_TRANSITION}
           >
-            <SettingsConfigView backend={backend} onOpenRuntime={() => selectSection('runtime')} />
+            <SettingsConfigView
+              backend={backend}
+              onOpenRuntime={() => selectSection('runtime')}
+              syncVersion={settingsSyncVersion}
+            />
+          </motion.div>
+        )}
+        {visited.has('skills') && (
+          <motion.div
+            className="settings-pane is-skills"
+            role="tabpanel"
+            style={{ display: section === 'skills' ? 'block' : 'none' }}
+            initial={false}
+            animate={{ opacity: section === 'skills' ? 1 : 0 }}
+            transition={FADE_IN_TRANSITION}
+          >
+            <SkillsSettingsView
+              backend={backend}
+              onOpenRuntime={() => selectSection('runtime')}
+              onSkillsChanged={onSkillsChanged}
+              onAutoLoadChanged={() => setSettingsSyncVersion((version) => version + 1)}
+            />
           </motion.div>
         )}
         {visited.has('memory') && (

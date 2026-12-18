@@ -19,6 +19,7 @@ import {
 import { motion } from 'motion/react';
 import {
   ApartmentOutlined,
+  ArrowRightOutlined,
   CompressOutlined,
   DeleteOutlined,
   ExperimentOutlined,
@@ -49,6 +50,7 @@ interface SettingsDrawerProps {
   onModelChange: (model: string) => Promise<void>;
   onReasoningChange: (level: ReasoningLevel) => Promise<void>;
   onCompact: () => Promise<void>;
+  onOpenSkills: () => void;
   onDelete: () => void;
 }
 
@@ -99,6 +101,7 @@ export function SettingsDrawer({
   onModelChange,
   onReasoningChange,
   onCompact,
+  onOpenSkills,
   onDelete,
 }: SettingsDrawerProps) {
   const { token } = theme.useToken();
@@ -431,6 +434,16 @@ export function SettingsDrawer({
                     : `${skills.length} 个`}
                 </Typography.Text>
               </Flex>
+            }
+            extra={
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0 }}
+                onClick={onOpenSkills}
+              >
+                管理技能 <ArrowRightOutlined />
+              </Button>
             }
             styles={{ body: { padding: 16 } }}
           >

@@ -260,6 +260,17 @@ export interface ProtocolExport {
   settings_pricing_entry: SettingsPricingEntry;
   settings_snapshot: SettingsSnapshot;
   settings_update: SettingsUpdateParams;
+  skill_catalog_entry: SkillCatalogEntry;
+  skill_catalog_result: SkillCatalogResult;
+  skill_create_params: SkillCreateParams;
+  skill_delete_params: SkillDeleteParams;
+  skill_detail: SkillDetail;
+  skill_file_content: SkillFileContent;
+  skill_file_info: SkillFileInfo;
+  skill_file_params: SkillFileParams;
+  skill_get_params: SkillGetParams;
+  skill_save_params: SkillSaveParams;
+  skill_usage_info: SkillUsageInfo;
   skills_list: SkillsListResult;
   subagent_detail_result: SubagentDetailResult;
   subagent_get_params: SubagentGetParams;
@@ -610,6 +621,7 @@ export interface MemoryEntryDetail {
   content: string;
   description: string;
   name: string;
+  updatedAt: string;
 }
 export interface MemoryEntryGetParams {
   name: string;
@@ -618,6 +630,7 @@ export interface MemoryEntryInfo {
   bytes: number;
   description: string;
   name: string;
+  updatedAt: string;
 }
 export interface MemoryEntrySaveParams {
   content: string;
@@ -902,6 +915,91 @@ export interface SettingsUpdateParams {
   changes: {
     [k: string]: unknown;
   };
+}
+/**
+ * One skill directory as shown in the settings catalog, including skills
+ * that the current platform or toolset rules filter out of chats.
+ */
+export interface SkillCatalogEntry {
+  autoLoad: boolean;
+  available: boolean;
+  category: string;
+  description: string;
+  dirName: string;
+  fallbackForTools: string[];
+  fallbackForToolsets: string[];
+  /**
+   * Unique directory-relative key (`category/dir-name` or `dir-name`).
+   */
+  key: string;
+  name: string;
+  path: string;
+  platforms: string[];
+  requiresTools: string[];
+  requiresToolsets: string[];
+  unavailableReason?: string | null;
+  usage: SkillUsageInfo;
+}
+export interface SkillUsageInfo {
+  createdBy?: string | null;
+  lastUsedAt?: string | null;
+  useCount: number;
+  viewCount: number;
+}
+export interface SkillCatalogResult {
+  skills: SkillCatalogEntry[];
+}
+export interface SkillCreateParams {
+  category?: string | null;
+  content: string;
+  name: string;
+}
+export interface SkillDeleteParams {
+  name: string;
+}
+export interface SkillDetail {
+  autoLoad: boolean;
+  available: boolean;
+  category: string;
+  chars: number;
+  content: string;
+  description: string;
+  dirName: string;
+  fallbackForTools: string[];
+  fallbackForToolsets: string[];
+  files: SkillFileInfo[];
+  key: string;
+  name: string;
+  path: string;
+  platforms: string[];
+  requiresTools: string[];
+  requiresToolsets: string[];
+  unavailableReason?: string | null;
+  usage: SkillUsageInfo;
+}
+export interface SkillFileInfo {
+  bytes: number;
+  group: string;
+  path: string;
+}
+export interface SkillFileContent {
+  binary: boolean;
+  bytes: number;
+  content: string;
+  filePath: string;
+  truncated: boolean;
+}
+export interface SkillFileParams {
+  filePath: string;
+  name: string;
+}
+export interface SkillGetParams {
+  name: string;
+}
+export interface SkillSaveParams {
+  content: string;
+  filePath?: string | null;
+  name: string;
 }
 export interface SkillsListResult {
   skills: SkillInfo[];

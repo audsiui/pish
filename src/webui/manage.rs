@@ -24,6 +24,12 @@ fn memory_error(err: memory::MemoryError) -> anyhow::Error {
     anyhow::anyhow!(err.message)
 }
 
+fn unix_to_iso(timestamp: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
+}
+
 pub(crate) async fn memory_snapshot(
     bank: &MemoryBank,
     paths: &PishPaths,
@@ -39,6 +45,7 @@ pub(crate) async fn memory_snapshot(
             name: entry.name,
             description: entry.description,
             bytes: entry.bytes,
+            updated_at: unix_to_iso(entry.updated_at),
         })
         .collect();
     Ok(MemorySnapshot {
@@ -91,6 +98,7 @@ pub(crate) async fn memory_entry_detail(
         name: entry.name,
         description: entry.description,
         content: entry.content,
+        updated_at: unix_to_iso(entry.updated_at),
     })
 }
 

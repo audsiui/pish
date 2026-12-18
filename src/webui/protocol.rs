@@ -696,6 +696,126 @@ pub struct SkillsListResult {
     pub skills: Vec<SkillInfo>,
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUsageInfo {
+    pub view_count: u64,
+    pub use_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+/// One skill directory as shown in the settings catalog, including skills
+/// that the current platform or toolset rules filter out of chats.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCatalogEntry {
+    /// Unique directory-relative key (`category/dir-name` or `dir-name`).
+    pub key: String,
+    pub name: String,
+    pub dir_name: String,
+    pub description: String,
+    pub category: String,
+    pub path: String,
+    pub platforms: Vec<String>,
+    pub requires_toolsets: Vec<String>,
+    pub fallback_for_toolsets: Vec<String>,
+    pub requires_tools: Vec<String>,
+    pub fallback_for_tools: Vec<String>,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    pub auto_load: bool,
+    pub usage: SkillUsageInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCatalogResult {
+    pub skills: Vec<SkillCatalogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileInfo {
+    pub path: String,
+    pub group: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDetail {
+    pub key: String,
+    pub name: String,
+    pub dir_name: String,
+    pub description: String,
+    pub category: String,
+    pub path: String,
+    pub platforms: Vec<String>,
+    pub requires_toolsets: Vec<String>,
+    pub fallback_for_toolsets: Vec<String>,
+    pub requires_tools: Vec<String>,
+    pub fallback_for_tools: Vec<String>,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    pub auto_load: bool,
+    pub usage: SkillUsageInfo,
+    pub content: String,
+    pub chars: u32,
+    pub files: Vec<SkillFileInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillGetParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileParams {
+    pub name: String,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileContent {
+    pub file_path: String,
+    pub content: String,
+    pub bytes: u64,
+    pub binary: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSaveParams {
+    pub name: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCreateParams {
+    pub name: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDeleteParams {
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsListResult {
@@ -1190,6 +1310,7 @@ pub struct MemoryEntryInfo {
     pub name: String,
     pub description: String,
     pub bytes: u64,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1221,6 +1342,7 @@ pub struct MemoryEntryDetail {
     pub name: String,
     pub description: String,
     pub content: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1436,6 +1558,17 @@ pub struct ProtocolExport {
     pub settings: ConversationSettings,
     pub usage: UsageInfo,
     pub skills_list: SkillsListResult,
+    pub skill_usage_info: SkillUsageInfo,
+    pub skill_catalog_entry: SkillCatalogEntry,
+    pub skill_catalog_result: SkillCatalogResult,
+    pub skill_file_info: SkillFileInfo,
+    pub skill_detail: SkillDetail,
+    pub skill_get_params: SkillGetParams,
+    pub skill_file_params: SkillFileParams,
+    pub skill_file_content: SkillFileContent,
+    pub skill_save_params: SkillSaveParams,
+    pub skill_create_params: SkillCreateParams,
+    pub skill_delete_params: SkillDeleteParams,
     pub conversations_list_params: ConversationsListParams,
     pub conversations_list: ConversationsListResult,
     pub conversations_create: ConversationsCreateResult,

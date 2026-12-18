@@ -43,6 +43,7 @@ use crate::webui::protocol::{
     ProcessWriteParams, ProcessesListParams, ProcessesListResult, QueueRemoveParams, RequestFrame,
     ResponseFrame, ResponseFrameType, RuntimeActionParams, RuntimeLogsParams, RuntimeRestartResult,
     RuntimeUpdateCheckResult, RuntimeUpdateResult, SearchHit, ServerInfo, SettingsUpdateParams,
+    SkillCreateParams, SkillDeleteParams, SkillFileParams, SkillGetParams, SkillSaveParams,
     SkillsListResult, SubagentDetailResult, SubagentGetParams, SubagentsListParams,
     SubagentsListResult, SystemMessage, ToolStatus, UsageInfo, WS_BINARY_GZIP_TAG,
 };
@@ -80,6 +81,12 @@ const ASYNC_METHODS: &[&str] = &[
     "preset.delete",
     "preset.activate",
     "conversations.search",
+    "skills.catalog",
+    "skills.get",
+    "skills.file",
+    "skills.save",
+    "skills.create",
+    "skills.delete",
 ];
 
 const METHODS: &[&str] = &[
@@ -100,6 +107,12 @@ const METHODS: &[&str] = &[
     "queue.remove",
     "queue.clear",
     "skills.list",
+    "skills.catalog",
+    "skills.get",
+    "skills.file",
+    "skills.save",
+    "skills.create",
+    "skills.delete",
     "models.list",
     "conversation.discard",
     "conversation.history",
@@ -593,6 +606,70 @@ pub(crate) async fn handle_request(
         "skills.list" => to_json(SkillsListResult {
             skills: view::skills_list(state),
         }),
+        "skills.catalog" => {
+            let paths = state.paths.clone();
+            let config = state.config.clone();
+            let result =
+                blocking_manage(move || Ok(super::skills::catalog(&paths, &config))).await?;
+            to_json(result)
+        }
+        "skills.get" => {
+            let params: SkillGetParams = parse_params(params)?;
+            let paths = state.paths.clone();
+            let config = state.config.clone();
+            let result =
+                blocking_manage(move || super::skills::detail(&paths, &config, &params.name))
+                    .await?;
+            to_json(result)
+        }
+        "skills.file" => {
+            let params: SkillFileParams = parse_params(params)?;
+            let paths = state.paths.clone();
+            let result = blocking_manage(move || {
+                super::skills::file(&paths, &params.name, &params.file_path)
+            })
+            .await?;
+            to_json(result)
+        }
+        "skills.save" => {
+            let params: SkillSaveParams = parse_params(params)?;
+            let paths = state.paths.clone();
+            let config = state.config.clone();
+            let result = blocking_manage(move || {
+                super::skills::save(
+                    &paths,
+                    &config,
+                    &params.name,
+                    params.file_path.as_deref(),
+                    &params.content,
+                )
+            })
+            .await?;
+            to_json(result)
+        }
+        "skills.create" => {
+            let params: SkillCreateParams = parse_params(params)?;
+            let paths = state.paths.clone();
+            let config = state.config.clone();
+            let result = blocking_manage(move || {
+                super::skills::create(
+                    &paths,
+                    &config,
+                    &params.name,
+                    params.category.as_deref(),
+                    &params.content,
+                )
+            })
+            .await?;
+            to_json(result)
+        }
+        "skills.delete" => {
+            let params: SkillDeleteParams = parse_params(params)?;
+            let paths = state.paths.clone();
+            let config = state.config.clone();
+            blocking_manage(move || super::skills::delete(&paths, &config, &params.name)).await?;
+            to_json(OkResult { ok: true })
+        }
         "models.list" => list_models(state, params).await,
         "conversation.discard" => discard_conversation(state, params).await,
         "conversation.history" => history_conversation(state, params).await,

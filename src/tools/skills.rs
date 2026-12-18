@@ -217,7 +217,7 @@ pub fn read_skill(paths: &PishPaths, name: &str, file: Option<&str>) -> Result<S
     read_skill_file(&meta.dir, file)
 }
 
-fn read_skill_file(base: &Path, file: Option<&str>) -> Result<String> {
+pub(crate) fn read_skill_file(base: &Path, file: Option<&str>) -> Result<String> {
     let relative = file.map(str::trim).filter(|value| !value.is_empty());
     let relative = relative.unwrap_or("SKILL.md");
     let relative_path = Path::new(relative);
@@ -461,7 +461,7 @@ pub fn clip_skill_description(desc: &str, limit: usize) -> String {
 }
 
 /// Files shipped next to SKILL.md, grouped by kind, as skill-relative paths.
-fn linked_files(base: &Path) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn linked_files(base: &Path) -> BTreeMap<String, Vec<String>> {
     let mut groups = BTreeMap::new();
     let mut total = 0usize;
     for (group, extensions, recursive) in LINKED_SPECS {
@@ -592,7 +592,7 @@ fn category_of(paths: &PishPaths, dir: &Path) -> String {
     }
 }
 
-fn platform_supported(meta: &SkillMeta) -> bool {
+pub(crate) fn platform_supported(meta: &SkillMeta) -> bool {
     meta.platforms.is_empty()
         || meta
             .platforms
@@ -600,7 +600,7 @@ fn platform_supported(meta: &SkillMeta) -> bool {
             .any(|platform| platform.eq_ignore_ascii_case(std::env::consts::OS))
 }
 
-fn conditions_allow(meta: &SkillMeta, toolsets: Option<&[String]>) -> bool {
+pub(crate) fn conditions_allow(meta: &SkillMeta, toolsets: Option<&[String]>) -> bool {
     let selected: HashSet<&str> = match toolsets {
         None => crate::tools::toolsets::names().into_iter().collect(),
         Some(list) => list.iter().map(String::as_str).collect(),

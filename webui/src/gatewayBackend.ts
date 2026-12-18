@@ -75,7 +75,16 @@ import type {
   SearchHit,
   SettingsSnapshot,
   SettingsUpdateParams,
+  SkillCatalogEntry,
+  SkillCatalogResult,
+  SkillCreateParams,
+  SkillDeleteParams,
+  SkillDetail,
+  SkillFileContent,
+  SkillFileParams,
+  SkillGetParams,
   SkillInfo,
+  SkillSaveParams,
   SkillsListResult,
   SubagentDetailResult,
   SubagentGetParams,
@@ -847,6 +856,34 @@ export class GatewayBackend {
   async listSkills(): Promise<SkillInfo[]> {
     const result = await this.request<SkillsListResult>('skills.list');
     return result.skills;
+  }
+
+  async listSkillCatalog(): Promise<SkillCatalogEntry[]> {
+    const result = await this.request<SkillCatalogResult>('skills.catalog');
+    return result.skills;
+  }
+
+  async getSkill(name: string): Promise<SkillDetail> {
+    return this.request<SkillDetail>('skills.get', { name } satisfies SkillGetParams);
+  }
+
+  async getSkillFile(name: string, filePath: string): Promise<SkillFileContent> {
+    return this.request<SkillFileContent>(
+      'skills.file',
+      { name, filePath } satisfies SkillFileParams,
+    );
+  }
+
+  async saveSkill(params: SkillSaveParams): Promise<SkillDetail> {
+    return this.request<SkillDetail>('skills.save', params);
+  }
+
+  async createSkill(params: SkillCreateParams): Promise<SkillDetail> {
+    return this.request<SkillDetail>('skills.create', params);
+  }
+
+  async deleteSkill(name: string): Promise<void> {
+    await this.request<OkResult>('skills.delete', { name } satisfies SkillDeleteParams);
   }
 
   async setModel(id: string, model: string): Promise<ConversationMeta> {

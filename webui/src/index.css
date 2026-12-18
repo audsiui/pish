@@ -2871,3 +2871,697 @@ textarea {
     align-items: flex-start !important;
   }
 }
+
+/* ============================ Skills settings ============================ */
+
+.settings-pane.is-skills {
+  height: 100%;
+}
+
+.skills-view {
+  height: 100%;
+  min-height: 0;
+}
+
+.skills-workbench {
+  display: flex;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.skills-list-panel {
+  flex: 0 0 300px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.skills-list-top {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.skills-category-chips {
+  gap: 6px;
+}
+
+.settings-group-chip.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.settings-group-chip {
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.skills-chip-count {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.settings-group-chip.is-active .skills-chip-count {
+  background: var(--accent);
+  color: #fff;
+}
+
+.skills-list-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 4px 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.skills-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.skills-group-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 6px 2px;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.skill-list-item {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  isolation: isolate;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.skill-list-item:hover {
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+
+.skill-list-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.skill-list-item.is-active,
+.skill-list-item.is-active:hover {
+  background: transparent;
+  border-color: transparent;
+}
+
+.skill-active-pill {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--accent-soft);
+  pointer-events: none;
+}
+
+.skill-list-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.skill-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.skill-list-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-list-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.skill-autoload-icon {
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.skill-warn-icon {
+  color: var(--warning);
+  font-size: 12px;
+}
+
+.skill-list-desc {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-list-meta {
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skills-detail-panel {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 14px 16px 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.skills-detail-panel > * {
+  flex: none;
+}
+
+.skills-detail-empty,
+.skill-detail-loading {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+}
+
+.skill-detail-loading > .ui-cards-skeleton {
+  margin: 0;
+}
+
+.skill-detail-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.skill-detail-name.ant-typography {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.skills-detail-back.ant-btn {
+  display: none;
+}
+
+.skill-meta-row {
+  min-width: 0;
+}
+
+.skill-file-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.skill-file-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.skill-file-tab > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.skill-file-tab:hover {
+  border-color: var(--accent);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.skill-file-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.skill-file-tab.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.skill-file-tab.is-active .anticon {
+  color: var(--accent);
+}
+
+.skill-file-body {
+  min-width: 0;
+  min-height: 160px;
+}
+
+.skill-file-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 6px 2px;
+  animation: skill-skeleton-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes skill-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.skill-frontmatter {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.skill-edit-area {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.skill-edit-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.skill-edit-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.skill-preview-frame {
+  min-width: 0;
+  min-height: 180px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.skill-editor.ant-input {
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  tab-size: 2;
+  resize: vertical;
+}
+
+.skill-form {
+  min-width: 0;
+}
+
+.skill-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.skill-edit-toolbar .ant-segmented-item-label,
+.memory-file-toolbar .ant-segmented-item-label,
+.memory-drawer-pane .ant-segmented-item-label {
+  min-height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+  line-height: 24px;
+}
+
+.skills-detail-panel .ui-empty {
+  padding: 18px 12px;
+}
+
+@media (max-width: 900px) {
+  .settings-pane.is-skills {
+    height: auto;
+  }
+
+  .skills-view {
+    height: auto;
+  }
+
+  .skills-workbench {
+    display: block;
+  }
+
+  .skills-workbench.has-detail .skills-list-panel {
+    display: none;
+  }
+
+  .skills-workbench:not(.has-detail) .skills-detail-panel {
+    display: none;
+  }
+
+  .skills-list-panel {
+    flex: none;
+    overflow: visible;
+  }
+
+  .skills-list-scroll {
+    overflow: visible;
+  }
+
+  .skills-detail-panel {
+    overflow: visible;
+  }
+
+  .skills-detail-back.ant-btn {
+    display: inline-flex;
+  }
+
+  .skill-list-item {
+    min-height: 48px;
+  }
+}
+
+/* ============================ Memory reader & drawer ============================ */
+
+.memory-reader {
+  min-width: 0;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.memory-reader .md {
+  max-width: 74ch;
+}
+
+.memory-reader .md h1 {
+  margin: 10px 0 6px;
+  font-size: 17px;
+  line-height: 23px;
+}
+
+.memory-reader .md h2 {
+  margin: 10px 0 6px;
+  font-size: 15px;
+  line-height: 21px;
+}
+
+.memory-reader .md h3,
+.memory-reader .md h4 {
+  margin: 8px 0 5px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.memory-reader .md-code {
+  margin: 6px 0 8px;
+}
+
+.memory-reader .md p {
+  margin: 0 0 8px;
+}
+
+.memory-read-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.memory-read-card {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.memory-edit-list {
+  min-width: 0;
+}
+
+.memory-file-toolbar {
+  min-width: 0;
+}
+
+.memory-entry-list-card.ant-card {
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.memory-entry-list-card.ant-card:hover {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+
+.memory-entry-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-tertiary);
+  transition: color 140ms ease;
+}
+
+.memory-entry-hint .anticon {
+  transition: transform 140ms ease;
+}
+
+.memory-entry-list-card.ant-card:hover .memory-entry-hint {
+  color: var(--accent);
+}
+
+.memory-entry-list-card.ant-card:hover .memory-entry-hint .anticon {
+  transform: translateX(2px);
+}
+
+.memory-drawer-divider {
+  height: 1px;
+  background: var(--border);
+}
+
+.memory-drawer-pane {
+  min-width: 0;
+}
+
+.memory-preview-frame {
+  min-width: 0;
+  min-height: 180px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.memory-entry-drawer .memory-reader .md {
+  max-width: 72ch;
+}
+
+.memory-entry-drawer .ant-drawer-body {
+  overflow-y: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-group-chip,
+  .skill-list-item,
+  .skill-file-tab,
+  .memory-entry-list-card.ant-card,
+  .memory-entry-hint,
+  .memory-entry-hint .anticon {
+    transition: none;
+  }
+
+  .skill-file-skeleton {
+    animation: none;
+  }
+}
+
+.memory-entry-open-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.memory-entry-open-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.memory-entry-open-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.memory-entry-open-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.memory-entry-name {
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.memory-entry-time,
+.memory-entry-size {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.memory-entry-desc {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.memory-entry-hint {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  transition: color 140ms ease;
+}
+
+.memory-entry-list-card.ant-card:hover .memory-entry-hint,
+.memory-entry-open-btn:focus-visible .memory-entry-hint {
+  color: var(--accent);
+}
+
+.memory-entry-list-card.ant-card:hover .memory-entry-hint .anticon,
+.memory-entry-open-btn:focus-visible .memory-entry-hint .anticon {
+  transform: translateX(2px);
+}
+
+.settings-view .ant-input::placeholder,
+.settings-view .ant-input-affix-wrapper input::placeholder,
+.memory-entry-drawer .ant-input::placeholder {
+  color: var(--text-secondary);
+  opacity: 1;
+}

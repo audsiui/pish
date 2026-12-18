@@ -368,7 +368,7 @@ fn validate_content(name: &str, content: &str) -> Result<()> {
 
 /// Resolve a support-file path inside a skill directory, refusing traversal and
 /// anything outside the four support directories.
-fn target_file(base: &Path, file_path: &str) -> Result<PathBuf> {
+pub(crate) fn target_file(base: &Path, file_path: &str) -> Result<PathBuf> {
     let file_path = file_path.trim();
     if file_path.is_empty() {
         bail!("file_path 不能为空");

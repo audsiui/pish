@@ -7,21 +7,36 @@ use std::sync::Mutex;
 use crate::paths::{self, PishPaths};
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
-struct UsageEntry {
+pub(crate) struct UsageEntry {
     #[serde(default)]
-    view_count: u64,
+    pub(crate) view_count: u64,
     #[serde(default)]
-    use_count: u64,
+    pub(crate) use_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_used_at: Option<String>,
+    pub(crate) last_used_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    created_by: Option<String>,
+    pub(crate) created_by: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct UsageFile {
     #[serde(default)]
     skills: BTreeMap<String, UsageEntry>,
+}
+
+/// Read-only snapshot of every skill's usage counters. A missing or malformed
+/// usage file degrades to an empty map; display must never fail over accounting.
+pub(crate) fn snapshot(paths: &PishPaths) -> BTreeMap<String, UsageEntry> {
+    let _guard = USAGE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = usage_path(paths);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<UsageFile>(&text)
+        .map(|usage| usage.skills)
+        .unwrap_or_default()
 }
 
 static USAGE_LOCK: Mutex<()> = Mutex::new(());

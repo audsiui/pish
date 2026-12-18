@@ -235,9 +235,11 @@ function PricingEditor({
 export function SettingsConfigView({
   backend,
   onOpenRuntime,
+  syncVersion,
 }: {
   backend: GatewayBackend;
   onOpenRuntime: () => void;
+  syncVersion?: number;
 }) {
   const { message, modal } = AntdApp.useApp();
   const { token } = theme.useToken();
@@ -251,10 +253,12 @@ export function SettingsConfigView({
   const [saving, setSaving] = useState(false);
   const [pruning, setPruning] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [externalStale, setExternalStale] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const disposedRef = useRef(false);
+  const lastSyncVersionRef = useRef(syncVersion ?? 0);
 
   const fetchModels = async (refresh = false, useDraftProvider = true) => {
     const apiBase = useDraftProvider ? draft.api_base?.trim() : undefined;
@@ -289,6 +293,7 @@ export function SettingsConfigView({
       setSettings(next);
       setSettingsError(null);
       setSaveError(null);
+      setExternalStale(false);
       setDraft({});
       setClearSecrets([]);
       const pricingField = next.fields.find((field) => field.kind === 'pricing');
@@ -354,6 +359,23 @@ export function SettingsConfigView({
     canonicalPricing(pricingDraft) !== canonicalPricing(pricingOriginal);
   const pricingIssue =
     pricingDraft !== null && pricingDirty ? pricingPayload(pricingDraft).error : undefined;
+
+  useEffect(() => {
+    if (syncVersion === undefined) return;
+    if (lastSyncVersionRef.current === syncVersion) return;
+    lastSyncVersionRef.current = syncVersion;
+    const dirty =
+      Object.keys(draft).length + clearSecrets.length + (pricingDirty ? 1 : 0) > 0;
+    if (!dirty) {
+      // eslint-disable-next-line react/set-state-in-effect
+      void loadSettings();
+    } else {
+      // eslint-disable-next-line react/set-state-in-effect
+      setExternalStale(true);
+    }
+    // The version bump is the only trigger; draft state at that render decides stale vs reload.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncVersion]);
 
   const groups = useMemo(() => {
     const map = new Map<string, SettingsField[]>();
@@ -453,6 +475,7 @@ export function SettingsConfigView({
       const next = await backend.updateSettings(changes);
       if (disposedRef.current) return;
       setSettings(next);
+      setExternalStale(false);
       setDraft({});
       setClearSecrets([]);
       const nextPricing = next.fields.find((field) => field.kind === 'pricing');
@@ -478,6 +501,10 @@ export function SettingsConfigView({
     const pricing = settings?.fields.find((field) => field.kind === 'pricing');
     setPricingDraft(pricing && settings ? pricingEntriesForSettings(settings) : null);
     setSaveError(null);
+    if (externalStale) {
+      setExternalStale(false);
+      void loadSettings();
+    }
   };
 
   const handlePruneUnused = () => {
@@ -730,6 +757,26 @@ export function SettingsConfigView({
           action={
             <Button size="small" onClick={onOpenRuntime}>
               前往运行与维护
+            </Button>
+          }
+        />
+      )}
+
+      {externalStale && (
+        <Alert
+          type="warning"
+          showIcon
+          title="技能管理已更新自动加载配置"
+          description="当前页面的数据已过期；重新加载会放弃本页尚未保存的修改。"
+          action={
+            <Button
+              size="small"
+              onClick={() => {
+                setExternalStale(false);
+                void loadSettings();
+              }}
+            >
+              重新加载
             </Button>
           }
         />

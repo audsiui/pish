@@ -286,6 +286,39 @@
     "settings_update": {
       "$ref": "#/$defs/SettingsUpdateParams"
     },
+    "skill_catalog_entry": {
+      "$ref": "#/$defs/SkillCatalogEntry"
+    },
+    "skill_catalog_result": {
+      "$ref": "#/$defs/SkillCatalogResult"
+    },
+    "skill_create_params": {
+      "$ref": "#/$defs/SkillCreateParams"
+    },
+    "skill_delete_params": {
+      "$ref": "#/$defs/SkillDeleteParams"
+    },
+    "skill_detail": {
+      "$ref": "#/$defs/SkillDetail"
+    },
+    "skill_file_content": {
+      "$ref": "#/$defs/SkillFileContent"
+    },
+    "skill_file_info": {
+      "$ref": "#/$defs/SkillFileInfo"
+    },
+    "skill_file_params": {
+      "$ref": "#/$defs/SkillFileParams"
+    },
+    "skill_get_params": {
+      "$ref": "#/$defs/SkillGetParams"
+    },
+    "skill_save_params": {
+      "$ref": "#/$defs/SkillSaveParams"
+    },
+    "skill_usage_info": {
+      "$ref": "#/$defs/SkillUsageInfo"
+    },
     "skills_list": {
       "$ref": "#/$defs/SkillsListResult"
     },
@@ -344,6 +377,17 @@
     "settings",
     "usage",
     "skills_list",
+    "skill_usage_info",
+    "skill_catalog_entry",
+    "skill_catalog_result",
+    "skill_file_info",
+    "skill_detail",
+    "skill_get_params",
+    "skill_file_params",
+    "skill_file_content",
+    "skill_save_params",
+    "skill_create_params",
+    "skill_delete_params",
     "conversations_list_params",
     "conversations_list",
     "conversations_create",
@@ -2386,12 +2430,16 @@
         },
         "name": {
           "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
         }
       },
       "required": [
         "name",
         "description",
-        "content"
+        "content",
+        "updatedAt"
       ]
     },
     "MemoryEntryGetParams": {
@@ -2418,12 +2466,16 @@
         },
         "name": {
           "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
         }
       },
       "required": [
         "name",
         "description",
-        "bytes"
+        "bytes",
+        "updatedAt"
       ]
     },
     "MemoryEntrySaveParams": {
@@ -3605,6 +3657,316 @@
         "changes"
       ]
     },
+    "SkillCatalogEntry": {
+      "description": "One skill directory as shown in the settings catalog, including skills\nthat the current platform or toolset rules filter out of chats.",
+      "type": "object",
+      "properties": {
+        "autoLoad": {
+          "type": "boolean"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "category": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "dirName": {
+          "type": "string"
+        },
+        "fallbackForTools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fallbackForToolsets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key": {
+          "description": "Unique directory-relative key (`category/dir-name` or `dir-name`).",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requiresTools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requiresToolsets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unavailableReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "$ref": "#/$defs/SkillUsageInfo"
+        }
+      },
+      "required": [
+        "key",
+        "name",
+        "dirName",
+        "description",
+        "category",
+        "path",
+        "platforms",
+        "requiresToolsets",
+        "fallbackForToolsets",
+        "requiresTools",
+        "fallbackForTools",
+        "available",
+        "autoLoad",
+        "usage"
+      ]
+    },
+    "SkillCatalogResult": {
+      "type": "object",
+      "properties": {
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SkillCatalogEntry"
+          }
+        }
+      },
+      "required": [
+        "skills"
+      ]
+    },
+    "SkillCreateParams": {
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "content": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "content"
+      ]
+    },
+    "SkillDeleteParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "SkillDetail": {
+      "type": "object",
+      "properties": {
+        "autoLoad": {
+          "type": "boolean"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "category": {
+          "type": "string"
+        },
+        "chars": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "content": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "dirName": {
+          "type": "string"
+        },
+        "fallbackForTools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fallbackForToolsets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SkillFileInfo"
+          }
+        },
+        "key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requiresTools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requiresToolsets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unavailableReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "$ref": "#/$defs/SkillUsageInfo"
+        }
+      },
+      "required": [
+        "key",
+        "name",
+        "dirName",
+        "description",
+        "category",
+        "path",
+        "platforms",
+        "requiresToolsets",
+        "fallbackForToolsets",
+        "requiresTools",
+        "fallbackForTools",
+        "available",
+        "autoLoad",
+        "usage",
+        "content",
+        "chars",
+        "files"
+      ]
+    },
+    "SkillFileContent": {
+      "type": "object",
+      "properties": {
+        "binary": {
+          "type": "boolean"
+        },
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "content": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "filePath",
+        "content",
+        "bytes",
+        "binary",
+        "truncated"
+      ]
+    },
+    "SkillFileInfo": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "group": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "group",
+        "bytes"
+      ]
+    },
+    "SkillFileParams": {
+      "type": "object",
+      "properties": {
+        "filePath": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "filePath"
+      ]
+    },
+    "SkillGetParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
     "SkillInfo": {
       "type": "object",
       "properties": {
@@ -3618,6 +3980,59 @@
       "required": [
         "name",
         "description"
+      ]
+    },
+    "SkillSaveParams": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "content"
+      ]
+    },
+    "SkillUsageInfo": {
+      "type": "object",
+      "properties": {
+        "createdBy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastUsedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "useCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "viewCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "viewCount",
+        "useCount"
       ]
     },
     "SkillsListResult": {
