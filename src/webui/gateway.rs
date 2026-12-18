@@ -20,7 +20,7 @@ use crate::attachments::StoredFile;
 use crate::channel::{ChannelKind, ChannelRoute};
 use crate::cron::service::CronTrigger;
 use crate::daemon::{self, AppState};
-use crate::session::{InterruptOutcome, PromptKind, QueuePlacement, Session};
+use crate::session::{DeliveryMode, InterruptOutcome, PromptKind, QueuePlacement, Session};
 use crate::store::{SearchOptions, SearchSort};
 use crate::turn::{TurnEvent, TurnInput};
 use crate::webui::hub::HubBroadcast;
@@ -43,7 +43,8 @@ use crate::webui::protocol::{
     ProcessActionParams, ProcessEntryResult, ProcessLogParams, ProcessLogResult,
     ProcessWriteParams, ProcessesListParams, ProcessesListResult, QueueRemoveParams, RequestFrame,
     ResponseFrame, ResponseFrameType, RuntimeActionParams, RuntimeLogsParams, RuntimeRestartResult,
-    RuntimeUpdateCheckResult, RuntimeUpdateResult, SearchHit, ServerInfo, SettingsUpdateParams,
+    RuntimeUpdateCheckResult, RuntimeUpdateResult, SearchHit, SendDelivery, ServerInfo,
+    SettingsUpdateParams, SteerRemoveParams,
     SkillCreateParams, SkillDeleteParams, SkillFileParams, SkillGetParams, SkillSaveParams,
     SkillsListResult, SubagentDetailResult, SubagentGetParams, SubagentsListParams,
     SubagentsListResult, SystemMessage, ToolStatus, UsageInfo, WS_BINARY_GZIP_TAG,
@@ -107,6 +108,7 @@ const METHODS: &[&str] = &[
     "conversation.compact",
     "queue.remove",
     "queue.clear",
+    "steer.remove",
     "skills.list",
     "skills.catalog",
     "skills.get",
@@ -606,6 +608,7 @@ pub(crate) async fn handle_request(
         "conversation.compact" => compact_conversation(state, params).await,
         "queue.remove" => remove_queue_item(state, params).await,
         "queue.clear" => clear_queue(state, params).await,
+        "steer.remove" => remove_pending_steer(state, params).await,
         "skills.list" => to_json(SkillsListResult {
             skills: view::skills_list(state),
         }),
@@ -1964,14 +1967,19 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
     };
     let (events, rx) = crate::turn::turn_events();
     let cancel = CancellationToken::new();
+    let delivery = match params.delivery {
+        Some(SendDelivery::Steer) => DeliveryMode::Steer,
+        _ => DeliveryMode::Queue,
+    };
     log::info!(
-        "WebUI 会话发送消息: 会话={} 文本字符={} 附件={} 图片={}",
+        "WebUI 会话发送消息: 会话={} 文本字符={} 附件={} 图片={} 投递={}",
         session.id,
         text.chars().count(),
         attachments.len(),
         image_count,
+        delivery.as_str(),
     );
-    let outcome = daemon::submit_turn(
+    let outcome = daemon::submit_turn_with_delivery(
         state.clone(),
         session.clone(),
         input,
@@ -1980,6 +1988,7 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         PromptKind::User,
         QueuePlacement::Back,
         params.submission_id,
+        delivery,
     )
     .await
     .map_err(|error| GatewayError {
@@ -1988,7 +1997,9 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         details: None,
         retryable: Some(true),
     })?;
-    spawn_turn_bridge(state.clone(), session.clone(), text, attachments, false, rx);
+    if !outcome.steered {
+        spawn_turn_bridge(state.clone(), session.clone(), text, attachments, false, rx);
+    }
     if outcome.queued {
         state
             .webui
@@ -2000,9 +2011,12 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
             )
             .await;
         publish_upsert(state, &session).await;
+    } else if outcome.steered {
+        publish_upsert(state, &session).await;
     }
     to_json(ConversationSendResult {
         queued: outcome.queued,
+        steered: outcome.steered,
         position: outcome.queued.then_some(outcome.position),
         admission_id: outcome.admission_id,
         turn_id: outcome.turn_id,
@@ -2156,6 +2170,45 @@ async fn remove_queue_item(state: &Arc<AppState>, params: Value) -> Result<Value
     to_json(OkResult { ok })
 }
 
+async fn remove_pending_steer(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: SteerRemoveParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    let ok = match session.remove_steer(&params.item_id) {
+        Some(item) => {
+            if let Some(admission_id) = item.admission_id.as_deref() {
+                let cancelled = state
+                    .sessions
+                    .store()
+                    .cancel_admission(admission_id, "user cancelled")
+                    .await
+                    .map_err(internal_error)?;
+                if cancelled {
+                    crate::turn_loop::admission::delete_queue_images(
+                        &state.paths,
+                        &session.id,
+                        admission_id,
+                    );
+                }
+                cancelled
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::SteerUpdated {
+                steers: view::steer_items(&session),
+            },
+        )
+        .await;
+    publish_upsert(state, &session).await;
+    to_json(OkResult { ok })
+}
+
 async fn clear_queue(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: ConversationIdParams = parse_params(params)?;
     let session = require_conversation(state, &params.id).await?;
@@ -2253,6 +2306,9 @@ async fn run_turn_bridge(
 ) {
     let mut assistant_message_id: Option<String> = None;
     let mut started = false;
+    let mut current_turn_id: Option<String> = None;
+    let mut assistant_seq: u32 = 0;
+    let mut assistant_boundary = false;
     let mut pending_kind: Option<PendingDeltaKind> = None;
     let mut pending_buffer = String::new();
     let mut flush_at: Option<tokio::time::Instant> = None;
@@ -2303,6 +2359,36 @@ async fn run_turn_bridge(
             }
         };
 
+        if started
+            && assistant_boundary
+            && matches!(
+                &event,
+                TurnEvent::Step { .. }
+                    | TurnEvent::Text { .. }
+                    | TurnEvent::Reasoning { .. }
+                    | TurnEvent::ToolStarted { .. }
+                    | TurnEvent::ToolCompleted { .. }
+                    | TurnEvent::ClarifyRequested { .. }
+                    | TurnEvent::FileSent { .. }
+                    | TurnEvent::Usage { .. }
+            )
+            && let Some(turn_id) = current_turn_id.clone()
+        {
+            assistant_seq += 1;
+            let message_id = format!("turn-{turn_id}-{assistant_seq}");
+            assistant_message_id = Some(message_id.clone());
+            assistant_boundary = false;
+            state
+                .webui
+                .publish_event(
+                    &session.id,
+                    ConversationEvent::AssistantStarted {
+                        message_id,
+                        turn_id,
+                    },
+                )
+                .await;
+        }
         if started {
             let kind = match &event {
                 TurnEvent::Text { .. } => Some(PendingDeltaKind::Text),
@@ -2355,6 +2441,7 @@ async fn run_turn_bridge(
             } => {
                 let message_id = format!("turn-{turn_id}");
                 assistant_message_id = Some(message_id.clone());
+                current_turn_id = Some(turn_id.clone());
                 started = true;
                 state
                     .webui
@@ -2410,6 +2497,67 @@ async fn run_turn_bridge(
                     )
                     .await;
                 publish_upsert(&state, &session).await;
+            }
+            TurnEvent::Steered {
+                messages: steered, ..
+            } if started => {
+                let rows = session.messages_snapshot();
+                for item in steered {
+                    let row = rows.iter().find(|row| row.id == item.id);
+                    if item.notice {
+                        let text = row
+                            .map(|row| row.content.clone())
+                            .unwrap_or(item.text.clone());
+                        let message = view::system_message(
+                            format!("后台任务通知\n\n{text}"),
+                            NoticeTone::Info,
+                        );
+                        state
+                            .webui
+                            .publish_event(
+                                &session.id,
+                                ConversationEvent::SystemMessage { message },
+                            )
+                            .await;
+                    } else {
+                        let text = item
+                            .text
+                            .strip_prefix("[Steering instruction]\n")
+                            .unwrap_or(item.text.as_str())
+                            .to_string();
+                        let attachments = row
+                            .map(|row| view::user_attachments(row))
+                            .unwrap_or_default();
+                        let at = row
+                            .map(|row| row.created_at.clone())
+                            .unwrap_or_else(now_iso);
+                        state
+                            .webui
+                            .publish_event(
+                                &session.id,
+                                ConversationEvent::UserMessage {
+                                    message: crate::webui::protocol::UserMessage {
+                                        id: item.id.clone(),
+                                        role: crate::webui::protocol::UserRole::User,
+                                        text,
+                                        at,
+                                        attachments,
+                                    },
+                                },
+                            )
+                            .await;
+                    }
+                }
+                state
+                    .webui
+                    .publish_event(
+                        &session.id,
+                        ConversationEvent::SteerUpdated {
+                            steers: view::steer_items(&session),
+                        },
+                    )
+                    .await;
+                assistant_boundary = true;
             }
             TurnEvent::MemoryRecalled { entries, .. } if started && !entries.is_empty() => {
                 let message = view::system_message(

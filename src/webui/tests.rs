@@ -464,6 +464,69 @@ fn history_messages_merge_tool_rows_and_reasoning() {
 }
 
 #[test]
+fn history_strips_user_steering_prefix_for_display() {
+    let row = Arc::new(MessageRow {
+        id: "steer-1".to_string(),
+        session_id: "s1".to_string(),
+        role: "user".to_string(),
+        content: "[Steering instruction]\nuse the other file".to_string(),
+        finish_reason: Some("steer".to_string()),
+        seq: 1,
+        created_at: "2026-01-01T00:00:00.000Z".to_string(),
+        ..Default::default()
+    });
+    let messages = view::history_messages(&[row]);
+    let ChatMessage::User(user) = &messages[0] else {
+        panic!("expected user message");
+    };
+    assert_eq!(user.text, "use the other file");
+}
+
+#[test]
+fn history_hides_steering_checkpoint_rows() {
+    let rows = vec![
+        Arc::new(MessageRow {
+            id: "u1".to_string(),
+            session_id: "s1".to_string(),
+            role: "user".to_string(),
+            content: "hello".to_string(),
+            seq: 1,
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            ..Default::default()
+        }),
+        Arc::new(MessageRow {
+            id: "cp1".to_string(),
+            session_id: "s1".to_string(),
+            role: "assistant".to_string(),
+            content: "[Steering checkpoint]".to_string(),
+            finish_reason: Some("steering".to_string()),
+            seq: 2,
+            created_at: "2026-01-01T00:00:01.000Z".to_string(),
+            ..Default::default()
+        }),
+        Arc::new(MessageRow {
+            id: "u2".to_string(),
+            session_id: "s1".to_string(),
+            role: "user".to_string(),
+            content: "[Steering instruction]\nfix it".to_string(),
+            finish_reason: Some("steer".to_string()),
+            seq: 3,
+            created_at: "2026-01-01T00:00:02.000Z".to_string(),
+            ..Default::default()
+        }),
+    ];
+    let messages = view::history_messages(&rows);
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages.iter().all(|message| match message {
+        ChatMessage::Assistant(assistant) => assistant
+            .parts
+            .iter()
+            .all(|part| !matches!(part, AssistantPart::Text { text } if text.contains("Steering checkpoint"))),
+        _ => true,
+    }));
+}
+
+#[test]
 fn history_messages_strip_partial_markers() {
     let interrupted = MessageRow {
         id: "a1".to_string(),
@@ -4231,6 +4294,237 @@ async fn webui_conversation_list_and_history_are_paginated() {
         "viewing history must not hydrate the full session"
     );
 
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_gateway_steers_a_running_turn_and_cancels_pending() {
+    let dir = temp_webui_dir("gateway-steer");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let (events, _rx) = crate::turn::turn_events();
+    assert!(matches!(
+        session
+            .begin_or_enqueue(
+                crate::session::QueuedPrompt {
+                    admission_id: uuid::Uuid::new_v4().to_string(),
+                    turn_id: uuid::Uuid::new_v4().to_string(),
+                    input: crate::turn::TurnInput::text("blocker"),
+                    kind: crate::session::PromptKind::User,
+                    created_at: crate::store::now(),
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                    events,
+                    from_steer: false,
+                },
+                crate::session::QueuePlacement::Back,
+                8,
+            )
+            .unwrap(),
+        crate::session::StartOutcome::Started(_)
+    ));
+    let mut conn = gateway::ConnState::default();
+    let sent = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.send",
+        serde_json::json!({
+            "id": session.id,
+            "text": "use the other file",
+            "delivery": "steer",
+            "submissionId": "steer-sub-1",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["steered"], true, "{sent}");
+    assert_eq!(sent["queued"], false);
+    let admission_id = sent["admissionId"].as_str().unwrap().to_string();
+    // A retried identical submission while the steer is still pending must
+    // report it as steered instead of looking like a no-op.
+    let duplicate = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.send",
+        serde_json::json!({
+            "id": session.id,
+            "text": "use the other file",
+            "delivery": "steer",
+            "submissionId": "steer-sub-1",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(duplicate["steered"], true, "{duplicate}");
+    assert_eq!(duplicate["queued"], false);
+    assert_eq!(duplicate["admissionId"], sent["admissionId"]);
+    assert_eq!(session.steer_snapshot().len(), 1);
+    let detail = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.get",
+        serde_json::json!({"id": session.id}),
+    )
+    .await
+    .unwrap();
+    let steers = detail["conversation"]["steers"].as_array().unwrap();
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0]["id"], admission_id);
+    assert_eq!(steers[0]["text"], "use the other file");
+    assert_eq!(steers[0]["kind"], "user");
+
+    let removed = gateway::handle_request(
+        &state,
+        &mut conn,
+        "steer.remove",
+        serde_json::json!({"id": session.id, "itemId": admission_id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed["ok"], true);
+    assert!(session.steer_snapshot().is_empty());
+    let admission = state
+        .sessions
+        .store()
+        .get_admission(&admission_id)
+        .await
+        .unwrap()
+        .expect("admission remains as cancelled audit row");
+    assert_eq!(admission.status, "cancelled");
+    session.finish_turn();
+    state.sessions.delete(&session.id).await.unwrap();
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn live_merge_keeps_persisted_rows_before_a_steered_notice() {
+    let dir = temp_webui_dir("live-merge-steer");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let store = state.sessions.store();
+    session
+        .push_message(store, "user", "hello")
+        .await
+        .unwrap();
+    session
+        .push_message(store, "assistant", "working tools")
+        .await
+        .unwrap();
+    session
+        .push_message_meta(
+            store,
+            "user",
+            "background done",
+            None,
+            None,
+            None,
+            crate::store::MessageMeta {
+                finish_reason: Some("notice".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let now = "2026-01-01T00:00:00.000Z".to_string();
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::UserMessage {
+                message: UserMessage {
+                    id: "user-live".to_string(),
+                    role: UserRole::User,
+                    text: "hello".to_string(),
+                    at: now.clone(),
+                    attachments: Vec::new(),
+                },
+            },
+        )
+        .await;
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::AssistantStarted {
+                message_id: "a1".to_string(),
+                turn_id: "t1".to_string(),
+            },
+        )
+        .await;
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::TextDelta {
+                message_id: "a1".to_string(),
+                delta: "working tools".to_string(),
+            },
+        )
+        .await;
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::SystemMessage {
+                message: view::system_message("后台任务通知\n\nbackground done", NoticeTone::Info),
+            },
+        )
+        .await;
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::AssistantStarted {
+                message_id: "a2".to_string(),
+                turn_id: "t1".to_string(),
+            },
+        )
+        .await;
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::TextDelta {
+                message_id: "a2".to_string(),
+                delta: "new reply".to_string(),
+            },
+        )
+        .await;
+    let detail = view::conversation_detail(&state, &session).await.unwrap();
+    let texts = detail
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            ChatMessage::User(user) => Some(user.text.clone()),
+            ChatMessage::System(system) => Some(system.text.clone()),
+            ChatMessage::Assistant(assistant) => assistant.parts.iter().find_map(|part| {
+                if let AssistantPart::Text { text } = part {
+                    Some(text.clone())
+                } else {
+                    None
+                }
+            }),
+        })
+        .collect::<Vec<_>>();
+    assert!(texts.iter().any(|text| text == "working tools"), "{texts:?}");
+    assert!(texts.iter().any(|text| text.contains("background done")), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "new reply"), "{texts:?}");
+    assert_eq!(
+        texts.iter().filter(|text| text.as_str() == "hello").count(),
+        1,
+        "live user bubble must not duplicate the persisted row: {texts:?}"
+    );
+    session.finish_turn();
+    state.sessions.delete(&session.id).await.unwrap();
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }

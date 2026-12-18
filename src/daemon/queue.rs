@@ -4,6 +4,10 @@ use crate::channel::ChannelRoute;
 pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first: QueuedPrompt) {
     let mut next = Some(first);
     while let Some(queued) = next {
+        if queued.from_steer {
+            publish_steer_update(&state, &session).await;
+            spawn_promoted_surface(&state, &session, &queued);
+        }
         let QueuedPrompt {
             admission_id,
             turn_id,
@@ -37,17 +41,52 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
         ))
         .catch_unwind()
         .await;
-        if let Err(payload) = &outcome {
-            log::error!(
-                "队列运行 panic，会话 {}: {}",
-                session.id,
-                super::turn::panic_message(payload.as_ref())
-            );
-            let _ = state
-                .sessions
-                .store()
-                .set_active_turn(&session.id, None)
-                .await;
+        let interrupted = match &outcome {
+            Ok(outcome) => outcome.status == crate::turn_loop::TurnStatus::Interrupted,
+            Err(payload) => {
+                log::error!(
+                    "队列运行 panic，会话 {}: {}",
+                    session.id,
+                    super::turn::panic_message(payload.as_ref())
+                );
+                let _ = state
+                    .sessions
+                    .store()
+                    .set_active_turn(&session.id, None)
+                    .await;
+                false
+            }
+        };
+        if interrupted {
+            // A user stop drops pending corrections but must not lose
+            // background notices that finished while the turn was running.
+            let pending = session.clear_steers();
+            let mut changed = false;
+            for item in pending {
+                changed = true;
+                if item.kind.is_notice() {
+                    if let Err(err) = session.requeue_notice_steer(item) {
+                        log::warn!("中断时保留通知插话失败: {err}");
+                    }
+                } else if let Some(admission_id) = item.admission_id.as_deref() {
+                    if let Err(err) = state
+                        .sessions
+                        .store()
+                        .cancel_admission(admission_id, "turn interrupted")
+                        .await
+                    {
+                        log::warn!("取消未生效插话失败 {admission_id}: {err:#}");
+                    }
+                    crate::turn_loop::admission::delete_queue_images(
+                        &state.paths,
+                        &session.id,
+                        admission_id,
+                    );
+                }
+            }
+            if changed {
+                publish_steer_update(&state, &session).await;
+            }
         }
         next = session.finish_turn();
     }
@@ -55,6 +94,61 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
     // The turn's history is what made this session grow; measure it again now
     // that the last external `Arc` is gone.
     state.sessions.enforce_limits();
+}
+
+/// A promoted steer becomes a standalone turn. Its admission had no surface
+/// consumer attached, so attach the channel-specific one now.
+fn spawn_promoted_surface(state: &Arc<AppState>, session: &Arc<Session>, prompt: &QueuedPrompt) {
+    let rx = prompt.events.subscribe();
+    let notice = prompt.kind.is_notice();
+    match prompt.input.origin.as_ref() {
+        Some(ChannelRoute::WebUi { .. }) if state.config.webui.enabled() => {
+            crate::webui::spawn_turn_bridge(
+                state.clone(),
+                session.clone(),
+                prompt.input.text.clone(),
+                prompt.input.attachments.clone(),
+                notice,
+                rx,
+            );
+        }
+        Some(ChannelRoute::Telegram { chat_id }) if state.config.telegram.enabled() => {
+            if notice {
+                tokio::spawn(super::notices::deliver_notice_events(
+                    state.clone(),
+                    session.clone(),
+                    prompt.input.origin.clone(),
+                    prompt.input.text.clone(),
+                    rx,
+                ));
+            } else {
+                tokio::spawn(super::notices::telegram_queue_delivery(
+                    state.clone(),
+                    session.clone(),
+                    *chat_id,
+                    rx,
+                ));
+            }
+        }
+        _ => drop(rx),
+    }
+}
+
+pub(crate) async fn publish_steer_update(state: &Arc<AppState>, session: &Arc<Session>) {
+    let info = session.info();
+    if crate::channel::is_webui_conversation(&info.channel, &info.kind)
+        && state.config.webui.enabled()
+    {
+        state
+            .webui
+            .publish_event(
+                &session.id,
+                crate::webui::protocol::ConversationEvent::SteerUpdated {
+                    steers: crate::webui::view::steer_items(session),
+                },
+            )
+            .await;
+    }
 }
 
 pub(crate) fn spawn_run_queue(state: Arc<AppState>, session: Arc<Session>, prompt: QueuedPrompt) {
@@ -70,6 +164,7 @@ pub(crate) struct SubmitOutcome {
     pub turn_id: String,
     pub started: bool,
     pub queued: bool,
+    pub steered: bool,
     pub paused: bool,
     pub position: usize,
     pub attached: bool,
@@ -92,6 +187,38 @@ pub(crate) async fn submit_turn(
     kind: PromptKind,
     placement: QueuePlacement,
     submission_id: Option<String>,
+) -> std::result::Result<SubmitOutcome, String> {
+    submit_turn_with_delivery(
+        state,
+        session,
+        input,
+        cancel,
+        events,
+        kind,
+        placement,
+        submission_id,
+        DeliveryMode::Queue,
+    )
+    .await
+}
+
+/// Submit a prompt with an explicit delivery preference. A steer that cannot
+/// enter the running turn (idle, compacting, paused) falls back to the normal
+/// turn/queue path using the same durable admission.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper; a parameter struct would only rename the same values without a second call site to justify it"
+)]
+pub(crate) async fn submit_turn_with_delivery(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    mut input: TurnInput,
+    cancel: CancellationToken,
+    events: TurnEvents,
+    kind: PromptKind,
+    placement: QueuePlacement,
+    submission_id: Option<String>,
+    delivery: DeliveryMode,
 ) -> std::result::Result<SubmitOutcome, String> {
     let submission_id = submission_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let admission_id = Uuid::new_v4().to_string();
@@ -125,6 +252,7 @@ pub(crate) async fn submit_turn(
             text: &input.text,
             origin: origin_wire.as_deref(),
             kind: kind.as_str(),
+            delivery: delivery.as_str(),
             images_json: &images_json,
             files_json: files_json.as_deref(),
         })
@@ -156,17 +284,103 @@ pub(crate) async fn submit_turn(
             kind.as_str(),
             origin_wire.as_deref().unwrap_or("-"),
         );
+        let steered = row.delivery == "steer"
+            && matches!(row.status.as_str(), "queued" | "started" | "completed");
         return Ok(SubmitOutcome {
             admission_id: row.id.clone(),
             turn_id: attached_turn,
             started: row.status == "started",
-            queued: row.status == "queued",
+            queued: row.status == "queued" && !steered,
+            steered,
             paused,
             position: session.queued_len(),
             attached: false,
             already_attached,
             status: row.status.clone(),
         });
+    }
+
+    if delivery == DeliveryMode::Steer {
+        let item = SteerItem::new(Some(row.id.clone()), input, kind, row.created_at.clone());
+        match session.try_enqueue_steer(item, state.config.max_queued_prompts) {
+            Ok(None) => {
+                log::info!(
+                    "回合插话: 会话={} admission={} 类型={} 来源={}",
+                    session.id,
+                    row.id,
+                    kind.as_str(),
+                    origin_wire.as_deref().unwrap_or("-"),
+                );
+                publish_steer_update(&state, &session).await;
+                return Ok(SubmitOutcome {
+                    admission_id: row.id,
+                    turn_id: session.active_turn_id().unwrap_or_default(),
+                    started: false,
+                    queued: false,
+                    steered: true,
+                    paused,
+                    position: 0,
+                    attached: false,
+                    already_attached: false,
+                    status: "steered".to_string(),
+                });
+            }
+            Ok(Some(returned)) => {
+                input = returned.input;
+                if let Err(err) = state
+                    .sessions
+                    .store()
+                    .update_admission_delivery(&row.id, DeliveryMode::Queue.as_str())
+                    .await
+                {
+                    log::warn!(
+                        "插话回退排队时更新投递方式失败: 会话={} admission={} 错误={err:#}",
+                        session.id,
+                        row.id,
+                    );
+                    let _ = state
+                        .sessions
+                        .store()
+                        .finish_admission(
+                            &row.id,
+                            AdmissionStatus::Cancelled,
+                            "enqueue_failed",
+                            Some(&format!("{err:#}")),
+                        )
+                        .await;
+                    if images_json != "[]" {
+                        turn_loop::admission::delete_queue_images(
+                            &state.paths,
+                            &session.id,
+                            &row.id,
+                        );
+                    }
+                    return Err(format!("{err:#}"));
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "回合插话被拒绝: 会话={} admission={} 类型={} 原因={err}",
+                    session.id,
+                    row.id,
+                    kind.as_str(),
+                );
+                let _ = state
+                    .sessions
+                    .store()
+                    .finish_admission(
+                        &row.id,
+                        AdmissionStatus::Cancelled,
+                        "steer_failed",
+                        Some(&err),
+                    )
+                    .await;
+                if images_json != "[]" {
+                    turn_loop::admission::delete_queue_images(&state.paths, &session.id, &row.id);
+                }
+                return Err(err);
+            }
+        }
     }
 
     let prompt = QueuedPrompt {
@@ -177,6 +391,7 @@ pub(crate) async fn submit_turn(
         created_at: row.created_at.clone(),
         cancel,
         events,
+        from_steer: false,
     };
     match session.begin_or_enqueue(prompt, placement, state.config.max_queued_prompts) {
         Ok(StartOutcome::Started(prompt)) => {
@@ -194,6 +409,7 @@ pub(crate) async fn submit_turn(
                 turn_id,
                 started: true,
                 queued: false,
+                steered: false,
                 paused,
                 position: 0,
                 attached: true,
@@ -217,6 +433,7 @@ pub(crate) async fn submit_turn(
                 turn_id,
                 started: false,
                 queued: true,
+                steered: false,
                 paused,
                 position: session.queued_len(),
                 attached: true,
@@ -377,6 +594,7 @@ pub(crate) async fn restore_queued_admissions_with(
             created_at: admission.created_at.clone(),
             cancel: CancellationToken::new(),
             events,
+            from_steer: false,
         };
         match session.begin_or_enqueue(prompt, placement, state.config.max_queued_prompts) {
             Ok(StartOutcome::Started(prompt)) => {

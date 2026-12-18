@@ -18,6 +18,7 @@ fn prompt(text: &str, events: &TurnEvents) -> QueuedPrompt {
         created_at: chrono::Utc::now().to_rfc3339(),
         cancel: CancellationToken::new(),
         events: events.clone(),
+        from_steer: false,
     }
 }
 

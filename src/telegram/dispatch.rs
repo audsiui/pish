@@ -21,6 +21,7 @@ pub(crate) const HELP: &str = "\
 /reasoning [level] 查看或设置思考等级（auto/none/minimal/low/medium/high/xhigh/max；auto = 不发送该字段，用提供商默认）
 /refresh          重建系统提示（下一次模型请求时生效）
 /title <text>     设置会话标题
+/steer <text>     不打断当前回合，把纠正插到下一次模型请求前
 /stop             中断当前回合
 /restart [force]  重启 daemon；忙时默认拒绝
 /update [force]   更新到最新版本；忙时默认拒绝
@@ -43,6 +44,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("reasoning", "查看或设置思考等级"),
     ("refresh", "重建系统提示"),
     ("title", "设置会话标题"),
+    ("steer", "插话到当前回合（下一步生效）"),
     ("stop", "中断当前回合并停止后台子代理"),
     ("restart", "重启 daemon"),
     ("update", "更新 pish 到最新版本"),

@@ -56,13 +56,24 @@ export function applyConversationEvent(
         (message) => message.role === 'assistant' && message.id === event.messageId,
       );
       if (exists) return detail;
+      // A steered message closes the previous assistant segment; settle any
+      // still-streaming bubble before opening the next one.
+      const messages = detail.messages.map((message) =>
+        message.role === 'assistant' && message.state === 'streaming'
+          ? {
+              ...message,
+              state: 'completed' as const,
+              parts: finalizeReasoning(message.parts),
+            }
+          : message,
+      );
       return {
         ...detail,
         running: true,
         pendingClarify: null,
         meta: { ...detail.meta, running: true },
         messages: [
-          ...detail.messages,
+          ...messages,
           {
             id: event.messageId,
             role: 'assistant',
@@ -285,6 +296,9 @@ export function applyConversationEvent(
 
     case 'queue_updated':
       return { ...detail, queue: event.queue };
+
+    case 'steer_updated':
+      return { ...detail, steers: event.steers };
 
     case 'todo_updated':
       return { ...detail, todos: event.todos };

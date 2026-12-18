@@ -287,6 +287,25 @@ pub fn store_image(paths: &PishPaths, session_id: &str, image: &ImageData) -> Re
 }
 
 /// Persist images that already satisfy the provider limits.
+/// Best-effort removal of a stored image file that ended up unreferenced
+/// after a rolled-back steer delivery.
+pub(crate) fn remove_stored_image_file(
+    paths: &PishPaths,
+    session_id: &str,
+    image: &StoredImage,
+) {
+    if image.sha256.is_empty() || !valid_session_id(session_id) {
+        return;
+    }
+    let Ok(extension) = extension_for(&image.mime) else {
+        return;
+    };
+    let dir = image_dir(&paths.attachments, session_id);
+    let path = dir.join(format!("{}.{}", image.sha256, extension));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
 pub fn store_images(
     paths: &PishPaths,
     session_id: &str,

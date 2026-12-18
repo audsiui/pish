@@ -154,7 +154,7 @@ pub(crate) async fn start_notice_turn(
         return Ok(delivery_ids);
     }
     let (events, rx) = turn_events();
-    if let Err(err) = submit_turn(
+    let outcome = match submit_turn_with_delivery(
         state.clone(),
         session.clone(),
         input,
@@ -163,13 +163,26 @@ pub(crate) async fn start_notice_turn(
         kind,
         QueuePlacement::FrontNotice,
         submission_id,
+        DeliveryMode::Steer,
     )
     .await
     {
-        for notice in notices {
-            session.push_notice(notice);
+        Ok(outcome) => outcome,
+        Err(err) => {
+            for notice in notices {
+                session.push_notice(notice);
+            }
+            return Err(err);
         }
-        return Err(err);
+    };
+    if outcome.steered {
+        log::info!(
+            "后台通知作为插话进入运行回合: 会话={} 类型={} 通知数={}",
+            session.id,
+            kind.as_str(),
+            notices.len(),
+        );
+        return Ok(delivery_ids);
     }
     // Start the wire consumer only after the admission is durable; otherwise a
     // cancelled or failed enqueue still sends the fallback to the user.

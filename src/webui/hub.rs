@@ -525,6 +525,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
         }
         ConversationEvent::SystemMessage { .. }
         | ConversationEvent::QueueUpdated { .. }
+        | ConversationEvent::SteerUpdated { .. }
         | ConversationEvent::TodoUpdated { .. }
         | ConversationEvent::ConversationUpdated { .. }
         | ConversationEvent::Snapshot { .. } => {}

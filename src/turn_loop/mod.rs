@@ -260,6 +260,27 @@ pub(crate) fn emit(ctx: &TurnContext, event: TurnEvent) {
     let _ = ctx.events.send(event);
 }
 
+/// Apply pending corrections/notices at a safe step boundary and notify
+/// surfaces about the inserted rows.
+pub(crate) async fn apply_steering(ctx: &TurnContext, turn_id: &str) -> anyhow::Result<usize> {
+    let store = ctx.state.sessions.store();
+    let inserted = ctx
+        .session
+        .drain_steering(store, &ctx.state.paths, turn_id)
+        .await?;
+    let count = inserted.len();
+    if count > 0 {
+        emit(
+            ctx,
+            TurnEvent::Steered {
+                turn_id: turn_id.to_string(),
+                messages: inserted,
+            },
+        );
+    }
+    Ok(count)
+}
+
 pub(crate) fn combine_text(truncated: &mut String, text: &str) -> String {
     let prefix = std::mem::take(truncated);
     output::merge_continuation(&prefix, text)

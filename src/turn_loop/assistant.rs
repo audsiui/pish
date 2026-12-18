@@ -368,7 +368,7 @@ pub(crate) async fn handle_assistant_turn(
     // model. Insert it and run another request instead of ending the turn with
     // the correction recorded before an answer that ignored it.
     if state.iteration < state.max_iterations {
-        match session.drain_steering(store).await {
+        match super::apply_steering(ctx, &state.turn_id).await {
             Ok(0) => {}
             Ok(_) => {
                 state.final_message_id = None;

@@ -1,6 +1,7 @@
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::turn::TurnInput;
 use crate::turn_loop::test_support::{harness, spawn};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -49,7 +50,11 @@ async fn steering_inserts_a_user_row_after_an_assistant_row() {
         2,
         "queued steering must not mutate history before a safe boundary"
     );
-    harness.session.drain_steering(&store).await.unwrap();
+    harness
+        .session
+        .drain_steering(&store, &harness.state.paths, "turn")
+        .await
+        .unwrap();
     let messages = harness.session.messages_snapshot();
     assert_eq!(messages.last().unwrap().role, "user");
     assert!(
@@ -73,7 +78,15 @@ async fn steering_closes_an_open_user_turn_with_a_checkpoint() {
         .await
         .unwrap();
     assert_eq!(harness.session.queue_steering("use the other file"), 1);
-    assert_eq!(harness.session.drain_steering(&store).await.unwrap(), 1);
+    assert_eq!(
+        harness
+            .session
+            .drain_steering(&store, &harness.state.paths, "turn")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let messages = harness.session.messages_snapshot();
     assert_eq!(messages.len(), 3, "{messages:?}");
     assert_eq!(messages[1].role, "assistant");
@@ -83,6 +96,99 @@ async fn steering_closes_an_open_user_turn_with_a_checkpoint() {
         messages[2]
             .content
             .contains("[Steering instruction]\nuse the other file")
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_steer_delivery_cleans_saved_images() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let store = harness.state.sessions.store().clone();
+    let (events, _rx) = crate::turn::turn_events();
+    assert!(matches!(
+        harness
+            .session
+            .begin_or_enqueue(
+                QueuedPrompt {
+                    admission_id: uuid::Uuid::new_v4().to_string(),
+                    turn_id: uuid::Uuid::new_v4().to_string(),
+                    input: TurnInput::text("blocker"),
+                    kind: PromptKind::User,
+                    created_at: crate::store::now(),
+                    cancel: CancellationToken::new(),
+                    events,
+                    from_steer: false,
+                },
+                QueuePlacement::Back,
+                8,
+            )
+            .unwrap(),
+        StartOutcome::Started(_)
+    ));
+    let (admission, _) = store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: "steer-cancel-img",
+            session_id: &harness.session.id,
+            submission_id: "sub-steer-cancel-img",
+            text: "image steer",
+            origin: None,
+            kind: "user",
+            delivery: "steer",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    let mut pixels = image::RgbaImage::new(2, 2);
+    for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+        *pixel = image::Rgba([(x * 80) as u8, (y * 80) as u8, 10, 255]);
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(pixels)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let item = SteerItem::new(
+        Some(admission.id.clone()),
+        TurnInput {
+            images: vec![crate::turn::ImageData {
+                mime: "image/png".to_string(),
+                data: png.into_inner(),
+            }],
+            ..TurnInput::text("image steer")
+        },
+        PromptKind::User,
+        crate::store::now(),
+    );
+    assert!(harness.session.try_enqueue_steer(item, 8).unwrap().is_none());
+    assert!(
+        store
+            .cancel_admission(&admission.id, "user cancelled")
+            .await
+            .unwrap()
+    );
+    let inserted = harness
+        .session
+        .drain_steering(&store, &harness.state.paths, "turn")
+        .await
+        .unwrap();
+    assert!(inserted.is_empty());
+    let images_dir = harness
+        .state
+        .paths
+        .attachments
+        .join(&harness.session.id)
+        .join("images");
+    let files = std::fs::read_dir(&images_dir)
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(files, 0, "rolled-back steer must not leave image files");
+    let messages = harness.session.messages_snapshot();
+    assert!(
+        messages
+            .iter()
+            .all(|message| !message.content.contains("image steer")),
+        "cancelled steer row must not be inserted"
     );
     harness.cleanup();
 }

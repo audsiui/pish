@@ -1627,6 +1627,164 @@ async fn steering_during_the_final_answer_runs_one_more_round() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_fallback_ignores_notice_rows_when_locating_turn_start() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |config| {
+        config.empty_response_retries = 0;
+    })
+    .await;
+    let store = harness.state.sessions.store().clone();
+    harness
+        .session
+        .push_message(&store, "user", "hello")
+        .await
+        .unwrap();
+    harness
+        .session
+        .push_message_meta(
+            &store,
+            "assistant",
+            "Let me check that file.",
+            Some("[]"),
+            None,
+            None,
+            crate::store::MessageMeta {
+                finish_reason: Some("tool_calls".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    harness
+        .session
+        .push_message_meta(
+            &store,
+            "user",
+            "background done",
+            None,
+            None,
+            None,
+            crate::store::MessageMeta {
+                finish_reason: Some("notice".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (events, _rx) = crate::turn::turn_events();
+    let ctx = super::TurnContext {
+        state: harness.state.clone(),
+        session: harness.session.clone(),
+        turn_id: "turn".to_string(),
+        input: crate::turn::TurnInput::text("hello"),
+        admission_id: None,
+        cancel: CancellationToken::new(),
+        cancel_reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        events,
+        clarify_available: true,
+        options: TurnOptions::default(),
+        notice: false,
+    };
+    let runtime = harness.runtime();
+    let mut state = super::TurnState::new("turn".to_string(), None, 4);
+    state.tool_iterations = 1;
+    let turn = crate::provider::AssistantTurn {
+        text: String::new(),
+        reasoning_content: None,
+        reasoning_carrier: None,
+        tool_calls: Vec::new(),
+        tool_calls_complete: true,
+        finish_reason: crate::provider::FinishReason::Stop,
+        usage: None,
+    };
+    let step = super::handle_assistant_turn(
+        &ctx,
+        &harness.session,
+        &store,
+        &mut state,
+        &runtime,
+        turn,
+        &crate::tools::ToolCatalog::default(),
+    )
+    .await;
+    assert!(
+        matches!(step, super::TurnStep::Finish { .. }),
+        "empty retries are exhausted"
+    );
+    assert_eq!(
+        state.final_response.as_deref(),
+        Some("Let me check that file."),
+        "notice row must not hide the current turn's tool preamble"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_waits_for_next_turn_when_budget_is_spent() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let store = harness.state.sessions.store().clone();
+    harness
+        .session
+        .push_message(&store, "user", "hello")
+        .await
+        .unwrap();
+    let (events, _rx) = crate::turn::turn_events();
+    let ctx = super::TurnContext {
+        state: harness.state.clone(),
+        session: harness.session.clone(),
+        turn_id: "turn".to_string(),
+        input: crate::turn::TurnInput::text("hello"),
+        admission_id: None,
+        cancel: CancellationToken::new(),
+        cancel_reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        events,
+        clarify_available: true,
+        options: TurnOptions::default(),
+        notice: false,
+    };
+    let runtime = harness.runtime();
+    let mut state = super::TurnState::new("turn".to_string(), None, 1);
+    state.iteration = 1;
+    assert_eq!(harness.session.queue_steering("use the other file"), 1);
+    let turn = crate::provider::AssistantTurn {
+        text: "the answer".to_string(),
+        reasoning_content: None,
+        reasoning_carrier: None,
+        tool_calls: Vec::new(),
+        tool_calls_complete: true,
+        finish_reason: crate::provider::FinishReason::Stop,
+        usage: None,
+    };
+    let step = super::handle_assistant_turn(
+        &ctx,
+        &harness.session,
+        &store,
+        &mut state,
+        &runtime,
+        turn,
+        &crate::tools::ToolCatalog::default(),
+    )
+    .await;
+    assert!(
+        matches!(step, super::TurnStep::Finish { .. }),
+        "spent budget must end this turn instead of opening another round"
+    );
+    let messages = harness.session.messages_snapshot();
+    let last = messages.last().expect("history is not empty");
+    assert_eq!(last.role, "assistant");
+    assert!(
+        harness
+            .session
+            .take_steering()
+            .iter()
+            .any(|text| text.contains("use the other file")),
+        "unconsumed steering must remain for the next turn"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persisted_tool_calls_are_normalized_before_validation() {
     let server = spawn(Vec::new()).await;
     let harness = harness(server.port, |_| {}).await;

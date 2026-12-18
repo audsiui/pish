@@ -208,6 +208,7 @@ impl Harness {
                 text,
                 origin: None,
                 kind: "user",
+                delivery: "queue",
                 images_json: "[]",
                 files_json: None,
             })

@@ -57,10 +57,10 @@ impl Session {
             state: Mutex::new(SessionState {
                 activity: SessionActivity::Idle,
                 queue: VecDeque::new(),
+                steers: VecDeque::new(),
                 paused,
             }),
             notices: Mutex::new(Vec::new()),
-            steering: Mutex::new(VecDeque::new()),
             current_turn: Mutex::new(None),
             notice_events: crate::turn::turn_events().0,
             pending_clarify: Mutex::new(None),

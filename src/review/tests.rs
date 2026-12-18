@@ -571,6 +571,7 @@ async fn foreground_prompt_preempts_review_and_runs() {
         created_at: chrono::Utc::now().to_rfc3339(),
         cancel: CancellationToken::new(),
         events,
+        from_steer: false,
     };
     let first = match harness
         .session

@@ -553,6 +553,7 @@ impl SessionManager {
             // fail on the Deleted check.
             session.cancel_review();
             session.clear_queue();
+            session.clear_steers();
         }
         // Queued admissions leave only through deletion; the FK cascade would
         // otherwise drop them silently without a terminal state.

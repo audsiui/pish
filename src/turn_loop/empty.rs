@@ -43,12 +43,15 @@ pub(crate) async fn handle(
     let fallback = (state.tool_iterations > 0)
         .then(|| {
             let history = ctx.session.messages_snapshot();
-            // The current turn starts after its prompt. Steering rows are
-            // corrections, not turn boundaries: skip them when locating it.
+            // The current turn starts after its prompt. Steering and background
+            // notice rows are mid-turn insertions, not turn boundaries: skip
+            // them when locating it.
             let start = history
                 .iter()
                 .rposition(|message| {
-                    message.role == "user" && !message.content.starts_with("[Steering instruction]")
+                    message.role == "user"
+                        && !message.content.starts_with("[Steering instruction]")
+                        && message.finish_reason.as_deref() != Some("notice")
                 })
                 .map_or(0, |index| index + 1);
             history[start..].iter().rev().find_map(|message| {

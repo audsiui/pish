@@ -73,7 +73,9 @@ import type {
   RuntimeUpdateCheckResult,
   RuntimeUpdateResult,
   SearchHit,
+  SendDelivery,
   SettingsSnapshot,
+  SteerRemoveParams,
   SettingsUpdateParams,
   SkillCatalogEntry,
   SkillCatalogResult,
@@ -922,15 +924,23 @@ export class GatewayBackend {
     id: string,
     text: string,
     attachmentIds: string[] = [],
-  ): Promise<{ queued: boolean; position?: number; paused: boolean }> {
+    delivery?: SendDelivery,
+  ): Promise<{
+    queued: boolean;
+    steered: boolean;
+    position?: number;
+    paused: boolean;
+  }> {
     const result = await this.request<ConversationSendResult>('conversation.send', {
       id,
       text,
       submissionId: randomId(),
       ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+      ...(delivery ? { delivery } : {}),
     } satisfies ConversationSendParams);
     return {
       queued: result.queued,
+      steered: Boolean(result.steered),
       position: result.position ?? undefined,
       paused: result.paused,
     };
@@ -964,6 +974,14 @@ export class GatewayBackend {
 
   async clearQueue(id: string): Promise<void> {
     await this.request<OkResult>('queue.clear', { id } satisfies ConversationIdParams);
+  }
+
+  async removeSteer(id: string, itemId: string): Promise<boolean> {
+    const result = await this.request<OkResult>('steer.remove', {
+      id,
+      itemId,
+    } satisfies SteerRemoveParams);
+    return result.ok;
   }
 
   async discardConversation(id: string): Promise<ConversationDiscardResult> {

@@ -175,6 +175,9 @@
     "ok": {
       "$ref": "#/$defs/OkResult"
     },
+    "pending_steer": {
+      "$ref": "#/$defs/PendingSteer"
+    },
     "preset_activate_params": {
       "$ref": "#/$defs/PresetActivateParams"
     },
@@ -262,6 +265,9 @@
     "search_hit": {
       "$ref": "#/$defs/SearchHit"
     },
+    "send_delivery": {
+      "$ref": "#/$defs/SendDelivery"
+    },
     "sequenced_event": {
       "$ref": "#/$defs/SequencedEvent"
     },
@@ -321,6 +327,9 @@
     },
     "skills_list": {
       "$ref": "#/$defs/SkillsListResult"
+    },
+    "steer_remove": {
+      "$ref": "#/$defs/SteerRemoveParams"
     },
     "subagent_detail_result": {
       "$ref": "#/$defs/SubagentDetailResult"
@@ -407,6 +416,9 @@
     "reasoning_set_result",
     "compact_result",
     "queue_remove",
+    "steer_remove",
+    "pending_steer",
+    "send_delivery",
     "attachment_info",
     "models_list",
     "conversation_discard",
@@ -1061,6 +1073,13 @@
         "settings": {
           "$ref": "#/$defs/ConversationSettings"
         },
+        "steers": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PendingSteer"
+          }
+        },
         "subagentUsage": {
           "$ref": "#/$defs/UsageInfo"
         },
@@ -1452,6 +1471,25 @@
         {
           "type": "object",
           "properties": {
+            "steers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PendingSteer"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "steer_updated"
+            }
+          },
+          "required": [
+            "type",
+            "steers"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "todos": {
               "type": "array",
               "items": {
@@ -1720,6 +1758,16 @@
             "type": "string"
           }
         },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SendDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "id": {
           "type": "string"
         },
@@ -1757,6 +1805,10 @@
         },
         "queued": {
           "type": "boolean"
+        },
+        "steered": {
+          "type": "boolean",
+          "default": false
         },
         "turnId": {
           "type": "string"
@@ -2828,6 +2880,31 @@
         "total"
       ]
     },
+    "PendingSteer": {
+      "description": "One pending mid-turn correction that has not been inserted into history yet.",
+      "type": "object",
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "`user` or a background notice kind (`notice` / `subagent_notice`).",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "kind",
+        "createdAt"
+      ]
+    },
     "PresetActivateParams": {
       "type": "object",
       "properties": {
@@ -3427,6 +3504,14 @@
         "snippet",
         "seq",
         "createdAt"
+      ]
+    },
+    "SendDelivery": {
+      "description": "How a conversation.send prompt should be delivered when the turn is busy.",
+      "type": "string",
+      "enum": [
+        "queue",
+        "steer"
       ]
     },
     "SequencedEvent": {
@@ -4071,6 +4156,21 @@
       },
       "required": [
         "skills"
+      ]
+    },
+    "SteerRemoveParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "itemId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "itemId"
       ]
     },
     "SubagentDetailResult": {

@@ -448,11 +448,11 @@ fn command_menu_is_valid() {
 }
 
 #[test]
-fn help_lists_refresh_only() {
+fn help_lists_refresh_and_steer() {
     assert!(HELP.contains("/refresh"));
     assert!(COMMANDS.iter().any(|(n, _)| *n == "refresh"));
-    assert!(!HELP.contains("/steer"));
-    assert!(!COMMANDS.iter().any(|(n, _)| *n == "steer"));
+    assert!(HELP.contains("/steer"));
+    assert!(COMMANDS.iter().any(|(n, _)| *n == "steer"));
 }
 
 #[test]
@@ -503,6 +503,7 @@ async fn duplicate_telegram_message_creates_one_admission() {
         let (row, created) = store
             .enqueue_admission(crate::store::SubmitAdmission {
                 kind: "user",
+                delivery: "queue",
                 id: admission_id,
                 session_id: "s1",
                 submission_id: &submission_id,

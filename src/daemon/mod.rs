@@ -16,6 +16,7 @@ pub(crate) use notices::{
 };
 pub(crate) use queue::{
     restore_queued_admissions, spawn_run_queue, start_next_queued, submit_turn,
+    submit_turn_with_delivery,
 };
 pub(crate) use turn::{panic_message, run_turn_once};
 
@@ -54,7 +55,8 @@ use crate::prompt::build_system_prompt;
 use crate::protocol::WireMsg;
 use crate::provider::Provider;
 use crate::session::{
-    PromptKind, QueuePlacement, QueuedPrompt, Session, SessionManager, SessionNotice, StartOutcome,
+    DeliveryMode, PromptKind, QueuePlacement, QueuedPrompt, Session, SessionManager, SessionNotice,
+    StartOutcome, SteerItem,
 };
 use crate::store::{AdmissionRow, AdmissionStatus, Store, SubmitAdmission};
 use crate::telegram::outbox;

@@ -13,6 +13,7 @@ import {
   useSyncExternalStore,
   type ComponentProps,
   type DragEvent as ReactDragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type UIEvent,
 } from 'react';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
@@ -29,6 +30,7 @@ import {
   Input,
   Layout,
   Modal,
+  Segmented,
   Space,
   Spin,
   Tag,
@@ -559,7 +561,13 @@ interface ComposerInputProps {
   running: boolean;
   hasStagedAttachments: boolean;
   uploading: number;
-  onSend: (raw: string, clearAfter?: boolean) => Promise<boolean>;
+  steerDefault: boolean;
+  onSteerDefaultChange: (steer: boolean) => void;
+  onSend: (
+    raw: string,
+    clearAfter?: boolean,
+    delivery?: 'steer' | 'queue',
+  ) => Promise<boolean>;
   onFiles: (files: FileList | File[]) => Promise<void> | void;
 }
 
@@ -590,6 +598,8 @@ const ComposerInput = memo(function ComposerInput({
   running,
   hasStagedAttachments,
   uploading,
+  steerDefault,
+  onSteerDefaultChange,
   onSend,
   onFiles,
 }: ComposerInputProps) {
@@ -603,11 +613,25 @@ const ComposerInput = memo(function ComposerInput({
     if (conversationId) setDraft(conversationId, value);
   };
 
-  const submit = async (raw: string) => {
-    const sent = await onSend(raw, true);
+  const submit = async (raw: string, alternate = false) => {
+    const delivery = running
+      ? (alternate ? !steerDefault : steerDefault)
+        ? 'steer'
+        : 'queue'
+      : undefined;
+    const sent = await onSend(raw, true, delivery);
     if (sent) {
       setInput('');
       if (conversationId) setDraft(conversationId, '');
+    }
+  };
+
+  const handleShortcut = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!running || pendingClarify) return;
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      void submit(input, true);
     }
   };
 
@@ -625,57 +649,73 @@ const ComposerInput = memo(function ComposerInput({
           event.target.value = '';
         }}
       />
-      <Sender
-        className="pish-sender"
-        components={{ input: ComposerTextArea }}
-        value={input}
-        onChange={updateInput}
-        onSubmit={(value) => void submit(value)}
-        onPasteFile={(files) => void onFiles(files)}
-        submitType="enter"
-        autoSize={{ minRows: 1, maxRows: 5 }}
-        placeholder={
-          pendingClarify
-            ? '请先回答上方的问题…'
-            : running
-              ? '回合运行中，输入消息将进入队列…'
-              : hasStagedAttachments
-                ? '添加说明，或直接发送附件…'
-                : '给 pish 发消息…'
-        }
-        disabled={pendingClarify}
-        prefix={
-          <Button
-            className="attach-btn"
-            type="text"
-            shape="circle"
-            icon={<PaperClipOutlined aria-hidden="true" />}
-            aria-label="添加附件"
-            disabled={pendingClarify}
-            onClick={() => fileInputRef.current?.click()}
-          />
-        }
-        suffix={(actionNode, info) => {
-          const SendButton = info?.components?.SendButton;
-          return (
-            <>
-              {SendButton ? <SendButton aria-label="发送" /> : actionNode}
-              {hasStagedAttachments && !input.trim() ? (
-                <Button
-                  className="send-attachments-btn"
-                  type="primary"
-                  shape="circle"
-                  icon={<SendOutlined aria-hidden="true" />}
-                  aria-label="发送附件"
-                  loading={uploading > 0}
-                  disabled={uploading > 0 || pendingClarify}
-                  onClick={() => void submit('')}
-                />
-              ) : null}
-            </>
-          );
-        }}
-      />
+      <div onKeyDownCapture={handleShortcut}>
+        <Sender
+          className="pish-sender"
+          components={{ input: ComposerTextArea }}
+          value={input}
+          onChange={updateInput}
+          onSubmit={(value) => void submit(value)}
+          onPasteFile={(files) => void onFiles(files)}
+          submitType="enter"
+          autoSize={{ minRows: 1, maxRows: 5 }}
+          placeholder={
+            pendingClarify
+              ? '请先回答上方的问题…'
+              : running
+                ? steerDefault
+                  ? '回合运行中，输入将作为插话在下一步生效…'
+                  : '回合运行中，输入消息将进入队列…'
+                : hasStagedAttachments
+                  ? '添加说明，或直接发送附件…'
+                  : '给 pish 发消息…'
+          }
+          disabled={pendingClarify}
+          prefix={
+            <Button
+              className="attach-btn"
+              type="text"
+              shape="circle"
+              icon={<PaperClipOutlined aria-hidden="true" />}
+              aria-label="添加附件"
+              disabled={pendingClarify}
+              onClick={() => fileInputRef.current?.click()}
+            />
+          }
+          suffix={(actionNode, info) => {
+            const SendButton = info?.components?.SendButton;
+            return (
+              <>
+                {running ? (
+                  <Segmented
+                    className="steer-mode-toggle"
+                    size="small"
+                    value={steerDefault ? 'steer' : 'queue'}
+                    options={[
+                      { label: '插话', value: 'steer' },
+                      { label: '排队', value: 'queue' },
+                    ]}
+                    onChange={(value) => onSteerDefaultChange(value === 'steer')}
+                  />
+                ) : null}
+                {SendButton ? <SendButton aria-label="发送" /> : actionNode}
+                {hasStagedAttachments && !input.trim() ? (
+                  <Button
+                    className="send-attachments-btn"
+                    type="primary"
+                    shape="circle"
+                    icon={<SendOutlined aria-hidden="true" />}
+                    aria-label="发送附件"
+                    loading={uploading > 0}
+                    disabled={uploading > 0 || pendingClarify}
+                    onClick={() => void submit('')}
+                  />
+                ) : null}
+              </>
+            );
+          }}
+        />
+      </div>
     </>
   );
 });
@@ -733,6 +773,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [view, setView] = useState<'chat' | 'cron' | 'settings'>('chat');
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('config');
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
+  const [steerDefault, setSteerDefault] = useState(true);
   const [detailError, setDetailError] = useState<{
     conversationId: string;
     message: string;
@@ -1837,7 +1878,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
   };
 
-  const sendText = async (raw: string, clearAfter = false): Promise<boolean> => {
+  const sendText = async (
+    raw: string,
+    clearAfter = false,
+    delivery?: 'steer' | 'queue',
+  ): Promise<boolean> => {
     if (!activeId) return false;
     const text = raw.trim();
     const pending = stagedAttachments;
@@ -1851,12 +1896,15 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         activeId,
         text,
         pending.map((item) => item.id),
+        delivery,
       );
       if (clearAfter) {
         setStagedAttachments([]);
       }
       if (result.paused) {
         message.warning('会话队列已暂停：请先点击上方“丢弃未知回合”恢复');
+      } else if (result.steered) {
+        message.info('已插话，将在下一步生效');
       } else if (result.queued) {
         message.info(`已排队（第 ${result.position ?? 1} 位）`);
       }
@@ -1985,6 +2033,16 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     if (!activeId) return;
     try {
       await backend.removeQueueItem(activeId, itemId);
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const handleRemoveSteer = async (itemId: string) => {
+    if (!activeId) return;
+    try {
+      const ok = await backend.removeSteer(activeId, itemId);
+      if (!ok) message.info('该插话已生效或不存在');
     } catch (error) {
       message.error(errorText(error));
     }
@@ -2707,6 +2765,69 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 )}
               </AnimatePresence>
               <AnimatePresence initial={false}>
+                {(detail.steers ?? []).length > 0 && (
+                  <motion.div
+                    key="steer-strip"
+                    className="composer-dock-item"
+                    initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{
+                      opacity: 0,
+                      y: 8,
+                      scale: 0.98,
+                      transition: FADE_OUT_TRANSITION,
+                    }}
+                    transition={PANE_TRANSITION}
+                  >
+                    <Card
+                      size="small"
+                      className="queue-strip steer-strip"
+                      title={
+                        <Space size={6}>
+                          <SendOutlined />
+                          <span>待生效插话（{(detail.steers ?? []).length}）</span>
+                        </Space>
+                      }
+                      styles={{ body: { padding: '6px 12px' } }}
+                    >
+                      <Flex vertical gap={4} className="queue-list">
+                        {(detail.steers ?? []).map((item, index) => (
+                          <Flex align="center" gap={8} className="queue-item" key={item.id}>
+                            <Avatar
+                              size={20}
+                              shape="square"
+                              style={{ fontSize: 12, flex: 'none' }}
+                            >
+                              {index + 1}
+                            </Avatar>
+                            {item.kind !== 'user' ? (
+                              <Tag color="blue" style={{ margin: 0, flex: 'none' }}>
+                                后台通知
+                              </Tag>
+                            ) : null}
+                            <Typography.Text
+                              ellipsis
+                              className="queue-text"
+                              title={item.text}
+                              style={{ flex: 1, minWidth: 0, fontSize: 12.5 }}
+                            >
+                              {item.text}
+                            </Typography.Text>
+                            <Button
+                              type="text"
+                              size="small"
+                              icon={<CloseOutlined />}
+                              aria-label="取消插话"
+                              onClick={() => void handleRemoveSteer(item.id)}
+                            />
+                          </Flex>
+                        ))}
+                      </Flex>
+                    </Card>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+              <AnimatePresence initial={false}>
                 {detail.queue.length > 0 && (
                   <motion.div
                     key="queue-strip"
@@ -2841,6 +2962,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 running={detail.running}
                 hasStagedAttachments={stagedAttachments.length > 0}
                 uploading={uploading}
+                steerDefault={steerDefault}
+                onSteerDefaultChange={setSteerDefault}
                 onSend={sendText}
                 onFiles={handleFiles}
               />
@@ -2856,7 +2979,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     : detail.paused
                       ? '队列已暂停 · 请先丢弃未知回合'
                       : detail.running
-                        ? '回合运行中 · 新消息会进入排队'
+                        ? steerDefault
+                          ? '回合运行中 · Enter 插话 · Ctrl/Cmd+Enter 排队'
+                          : '回合运行中 · Enter 排队 · Ctrl/Cmd+Enter 插话'
                         : touchInput
                           ? '点 + 添加图片/文件，支持粘贴'
                           : 'Enter 发送 · Shift+Enter 换行 · Ctrl+/ 聚焦输入框 · 支持拖拽/粘贴图片和文件'}

@@ -55,6 +55,61 @@ pub enum QueuePlacement {
     FrontNotice,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryMode {
+    Queue,
+    Steer,
+}
+
+impl DeliveryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Steer => "steer",
+        }
+    }
+}
+
+/// One pending mid-turn correction. Persisted items carry an admission id and
+/// survive restarts; subagent steering has no admission and stays in memory.
+#[derive(Debug, Clone)]
+pub struct SteerItem {
+    /// Internal identity for safe removal while draining.
+    pub id: String,
+    pub admission_id: Option<String>,
+    pub input: TurnInput,
+    pub kind: PromptKind,
+    pub created_at: String,
+}
+
+impl SteerItem {
+    pub fn new(
+        admission_id: Option<String>,
+        input: TurnInput,
+        kind: PromptKind,
+        created_at: String,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            admission_id,
+            input,
+            kind,
+            created_at,
+        }
+    }
+}
+
+/// Serializable view of one pending steer shown by the WebUI.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SteerItemInfo {
+    pub admission_id: String,
+    pub position: usize,
+    pub text_preview: String,
+    pub origin: Option<String>,
+    pub kind: String,
+    pub created_at: String,
+}
+
 #[derive(Debug)]
 pub struct QueuedPrompt {
     pub admission_id: String,
@@ -66,6 +121,9 @@ pub struct QueuedPrompt {
     pub cancel: CancellationToken,
     /// Broadcast source every subscriber attaches to.
     pub events: TurnEvents,
+    /// True when this turn was promoted from a pending steer (its surface
+    /// consumer was not attached at admission time).
+    pub from_steer: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -218,6 +276,7 @@ pub(super) enum SessionActivity {
 pub(super) struct SessionState {
     pub(super) activity: SessionActivity,
     pub(super) queue: VecDeque<QueuedPrompt>,
+    pub(super) steers: VecDeque<SteerItem>,
     pub(super) paused: bool,
 }
 
@@ -410,9 +469,6 @@ pub struct Session {
     pub(super) tool_calls: Mutex<crate::transcript::ToolCallCache>,
     pub(super) state: Mutex<SessionState>,
     pub(super) notices: Mutex<Vec<SessionNotice>>,
-    /// Corrections queued for a running turn; appended only at round
-    /// boundaries so a user row can never split an assistant tool-call group.
-    pub(super) steering: Mutex<VecDeque<String>>,
     pub(super) current_turn: Mutex<Option<CurrentTurn>>,
     /// Mirrors the notice-turn event stream so a late-joining consumer can
     /// render subagent result turns that started before it connected.

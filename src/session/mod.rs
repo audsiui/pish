@@ -20,10 +20,11 @@ mod lifecycle_tests;
 mod queue_tests;
 
 pub use model::{
-    AttachResult, ClarifyChoice, CompressionVerdict, InterruptOutcome, MemoryRecallStep,
-    PendingClarify, PendingClarifyInfo, PromptKind, QueueItem, QueuePlacement, QueuedPrompt,
-    ReviewRun, SessionInfo, SessionNotice, StartOutcome,
+    AttachResult, ClarifyChoice, CompressionVerdict, DeliveryMode, InterruptOutcome,
+    MemoryRecallStep, PendingClarify, PendingClarifyInfo, PromptKind, QueueItem, QueuePlacement,
+    QueuedPrompt, ReviewRun, SessionInfo, SessionNotice, StartOutcome, SteerItem, SteerItemInfo,
 };
+
 
 pub use manager::SessionManager;
 pub use model::Session;

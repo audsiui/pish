@@ -74,6 +74,8 @@ impl ReplySegments {
             }
             // A new iteration means the prose buffered so far is complete.
             TurnEvent::Step { .. } => self.take_unless_lagged(),
+            // A correction or background notice was inserted: close the segment.
+            TurnEvent::Steered { .. } => self.take_unless_lagged(),
             // A tool call follows completed prose: same boundary, same rule.
             TurnEvent::ToolStarted { .. } => self.take_unless_lagged(),
             TurnEvent::Completed { .. } => self.on_completed(),

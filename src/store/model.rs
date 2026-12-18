@@ -323,6 +323,7 @@ pub struct AdmissionRow {
     pub text: String,
     pub origin: Option<String>,
     pub kind: String,
+    pub delivery: String,
     pub images_json: String,
     pub files_json: Option<String>,
     pub turn_id: Option<String>,
@@ -345,6 +346,7 @@ pub struct SubmitAdmission<'a> {
     pub text: &'a str,
     pub origin: Option<&'a str>,
     pub kind: &'a str,
+    pub delivery: &'a str,
     pub images_json: &'a str,
     pub files_json: Option<&'a str>,
 }

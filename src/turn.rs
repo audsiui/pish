@@ -98,6 +98,18 @@ impl TurnInput {
     }
 }
 
+/// One message inserted into history by a mid-turn correction or background
+/// notice. Surfaces use this to keep the live view in sync with the transcript.
+#[derive(Debug, Clone)]
+pub struct SteeredMessage {
+    pub id: String,
+    /// True for a background notice/progress result, false for a user correction.
+    pub notice: bool,
+    /// Stored transcript content (includes the steering instruction prefix for
+    /// user corrections).
+    pub text: String,
+}
+
 #[allow(dead_code)] // Shared vocabulary: Telegram, subagents and tests each read a subset.
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
@@ -169,6 +181,12 @@ pub enum TurnEvent {
         max_attempts: u32,
         delay_ms: u64,
         reason: String,
+    },
+    /// Queued corrections/notices were inserted into history at a safe step
+    /// boundary.
+    Steered {
+        turn_id: String,
+        messages: Vec<SteeredMessage>,
     },
     Compaction {
         turn_id: String,

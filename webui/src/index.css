@@ -1282,6 +1282,18 @@ textarea::placeholder {
   height: 40px;
 }
 
+.pish-sender .steer-mode-toggle {
+  flex: none;
+  align-self: flex-end;
+  margin: 0 6px 4px 2px;
+}
+
+@media (max-width: 640px) {
+  .pish-sender .steer-mode-toggle .ant-segmented-item-label {
+    padding-inline: 6px;
+  }
+}
+
 .composer-hint {
   color: var(--text-tertiary);
   line-height: 1.4;

@@ -243,6 +243,26 @@ pub struct QueueItem {
     pub created_at: String,
 }
 
+/// How a conversation.send prompt should be delivered when the turn is busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SendDelivery {
+    #[default]
+    Queue,
+    Steer,
+}
+
+/// One pending mid-turn correction that has not been inserted into history yet.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSteer {
+    pub id: String,
+    pub text: String,
+    /// `user` or a background notice kind (`notice` / `subagent_notice`).
+    pub kind: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClarifyChoiceInfo {
@@ -287,6 +307,8 @@ pub struct ConversationDetail {
     pub meta: ConversationMeta,
     pub messages: Vec<ChatMessage>,
     pub queue: Vec<QueueItem>,
+    #[serde(default)]
+    pub steers: Vec<PendingSteer>,
     pub pending_clarify: Option<PendingClarify>,
     pub settings: ConversationSettings,
     pub usage: UsageInfo,
@@ -381,6 +403,9 @@ pub enum ConversationEvent {
     },
     QueueUpdated {
         queue: Vec<QueueItem>,
+    },
+    SteerUpdated {
+        steers: Vec<PendingSteer>,
     },
     TodoUpdated {
         todos: Vec<TodoInfo>,
@@ -626,12 +651,16 @@ pub struct ConversationSendParams {
     pub submission_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<SendDelivery>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSendResult {
     pub queued: bool,
+    #[serde(default)]
+    pub steered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<usize>,
     pub admission_id: String,
@@ -691,6 +720,13 @@ pub struct ConversationCompactResult {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueRemoveParams {
+    pub id: String,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerRemoveParams {
     pub id: String,
     pub item_id: String,
 }
@@ -1594,6 +1630,9 @@ pub struct ProtocolExport {
     pub reasoning_set_result: ConversationReasoningSetResult,
     pub compact_result: ConversationCompactResult,
     pub queue_remove: QueueRemoveParams,
+    pub steer_remove: SteerRemoveParams,
+    pub pending_steer: PendingSteer,
+    pub send_delivery: SendDelivery,
     pub attachment_info: AttachmentInfo,
     pub models_list: ModelsListResult,
     pub conversation_discard: ConversationDiscardResult,

@@ -146,6 +146,10 @@ export type ConversationEvent =
       type: "queue_updated";
     }
   | {
+      steers: PendingSteer[];
+      type: "steer_updated";
+    }
+  | {
       todos: TodoInfo[];
       type: "todo_updated";
     }
@@ -157,6 +161,10 @@ export type ConversationEvent =
       conversation: ConversationDetail;
       type: "snapshot";
     };
+/**
+ * How a conversation.send prompt should be delivered when the turn is busy.
+ */
+export type SendDelivery = "queue" | "steer";
 export type EventFrameType = "event";
 export type HelloOkType = "hello-ok";
 export type RequestFrameType = "req";
@@ -225,6 +233,7 @@ export interface ProtocolExport {
   notifications_list_params: NotificationsListParams;
   notifications_list_result: NotificationsListResult;
   ok: OkResult;
+  pending_steer: PendingSteer;
   preset_activate_params: PresetActivateParams;
   preset_delete_params: PresetDeleteParams;
   preset_detail: PresetDetail;
@@ -254,6 +263,7 @@ export interface ProtocolExport {
   runtime_update_check_result: RuntimeUpdateCheckResult;
   runtime_update_result: RuntimeUpdateResult;
   search_hit: SearchHit;
+  send_delivery: SendDelivery;
   sequenced_event: SequencedEvent;
   service_status: ServiceStatusInfo;
   settings: ConversationSettings;
@@ -274,6 +284,7 @@ export interface ProtocolExport {
   skill_save_params: SkillSaveParams;
   skill_usage_info: SkillUsageInfo;
   skills_list: SkillsListResult;
+  steer_remove: SteerRemoveParams;
   subagent_detail_result: SubagentDetailResult;
   subagent_get_params: SubagentGetParams;
   subagent_info: SubagentInfo;
@@ -386,6 +397,7 @@ export interface ConversationDetail {
   queue: QueueItem[];
   running: boolean;
   settings: ConversationSettings;
+  steers?: PendingSteer[];
   subagentUsage: UsageInfo;
   todos?: TodoInfo[];
   usage: UsageInfo;
@@ -414,6 +426,18 @@ export interface QueueItem {
 }
 export interface ConversationSettings {
   reasoning: ReasoningLevel;
+}
+/**
+ * One pending mid-turn correction that has not been inserted into history yet.
+ */
+export interface PendingSteer {
+  createdAt: string;
+  id: string;
+  /**
+   * `user` or a background notice kind (`notice` / `subagent_notice`).
+   */
+  kind: string;
+  text: string;
 }
 export interface TodoInfo {
   content: string;
@@ -447,6 +471,7 @@ export interface ConversationInterruptResult {
 }
 export interface ConversationSendParams {
   attachmentIds?: string[];
+  delivery?: SendDelivery | null;
   id: string;
   submissionId?: string | null;
   text: string;
@@ -456,6 +481,7 @@ export interface ConversationSendResult {
   paused: boolean;
   position?: number | null;
   queued: boolean;
+  steered?: boolean;
   turnId: string;
 }
 export interface ConversationSubscribeParams {
@@ -1015,6 +1041,10 @@ export interface SkillSaveParams {
 }
 export interface SkillsListResult {
   skills: SkillInfo[];
+}
+export interface SteerRemoveParams {
+  id: string;
+  itemId: string;
 }
 export interface SubagentDetailResult {
   hasMore: boolean;

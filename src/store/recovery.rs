@@ -84,9 +84,9 @@ impl Store {
             .await?;
 
         let queued = sqlx::query_as::<_, AdmissionRow>(
-            "SELECT id, session_id, submission_id, seq, status, text, origin, kind, images_json,
-                    files_json, turn_id, created_at, started_at, finished_at, error, exit_reason,
-                    prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
+            "SELECT id, session_id, submission_id, seq, status, text, origin, kind, delivery,
+                    images_json, files_json, turn_id, created_at, started_at, finished_at, error,
+                    exit_reason, prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
                     estimated_cost_usd
              FROM turn_admissions WHERE status = ? ORDER BY session_id, seq",
         )

@@ -20,7 +20,7 @@ use crate::webui::protocol::{
     AssistantMessage, AssistantPart, AssistantRole, AssistantState, AttachmentInfo, AttachmentKind,
     BackgroundProcessInfo, ChatMessage, ClarifyChoiceInfo, ClarifyReason, ClarifyState,
     ConversationDetail, ConversationMeta, ConversationSettings, CronJobInfo, CronRunInfo,
-    NoticeTone, NotificationInfo, PendingClarify, QueueItem, SkillInfo, SubagentInfo,
+    NoticeTone, NotificationInfo, PendingClarify, PendingSteer, QueueItem, SkillInfo, SubagentInfo,
     SubagentLiveInfo, SubagentResultInfo, SubagentRetryInfo, SystemMessage, SystemRole, TodoInfo,
     ToolStatus, UsageInfo, UserMessage, UserRole,
 };
@@ -359,7 +359,7 @@ pub(crate) fn attachment_info_from_image(session_id: &str, image: &StoredImage) 
     }
 }
 
-fn user_attachments(row: &MessageRow) -> Vec<AttachmentInfo> {
+pub(crate) fn user_attachments(row: &MessageRow) -> Vec<AttachmentInfo> {
     let files = crate::attachments::parse_stored_files(row.files_json.as_deref());
     let has_file_images = files.iter().any(StoredFile::is_image);
     let mut out = Vec::with_capacity(files.len());
@@ -457,21 +457,48 @@ pub fn queue_items(session: &Session) -> Vec<QueueItem> {
         .collect()
 }
 
+pub fn steer_items(session: &Session) -> Vec<PendingSteer> {
+    session
+        .steer_snapshot()
+        .into_iter()
+        .map(|item| PendingSteer {
+            id: item.admission_id,
+            text: item.text_preview,
+            kind: item.kind,
+            created_at: item.created_at,
+        })
+        .collect()
+}
+
+fn same_user_message(existing: &UserMessage, live: &UserMessage) -> bool {
+    existing.text == live.text
+        && existing.attachments.len() == live.attachments.len()
+        && existing
+            .attachments
+            .iter()
+            .zip(&live.attachments)
+            .all(|(left, right)| left.id == right.id && left.kind == right.kind)
+}
+
 fn merge_live_messages(state: &AppState, session_id: &str, messages: &mut Vec<ChatMessage>) {
     if let Some(live) = state.webui.live(session_id) {
-        if let Some(position) = messages
-            .iter()
-            .rposition(|message| matches!(message, ChatMessage::User(_)))
-        {
-            messages.truncate(position + 1);
-        } else if let Some(user) = &live.user {
-            messages.push(ChatMessage::User(user.clone()));
-        }
-        if live.user.is_some()
-            && !matches!(messages.last(), Some(ChatMessage::User(_)))
-            && let Some(user) = &live.user
-        {
-            messages.push(ChatMessage::User(user.clone()));
+        // Keep every persisted row: a steered message or notice can be the last
+        // persisted user-role row while earlier assistant/tool rows in the same
+        // turn are already durable. Only append the live user bubble when the
+        // persisted history does not carry it yet (new turn admitted before its
+        // row landed), then overlay the streaming assistant.
+        if let Some(user) = &live.user {
+            let already_present = messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    ChatMessage::User(existing) => Some(existing),
+                    _ => None,
+                })
+                .is_some_and(|existing| same_user_message(existing, user));
+            if !already_present {
+                messages.push(ChatMessage::User(user.clone()));
+            }
         }
         messages.push(ChatMessage::Assistant(live.assistant));
     }
@@ -542,6 +569,7 @@ pub async fn conversation_detail(
         meta,
         messages,
         queue: queue_items(session),
+        steers: steer_items(session),
         pending_clarify,
         settings: ConversationSettings { reasoning },
         usage,
@@ -628,6 +656,7 @@ pub async fn conversation_detail_by_id(
         meta,
         messages,
         queue: Vec::new(),
+        steers: Vec::new(),
         pending_clarify: None,
         settings: ConversationSettings { reasoning },
         usage,
@@ -750,11 +779,15 @@ fn tool_image_info(
     (!info.url.is_empty()).then_some(info)
 }
 
+fn is_steering_checkpoint(row: &MessageRow) -> bool {
+    row.role == "assistant" && row.finish_reason.as_deref() == Some("steering")
+}
+
 fn history_groups(rows: &[Arc<MessageRow>]) -> Vec<HistoryGroup> {
     let mut groups: Vec<HistoryGroup> = Vec::new();
     let mut current: Option<HistoryGroup> = None;
     for row in rows {
-        if row.is_preset {
+        if row.is_preset || is_steering_checkpoint(row) {
             continue;
         }
         let starts_new =
@@ -831,7 +864,7 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
     }
 
     for row in rows {
-        if row.is_preset || is_synthetic_image_row(row) {
+        if row.is_preset || is_synthetic_image_row(row) || is_steering_checkpoint(row) {
             continue;
         }
         match row.role.as_str() {
@@ -846,10 +879,14 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                         at: row.created_at.clone(),
                     }));
                 } else {
+                    let text = row
+                        .content
+                        .strip_prefix("[Steering instruction]\n")
+                        .unwrap_or(row.content.as_str());
                     out.push(ChatMessage::User(UserMessage {
                         id: row.id.clone(),
                         role: UserRole::User,
-                        text: row.content.clone(),
+                        text: text.to_string(),
                         at: row.created_at.clone(),
                         attachments: user_attachments(row),
                     }));

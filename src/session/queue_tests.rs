@@ -15,6 +15,7 @@ fn prompt(kind: PromptKind, text: &str, events: &TurnEvents) -> QueuedPrompt {
         created_at: chrono::Utc::now().to_rfc3339(),
         cancel: CancellationToken::new(),
         events: events.clone(),
+        from_steer: false,
     }
 }
 
@@ -107,6 +108,118 @@ async fn queue_cap_rejects_33rd_user() {
         "{rejected:?}"
     );
     assert_eq!(harness.session.queued_len(), 32);
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_steer_is_promoted_before_queued_prompt() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let (events, _rx) = crate::turn::turn_events();
+    assert!(matches!(
+        harness
+            .session
+            .begin_or_enqueue(
+                prompt(PromptKind::User, "blocker", &events),
+                QueuePlacement::Back,
+                32
+            )
+            .unwrap(),
+        StartOutcome::Started(_)
+    ));
+    harness
+        .session
+        .begin_or_enqueue(
+            prompt(PromptKind::User, "user-1", &events),
+            QueuePlacement::Back,
+            32,
+        )
+        .unwrap();
+    let steer = SteerItem::new(
+        Some("steer-1".to_string()),
+        TurnInput::text("background notice"),
+        PromptKind::Notice,
+        crate::store::now(),
+    );
+    assert!(harness.session.try_enqueue_steer(steer, 8).unwrap().is_none());
+    let steers = harness.session.steer_snapshot();
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0].kind, "notice");
+
+    let promoted = harness.session.finish_turn().expect("promoted steer");
+    assert!(promoted.from_steer);
+    assert_eq!(promoted.admission_id, "steer-1");
+    assert_eq!(promoted.kind, PromptKind::Notice);
+    let queued = harness.session.finish_turn().expect("queued user");
+    assert!(!queued.from_steer);
+    assert_eq!(queued.input.text, "user-1");
+    assert!(harness.session.finish_turn().is_none());
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_enqueue_falls_back_when_not_running() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let steer = SteerItem::new(
+        Some("steer-idle".to_string()),
+        TurnInput::text("hello"),
+        PromptKind::User,
+        crate::store::now(),
+    );
+    let returned = harness
+        .session
+        .try_enqueue_steer(steer, 8)
+        .unwrap()
+        .expect("idle session must return the item");
+    assert_eq!(returned.admission_id.as_deref(), Some("steer-idle"));
+    assert!(harness.session.steer_snapshot().is_empty());
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requeued_notice_steer_preempts_user_queue() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let (events, _rx) = crate::turn::turn_events();
+    assert!(matches!(
+        harness
+            .session
+            .begin_or_enqueue(
+                prompt(PromptKind::User, "blocker", &events),
+                QueuePlacement::Back,
+                32
+            )
+            .unwrap(),
+        StartOutcome::Started(_)
+    ));
+    harness
+        .session
+        .begin_or_enqueue(
+            prompt(PromptKind::User, "user-1", &events),
+            QueuePlacement::Back,
+            32,
+        )
+        .unwrap();
+    let steer = SteerItem::new(
+        Some("notice-steer".to_string()),
+        TurnInput::text("background done"),
+        PromptKind::Notice,
+        crate::store::now(),
+    );
+    assert!(harness.session.try_enqueue_steer(steer, 8).unwrap().is_none());
+    let pending = harness.session.clear_steers();
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(
+        harness.session.requeue_notice_steer(pending.into_iter().next().unwrap()),
+        Ok(StartOutcome::Queued)
+    ));
+    let next = harness.session.finish_turn().expect("notice prompt");
+    assert!(next.from_steer);
+    assert_eq!(next.kind, PromptKind::Notice);
+    assert_eq!(next.admission_id, "notice-steer");
+    let user = harness.session.finish_turn().expect("user prompt");
+    assert_eq!(user.input.text, "user-1");
     harness.cleanup();
 }
 

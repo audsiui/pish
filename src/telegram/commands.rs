@@ -5,7 +5,7 @@ use teloxide::prelude::*;
 use teloxide::types::{ChatId, MessageId};
 
 use crate::channel::ChannelRoute;
-use crate::daemon::AppState;
+use crate::daemon::{self, AppState};
 use crate::prompt::build_system_prompt;
 use crate::store::SessionListScope;
 use crate::tools::skills;
@@ -239,6 +239,117 @@ pub(crate) async fn handle_command(
                     Some(trigger),
                 )
                 .await?;
+            }
+        }
+        "/steer" => {
+            if arg.is_empty() {
+                reply(bot, chat_id, "用法: /steer <text>", Some(trigger)).await?;
+                return Ok(());
+            }
+            let Some(session) = current_route_session(&state, route).await? else {
+                reply(
+                    bot,
+                    chat_id,
+                    "当前没有会话；先发一条消息或 /new。",
+                    Some(trigger),
+                )
+                .await?;
+                return Ok(());
+            };
+            if session.pending_clarify_info().is_some() {
+                reply(
+                    bot,
+                    chat_id,
+                    "请先回答当前 Clarify 问题，再插话。",
+                    Some(trigger),
+                )
+                .await?;
+                return Ok(());
+            }
+            if session.is_queue_paused() {
+                reply(
+                    bot,
+                    chat_id,
+                    "上一回合结果未知：请先发送 /discard 再继续",
+                    Some(trigger),
+                )
+                .await?;
+                return Ok(());
+            }
+            session.set_clarify_available(true);
+            let (events, rx) = crate::turn::turn_events();
+            let input = TurnInput {
+                text: arg.to_string(),
+                images: Vec::new(),
+                attachments: Vec::new(),
+                background: false,
+                origin: Some(ChannelRoute::Telegram { chat_id: chat_id.0 }),
+                origin_message_id: Some(trigger.0),
+                clarify: true,
+            };
+            let submission_id = format!("telegram:steer:{}:{}", chat_id.0, trigger.0);
+            match daemon::submit_turn_with_delivery(
+                state.clone(),
+                session.clone(),
+                input,
+                tokio_util::sync::CancellationToken::new(),
+                events,
+                crate::session::PromptKind::User,
+                crate::session::QueuePlacement::Back,
+                Some(submission_id),
+                crate::session::DeliveryMode::Steer,
+            )
+            .await
+            {
+                Ok(outcome) if outcome.steered => {
+                    drop(rx);
+                    reply(
+                        bot,
+                        chat_id,
+                        "已插话，将在当前回合下一步生效。",
+                        Some(trigger),
+                    )
+                    .await?;
+                }
+                Ok(outcome) => {
+                    tokio::spawn(super::events::telegram_events(
+                        state.clone(),
+                        bot.clone(),
+                        chat_id,
+                        trigger,
+                        session.clone(),
+                        rx,
+                    ));
+                    if outcome.paused {
+                        reply(
+                            bot,
+                            chat_id,
+                            "上一回合结果未知：请先发送 /discard 再继续",
+                            Some(trigger),
+                        )
+                        .await?;
+                    } else if outcome.queued {
+                        reply(
+                            bot,
+                            chat_id,
+                            &format!("当前无法插话，已排队（第 {} 位）", outcome.position),
+                            Some(trigger),
+                        )
+                        .await?;
+                    } else {
+                        reply(
+                            bot,
+                            chat_id,
+                            "当前没有运行中的回合，已作为普通消息发送。",
+                            Some(trigger),
+                        )
+                        .await?;
+                    }
+                }
+                Err(err) => {
+                    drop(rx);
+                    reply(bot, chat_id, &format!("插话失败: {err}"), Some(trigger)).await?;
+                }
             }
         }
         "/stop" => {

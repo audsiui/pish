@@ -352,7 +352,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         // Apply queued corrections only at a round boundary: the previous
         // round's assistant/tool group is complete, so a user row cannot split
         // an open tool-call group.
-        if let Err(err) = session.drain_steering(&store).await {
+        if let Err(err) = super::apply_steering(&ctx, &turn_id).await {
             break 'turn (
                 TurnExit::Failed {
                     error: format!("插入纠正失败: {err:#}"),

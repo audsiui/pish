@@ -417,6 +417,96 @@ async fn replace_todos_is_atomic_and_returns_full_list() {
 }
 
 #[tokio::test]
+async fn steer_delivery_closes_admission_atomically() {
+    let dir = std::env::temp_dir().join(format!("pish-store-steer-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = test_paths(&dir);
+    let store = Store::open(&paths).await.unwrap();
+    store
+        .create_session("s1", "Steer", "mock", "system")
+        .await
+        .unwrap();
+    let (admission, _) = store
+        .enqueue_admission(SubmitAdmission {
+            id: "a1",
+            session_id: "s1",
+            submission_id: "sub1",
+            text: "steer text",
+            origin: None,
+            kind: "user",
+            delivery: "steer",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    let queued = store.queued_admissions("s1").await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].delivery, "steer");
+    let recovery = store.recover_turn_runtime().await.unwrap();
+    assert_eq!(recovery.queued.len(), 1);
+    assert_eq!(recovery.queued[0].id, "a1");
+    assert_eq!(recovery.queued[0].delivery, "steer");
+    let delivered = store
+        .deliver_steer_message(
+            "m1",
+            Some("cp1"),
+            &admission.id,
+            "s1",
+            "turn-1",
+            NewMessage {
+                role: "user",
+                content: "[Steering instruction]\nsteer text",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            MessageMeta {
+                finish_reason: Some("steer".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("delivery succeeds");
+    assert!(delivered.0.is_some(), "checkpoint row is returned");
+    assert_eq!(delivered.1.content, "[Steering instruction]\nsteer text");
+    let row = store.get_admission(&admission.id).await.unwrap().unwrap();
+    assert_eq!(row.status, "completed");
+    assert_eq!(row.exit_reason.as_deref(), Some("steered"));
+    assert_eq!(row.turn_id.as_deref(), Some("turn-1"));
+    assert_eq!(row.delivery, "steer");
+    let messages = store.load_messages("s1").await.unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].content, "[Steering checkpoint]");
+    assert_eq!(messages[1].id, "m1");
+    // A duplicate delivery cannot insert a second message once the admission
+    // is already closed.
+    let duplicate = store
+        .deliver_steer_message(
+            "m2",
+            None,
+            &admission.id,
+            "s1",
+            "turn-1",
+            NewMessage {
+                role: "user",
+                content: "duplicate",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+    assert!(duplicate.is_none());
+    assert_eq!(store.load_messages("s1").await.unwrap().len(), 2);
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn clear_interrupted_clears_the_marker() {
     let dir = std::env::temp_dir().join(format!("pish-store-clear-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -434,6 +524,7 @@ async fn clear_interrupted_clears_the_marker() {
             text: "hello",
             origin: None,
             kind: "user",
+            delivery: "queue",
             images_json: "[]",
             files_json: None,
         })
@@ -518,6 +609,7 @@ async fn fts_usage_and_recovery() {
             text: "hello",
             origin: None,
             kind: "user",
+            delivery: "queue",
             images_json: "[]",
             files_json: None,
         })
@@ -564,6 +656,7 @@ async fn admission_queue_is_idempotent_and_survives_recovery() {
         text,
         origin: None,
         kind: "user",
+        delivery: "queue",
         images_json: "[]",
         files_json: None,
     };
@@ -960,6 +1053,7 @@ async fn concurrent_admissions_and_leases_do_not_surface_busy_snapshot() {
                     text: "one",
                     origin: None,
                     kind: "user",
+                    delivery: "queue",
                     images_json: "[]",
                     files_json: None,
                 })
@@ -974,6 +1068,7 @@ async fn concurrent_admissions_and_leases_do_not_surface_busy_snapshot() {
                     text: "two",
                     origin: None,
                     kind: "user",
+                    delivery: "queue",
                     images_json: "[]",
                     files_json: None,
                 })

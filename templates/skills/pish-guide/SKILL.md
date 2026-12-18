@@ -25,6 +25,8 @@ pish 是单 daemon + 运维 CLI + Telegram/WebUI 的个人 AI agent。日常对�
 
 会话管理：Telegram 用 `/new`、`/resume`，WebUI 在侧栏新建和切换；历史检索与会话删除交给 AI（`session_search` / `session_delete` 工具）。定时任务由 AI 用 `cronjob_manage` 创建、暂停、查询或删除，WebUI 也提供定时任务面板；CLI 和 Telegram 都没有 `/cron`、`/history`、`/search`、`/read`、`/delete` 命令。
 
+插话与排队：回合运行中，WebUI 默认发送插话（输入框旁可切换为排队，`Ctrl/Cmd+Enter` 临时使用另一种方式）；Telegram 用 `/steer <text>` 插话，普通消息仍进入队列。插话不会打断正在进行的模型请求或工具，而是在当前步骤结束后的下一个安全边界生效；子代理结果和后台终端任务完成通知在父会话运行中也会作为插话送入。步数预算用尽时未生效的插话会转为下一回合执行。
+
 记忆和技能由 AI 通过 `memory`、`memory_manage`、`memory_search`、`memory_view`、`memory_list`、`skill_manage` 等工具管理；Telegram 没有 `/memory` 和 `/learn` 命令。记忆库通过 `memory_search` / `memory_list` / `memory_view` 按需检索；`memory.recall_interval` 大于 0 且会话启用 memory 工具集时，普通用户回合会额外自动召回相关条目（首次非寒暄消息查询，之后每 N 轮刷新并在中间复用缓存；记忆库写入或向量补全后会立即刷新；重排分数低于 `memory.recall_min_rerank_score` 的不注入），cron、子代理、后台通知和寒暄/确认消息不自动查。用户明确说“记住这件事”“忘掉那条”或“把这套流程存成技能”时，AI 会在当前回合完成对应操作。后台 self-review 受 `review.enabled` 控制，按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 触发，不替代当前回合操作。
 
 安装和更新位置：

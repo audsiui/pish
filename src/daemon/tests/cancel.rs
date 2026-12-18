@@ -1144,6 +1144,7 @@ async fn restored_queue_restore_wiring_sends_final_answer() {
             text: "restored prompt",
             origin: Some("telegram:42"),
             kind: "user",
+            delivery: "queue",
             images_json: "[]",
             files_json: None,
         })
@@ -1392,6 +1393,114 @@ async fn queue_cancel_restores_on_db_race() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_fallback_records_queue_delivery_and_duplicate_reports_queue() {
+    let (state, session) = test_app(0).await;
+    assert!(session.begin_compaction());
+    let (events, _rx) = turn_events();
+    let outcome = submit_turn_with_delivery(
+        state.clone(),
+        session.clone(),
+        TurnInput::text("fallback"),
+        CancellationToken::new(),
+        events,
+        PromptKind::User,
+        QueuePlacement::Back,
+        Some("sub-fallback".to_string()),
+        crate::session::DeliveryMode::Steer,
+    )
+    .await
+    .unwrap();
+    assert!(!outcome.steered);
+    assert!(outcome.queued);
+    let row = state
+        .sessions
+        .store()
+        .get_admission(&outcome.admission_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.delivery, "queue");
+    let (events, _rx) = turn_events();
+    let duplicate = submit_turn_with_delivery(
+        state.clone(),
+        session.clone(),
+        TurnInput::text("fallback"),
+        CancellationToken::new(),
+        events,
+        PromptKind::User,
+        QueuePlacement::Back,
+        Some("sub-fallback".to_string()),
+        crate::session::DeliveryMode::Steer,
+    )
+    .await
+    .unwrap();
+    assert!(!duplicate.steered);
+    assert!(duplicate.queued);
+    session.clear_queue();
+    session.finish_compaction();
+    state.sessions.delete(&session.id).await.unwrap();
+    let _ = std::fs::remove_dir_all(state.paths.home.clone());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notice_steer_delivers_at_safe_boundary() {
+    let (state, session) = test_app(0).await;
+    let (block_events, _block_rx) = turn_events();
+    assert!(matches!(
+        session
+            .begin_or_enqueue(
+                queued_prompt("blocker", &block_events),
+                QueuePlacement::Back,
+                32
+            )
+            .unwrap(),
+        StartOutcome::Started(_)
+    ));
+    session.push_notice(SessionNotice {
+        session_id: session.id.clone(),
+        origin: None,
+        text: "[IMPORTANT: background done]".to_string(),
+        delivery_id: None,
+    });
+    let _ = start_notice_turn(state.clone(), session.clone()).await;
+    let steers = session.steer_snapshot();
+    assert_eq!(steers.len(), 1);
+    let admission_id = steers[0].admission_id.clone();
+    let drained = session
+        .drain_steering(state.sessions.store(), &state.paths, "turn-1")
+        .await
+        .unwrap();
+    assert_eq!(drained.len(), 1);
+    assert!(drained[0].notice);
+    let messages = session.messages_snapshot();
+    let last = messages.last().expect("notice row inserted");
+    assert_eq!(last.role, "user");
+    assert_eq!(last.finish_reason.as_deref(), Some("notice"));
+    assert!(last.content.contains("background done"));
+    assert!(session.steer_snapshot().is_empty());
+    let admission = state
+        .sessions
+        .store()
+        .get_admission(&admission_id)
+        .await
+        .unwrap()
+        .expect("notice admission exists");
+    assert_eq!(admission.status, "completed");
+    assert_eq!(admission.exit_reason.as_deref(), Some("steered"));
+    assert_eq!(admission.delivery, "steer");
+    let queued = state
+        .sessions
+        .store()
+        .queued_admissions(&session.id)
+        .await
+        .unwrap();
+    assert!(queued.iter().all(|row| row.kind != "notice"));
+    session.finish_turn();
+    state.sessions.delete(&session.id).await.unwrap();
+    let _ = std::fs::remove_dir_all(state.paths.home.clone());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn notice_preempts_user_queue() {
     let (state, session) = test_app(0).await;
     let (block_events, _block_rx) = turn_events();
@@ -1425,10 +1534,12 @@ async fn notice_preempts_user_queue() {
         delivery_id: None,
     });
     let _ = start_notice_turn(state.clone(), session.clone()).await;
+    let steers = session.steer_snapshot();
+    assert_eq!(steers.len(), 1, "{steers:?}");
+    assert_eq!(steers[0].kind, "notice");
     let items = session.queue_snapshot();
-    assert_eq!(items.len(), 2, "{items:?}");
-    assert_eq!(items[0].kind, "notice");
-    assert_eq!(items[1].kind, "user");
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].kind, "user");
     drain_to_idle(&session).await;
     state.sessions.delete(&session.id).await.unwrap();
     let _ = std::fs::remove_dir_all(state.paths.home.clone());
@@ -1488,6 +1599,7 @@ fn queued_prompt(text: &str, events: &TurnEvents) -> crate::session::QueuedPromp
         created_at: chrono::Utc::now().to_rfc3339(),
         cancel: CancellationToken::new(),
         events: events.clone(),
+        from_steer: false,
     }
 }
 

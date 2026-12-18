@@ -223,6 +223,7 @@ async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) ->
         created_at: crate::store::now(),
         cancel: seed.cancel.clone(),
         events: events.clone(),
+        from_steer: false,
     };
     let outcome = match seed.child.begin_or_enqueue(prompt, QueuePlacement::Back, 1) {
         Ok(StartOutcome::Started(prompt)) => {
