@@ -17,6 +17,54 @@ pub struct ImageData {
     pub data: Vec<u8>,
 }
 
+/// Bounded tool result excerpt carried by WebUI snapshots and live events.
+/// Full outputs remain in the transcript; this keeps payloads predictable.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutput {
+    pub text: String,
+    pub truncated: bool,
+    pub total_chars: u64,
+}
+
+pub const TOOL_OUTPUT_MAX_CHARS: usize = 4000;
+
+/// Normalizes line endings and control characters, then keeps the leading
+/// [`TOOL_OUTPUT_MAX_CHARS`] characters for display. Returns `None` when the
+/// result has no visible text.
+pub fn tool_output_preview(content: &str) -> Option<ToolOutput> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let total_chars = normalized.chars().count() as u64;
+    let mut text = String::new();
+    let mut truncated = false;
+    for (index, ch) in normalized.chars().enumerate() {
+        if index >= TOOL_OUTPUT_MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        if ch == '\n' || ch == '\t' {
+            text.push(ch);
+        } else if ch.is_control() {
+            text.push(' ');
+        } else {
+            text.push(ch);
+        }
+    }
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(ToolOutput {
+        text,
+        truncated,
+        total_chars,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnInput {
     pub text: String,
@@ -90,6 +138,7 @@ pub enum TurnEvent {
         status: String,
         duration_ms: u64,
         preview: String,
+        output: Option<ToolOutput>,
         image: Option<StoredImage>,
     },
     /// The agent is blocked on a user answer. Surfaces render this as a

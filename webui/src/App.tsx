@@ -193,7 +193,10 @@ function lastMessageSignature(messages: ChatMessage[]): string {
     for (const part of last.parts) {
       if ('text' in part) size += part.text.length;
       else if (part.kind === 'tool') {
-        size += part.arguments.length + (part.attachments?.length ?? 0);
+        size +=
+          part.arguments.length +
+          (part.attachments?.length ?? 0) +
+          (part.output?.text.length ?? 0);
       } else if (part.kind === 'clarify') {
         size += (part.detail?.length ?? 0) + part.question.length;
       }

@@ -2457,6 +2457,7 @@ async fn run_turn_bridge(
                 status,
                 duration_ms,
                 preview: _,
+                output,
                 image,
             } if started && name != "clarify" => {
                 let message_id = assistant_message_id
@@ -2489,6 +2490,7 @@ async fn run_turn_bridge(
                             status,
                             duration_ms,
                             attachments,
+                            output,
                         },
                     )
                     .await;

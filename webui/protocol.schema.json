@@ -626,6 +626,16 @@
             "name": {
               "type": "string"
             },
+            "output": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ToolOutput"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "status": {
               "$ref": "#/$defs/ToolStatus"
             },
@@ -1234,6 +1244,16 @@
             },
             "name": {
               "type": "string"
+            },
+            "output": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ToolOutput"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "status": {
               "$ref": "#/$defs/ToolStatus"
@@ -4502,6 +4522,28 @@
         "id",
         "content",
         "status"
+      ]
+    },
+    "ToolOutput": {
+      "description": "Bounded tool result excerpt carried by WebUI snapshots and live events.\nFull outputs remain in the transcript; this keeps payloads predictable.",
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "totalChars": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "truncated",
+        "totalChars"
       ]
     },
     "ToolStatus": {

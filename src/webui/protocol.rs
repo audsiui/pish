@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::reasoning::ReasoningLevel;
+use crate::turn::ToolOutput;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Client capability: decode binary WebSocket frames carrying gzip-compressed JSON.
@@ -120,6 +121,8 @@ pub enum AssistantPart {
         total: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<ToolOutput>,
     },
     Notice {
         tone: NoticeTone,
@@ -342,6 +345,8 @@ pub enum ConversationEvent {
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<ToolOutput>,
     },
     ClarifyRequested {
         message_id: String,

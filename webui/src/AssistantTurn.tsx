@@ -11,6 +11,7 @@ import {
   Input,
   Radio,
   Spin,
+  Tabs,
   Tag,
   Typography,
   theme,
@@ -111,9 +112,38 @@ const ReasoningBlock = memo(function ReasoningBlock({ part }: { part: ReasoningP
   );
 });
 
+const TOOL_OUTPUT_MAX_CHARS = 4000;
+
+const ToolOutputBox = memo(function ToolOutputBox({
+  output,
+  status,
+}: {
+  output: NonNullable<ToolPart['output']>;
+  status: ToolPart['status'];
+}) {
+  return (
+    <div className={`tool-output-box${status === 'error' ? ' is-error' : ''}`}>
+      <pre className="tool-output-code" tabIndex={0}>
+        {output.text}
+      </pre>
+      {output.truncated && (
+        <div className="tool-output-footer">
+          输出过长，仅显示前 {TOOL_OUTPUT_MAX_CHARS.toLocaleString()} 字符（共{' '}
+          {output.totalChars.toLocaleString()} 字符）
+        </div>
+      )}
+    </div>
+  );
+});
+
 const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
   const { token } = theme.useToken();
+  const { message: toast } = AntdApp.useApp();
   const [open, setOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<'input' | 'output'>(() =>
+    (part.arguments ?? '').trim().length > 0 ? 'input' : 'output',
+  );
+  const [copied, setCopied] = useState(false);
   const meta = TOOL_META[part.name] ?? { label: part.name, icon: <ThunderboltOutlined /> };
   const statusIcon =
     part.status === 'running' ? (
@@ -128,6 +158,46 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
   const hasInput = argumentsText.trim().length > 0;
   const attachments = part.attachments ?? [];
   const hasAttachments = attachments.length > 0;
+  const output = part.output && part.output.text.length > 0 ? part.output : undefined;
+  const hasOutput = Boolean(output);
+  const hasOutputTab = hasOutput || hasAttachments;
+  const effectiveTab: 'input' | 'output' =
+    hasInput && hasOutputTab ? activeTab : hasInput ? 'input' : 'output';
+
+  const copyOutput = async () => {
+    if (!output) return;
+    try {
+      await navigator.clipboard.writeText(output.text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      toast.error('复制失败，请手动选择内容复制');
+    }
+  };
+
+  const outputExtras = output ? (
+    <Flex align="center" gap={4}>
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        {output.totalChars.toLocaleString()} 字符
+      </Typography.Text>
+      <Button
+        type="text"
+        size="small"
+        className="tool-output-copy"
+        icon={copied ? <CheckCircleFilled /> : <CopyOutlined />}
+        onClick={() => void copyOutput()}
+      >
+        {copied ? '已复制' : '复制'}
+      </Button>
+    </Flex>
+  ) : null;
+
+  const outputPane = (
+    <div className="tool-output-pane">
+      {output && <ToolOutputBox output={output} status={part.status} />}
+      {hasAttachments && <AttachmentGrid attachments={attachments} />}
+    </div>
+  );
 
   const header = (
     <Flex align="center" gap={8} style={{ minWidth: 0 }}>
@@ -162,7 +232,7 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
     </Flex>
   );
 
-  if (!hasInput && !hasAttachments) {
+  if (!hasInput && !hasOutputTab) {
     return (
       <Card
         size="small"
@@ -171,6 +241,55 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
       >
         {header}
       </Card>
+    );
+  }
+
+  let body: ReactNode;
+  if (hasInput && hasOutputTab) {
+    const outputLabel = (
+      <span className="tool-tab-label">
+        输出
+        {part.status === 'error' && <span className="tool-tab-flag is-error">失败</span>}
+        {output?.truncated && <span className="tool-tab-flag">已截断</span>}
+      </span>
+    );
+    body = (
+      <Tabs
+        size="small"
+        className="tool-detail-tabs"
+        activeKey={effectiveTab}
+        onChange={(key) => setActiveTab(key === 'output' ? 'output' : 'input')}
+        tabBarExtraContent={effectiveTab === 'output' ? outputExtras : null}
+        items={[
+          {
+            key: 'input',
+            label: '输入',
+            children: (
+              <ToolInputCard name={part.name} argumentsText={argumentsText} />
+            ),
+          },
+          {
+            key: 'output',
+            label: outputLabel,
+            children: outputPane,
+          },
+        ]}
+      />
+    );
+  } else if (hasInput) {
+    body = <ToolInputCard name={part.name} argumentsText={argumentsText} />;
+  } else {
+    body = (
+      <div className="tool-output-pane">
+        <div className="tool-output-header">
+          <span className="tool-input-section-label">
+            输出{part.status === 'error' ? '（失败）' : ''}
+          </span>
+          {outputExtras}
+        </div>
+        {output && <ToolOutputBox output={output} status={part.status} />}
+        {hasAttachments && <AttachmentGrid attachments={attachments} />}
+      </div>
     );
   }
 
@@ -193,12 +312,7 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
         {
           key: 'input',
           label: header,
-          children: (
-            <Flex vertical gap={8}>
-              {hasInput && <ToolInputCard name={part.name} argumentsText={argumentsText} />}
-              {hasAttachments && <AttachmentGrid attachments={attachments} />}
-            </Flex>
-          ),
+          children: body,
         },
       ]}
     />

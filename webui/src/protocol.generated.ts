@@ -25,6 +25,7 @@ export type AssistantPart =
       index: number;
       kind: "tool";
       name: string;
+      output?: ToolOutput | null;
       status: ToolStatus;
       total: number;
     }
@@ -97,6 +98,7 @@ export type ConversationEvent =
       durationMs: number;
       messageId: string;
       name: string;
+      output?: ToolOutput | null;
       status: ToolStatus;
       type: "tool_completed";
     }
@@ -295,6 +297,15 @@ export interface AttachmentInfo {
   size: number;
   url: string;
   width?: number | null;
+}
+/**
+ * Bounded tool result excerpt carried by WebUI snapshots and live events.
+ * Full outputs remain in the transcript; this keeps payloads predictable.
+ */
+export interface ToolOutput {
+  text: string;
+  totalChars: number;
+  truncated: boolean;
 }
 export interface ClarifyChoiceInfo {
   description?: string | null;

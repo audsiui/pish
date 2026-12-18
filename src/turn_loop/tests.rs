@@ -1164,6 +1164,18 @@ async fn tool_batch_parallel_segment_keeps_order() {
         .filter(|event| matches!(event, TurnEvent::ToolCompleted { .. }))
         .count();
     assert_eq!((started, completed), (3, 3), "{events:?}");
+    for event in &events {
+        if let TurnEvent::ToolCompleted {
+            call_id, output, ..
+        } = event
+        {
+            let output = output
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing output for {call_id}"));
+            assert!(!output.text.trim().is_empty(), "{call_id}");
+            assert!(!output.truncated, "{call_id}");
+        }
+    }
     // Both parallel reads start before either completes.
     assert!(
         matches!(&events[0], TurnEvent::ToolStarted { call_id, .. } if call_id == "call-a")

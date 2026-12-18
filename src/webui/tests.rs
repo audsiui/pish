@@ -14,6 +14,7 @@ use crate::paths::PishPaths;
 use crate::process::ProcessRegistry;
 use crate::session::SessionManager;
 use crate::store::{MessageMeta, MessageRow, NewTodo, Store};
+use crate::turn::{TOOL_OUTPUT_MAX_CHARS, ToolOutput, tool_output_preview};
 use crate::update::UpdateInfo;
 use crate::webui::auth::{self, AuthState};
 use crate::webui::gateway;
@@ -327,6 +328,11 @@ async fn hub_keeps_tool_attachments_on_live_tool_part() {
         width: Some(8),
         height: Some(8),
     };
+    let output = ToolOutput {
+        text: "image metadata".to_string(),
+        truncated: false,
+        total_chars: 14,
+    };
     hub.publish_event(
         id,
         ConversationEvent::ToolCompleted {
@@ -336,15 +342,38 @@ async fn hub_keeps_tool_attachments_on_live_tool_part() {
             status: ToolStatus::Ok,
             duration_ms: 5,
             attachments: vec![attachment.clone()],
+            output: Some(output.clone()),
         },
     )
     .await;
     let live = hub.live(id).expect("live conversation");
-    let AssistantPart::Tool { attachments, .. } = &live.assistant.parts[0] else {
+    let AssistantPart::Tool {
+        attachments,
+        output: part_output,
+        ..
+    } = &live.assistant.parts[0]
+    else {
         panic!("expected tool part");
     };
     assert_eq!(attachments.len(), 1);
     assert_eq!(attachments[0].url, attachment.url);
+    assert_eq!(part_output.as_ref(), Some(&output));
+}
+
+#[test]
+fn tool_output_preview_truncates_preserves_newlines_and_skips_blank() {
+    assert!(tool_output_preview(" \n\t ").is_none());
+    let content = format!("第一行\r\n{}\tend", "x".repeat(TOOL_OUTPUT_MAX_CHARS + 100));
+    let normalized = content.replace("\r\n", "\n");
+    let output = tool_output_preview(&content).expect("truncated output");
+    assert!(output.truncated);
+    assert!(output.text.starts_with("第一行\nxx"));
+    assert_eq!(output.text.chars().count(), TOOL_OUTPUT_MAX_CHARS);
+    assert_eq!(output.total_chars, normalized.chars().count() as u64);
+    let control = tool_output_preview("a\u{0007}b\tc\nd").expect("sanitized output");
+    assert_eq!(control.text, "a b\tc\nd");
+    assert!(!control.truncated);
+    assert_eq!(control.total_chars, 7);
 }
 
 #[test]
@@ -413,6 +442,7 @@ fn history_messages_merge_tool_rows_and_reasoning() {
             status,
             duration_ms,
             arguments,
+            output,
             ..
         } => {
             assert_eq!(call_id, "call-1");
@@ -420,6 +450,10 @@ fn history_messages_merge_tool_rows_and_reasoning() {
             assert_eq!(*status, ToolStatus::Ok);
             assert_eq!(*duration_ms, Some(42));
             assert_eq!(arguments, r#"{"command":"ls -la"}"#);
+            let output = output.as_ref().expect("tool output");
+            assert_eq!(output.text, "repo contents");
+            assert!(!output.truncated);
+            assert_eq!(output.total_chars, 13);
         }
         other => panic!("unexpected tool part: {other:?}"),
     }

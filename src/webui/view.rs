@@ -939,6 +939,7 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                             index: call_index as u32 + 1,
                             total,
                             attachments: Vec::new(),
+                            output: None,
                         });
                     }
                 }
@@ -987,12 +988,14 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                     status: part_status,
                     duration_ms,
                     attachments: part_attachments,
+                    output: part_output,
                     ..
                 }) = message.parts.iter_mut().find(
                     |part| matches!(part, AssistantPart::Tool { call_id: id, .. } if id == call_id),
                 ) {
                     *part_status = status;
                     *duration_ms = row.tool_duration_ms.map(|value| value.max(0) as u64);
+                    *part_output = crate::turn::tool_output_preview(&row.content);
                     if let Some(attachment) = tool_image_info(&row.session_id, row, &image_lookup) {
                         *part_attachments = vec![attachment];
                     }

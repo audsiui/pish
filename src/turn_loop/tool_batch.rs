@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::store::MessageMeta;
 use crate::tools::{self, ToolRuntime};
-use crate::turn::{TurnEvent, TurnEvents};
+use crate::turn::{TurnEvent, TurnEvents, tool_output_preview};
 
 use super::validation::ValidCall;
 
@@ -321,6 +321,7 @@ fn send_completed(events: &TurnEvents, turn_id: &str, record: &ToolResultRecord)
         status: record.status.as_str().to_string(),
         duration_ms: record.duration_ms,
         preview: preview(&record.content),
+        output: tool_output_preview(&record.content),
         image,
     });
 }

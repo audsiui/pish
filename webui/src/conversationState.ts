@@ -133,6 +133,7 @@ export function applyConversationEvent(
                 attachments: event.attachments?.length
                   ? event.attachments
                   : (part.attachments ?? []),
+                output: event.output ?? part.output,
               }
             : part,
         ),
