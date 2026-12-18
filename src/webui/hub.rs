@@ -85,6 +85,9 @@ pub struct WebuiHub {
     inner: Mutex<HubInner>,
     sender: broadcast::Sender<HubBroadcast>,
     models_cache: Mutex<Option<ModelsCache>>,
+    /// Identifies this daemon run. Event seqs restart from 0 after a restart,
+    /// so clients must present the matching epoch for a delta subscription.
+    epoch: String,
 }
 
 impl WebuiHub {
@@ -94,7 +97,12 @@ impl WebuiHub {
             inner: Mutex::new(HubInner::default()),
             sender,
             models_cache: Mutex::new(None),
+            epoch: uuid::Uuid::new_v4().to_string(),
         }
+    }
+
+    pub fn epoch(&self) -> &str {
+        &self.epoch
     }
 
     fn gate_for(&self, conversation_id: &str) -> Arc<RwLock<()>> {
@@ -129,6 +137,17 @@ impl WebuiHub {
         let mut inner = self.inner.lock().expect("lock poisoned");
         inner.streams.remove(id);
         inner.gates.remove(id);
+    }
+
+    /// Ensure a stream entry exists after the first full snapshot is served so
+    /// a later `sinceSeq: 0` subscription in the same process is accepted as
+    /// valid. After a restart no stream exists and any `sinceSeq` is a gap.
+    pub fn ensure_stream(&self, conversation_id: &str) {
+        let mut inner = self.inner.lock().expect("lock poisoned");
+        inner
+            .streams
+            .entry(conversation_id.to_string())
+            .or_default();
     }
 
     pub fn publish_removed(&self, id: String) {
@@ -213,21 +232,26 @@ impl WebuiHub {
     }
 
     /// Returns `(latest_seq, replay, replay_gap)` for a subscription cursor.
+    /// A missing stream or an epoch from a previous daemon run is always a gap.
     pub fn subscribe_cursor(
         &self,
         conversation_id: &str,
         since_seq: Option<u64>,
+        since_epoch: Option<&str>,
     ) -> (u64, Vec<SequencedEvent>, bool) {
         let mut inner = self.inner.lock().expect("lock poisoned");
         let Some(stream) = inner.streams.get_mut(conversation_id) else {
-            return (0, Vec::new(), false);
+            return (0, Vec::new(), since_seq.is_some());
         };
         let latest = stream.seq;
         let Some(previous) = since_seq else {
             return (latest, Vec::new(), false);
         };
+        if since_epoch != Some(self.epoch.as_str()) {
+            return (latest, Vec::new(), true);
+        }
         if previous >= latest {
-            return (latest, Vec::new(), false);
+            return (latest, Vec::new(), previous > latest);
         }
         let first = stream.ring.front().map(|entry| entry.event.seq);
         let gap = match first {

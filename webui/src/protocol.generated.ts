@@ -437,14 +437,23 @@ export interface ConversationSendResult {
   turnId: string;
 }
 export interface ConversationSubscribeParams {
+  /**
+   * Hub epoch the client's cached cursor belongs to. A mismatch forces a
+   * full snapshot because event seqs restart from 0 on daemon restart.
+   */
+  epoch?: string | null;
   id: string;
   sinceSeq?: number | null;
 }
 export interface ConversationSubscribeResult {
+  /**
+   * Current daemon-run epoch; clients must send it back on delta subscribes.
+   */
+  epoch: string;
   latestSeq: number;
   replay: SequencedEvent[];
   replayGap: boolean;
-  snapshot: ConversationDetail;
+  snapshot?: ConversationDetail | null;
 }
 export interface SequencedEvent {
   event: ConversationEvent;

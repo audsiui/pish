@@ -399,16 +399,21 @@ async fn webui_review_pushes_summary_system_message() {
         .create_with_preset_channel("m", "system".to_string(), None, "webui")
         .await
         .unwrap();
-    let before = harness.state.webui.subscribe_cursor(&session.id, None).0;
+    let before = harness
+        .state
+        .webui
+        .subscribe_cursor(&session.id, None, None)
+        .0;
     let (outcome, _) = harness.run_on_text(session.clone(), "hello").await;
     assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
     tokio::time::timeout(Duration::from_secs(5), session.wait_review_done())
         .await
         .expect("review did not finish");
-    let (_, replay, gap) = harness
-        .state
-        .webui
-        .subscribe_cursor(&session.id, Some(before));
+    let (_, replay, gap) = harness.state.webui.subscribe_cursor(
+        &session.id,
+        Some(before),
+        Some(harness.state.webui.epoch()),
+    );
     assert!(!gap);
     assert!(
         replay.iter().any(|entry| matches!(

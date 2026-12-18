@@ -90,11 +90,18 @@ import type {
   GlobalEvent,
   ReasoningLevel,
 } from './types';
+import {
+  subscribeParamsForCache,
+  type CachedConversation,
+} from './conversationCache';
+import { applyConversationEvent } from './conversationState';
 import { WS_GZIP_CAP, decodeBinaryFrame, supportsCompressedFrames } from './wsFrames';
 
 const PROTOCOL_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 60_000;
 const CONNECT_TIMEOUT_MS = 15_000;
+const WS_DELTA_SUBSCRIBE_CAP = 'ws.delta-subscribe';
+const CONVERSATION_CACHE_LIMIT = 5;
 
 export type GatewayConnectionStatus =
   | 'idle'
@@ -180,6 +187,8 @@ export class GatewayBackend {
   private readonly bufferedEvents = new Map<string, ConversationEvent[]>();
   /** Active server-side conversation subscriptions, id -> last delivered seq. */
   private readonly subscriptions = new Map<string, number>();
+  /** In-memory LRU of conversations the user opened; cleared on page reload. */
+  private readonly conversationCache = new Map<string, CachedConversation>();
   private readonly resyncing = new Set<string>();
   private reconnectAttempts = 0;
   private reconnectTimer: number | null = null;
@@ -218,8 +227,113 @@ export class GatewayBackend {
 
   private notifyAuthLost(): void {
     this.hasConnected = false;
+    this.conversationCache.clear();
     this.setConnectionStatus('disconnected');
     this.authLostHandler?.();
+  }
+
+  private touchCachedConversation(id: string, entry: CachedConversation): void {
+    this.conversationCache.delete(id);
+    this.conversationCache.set(id, entry);
+    while (this.conversationCache.size > CONVERSATION_CACHE_LIMIT) {
+      const oldest = this.conversationCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.conversationCache.delete(oldest);
+    }
+  }
+
+  peekConversation(id: string): ConversationDetail | null {
+    const cached = this.conversationCache.get(id);
+    if (!cached) return null;
+    this.touchCachedConversation(id, cached);
+    return cached.detail;
+  }
+
+  private applyLiveEventToCache(
+    conversationId: string,
+    seq: number,
+    event: ConversationEvent,
+  ): void {
+    const cached = this.conversationCache.get(conversationId);
+    if (!cached || seq <= cached.latestSeq) return;
+    this.touchCachedConversation(conversationId, {
+      detail: applyConversationEvent(cached.detail, event),
+      latestSeq: seq,
+      epoch: cached.epoch,
+    });
+  }
+
+  private updateCachedMeta(meta: ConversationMeta): void {
+    const cached = this.conversationCache.get(meta.id);
+    if (!cached) return;
+    this.touchCachedConversation(meta.id, {
+      detail: { ...cached.detail, meta },
+      latestSeq: cached.latestSeq,
+      epoch: cached.epoch,
+    });
+  }
+
+  private applySubscribeResult(
+    conversationId: string,
+    result: ConversationSubscribeResult,
+    base: CachedConversation | null,
+  ): CachedConversation | null {
+    if (result.snapshot) {
+      const entry: CachedConversation = {
+        detail: result.snapshot,
+        latestSeq: result.latestSeq,
+        epoch: result.epoch,
+      };
+      this.touchCachedConversation(conversationId, entry);
+      return entry;
+    }
+    if (result.replayGap) return null;
+    const current = this.conversationCache.get(conversationId) ?? base;
+    if (!current || current.epoch !== result.epoch) return null;
+    let detail = current.detail;
+    let cursor = current.latestSeq;
+    for (const entry of result.replay) {
+      if (entry.seq <= cursor) continue;
+      detail = applyConversationEvent(detail, entry.event);
+      cursor = entry.seq;
+    }
+    const latestSeq = Math.max(cursor, result.latestSeq);
+    const synced: CachedConversation = {
+      detail,
+      latestSeq,
+      epoch: result.epoch,
+    };
+    this.touchCachedConversation(conversationId, synced);
+    return synced;
+  }
+
+  private async syncConversationSubscription(
+    conversationId: string,
+    options?: { forceSnapshot?: boolean },
+  ): Promise<CachedConversation> {
+    const base = this.conversationCache.get(conversationId) ?? null;
+    const params = subscribeParamsForCache(
+      conversationId,
+      base,
+      options?.forceSnapshot === true,
+    );
+    const result = await this.sendFrame<ConversationSubscribeResult>(
+      'conversation.subscribe',
+      params,
+    );
+    let synced = this.applySubscribeResult(conversationId, result, base);
+    if (!synced) {
+      const fallback = await this.sendFrame<ConversationSubscribeResult>(
+        'conversation.subscribe',
+        { id: conversationId, sinceSeq: null } satisfies ConversationSubscribeParams,
+      );
+      synced = this.applySubscribeResult(conversationId, fallback, null);
+    }
+    if (!synced) {
+      throw new GatewayRequestError('protocol_error', '会话订阅响应缺少快照');
+    }
+    this.subscriptions.set(conversationId, synced.latestSeq);
+    return synced;
   }
 
   async isAuthenticated(): Promise<boolean> {
@@ -244,6 +358,7 @@ export class GatewayBackend {
     if (!response.ok) {
       throw new Error(`登录失败 (${response.status})`);
     }
+    this.conversationCache.clear();
   }
 
   async logout(): Promise<void> {
@@ -256,6 +371,7 @@ export class GatewayBackend {
     this.setConnectionStatus('disconnected');
     this.ws?.close(1000, 'logout');
     this.ws = null;
+    this.conversationCache.clear();
     this.rejectPending(new AuthRequiredError('已退出登录'));
   }
 
@@ -316,7 +432,10 @@ export class GatewayBackend {
             mode: 'operator',
           },
           locale: navigator.language,
-          caps: supportsCompressedFrames() ? [WS_GZIP_CAP] : [],
+          caps: [
+            ...(supportsCompressedFrames() ? [WS_GZIP_CAP] : []),
+            WS_DELTA_SUBSCRIBE_CAP,
+          ],
         };
         void this.sendFrame<HelloOk>('connect', client, CONNECT_TIMEOUT_MS).then(
           (hello) => {
@@ -496,6 +615,7 @@ export class GatewayBackend {
     if (frame.event === 'conversation.upsert') {
       const payload = frame.payload as { conversation?: ConversationMeta } | undefined;
       if (payload?.conversation) {
+        this.updateCachedMeta(payload.conversation);
         this.emitGlobal({ type: 'conversation_upsert', meta: payload.conversation });
       }
       return;
@@ -505,6 +625,7 @@ export class GatewayBackend {
       if (payload?.id) {
         this.subscriptions.delete(payload.id);
         this.bufferedEvents.delete(payload.id);
+        this.conversationCache.delete(payload.id);
         this.emitGlobal({ type: 'conversation_removed', id: payload.id });
       }
       return;
@@ -525,14 +646,14 @@ export class GatewayBackend {
       if (!payload?.conversationId) return;
       const { conversationId, seq, event } = payload;
       const last = this.subscriptions.get(conversationId);
-      if (last !== undefined) {
-        if (seq <= last) return;
-        if (seq > last + 1) {
-          void this.resyncConversation(conversationId);
-          return;
-        }
-        this.subscriptions.set(conversationId, seq);
+      if (last === undefined) return;
+      if (seq <= last) return;
+      if (seq > last + 1) {
+        void this.resyncConversation(conversationId);
+        return;
       }
+      this.subscriptions.set(conversationId, seq);
+      this.applyLiveEventToCache(conversationId, seq, event);
       this.deliverConversationEvent(conversationId, event);
     }
   }
@@ -575,22 +696,16 @@ export class GatewayBackend {
     if (this.resyncing.has(conversationId) || !this.ready) return;
     this.resyncing.add(conversationId);
     try {
-      const sinceSeq = this.subscriptions.get(conversationId);
-      const params: ConversationSubscribeParams = {
-        id: conversationId,
-        sinceSeq: sinceSeq ?? null,
-      };
-      const result = await this.sendFrame<ConversationSubscribeResult>(
-        'conversation.subscribe',
-        params,
-      );
-      this.subscriptions.set(conversationId, result.latestSeq);
+      const synced = await this.syncConversationSubscription(conversationId);
       this.deliverConversationEvent(conversationId, {
         type: 'snapshot',
-        conversation: result.snapshot,
+        conversation: synced.detail,
       });
     } catch (error) {
       if (parseErrorCode(error) === 'not_found') {
+        this.subscriptions.delete(conversationId);
+        this.bufferedEvents.delete(conversationId);
+        this.conversationCache.delete(conversationId);
         this.emitGlobal({ type: 'conversation_removed', id: conversationId });
       }
     } finally {
@@ -601,19 +716,16 @@ export class GatewayBackend {
   private async resubscribeAll(): Promise<void> {
     for (const conversationId of [...this.subscriptions.keys()]) {
       try {
-        const sinceSeq = this.subscriptions.get(conversationId);
-        const result = await this.sendFrame<ConversationSubscribeResult>(
-          'conversation.subscribe',
-          { id: conversationId, sinceSeq: sinceSeq ?? null } satisfies ConversationSubscribeParams,
-        );
-        this.subscriptions.set(conversationId, result.latestSeq);
+        const synced = await this.syncConversationSubscription(conversationId);
         this.deliverConversationEvent(conversationId, {
           type: 'snapshot',
-          conversation: result.snapshot,
+          conversation: synced.detail,
         });
       } catch (error) {
         if (parseErrorCode(error) === 'not_found') {
           this.subscriptions.delete(conversationId);
+          this.bufferedEvents.delete(conversationId);
+          this.conversationCache.delete(conversationId);
           this.emitGlobal({ type: 'conversation_removed', id: conversationId });
         }
       }
@@ -691,6 +803,7 @@ export class GatewayBackend {
 
   async deleteConversation(id: string): Promise<void> {
     await this.request<OkResult>('conversations.delete', { id } satisfies ConversationIdParams);
+    this.conversationCache.delete(id);
   }
 
   async renameConversation(id: string, title: string): Promise<ConversationMeta> {
@@ -704,12 +817,31 @@ export class GatewayBackend {
   async getConversation(id: string): Promise<ConversationDetail> {
     await this.connect();
     this.bufferedEvents.delete(id);
-    const result = await this.sendFrame<ConversationSubscribeResult>(
-      'conversation.subscribe',
-      { id, sinceSeq: null } satisfies ConversationSubscribeParams,
-    );
-    this.subscriptions.set(id, result.latestSeq);
-    return result.snapshot;
+    try {
+      const synced = await this.syncConversationSubscription(id);
+      return synced.detail;
+    } catch (error) {
+      if (parseErrorCode(error) === 'not_found') {
+        this.conversationCache.delete(id);
+      }
+      throw error;
+    }
+  }
+
+  /** Replace a cached conversation with a fresh snapshot carrying persisted ids. */
+  async refreshConversationSnapshot(id: string): Promise<ConversationDetail> {
+    await this.connect();
+    try {
+      const synced = await this.syncConversationSubscription(id, {
+        forceSnapshot: true,
+      });
+      return synced.detail;
+    } catch (error) {
+      if (parseErrorCode(error) === 'not_found') {
+        this.conversationCache.delete(id);
+      }
+      throw error;
+    }
   }
 
   async listSkills(): Promise<SkillInfo[]> {
@@ -722,6 +854,7 @@ export class GatewayBackend {
       id,
       model,
     } satisfies ConversationModelSetParams);
+    this.updateCachedMeta(result.conversation);
     return result.conversation;
   }
 
@@ -730,6 +863,14 @@ export class GatewayBackend {
       'conversation.reasoning.set',
       { id, reasoning } satisfies ConversationReasoningSetParams,
     );
+    const cached = this.conversationCache.get(id);
+    if (cached) {
+      this.touchCachedConversation(id, {
+        detail: { ...cached.detail, settings: result.settings },
+        latestSeq: cached.latestSeq,
+        epoch: cached.epoch,
+      });
+    }
     return result.settings;
   }
 

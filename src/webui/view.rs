@@ -552,6 +552,20 @@ pub async fn conversation_detail(
     })
 }
 
+/// Lightweight existence check for a WebUI conversation: does not load
+/// history or resume the session.
+pub async fn webui_conversation_exists(state: &AppState, id: &str) -> Result<bool> {
+    if let Some(session) = state.sessions.peek_cached(id) {
+        let info = session.info();
+        return Ok(info.channel == "webui" && info.kind != "cron");
+    }
+    let store = state.sessions.store();
+    let Some(row) = store.get_session(id).await? else {
+        return Ok(false);
+    };
+    Ok(row.channel == "webui" && row.kind != "cron")
+}
+
 /// Load a single conversation detail without resuming the full session when
 /// it is not cached. Viewing a long conversation must only read the latest
 /// page from SQLite, not hydrate its complete transcript into memory.

@@ -81,6 +81,7 @@ import {
   UiSkeleton,
 } from './UiState';
 import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
+import { findFocusMessage, hasTemporaryMessages } from './conversationCache';
 import { applyConversationEvent } from './conversationState';
 import { GatewayBackend, type GatewayConnectionStatus } from './gatewayBackend';
 import { LoginView } from './LoginView';
@@ -479,6 +480,7 @@ interface PendingFocus {
   messageId: string;
   snippet: string;
   tries: number;
+  snapshotTried: boolean;
 }
 
 interface NotificationOverlay {
@@ -640,6 +642,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     message: string;
   } | null>(null);
   const [detailRetryToken, setDetailRetryToken] = useState(0);
+  const [syncedDetailId, setSyncedDetailId] = useState<string | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<GatewayConnectionStatus>(() =>
     backend.getConnectionStatus(),
   );
@@ -947,7 +950,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setStagedAttachments([]);
         setUploading(0);
         setPendingFocus(null);
-        setDetail(null);
+        setDetail(backend.peekConversation(sessionId));
         setActiveId(sessionId);
       }
     }
@@ -1157,6 +1160,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     let unsubscribe: () => void = () => undefined;
     void (async () => {
       try {
+        const cached = backend.peekConversation(conversationId);
+        if (cached) {
+          setDetail((prev) =>
+            prev && prev.meta.id === conversationId ? prev : cached,
+          );
+          setDetailError(null);
+        }
         const loaded = await backend.getConversation(conversationId);
         if (disposed) {
           backend.releaseConversation(conversationId);
@@ -1170,9 +1180,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             prev && prev.meta.id === conversationId ? applyConversationEvent(prev, event) : prev,
           );
         });
+        setSyncedDetailId(conversationId);
       } catch (error) {
         if (!disposed) {
           setDetail(null);
+          setSyncedDetailId(null);
           setDetailError({
             conversationId,
             message: isNotFoundError(error)
@@ -1294,16 +1306,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       authState !== 'ready' ||
       !pendingFocus ||
       !detail ||
-      detail.meta.id !== pendingFocus.sessionId
+      detail.meta.id !== pendingFocus.sessionId ||
+      syncedDetailId !== pendingFocus.sessionId
     ) {
       return;
     }
-    const { sessionId, messageId, snippet, tries } = pendingFocus;
-    const targetMessage = detail.messages.find(
-      (item) =>
-        item.id === messageId ||
-        (item.role === 'assistant' && (item.sourceIds ?? []).includes(messageId)),
-    );
+    const { sessionId, messageId, snippet, tries, snapshotTried } = pendingFocus;
+    const targetMessage = findFocusMessage(detail.messages, messageId);
     if (targetMessage) {
       const targetId = targetMessage.id;
       queueMicrotask(() => setPendingFocus(null));
@@ -1316,6 +1325,27 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         element.classList.add('search-hit-flash');
         window.setTimeout(() => element.classList.remove('search-hit-flash'), 2200);
       }, 80);
+      return;
+    }
+    if (!snapshotTried && hasTemporaryMessages(detail)) {
+      if (focusLoadingRef.current) return;
+      focusLoadingRef.current = true;
+      void (async () => {
+        try {
+          const loaded = await backend.refreshConversationSnapshot(sessionId);
+          setDetail((prev) => (prev && prev.meta.id === sessionId ? loaded : prev));
+          setPendingFocus((prev) =>
+            prev && prev.sessionId === sessionId && prev.messageId === messageId
+              ? { ...prev, snapshotTried: true }
+              : prev,
+          );
+        } catch (error) {
+          message.error(errorText(error));
+          setPendingFocus(null);
+        } finally {
+          focusLoadingRef.current = false;
+        }
+      })();
       return;
     }
     if (
@@ -1360,7 +1390,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setPendingFocus(null);
       });
     }
-  }, [authState, detail, pendingFocus, message]);
+  }, [authState, detail, pendingFocus, message, syncedDetailId]);
 
   const bubbleRole = useMemo<NonNullable<BubbleListProps['role']>>(
     () => ({
@@ -1398,6 +1428,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     setView('chat');
     setDetail(null);
     setDetailError(null);
+    setSyncedDetailId(null);
     setConversations([]);
     setConversationsHasMore(false);
     setNotifications([]);
@@ -1451,7 +1482,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setUploading(0);
       setPendingFocus(null);
       setSettingsOpen(false);
-      setDetail(null);
+      setDetail(backend.peekConversation(id));
       setActiveId(id);
     };
     confirmDiscard(() =>
@@ -1499,6 +1530,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         messageId: hit.messageId,
         snippet: hit.snippet,
         tries: 0,
+        snapshotTried: false,
       });
       setSidebarOpen(false);
       setView('chat');
@@ -1513,8 +1545,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setStagedAttachments([]);
         setUploading(0);
         setSettingsOpen(false);
-        setDetail(null);
+        setDetail(backend.peekConversation(hit.sessionId));
         setDetailError(null);
+        setSyncedDetailId(null);
         setActiveId(hit.sessionId);
       }
     };
@@ -1548,7 +1581,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             setStagedAttachments([]);
             setUploading(0);
             setPendingFocus(null);
-            setDetail(null);
+            setDetail(next ? backend.peekConversation(next.id) : null);
             setActiveId(next?.id ?? null);
           }
           message.success('会话已删除');

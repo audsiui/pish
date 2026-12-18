@@ -10,6 +10,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Client capability: decode binary WebSocket frames carrying gzip-compressed JSON.
 /// Such a frame starts with [`WS_BINARY_GZIP_TAG`] followed by gzip bytes.
 pub const CAP_WS_GZIP: &str = "ws.gzip";
+/// Client capability: `conversation.subscribe` may omit `snapshot` when the
+/// supplied `sinceSeq` is valid and replay covers every missed event.
+pub const CAP_WS_DELTA_SUBSCRIBE: &str = "ws.delta-subscribe";
 /// Encoding tag byte at the start of a gzip-compressed JSON binary frame.
 pub const WS_BINARY_GZIP_TAG: u8 = 0x01;
 
@@ -591,15 +594,22 @@ pub struct ConversationSubscribeParams {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_seq: Option<u64>,
+    /// Hub epoch the client's cached cursor belongs to. A mismatch forces a
+    /// full snapshot because event seqs restart from 0 on daemon restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSubscribeResult {
-    pub snapshot: ConversationDetail,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<ConversationDetail>,
     pub latest_seq: u64,
     pub replay: Vec<SequencedEvent>,
     pub replay_gap: bool,
+    /// Current daemon-run epoch; clients must send it back on delta subscribes.
+    pub epoch: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

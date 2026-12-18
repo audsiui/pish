@@ -24,7 +24,7 @@ use crate::store::{SearchOptions, SearchSort};
 use crate::turn::{TurnEvent, TurnInput};
 use crate::webui::hub::HubBroadcast;
 use crate::webui::protocol::{
-    BackgroundProcessInfo, CAP_WS_GZIP, ClarifyReason, ConnectParams,
+    BackgroundProcessInfo, CAP_WS_DELTA_SUBSCRIBE, CAP_WS_GZIP, ClarifyReason, ConnectParams,
     ConversationClarifyAnswerParams, ConversationCompactResult, ConversationDiscardResult,
     ConversationEvent, ConversationGetResult, ConversationHistoryParams, ConversationHistoryResult,
     ConversationIdParams, ConversationInterruptResult, ConversationModelSetParams,
@@ -152,6 +152,8 @@ const EVENTS: &[&str] = &[
 pub(crate) struct ConnState {
     /// conversation id -> highest event seq already delivered.
     subscriptions: HashMap<String, u64>,
+    /// Client declared it understands delta-only `conversation.subscribe` replies.
+    delta_subscribe: bool,
 }
 
 pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
@@ -189,7 +191,10 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                                 let RequestFrame { id, method, params, .. } = frame;
                                 let params = params.unwrap_or(Value::Null);
                                 if method == "connect" {
-                                    let supports_gzip = connect_supports_gzip(&params);
+                                    let supports_gzip =
+                                        connect_supports_cap(&params, CAP_WS_GZIP);
+                                    let supports_delta =
+                                        connect_supports_cap(&params, CAP_WS_DELTA_SUBSCRIBE);
                                     let result = if connected {
                                         Err(gateway_error("already_connected", "连接已完成握手"))
                                     } else {
@@ -197,6 +202,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                                             Ok(payload) => {
                                                 connected = true;
                                                 compress = supports_gzip;
+                                                conn.delta_subscribe = supports_delta;
                                                 log::info!("WebUI WebSocket 握手成功");
                                                 Ok(payload)
                                             }
@@ -404,11 +410,11 @@ fn compressed_payload(text: &str, compress: bool) -> Option<Vec<u8>> {
     (payload.len() < text.len()).then_some(payload)
 }
 
-fn connect_supports_gzip(params: &Value) -> bool {
+fn connect_supports_cap(params: &Value, capability: &str) -> bool {
     params
         .get("caps")
         .and_then(Value::as_array)
-        .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(CAP_WS_GZIP)))
+        .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(capability)))
 }
 
 fn response_frame(id: String, result: Result<Value, GatewayError>) -> ResponseFrame {
@@ -707,18 +713,35 @@ async fn subscribe_conversation(
     // Block event publication while reading the snapshot and its cursor:
     // every event after this cursor is queued and delivered after the reply.
     let _snapshot = state.webui.begin_snapshot(&params.id).await;
-    let snapshot = view::conversation_detail_by_id(state, &params.id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| not_found(&params.id))?;
     let (latest_seq, replay, replay_gap) =
-        state.webui.subscribe_cursor(&params.id, params.since_seq);
+        state
+            .webui
+            .subscribe_cursor(&params.id, params.since_seq, params.epoch.as_deref());
+    let need_snapshot = !conn.delta_subscribe || params.since_seq.is_none() || replay_gap;
+    let snapshot = if need_snapshot {
+        Some(
+            view::conversation_detail_by_id(state, &params.id)
+                .await
+                .map_err(internal_error)?
+                .ok_or_else(|| not_found(&params.id))?,
+        )
+    } else {
+        if !view::webui_conversation_exists(state, &params.id)
+            .await
+            .map_err(internal_error)?
+        {
+            return Err(not_found(&params.id));
+        }
+        None
+    };
+    state.webui.ensure_stream(&params.id);
     conn.subscriptions.insert(params.id.clone(), latest_seq);
     to_json(ConversationSubscribeResult {
         snapshot,
         latest_seq,
         replay,
         replay_gap,
+        epoch: state.webui.epoch().to_string(),
     })
 }
 
@@ -2652,13 +2675,38 @@ mod tests {
     }
 
     #[test]
-    fn connect_caps_enable_ws_gzip() {
-        assert!(connect_supports_gzip(&json!({ "caps": [CAP_WS_GZIP] })));
-        assert!(connect_supports_gzip(
-            &json!({ "caps": ["other", CAP_WS_GZIP] })
+    fn connect_caps_enable_ws_gzip_and_delta_subscribe() {
+        assert!(connect_supports_cap(
+            &json!({ "caps": [CAP_WS_GZIP] }),
+            CAP_WS_GZIP
         ));
-        assert!(!connect_supports_gzip(&json!({ "caps": [] })));
-        assert!(!connect_supports_gzip(&json!({ "caps": ["other"] })));
-        assert!(!connect_supports_gzip(&json!({})));
+        assert!(connect_supports_cap(
+            &json!({ "caps": ["other", CAP_WS_GZIP] }),
+            CAP_WS_GZIP
+        ));
+        assert!(!connect_supports_cap(&json!({ "caps": [] }), CAP_WS_GZIP));
+        assert!(!connect_supports_cap(
+            &json!({ "caps": ["other"] }),
+            CAP_WS_GZIP
+        ));
+        assert!(!connect_supports_cap(&json!({}), CAP_WS_GZIP));
+
+        assert!(connect_supports_cap(
+            &json!({ "caps": [CAP_WS_DELTA_SUBSCRIBE] }),
+            CAP_WS_DELTA_SUBSCRIBE
+        ));
+        assert!(connect_supports_cap(
+            &json!({ "caps": ["other", CAP_WS_DELTA_SUBSCRIBE] }),
+            CAP_WS_DELTA_SUBSCRIBE
+        ));
+        assert!(!connect_supports_cap(
+            &json!({ "caps": [CAP_WS_GZIP] }),
+            CAP_WS_DELTA_SUBSCRIBE
+        ));
+        assert!(!connect_supports_cap(
+            &json!({ "caps": [CAP_WS_DELTA_SUBSCRIBE] }),
+            CAP_WS_GZIP
+        ));
+        assert!(!connect_supports_cap(&json!({}), CAP_WS_DELTA_SUBSCRIBE));
     }
 }

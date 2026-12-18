@@ -1719,6 +1719,13 @@
     "ConversationSubscribeParams": {
       "type": "object",
       "properties": {
+        "epoch": {
+          "description": "Hub epoch the client's cached cursor belongs to. A mismatch forces a\nfull snapshot because event seqs restart from 0 on daemon restart.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "type": "string"
         },
@@ -1738,6 +1745,10 @@
     "ConversationSubscribeResult": {
       "type": "object",
       "properties": {
+        "epoch": {
+          "description": "Current daemon-run epoch; clients must send it back on delta subscribes.",
+          "type": "string"
+        },
         "latestSeq": {
           "type": "integer",
           "format": "uint64",
@@ -1753,14 +1764,21 @@
           "type": "boolean"
         },
         "snapshot": {
-          "$ref": "#/$defs/ConversationDetail"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConversationDetail"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
-        "snapshot",
         "latestSeq",
         "replay",
-        "replayGap"
+        "replayGap",
+        "epoch"
       ]
     },
     "ConversationUpsertPayload": {

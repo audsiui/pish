@@ -158,7 +158,7 @@ async fn hub_tracks_replay_window_and_live_parts() {
     )
     .await;
 
-    let (latest, replay, gap) = hub.subscribe_cursor(id, Some(1));
+    let (latest, replay, gap) = hub.subscribe_cursor(id, Some(1), Some(hub.epoch()));
     assert_eq!(latest, 4);
     assert!(!gap);
     assert_eq!(
@@ -166,7 +166,7 @@ async fn hub_tracks_replay_window_and_live_parts() {
         vec![2, 3, 4]
     );
 
-    let (_, replay, gap) = hub.subscribe_cursor(id, Some(0));
+    let (_, replay, gap) = hub.subscribe_cursor(id, Some(0), Some(hub.epoch()));
     assert!(!gap);
     assert_eq!(replay.len(), 4);
 
@@ -200,7 +200,7 @@ async fn hub_tracks_replay_window_and_live_parts() {
         hub.publish_event(id, ConversationEvent::QueueUpdated { queue: Vec::new() })
             .await;
     }
-    let (latest, replay, gap) = hub.subscribe_cursor(id, Some(1));
+    let (latest, replay, gap) = hub.subscribe_cursor(id, Some(1), Some(hub.epoch()));
     assert!(latest > 600);
     assert!(gap);
     assert!(replay.is_empty());
@@ -213,6 +213,71 @@ async fn hub_tracks_replay_window_and_live_parts() {
     )
     .await;
     assert!(hub.live(id).is_none());
+}
+
+#[tokio::test]
+async fn hub_requires_snapshot_for_unknown_or_ahead_cursor() {
+    let hub = WebuiHub::new();
+    let epoch = hub.epoch().to_string();
+    let id = "conv-empty";
+
+    let (latest, replay, gap) = hub.subscribe_cursor(id, Some(0), Some(&epoch));
+    assert_eq!((latest, replay.len(), gap), (0, 0, true));
+    let (latest, replay, gap) = hub.subscribe_cursor(id, None, Some(&epoch));
+    assert_eq!((latest, replay.len(), gap), (0, 0, false));
+
+    hub.ensure_stream(id);
+    let (latest, replay, gap) = hub.subscribe_cursor(id, Some(0), Some(&epoch));
+    assert_eq!((latest, replay.len(), gap), (0, 0, false));
+
+    let with_events = "conv-events";
+    hub.publish_event(
+        with_events,
+        ConversationEvent::TodoUpdated { todos: Vec::new() },
+    )
+    .await;
+    let (latest, replay, gap) = hub.subscribe_cursor(with_events, Some(2), Some(&epoch));
+    assert_eq!((latest, replay.len(), gap), (1, 0, true));
+}
+
+#[tokio::test]
+async fn hub_rejects_cursor_from_previous_run_epoch() {
+    let old_hub = WebuiHub::new();
+    let old_epoch = old_hub.epoch().to_string();
+    old_hub
+        .publish_event(
+            "conv-redo",
+            ConversationEvent::TodoUpdated { todos: Vec::new() },
+        )
+        .await;
+
+    let new_hub = WebuiHub::new();
+    let new_epoch = new_hub.epoch().to_string();
+    assert_ne!(old_epoch, new_epoch);
+    // Another client reconnects first and establishes the restarted stream at seq 0.
+    new_hub.ensure_stream("conv-redo");
+    let (latest, replay, gap) = new_hub.subscribe_cursor("conv-redo", Some(0), Some(&old_epoch));
+    assert_eq!((latest, replay.len(), gap), (0, 0, true));
+    let (_, replay, gap) = new_hub.subscribe_cursor("conv-redo", Some(0), None);
+    assert!(gap);
+    assert!(replay.is_empty());
+
+    // Even once the new run reaches the old cursor, the stale epoch is a gap.
+    new_hub
+        .publish_event(
+            "conv-redo",
+            ConversationEvent::TodoUpdated { todos: Vec::new() },
+        )
+        .await;
+    let (latest, replay, gap) = new_hub.subscribe_cursor("conv-redo", Some(1), Some(&old_epoch));
+    assert_eq!((latest, replay.len(), gap), (1, 0, true));
+
+    // The current epoch still gets delta replay without forcing a snapshot.
+    let (latest, replay, gap) = new_hub.subscribe_cursor("conv-redo", Some(0), Some(&new_epoch));
+    assert_eq!((latest, replay.len(), gap), (1, 1, false));
+    let (_, replay, gap) = new_hub.subscribe_cursor("conv-redo", Some(1), Some(&new_epoch));
+    assert!(!gap);
+    assert!(replay.is_empty());
 }
 
 #[tokio::test]
@@ -1800,7 +1865,7 @@ async fn webui_conversation_snapshot_and_events_carry_todos() {
     assert_eq!(detail.todos[1].status, "in_progress");
     assert_eq!(detail.todos[1].parent.as_deref(), Some("t1"));
 
-    let before = state.webui.subscribe_cursor(&session.id, None).0;
+    let before = state.webui.subscribe_cursor(&session.id, None, None).0;
     state
         .webui
         .publish_event(
@@ -1810,7 +1875,10 @@ async fn webui_conversation_snapshot_and_events_carry_todos() {
             },
         )
         .await;
-    let (latest, replay, gap) = state.webui.subscribe_cursor(&session.id, Some(before));
+    let (latest, replay, gap) =
+        state
+            .webui
+            .subscribe_cursor(&session.id, Some(before), Some(state.webui.epoch()));
     assert!(!gap);
     assert_eq!(latest, before + 1);
     assert_eq!(replay.len(), 1);
@@ -3401,6 +3469,213 @@ async fn webui_gateway_compresses_large_frames_after_ws_gzip_negotiation() {
         assert_eq!(frame["ok"], true);
         assert_eq!(frame["payload"]["conversation"]["meta"]["id"], "big");
     }
+
+    server.abort();
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_gateway_subscribe_omits_snapshot_for_delta_and_keeps_legacy_snapshot() {
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::routing::get;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn read_response(socket: &mut ClientSocket, id: &str) -> serde_json::Value {
+        loop {
+            let Some(Ok(message)) = socket.next().await else {
+                panic!("socket closed before response {id}");
+            };
+            let ClientMessage::Text(text) = message else {
+                continue;
+            };
+            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if parsed["type"] == "res" && parsed["id"] == id {
+                return parsed;
+            }
+        }
+    }
+
+    async fn request(
+        socket: &mut ClientSocket,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let frame = serde_json::json!({
+            "type": "req",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        socket
+            .send(ClientMessage::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+        read_response(socket, id).await
+    }
+
+    async fn connect_client(addr: std::net::SocketAddr, caps: serde_json::Value) -> ClientSocket {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        let hello = request(
+            &mut socket,
+            "1",
+            "connect",
+            serde_json::json!({
+                "minProtocol": 1,
+                "maxProtocol": 1,
+                "client": {"id": "test", "version": "0", "platform": "web"},
+                "caps": caps,
+            }),
+        )
+        .await;
+        assert_eq!(hello["ok"], true);
+        socket
+    }
+
+    let dir = temp_webui_dir("ws-delta-subscribe");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let store = state.sessions.store();
+    store
+        .create_session_with_kind_channel("delta", "Delta", "m", "sys", "user", "webui")
+        .await
+        .unwrap();
+
+    let socket_state = state.clone();
+    let router = axum::Router::new().route(
+        "/ws",
+        get(move |ws: WebSocketUpgrade| {
+            let state = socket_state.clone();
+            async move {
+                ws.max_message_size(gateway::MAX_PAYLOAD_BYTES as usize)
+                    .max_frame_size(gateway::MAX_PAYLOAD_BYTES as usize)
+                    .on_upgrade(move |socket| gateway::handle_socket(socket, state))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let mut delta_client = connect_client(addr, serde_json::json!(["ws.delta-subscribe"])).await;
+    let first = request(
+        &mut delta_client,
+        "2",
+        "conversation.subscribe",
+        serde_json::json!({"id": "delta", "sinceSeq": null}),
+    )
+    .await;
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["payload"]["snapshot"]["meta"]["id"], "delta");
+    assert_eq!(first["payload"]["latestSeq"], 0);
+    assert_eq!(first["payload"]["replayGap"], false);
+    let epoch = first["payload"]["epoch"]
+        .as_str()
+        .expect("subscribe result must carry the hub epoch")
+        .to_string();
+    assert!(!epoch.is_empty());
+
+    state
+        .webui
+        .publish_event(
+            "delta",
+            ConversationEvent::TodoUpdated { todos: Vec::new() },
+        )
+        .await;
+
+    let delta = request(
+        &mut delta_client,
+        "3",
+        "conversation.subscribe",
+        serde_json::json!({"id": "delta", "sinceSeq": 0, "epoch": epoch}),
+    )
+    .await;
+    assert_eq!(delta["ok"], true);
+    let payload = &delta["payload"];
+    assert!(
+        payload.get("snapshot").is_none(),
+        "delta subscribe must omit snapshot: {payload}"
+    );
+    assert_eq!(payload["latestSeq"], 1);
+    assert_eq!(payload["replayGap"], false);
+    let replay = payload["replay"].as_array().unwrap();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0]["seq"], 1);
+    assert_eq!(replay[0]["event"]["type"], "todo_updated");
+
+    let caught_up = request(
+        &mut delta_client,
+        "4",
+        "conversation.subscribe",
+        serde_json::json!({"id": "delta", "sinceSeq": 1, "epoch": epoch}),
+    )
+    .await;
+    assert_eq!(caught_up["ok"], true);
+    assert!(caught_up["payload"].get("snapshot").is_none());
+    assert_eq!(caught_up["payload"]["replay"].as_array().unwrap().len(), 0);
+    assert_eq!(caught_up["payload"]["latestSeq"], 1);
+
+    let ahead = request(
+        &mut delta_client,
+        "5",
+        "conversation.subscribe",
+        serde_json::json!({"id": "delta", "sinceSeq": 99, "epoch": epoch}),
+    )
+    .await;
+    assert_eq!(ahead["ok"], true);
+    assert_eq!(ahead["payload"]["snapshot"]["meta"]["id"], "delta");
+    assert_eq!(ahead["payload"]["replayGap"], true);
+
+    let stale_epoch = request(
+        &mut delta_client,
+        "6",
+        "conversation.subscribe",
+        serde_json::json!({"id": "delta", "sinceSeq": 1, "epoch": "stale-run"}),
+    )
+    .await;
+    assert_eq!(stale_epoch["ok"], true);
+    assert_eq!(stale_epoch["payload"]["snapshot"]["meta"]["id"], "delta");
+    assert_eq!(stale_epoch["payload"]["replayGap"], true);
+
+    let missing = request(
+        &mut delta_client,
+        "7",
+        "conversation.subscribe",
+        serde_json::json!({"id": "missing", "sinceSeq": 0, "epoch": epoch}),
+    )
+    .await;
+    assert_eq!(missing["ok"], false);
+    assert_eq!(missing["error"]["code"], "not_found");
+
+    let mut legacy_client = connect_client(addr, serde_json::json!([])).await;
+    let legacy_first = request(
+        &mut legacy_client,
+        "2",
+        "conversation.subscribe",
+        serde_json::json!({"id": "delta", "sinceSeq": null}),
+    )
+    .await;
+    assert_eq!(legacy_first["ok"], true);
+    assert_eq!(legacy_first["payload"]["snapshot"]["meta"]["id"], "delta");
+
+    let legacy_delta = request(
+        &mut legacy_client,
+        "3",
+        "conversation.subscribe",
+        serde_json::json!({"id": "delta", "sinceSeq": 1}),
+    )
+    .await;
+    assert_eq!(legacy_delta["ok"], true);
+    assert_eq!(legacy_delta["payload"]["snapshot"]["meta"]["id"], "delta");
 
     server.abort();
     drop(state);
