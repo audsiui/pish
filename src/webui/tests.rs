@@ -3261,6 +3261,153 @@ async fn webui_processes_are_session_scoped_and_manageable() {
 }
 
 #[tokio::test]
+async fn webui_gateway_compresses_large_frames_after_ws_gzip_negotiation() {
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::routing::get;
+    use futures::{SinkExt, StreamExt};
+    use std::io::Read;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    let dir = temp_webui_dir("ws-compression");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let store = state.sessions.store();
+    store
+        .create_session_with_kind_channel("big", "Big", "m", "sys", "user", "webui")
+        .await
+        .unwrap();
+    let content = "表格内容 ".repeat(400);
+    for index in 0..4 {
+        store
+            .insert_message_with_meta(
+                &format!("big-{index}"),
+                "big",
+                crate::store::NewMessage {
+                    role: "user",
+                    content: &content,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+                crate::store::MessageMeta::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let socket_state = state.clone();
+    let router = axum::Router::new().route(
+        "/ws",
+        get(move |ws: WebSocketUpgrade| {
+            let state = socket_state.clone();
+            async move {
+                ws.max_message_size(gateway::MAX_PAYLOAD_BYTES as usize)
+                    .max_frame_size(gateway::MAX_PAYLOAD_BYTES as usize)
+                    .on_upgrade(move |socket| gateway::handle_socket(socket, state))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    for (caps, expect_binary) in [
+        (serde_json::json!(["ws.gzip"]), true),
+        (serde_json::json!([]), false),
+    ] {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        let connect = serde_json::json!({
+            "type": "req",
+            "id": "1",
+            "method": "connect",
+            "params": {
+                "minProtocol": 1,
+                "maxProtocol": 1,
+                "client": {"id": "test", "version": "0", "platform": "web"},
+                "caps": caps,
+            }
+        });
+        socket
+            .send(ClientMessage::Text(connect.to_string().into()))
+            .await
+            .unwrap();
+        loop {
+            let message = socket.next().await.unwrap().unwrap();
+            let ClientMessage::Text(text) = message else {
+                panic!("hello-ok should stay plain text");
+            };
+            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if parsed["id"] == "1" {
+                assert_eq!(parsed["type"], "res");
+                assert_eq!(parsed["ok"], true);
+                break;
+            }
+        }
+
+        let request = serde_json::json!({
+            "type": "req",
+            "id": "2",
+            "method": "conversation.get",
+            "params": {"id": "big"}
+        });
+        socket
+            .send(ClientMessage::Text(request.to_string().into()))
+            .await
+            .unwrap();
+        let (frame, delivered_binary, json_len) = loop {
+            let message = socket.next().await.unwrap().unwrap();
+            let (parsed, binary, len) = match message {
+                ClientMessage::Text(text) => {
+                    let len = text.len();
+                    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    (parsed, false, len)
+                }
+                ClientMessage::Binary(payload) => {
+                    assert_eq!(payload[0], 0x01);
+                    let mut json = String::new();
+                    flate2::read::GzDecoder::new(&payload[1..])
+                        .read_to_string(&mut json)
+                        .unwrap();
+                    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    (parsed, true, json.len())
+                }
+                _ => continue,
+            };
+            // The immediate first tick is an unrelated event frame.
+            if parsed["type"] == "res" && parsed["id"] == "2" {
+                break (parsed, binary, len);
+            }
+        };
+        assert_eq!(
+            delivered_binary,
+            expect_binary,
+            "caps {:?} should {} a binary frame",
+            caps,
+            if expect_binary {
+                "receive"
+            } else {
+                "not receive"
+            }
+        );
+        assert!(
+            json_len >= 16 * 1024,
+            "test payload is only {json_len} bytes"
+        );
+        assert_eq!(frame["type"], "res");
+        assert_eq!(frame["id"], "2");
+        assert_eq!(frame["ok"], true);
+        assert_eq!(frame["payload"]["conversation"]["meta"]["id"], "big");
+    }
+
+    server.abort();
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn webui_conversation_list_and_history_are_paginated() {
     let dir = temp_webui_dir("conversation-paging");
     let (state, _trigger_rx) = test_webui_state(&dir).await;

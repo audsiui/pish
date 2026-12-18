@@ -90,6 +90,7 @@ import type {
   GlobalEvent,
   ReasoningLevel,
 } from './types';
+import { WS_GZIP_CAP, decodeBinaryFrame, supportsCompressedFrames } from './wsFrames';
 
 const PROTOCOL_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -279,6 +280,7 @@ export class GatewayBackend {
     url.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('ticket', ticket);
     const ws = new WebSocket(url.toString());
+    ws.binaryType = 'arraybuffer';
     this.ws = ws;
     this.ready = false;
 
@@ -314,7 +316,7 @@ export class GatewayBackend {
             mode: 'operator',
           },
           locale: navigator.language,
-          caps: [],
+          caps: supportsCompressedFrames() ? [WS_GZIP_CAP] : [],
         };
         void this.sendFrame<HelloOk>('connect', client, CONNECT_TIMEOUT_MS).then(
           (hello) => {
@@ -338,9 +340,27 @@ export class GatewayBackend {
           },
         );
       };
+      // Binary frames decompress asynchronously; chaining keeps responses and
+      // sequenced conversation events in arrival order.
+      let messageQueue: Promise<void> = Promise.resolve();
+      const enqueueMessage = (task: () => Promise<void> | void) => {
+        messageQueue = messageQueue.then(task).catch((error: unknown) => {
+          console.error('处理 WebSocket 消息失败', error);
+        });
+      };
       ws.onmessage = (event: MessageEvent) => {
-        if (typeof event.data === 'string') {
-          this.handleMessage(event.data);
+        const data: unknown = event.data;
+        if (typeof data === 'string') {
+          enqueueMessage(() => {
+            if (this.ws === ws) this.handleMessage(data);
+          });
+          return;
+        }
+        if (data instanceof ArrayBuffer) {
+          enqueueMessage(async () => {
+            const text = await decodeBinaryFrame(data);
+            if (this.ws === ws) this.handleMessage(text);
+          });
         }
       };
       ws.onerror = () => {

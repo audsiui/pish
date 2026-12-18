@@ -2532,6 +2532,7 @@ dependencies = [
  "dialoguer",
  "dirs",
  "encoding_rs",
+ "flate2",
  "flexi_logger",
  "futures",
  "globset",
@@ -2563,6 +2564,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiktoken-rs",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "uuid",
 ]

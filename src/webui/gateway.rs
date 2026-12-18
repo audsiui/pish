@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -21,27 +24,27 @@ use crate::store::{SearchOptions, SearchSort};
 use crate::turn::{TurnEvent, TurnInput};
 use crate::webui::hub::HubBroadcast;
 use crate::webui::protocol::{
-    BackgroundProcessInfo, ClarifyReason, ConnectParams, ConversationClarifyAnswerParams,
-    ConversationCompactResult, ConversationDiscardResult, ConversationEvent, ConversationGetResult,
-    ConversationHistoryParams, ConversationHistoryResult, ConversationIdParams,
-    ConversationInterruptResult, ConversationModelSetParams, ConversationModelSetResult,
-    ConversationReasoningSetParams, ConversationReasoningSetResult, ConversationSendParams,
-    ConversationSendResult, ConversationSubscribeParams, ConversationSubscribeResult,
-    ConversationsCreateResult, ConversationsListParams, ConversationsListResult,
-    ConversationsRenameParams, ConversationsRenameResult, ConversationsSearchParams,
-    ConversationsSearchResult, CronJobActionParams, CronListResult, CronRunDetailResult,
-    CronRunGetParams, CronRunsListParams, CronRunsListResult, EventFrame, EventFrameType,
-    GatewayError, GatewayFeatures, GatewayPolicy, HelloAuth, HelloOk, HelloOkType, HelloSnapshot,
-    MemoryEntryDeleteParams, MemoryEntryGetParams, MemoryEntrySaveParams, MemorySaveParams,
-    ModelsListResult, NoticeTone, NotificationMarkReadParams, NotificationsListParams,
-    NotificationsListResult, OkResult, PROTOCOL_VERSION, PendingClarify, PresetActivateParams,
-    PresetDeleteParams, PresetGetParams, PresetSaveParams, ProcessActionParams, ProcessEntryResult,
-    ProcessLogParams, ProcessLogResult, ProcessWriteParams, ProcessesListParams,
-    ProcessesListResult, QueueRemoveParams, RequestFrame, ResponseFrame, ResponseFrameType,
-    RuntimeActionParams, RuntimeLogsParams, RuntimeRestartResult, RuntimeUpdateCheckResult,
-    RuntimeUpdateResult, SearchHit, ServerInfo, SettingsUpdateParams, SkillsListResult,
-    SubagentDetailResult, SubagentGetParams, SubagentsListParams, SubagentsListResult,
-    SystemMessage, ToolStatus, UsageInfo,
+    BackgroundProcessInfo, CAP_WS_GZIP, ClarifyReason, ConnectParams,
+    ConversationClarifyAnswerParams, ConversationCompactResult, ConversationDiscardResult,
+    ConversationEvent, ConversationGetResult, ConversationHistoryParams, ConversationHistoryResult,
+    ConversationIdParams, ConversationInterruptResult, ConversationModelSetParams,
+    ConversationModelSetResult, ConversationReasoningSetParams, ConversationReasoningSetResult,
+    ConversationSendParams, ConversationSendResult, ConversationSubscribeParams,
+    ConversationSubscribeResult, ConversationsCreateResult, ConversationsListParams,
+    ConversationsListResult, ConversationsRenameParams, ConversationsRenameResult,
+    ConversationsSearchParams, ConversationsSearchResult, CronJobActionParams, CronListResult,
+    CronRunDetailResult, CronRunGetParams, CronRunsListParams, CronRunsListResult, EventFrame,
+    EventFrameType, GatewayError, GatewayFeatures, GatewayPolicy, HelloAuth, HelloOk, HelloOkType,
+    HelloSnapshot, MemoryEntryDeleteParams, MemoryEntryGetParams, MemoryEntrySaveParams,
+    MemorySaveParams, ModelsListResult, NoticeTone, NotificationMarkReadParams,
+    NotificationsListParams, NotificationsListResult, OkResult, PROTOCOL_VERSION, PendingClarify,
+    PresetActivateParams, PresetDeleteParams, PresetGetParams, PresetSaveParams,
+    ProcessActionParams, ProcessEntryResult, ProcessLogParams, ProcessLogResult,
+    ProcessWriteParams, ProcessesListParams, ProcessesListResult, QueueRemoveParams, RequestFrame,
+    ResponseFrame, ResponseFrameType, RuntimeActionParams, RuntimeLogsParams, RuntimeRestartResult,
+    RuntimeUpdateCheckResult, RuntimeUpdateResult, SearchHit, ServerInfo, SettingsUpdateParams,
+    SkillsListResult, SubagentDetailResult, SubagentGetParams, SubagentsListParams,
+    SubagentsListResult, SystemMessage, ToolStatus, UsageInfo, WS_BINARY_GZIP_TAG,
 };
 use crate::webui::view;
 
@@ -50,6 +53,8 @@ const MAX_USER_MESSAGE_BYTES: usize = 512 * 1024;
 const MAX_CLARIFY_VALUES: usize = 32;
 const MAX_CLARIFY_VALUE_BYTES: usize = 16 * 1024;
 const TICK_INTERVAL_MS: u64 = 15_000;
+/// Outbound frames below this serialized JSON size stay plain text.
+const WS_GZIP_THRESHOLD_BYTES: usize = 16 * 1024;
 /// Methods that may touch the network or blocking work. Running them on the
 /// connection loop would freeze event delivery and every other request on this
 /// socket for up to their timeout, so they run in their own task and their
@@ -154,6 +159,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
     log::debug!("WebUI WebSocket 已连接");
     let mut hub_rx = app.webui.subscribe_broadcast();
     let mut connected = false;
+    let mut compress = false;
     let mut conn = ConnState::default();
     let mut inflight = tokio::task::JoinSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_INTERVAL_MS));
@@ -183,12 +189,14 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                                 let RequestFrame { id, method, params, .. } = frame;
                                 let params = params.unwrap_or(Value::Null);
                                 if method == "connect" {
+                                    let supports_gzip = connect_supports_gzip(&params);
                                     let result = if connected {
                                         Err(gateway_error("already_connected", "连接已完成握手"))
                                     } else {
                                         match handle_connect(&app, params).await {
                                             Ok(payload) => {
                                                 connected = true;
+                                                compress = supports_gzip;
                                                 log::info!("WebUI WebSocket 握手成功");
                                                 Ok(payload)
                                             }
@@ -246,7 +254,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                                 error: Some(error),
                             },
                         };
-                        if !send_frame(&mut sink, &response).await {
+                        if !send_frame(&mut sink, &response, compress).await {
                             break;
                         }
                     }
@@ -271,7 +279,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                             payload: Some(json!({ "conversation": conversation })),
                             seq: None,
                         };
-                        if !send_frame(&mut sink, &frame).await {
+                        if !send_frame(&mut sink, &frame, compress).await {
                             break;
                         }
                     }
@@ -288,7 +296,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                             })),
                             seq: None,
                         };
-                        if !send_frame(&mut sink, &frame).await {
+                        if !send_frame(&mut sink, &frame, compress).await {
                             break;
                         }
                     }
@@ -299,7 +307,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                             payload: Some(json!({ "id": id })),
                             seq: None,
                         };
-                        if !send_frame(&mut sink, &frame).await {
+                        if !send_frame(&mut sink, &frame, compress).await {
                             break;
                         }
                     }
@@ -315,7 +323,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                             continue;
                         }
                         *last_seq = seq;
-                        if !send_text_frame(&mut sink, &frame_json).await {
+                        if !send_text_frame(&mut sink, &frame_json, compress).await {
                             break;
                         }
                     }
@@ -328,7 +336,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
             Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
                 match joined {
                     Ok(frame) => {
-                        if !send_frame(&mut sink, &frame).await {
+                        if !send_frame(&mut sink, &frame, compress).await {
                             break;
                         }
                     }
@@ -343,7 +351,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                         payload: Some(json!({ "ts": now_millis() })),
                         seq: None,
                     };
-                    if !send_frame(&mut sink, &frame).await {
+                    if !send_frame(&mut sink, &frame, compress).await {
                         break;
                     }
                 }
@@ -352,17 +360,55 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
     }
 }
 
-async fn send_frame<T: Serialize>(sink: &mut SplitSink<WebSocket, Message>, frame: &T) -> bool {
+async fn send_frame<T: Serialize>(
+    sink: &mut SplitSink<WebSocket, Message>,
+    frame: &T,
+    compress: bool,
+) -> bool {
     let Ok(text) = serde_json::to_string(frame) else {
         return true;
     };
-    sink.send(Message::Text(text.into())).await.is_ok()
+    sink.send(outbound_message(text, compress)).await.is_ok()
 }
 
-async fn send_text_frame(sink: &mut SplitSink<WebSocket, Message>, text: &str) -> bool {
-    sink.send(Message::Text(text.to_owned().into()))
-        .await
-        .is_ok()
+async fn send_text_frame(
+    sink: &mut SplitSink<WebSocket, Message>,
+    text: &str,
+    compress: bool,
+) -> bool {
+    match compressed_payload(text, compress) {
+        Some(payload) => sink.send(Message::Binary(payload.into())).await.is_ok(),
+        None => sink
+            .send(Message::Text(text.to_owned().into()))
+            .await
+            .is_ok(),
+    }
+}
+
+fn outbound_message(text: String, compress: bool) -> Message {
+    match compressed_payload(&text, compress) {
+        Some(payload) => Message::Binary(payload.into()),
+        None => Message::Text(text.into()),
+    }
+}
+
+/// Returns `None` when the frame should stay plain text.
+fn compressed_payload(text: &str, compress: bool) -> Option<Vec<u8>> {
+    if !compress || text.len() < WS_GZIP_THRESHOLD_BYTES {
+        return None;
+    }
+    let payload = vec![WS_BINARY_GZIP_TAG];
+    let mut encoder = GzEncoder::new(payload, Compression::default());
+    encoder.write_all(text.as_bytes()).ok()?;
+    let payload = encoder.finish().ok()?;
+    (payload.len() < text.len()).then_some(payload)
+}
+
+fn connect_supports_gzip(params: &Value) -> bool {
+    params
+        .get("caps")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(CAP_WS_GZIP)))
 }
 
 fn response_frame(id: String, result: Result<Value, GatewayError>) -> ResponseFrame {
@@ -2552,4 +2598,67 @@ fn format_thousands(value: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    fn sample_frame(repeats: usize) -> String {
+        let mut frame = String::from("{\"type\":\"res\",\"id\":\"1\",\"ok\":true,\"payload\":[");
+        for index in 0..repeats {
+            if index > 0 {
+                frame.push(',');
+            }
+            frame.push_str(&format!(
+                "{{\"content\":\"第 {index} 条消息：重复的字段名、标点和表格文本让 JSON 更容易压缩\"}}"
+            ));
+        }
+        frame.push_str("]}");
+        frame
+    }
+
+    #[test]
+    fn large_frames_are_gzipped_when_client_negotiates_ws_gzip() {
+        let frame = sample_frame(400);
+        assert!(frame.len() >= WS_GZIP_THRESHOLD_BYTES, "{}", frame.len());
+        let payload = compressed_payload(&frame, true).expect("large frame should compress");
+        assert_eq!(payload[0], WS_BINARY_GZIP_TAG);
+        assert!(payload.len() < frame.len());
+        let mut decoded = String::new();
+        GzDecoder::new(&payload[1..])
+            .read_to_string(&mut decoded)
+            .expect("gzip payload must decode");
+        assert_eq!(decoded, frame);
+
+        let Message::Binary(bytes) = outbound_message(frame, true) else {
+            panic!("negotiated large frame must be sent as a binary message");
+        };
+        assert_eq!(&bytes[..], payload.as_slice());
+    }
+
+    #[test]
+    fn frames_stay_text_without_negotiated_capability_or_below_threshold() {
+        let large = sample_frame(400);
+        assert!(compressed_payload(&large, false).is_none());
+        assert!(matches!(outbound_message(large, false), Message::Text(_)));
+
+        let small = "{\"type\":\"res\",\"id\":\"1\",\"ok\":true}".to_string();
+        assert!(small.len() < WS_GZIP_THRESHOLD_BYTES);
+        assert!(compressed_payload(&small, true).is_none());
+        assert!(matches!(outbound_message(small, true), Message::Text(_)));
+    }
+
+    #[test]
+    fn connect_caps_enable_ws_gzip() {
+        assert!(connect_supports_gzip(&json!({ "caps": [CAP_WS_GZIP] })));
+        assert!(connect_supports_gzip(
+            &json!({ "caps": ["other", CAP_WS_GZIP] })
+        ));
+        assert!(!connect_supports_gzip(&json!({ "caps": [] })));
+        assert!(!connect_supports_gzip(&json!({ "caps": ["other"] })));
+        assert!(!connect_supports_gzip(&json!({})));
+    }
 }

@@ -7,6 +7,11 @@ use serde_json::Value;
 use crate::reasoning::ReasoningLevel;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Client capability: decode binary WebSocket frames carrying gzip-compressed JSON.
+/// Such a frame starts with [`WS_BINARY_GZIP_TAG`] followed by gzip bytes.
+pub const CAP_WS_GZIP: &str = "ws.gzip";
+/// Encoding tag byte at the start of a gzip-compressed JSON binary frame.
+pub const WS_BINARY_GZIP_TAG: u8 = 0x01;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
