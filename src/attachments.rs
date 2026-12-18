@@ -607,6 +607,14 @@ fn is_image_mime(mime: &str) -> bool {
     mime.starts_with("image/")
 }
 
+/// How image bytes are handled when persisting an upload.
+enum ImagePolicy {
+    /// Re-encode images that exceed the model input limits.
+    Normalize,
+    /// Store image bytes verbatim.
+    Preserve,
+}
+
 /// Persist one browser upload under the session's attachment directory.
 ///
 /// Images are validated and normalized through [`prepare_image`] so the model
@@ -618,6 +626,24 @@ pub fn store_upload(
     name: &str,
     mime_hint: Option<&str>,
     data: &[u8],
+) -> Result<StoredFile> {
+    store_upload_with(
+        paths,
+        session_id,
+        name,
+        mime_hint,
+        data,
+        ImagePolicy::Normalize,
+    )
+}
+
+fn store_upload_with(
+    paths: &PishPaths,
+    session_id: &str,
+    name: &str,
+    mime_hint: Option<&str>,
+    data: &[u8],
+    image_policy: ImagePolicy,
 ) -> Result<StoredFile> {
     if !valid_session_id(session_id) {
         bail!("非法会话 ID");
@@ -640,37 +666,35 @@ pub fn store_upload(
     crate::paths::restrict_dir(&dir);
     let data_path = dir.join(&id);
     let stored = if image_candidate {
-        if let Some(mime) = sniff_image_mime(data) {
-            let prepared = prepare_image(ImageData {
-                mime: mime.to_string(),
-                data: data.to_vec(),
-            })?;
-            let (width, height) = probe_dimensions(&prepared.data).unwrap_or((0, 0));
-            write_file_private(&data_path, &prepared.data)?;
-            StoredFile {
-                id: id.clone(),
-                name,
-                mime: prepared.mime,
-                size: prepared.data.len() as u64,
-                kind: "image".to_string(),
-                width: (width > 0).then_some(width),
-                height: (height > 0).then_some(height),
-                path: None,
-            }
-        } else if hint.as_deref().is_some_and(is_image_mime) || is_image_mime(&inferred) {
+        let Some(sniffed) = sniff_image_mime(data) else {
             bail!("图片格式不支持或文件已损坏: {name}");
-        } else {
-            write_file_private(&data_path, data)?;
-            StoredFile {
-                id: id.clone(),
-                name,
-                mime: hint.unwrap_or(inferred),
-                size: data.len() as u64,
-                kind: "file".to_string(),
-                width: None,
-                height: None,
-                path: Some(absolute_path(&data_path)),
+        };
+        let (mime, size, width, height) = match image_policy {
+            ImagePolicy::Normalize => {
+                let prepared = prepare_image(ImageData {
+                    mime: sniffed.to_string(),
+                    data: data.to_vec(),
+                })?;
+                write_file_private(&data_path, &prepared.data)?;
+                let (width, height) = probe_dimensions(&prepared.data).unwrap_or((0, 0));
+                let size = prepared.data.len() as u64;
+                (prepared.mime, size, width, height)
             }
+            ImagePolicy::Preserve => {
+                write_file_private(&data_path, data)?;
+                let (width, height) = probe_dimensions(data).unwrap_or((0, 0));
+                (sniffed.to_string(), data.len() as u64, width, height)
+            }
+        };
+        StoredFile {
+            id: id.clone(),
+            name,
+            mime,
+            size,
+            kind: "image".to_string(),
+            width: (width > 0).then_some(width),
+            height: (height > 0).then_some(height),
+            path: None,
         }
     } else {
         write_file_private(&data_path, data)?;
@@ -733,7 +757,8 @@ pub fn load_upload(paths: &PishPaths, session_id: &str, id: &str) -> Result<(Sto
 }
 
 /// Copy an agent-selected file into the session attachment store so the WebUI
-/// can serve it without exposing the workspace path.
+/// can serve it without exposing the workspace path. Bytes are preserved
+/// verbatim, including images: sent files go back to the user, not to the model.
 pub fn store_sent_file(paths: &PishPaths, session_id: &str, source: &Path) -> Result<StoredFile> {
     let metadata = std::fs::metadata(source)
         .with_context(|| format!("读取待发送文件失败: {}", source.display()))?;
@@ -754,7 +779,14 @@ pub fn store_sent_file(paths: &PishPaths, session_id: &str, source: &Path) -> Re
     let data = std::fs::read(source)
         .with_context(|| format!("读取待发送文件失败: {}", source.display()))?;
     let mime = upload_mime(name);
-    store_upload(paths, session_id, name, Some(&mime), &data)
+    store_upload_with(
+        paths,
+        session_id,
+        name,
+        Some(&mime),
+        &data,
+        ImagePolicy::Preserve,
+    )
 }
 
 /// Read a content-addressed stored image for authenticated HTTP preview.
@@ -1155,6 +1187,52 @@ mod tests {
         assert!(load_upload(&paths, "s", "../escape").is_err());
         assert!(load_upload(&paths, "../escape", &file.id).is_err());
         assert!(store_upload(&paths, "../escape", "x.txt", Some("text/plain"), b"x").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sent_images_are_stored_byte_for_byte() {
+        let dir =
+            std::env::temp_dir().join(format!("pish-sent-image-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+
+        let wide = sample_png(MAX_IMAGE_SIDE + 1, 1);
+        let wide_source = dir.join("wide.png");
+        std::fs::write(&wide_source, &wide).unwrap();
+        let sent = store_sent_file(&paths, "s", &wide_source).unwrap();
+        assert_eq!(sent.mime, "image/png");
+        assert_eq!(sent.size, wide.len() as u64);
+        assert_eq!(sent.width, Some(MAX_IMAGE_SIDE + 1));
+        assert_eq!(sent.height, Some(1));
+        let (_, data) = load_upload(&paths, "s", &sent.id).unwrap();
+        assert_eq!(data, wide);
+
+        let mut pixels = image::RgbaImage::new(1024, 1024);
+        let mut seed = 0x9e37_79b9u32;
+        for pixel in pixels.pixels_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *pixel = image::Rgba(seed.to_le_bytes());
+        }
+        let mut big_buffer = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut big_buffer, image::ImageFormat::Png)
+            .unwrap();
+        let big = big_buffer.into_inner();
+        assert!(
+            big.len() > MAX_IMAGE_BYTES,
+            "test image must exceed the byte budget: {}",
+            big.len()
+        );
+        let big_source = dir.join("big.png");
+        std::fs::write(&big_source, &big).unwrap();
+        let sent = store_sent_file(&paths, "s", &big_source).unwrap();
+        assert_eq!(sent.size, big.len() as u64);
+        let (_, data) = load_upload(&paths, "s", &sent.id).unwrap();
+        assert_eq!(data, big);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }
