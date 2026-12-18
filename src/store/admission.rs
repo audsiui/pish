@@ -69,13 +69,11 @@ impl Store {
     /// Record that a queued admission fell back to the normal turn queue
     /// instead of steering the running turn.
     pub async fn update_admission_delivery(&self, id: &str, delivery: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE turn_admissions SET delivery = ? WHERE id = ? AND status = 'queued'",
-        )
-        .bind(delivery)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("UPDATE turn_admissions SET delivery = ? WHERE id = ? AND status = 'queued'")
+            .bind(delivery)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

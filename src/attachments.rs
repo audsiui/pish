@@ -289,11 +289,7 @@ pub fn store_image(paths: &PishPaths, session_id: &str, image: &ImageData) -> Re
 /// Persist images that already satisfy the provider limits.
 /// Best-effort removal of a stored image file that ended up unreferenced
 /// after a rolled-back steer delivery.
-pub(crate) fn remove_stored_image_file(
-    paths: &PishPaths,
-    session_id: &str,
-    image: &StoredImage,
-) {
+pub(crate) fn remove_stored_image_file(paths: &PishPaths, session_id: &str, image: &StoredImage) {
     if image.sha256.is_empty() || !valid_session_id(session_id) {
         return;
     }

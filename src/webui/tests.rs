@@ -4411,10 +4411,7 @@ async fn live_merge_keeps_persisted_rows_before_a_steered_notice() {
         .await
         .unwrap();
     let store = state.sessions.store();
-    session
-        .push_message(store, "user", "hello")
-        .await
-        .unwrap();
+    session.push_message(store, "user", "hello").await.unwrap();
     session
         .push_message(store, "assistant", "working tools")
         .await
@@ -4515,8 +4512,14 @@ async fn live_merge_keeps_persisted_rows_before_a_steered_notice() {
             }),
         })
         .collect::<Vec<_>>();
-    assert!(texts.iter().any(|text| text == "working tools"), "{texts:?}");
-    assert!(texts.iter().any(|text| text.contains("background done")), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "working tools"),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("background done")),
+        "{texts:?}"
+    );
     assert!(texts.iter().any(|text| text == "new reply"), "{texts:?}");
     assert_eq!(
         texts.iter().filter(|text| text.as_str() == "hello").count(),

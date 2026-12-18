@@ -194,9 +194,7 @@ impl Session {
                     MessageMeta {
                         finish_reason: Some("steer".to_string()),
                         attachments_json,
-                        files_json: crate::attachments::stored_files_json(
-                            &item.input.attachments,
-                        ),
+                        files_json: crate::attachments::stored_files_json(&item.input.attachments),
                         ..Default::default()
                     },
                     stored_images,
@@ -282,16 +280,8 @@ impl Session {
                         .await?;
                     }
                     Some(
-                        self.push_message_meta(
-                            store,
-                            "user",
-                            &content,
-                            None,
-                            None,
-                            None,
-                            meta,
-                        )
-                        .await?,
+                        self.push_message_meta(store, "user", &content, None, None, None, meta)
+                            .await?,
                     )
                 }
             };

@@ -25,6 +25,5 @@ pub use model::{
     QueuedPrompt, ReviewRun, SessionInfo, SessionNotice, StartOutcome, SteerItem, SteerItemInfo,
 };
 
-
 pub use manager::SessionManager;
 pub use model::Session;

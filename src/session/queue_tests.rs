@@ -141,7 +141,13 @@ async fn persisted_steer_is_promoted_before_queued_prompt() {
         PromptKind::Notice,
         crate::store::now(),
     );
-    assert!(harness.session.try_enqueue_steer(steer, 8).unwrap().is_none());
+    assert!(
+        harness
+            .session
+            .try_enqueue_steer(steer, 8)
+            .unwrap()
+            .is_none()
+    );
     let steers = harness.session.steer_snapshot();
     assert_eq!(steers.len(), 1);
     assert_eq!(steers[0].kind, "notice");
@@ -207,11 +213,19 @@ async fn requeued_notice_steer_preempts_user_queue() {
         PromptKind::Notice,
         crate::store::now(),
     );
-    assert!(harness.session.try_enqueue_steer(steer, 8).unwrap().is_none());
+    assert!(
+        harness
+            .session
+            .try_enqueue_steer(steer, 8)
+            .unwrap()
+            .is_none()
+    );
     let pending = harness.session.clear_steers();
     assert_eq!(pending.len(), 1);
     assert!(matches!(
-        harness.session.requeue_notice_steer(pending.into_iter().next().unwrap()),
+        harness
+            .session
+            .requeue_notice_steer(pending.into_iter().next().unwrap()),
         Ok(StartOutcome::Queued)
     ));
     let next = harness.session.finish_turn().expect("notice prompt");

@@ -2,9 +2,9 @@ use super::model::CurrentTurn;
 use super::model::SessionActivity;
 use super::model::SessionState;
 use super::*;
-use tokio_util::sync::CancellationToken;
 use crate::store::Store;
 use anyhow::Result;
+use tokio_util::sync::CancellationToken;
 
 /// Turn a persisted steer item into a standalone queued prompt. Returns None
 /// for in-memory-only steering (a subagent correction has no admission).
@@ -285,7 +285,8 @@ impl Session {
         item: SteerItem,
     ) -> std::result::Result<StartOutcome, String> {
         if item.kind != PromptKind::User {
-            let prompt = prompt_from_steer(item).ok_or_else(|| "通知插话缺少 admission".to_string())?;
+            let prompt =
+                prompt_from_steer(item).ok_or_else(|| "通知插话缺少 admission".to_string())?;
             let mut state = self.state.lock().expect("lock poisoned");
             if state.activity == SessionActivity::Deleted {
                 return Err("会话已删除".to_string());

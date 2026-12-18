@@ -160,7 +160,13 @@ async fn cancelled_steer_delivery_cleans_saved_images() {
         PromptKind::User,
         crate::store::now(),
     );
-    assert!(harness.session.try_enqueue_steer(item, 8).unwrap().is_none());
+    assert!(
+        harness
+            .session
+            .try_enqueue_steer(item, 8)
+            .unwrap()
+            .is_none()
+    );
     assert!(
         store
             .cancel_admission(&admission.id, "user cancelled")
