@@ -122,11 +122,12 @@ pub fn notification_info(row: &NotificationRow) -> NotificationInfo {
     }
 }
 
-pub fn cron_job_info(job: &CronJob) -> CronJobInfo {
+pub fn cron_job_info(job: &CronJob, running: bool) -> CronJobInfo {
     CronJobInfo {
         id: job.id.clone(),
         name: job.name.clone(),
         state: job.effective_state().to_string(),
+        running,
         schedule: job.schedule_display.clone(),
         prompt_preview: job.prompt.split_whitespace().collect::<Vec<_>>().join(" "),
         prompt: job.prompt.clone(),
@@ -144,10 +145,11 @@ pub fn cron_job_info(job: &CronJob) -> CronJobInfo {
 
 pub fn list_cron_jobs(state: &AppState, channel: ChannelKind) -> Result<Vec<CronJobInfo>> {
     let all = state.cron.jobs.all()?;
+    let running: std::collections::HashSet<String> = state.cron.running_ids().into_iter().collect();
     Ok(all
         .iter()
         .filter(|job| job.origin_channel == channel.as_str())
-        .map(cron_job_info)
+        .map(|job| cron_job_info(job, running.contains(&job.id)))
         .collect())
 }
 

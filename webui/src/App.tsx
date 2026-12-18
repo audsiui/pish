@@ -9,6 +9,8 @@ import {
   useOptimistic,
   useRef,
   useState,
+  useSyncExternalStore,
+  type DragEvent as ReactDragEvent,
   type UIEvent,
 } from 'react';
 import {
@@ -34,7 +36,7 @@ import {
 import type { ThemeConfig } from 'antd';
 import { Bubble, Sender, XProvider } from '@ant-design/x';
 import type { BubbleItemType, BubbleListProps } from '@ant-design/x';
-import { AnimatePresence, MotionConfig, animate, motion } from 'motion/react';
+import { AnimatePresence, MotionConfig, animate, motion, useReducedMotion } from 'motion/react';
 import {
   ApartmentOutlined,
   ArrowDownOutlined,
@@ -45,6 +47,7 @@ import {
   CloseCircleOutlined,
   CloseOutlined,
   CodeOutlined,
+  CloudUploadOutlined,
   FileOutlined,
   HistoryOutlined,
   MenuOutlined,
@@ -83,6 +86,13 @@ import {
 import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
 import { findFocusMessage, hasTemporaryMessages } from './conversationCache';
 import { applyConversationEvent } from './conversationState';
+import {
+  getDraft,
+  getDraftIdsSnapshot,
+  removeDraft,
+  setDraft,
+  subscribeDrafts,
+} from './draftStore';
 import { GatewayBackend, type GatewayConnectionStatus } from './gatewayBackend';
 import { LoginView } from './LoginView';
 import { hasUnsavedChanges } from './unsavedGuard';
@@ -185,9 +195,9 @@ function lastMessageSignature(messages: ChatMessage[]): string {
         size += (part.detail?.length ?? 0) + part.question.length;
       }
     }
-    return `${messages.length}:${last.id}:${last.state}:${last.parts.length}:${size}`;
+    return `${last.id}:${last.state}:${last.parts.length}:${size}`;
   }
-  return `${messages.length}:${last.id}:${last.role}:${last.text.length}`;
+  return `${last.id}:${last.role}:${last.text.length}`;
 }
 
 const ChatBubbles = memo(function ChatBubbles({
@@ -277,7 +287,7 @@ const ChatBubbles = memo(function ChatBubbles({
   };
 
   const items = useMemo<BubbleItemType[]>(() => {
-    return messages.map((item) => {
+    const messageItems = messages.map((item) => {
       const cached = bubbleItemCache.get(item);
       if (cached && cached.onClarifyAnswer === onClarifyAnswer) {
         return cached.item;
@@ -352,7 +362,27 @@ const ChatBubbles = memo(function ChatBubbles({
       bubbleItemCache.set(item, { onClarifyAnswer, item: bubble });
       return bubble;
     });
-  }, [messages, onClarifyAnswer]);
+    if (!hasMore) return messageItems;
+    const historyItem: BubbleItemType = {
+      key: '__history_more__',
+      role: 'history',
+      content: (
+        <div className="chat-history-more-row">
+          <Button
+            size="small"
+            shape="round"
+            className="history-more-btn chat-history-more-btn"
+            icon={<HistoryOutlined />}
+            loading={loadingHistory}
+            onClick={onLoadOlder}
+          >
+            加载更早消息
+          </Button>
+        </div>
+      ),
+    };
+    return [historyItem, ...messageItems];
+  }, [messages, onClarifyAnswer, hasMore, loadingHistory, onLoadOlder]);
   return (
     <div className="chat-bubbles-shell" ref={shellRef}>
       <Bubble.List
@@ -362,28 +392,6 @@ const ChatBubbles = memo(function ChatBubbles({
         role={bubbleRole}
         onScroll={handleScroll}
       />
-      <AnimatePresence initial={false}>
-        {hasMore && (
-          <motion.div
-            key="history-more"
-            className="chat-history-more"
-            initial={{ opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6, transition: FADE_OUT_TRANSITION }}
-            transition={PANE_TRANSITION}
-          >
-            <Button
-              size="small"
-              shape="round"
-              icon={<HistoryOutlined />}
-              loading={loadingHistory}
-              onClick={onLoadOlder}
-            >
-              加载更早消息
-            </Button>
-          </motion.div>
-        )}
-      </AnimatePresence>
       <AnimatePresence initial={false}>
         {!atBottom && (
           <motion.button
@@ -533,6 +541,7 @@ function applyNotificationRead(
 }
 
 interface ComposerInputProps {
+  conversationId: string;
   pendingClarify: boolean;
   running: boolean;
   hasStagedAttachments: boolean;
@@ -542,6 +551,7 @@ interface ComposerInputProps {
 }
 
 const ComposerInput = memo(function ComposerInput({
+  conversationId,
   pendingClarify,
   running,
   hasStagedAttachments,
@@ -549,12 +559,22 @@ const ComposerInput = memo(function ComposerInput({
   onSend,
   onFiles,
 }: ComposerInputProps) {
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(() =>
+    conversationId ? getDraft(conversationId) : '',
+  );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const updateInput = (value: string) => {
+    setInput(value);
+    if (conversationId) setDraft(conversationId, value);
+  };
 
   const submit = async (raw: string) => {
     const sent = await onSend(raw, true);
-    if (sent) setInput('');
+    if (sent) {
+      setInput('');
+      if (conversationId) setDraft(conversationId, '');
+    }
   };
 
   return (
@@ -574,7 +594,7 @@ const ComposerInput = memo(function ComposerInput({
       <Sender
         className="pish-sender"
         value={input}
-        onChange={setInput}
+        onChange={updateInput}
         onSubmit={(value) => void submit(value)}
         onPasteFile={(files) => void onFiles(files)}
         submitType="enter"
@@ -621,6 +641,42 @@ const ComposerInput = memo(function ComposerInput({
     </>
   );
 });
+
+const ChatDropOverlay = memo(function ChatDropOverlay() {
+  const reduceMotion = useReducedMotion();
+  return (
+    <motion.div
+      className="chat-drop-overlay"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0, transition: { duration: 0.12 } }}
+      transition={{ duration: 0.14, ease: EASE_OUT }}
+      aria-hidden="true"
+    >
+      <motion.div
+        className="chat-drop-frame"
+        initial={reduceMotion ? false : { opacity: 0, scale: 0.96, y: 6 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={
+          reduceMotion
+            ? { opacity: 0 }
+            : { opacity: 0, scale: 0.98, y: 4, transition: { duration: 0.12 } }
+        }
+        transition={{ duration: 0.2, ease: EASE_OUT }}
+      >
+        <span className="chat-drop-icon">
+          <CloudUploadOutlined />
+        </span>
+        <span className="chat-drop-title">松开以添加图片或文件</span>
+        <span className="chat-drop-sub">单个文件最大 25 MiB · 按 Esc 取消</span>
+      </motion.div>
+    </motion.div>
+  );
+});
+
+function dragCarriesFiles(types: DOMStringList | readonly string[]): boolean {
+  return Array.from(types).includes('Files');
+}
 
 function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => void }) {
   const { message, modal, notification: toast } = AntdApp.useApp();
@@ -682,6 +738,17 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [notificationsDrawerLoaded, setNotificationsDrawerLoaded] = useState(false);
   const [subagentsDrawerLoaded, setSubagentsDrawerLoaded] = useState(false);
   const [processesDrawerLoaded, setProcessesDrawerLoaded] = useState(false);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
+  const draftIdsSnapshot = useSyncExternalStore(
+    subscribeDrafts,
+    getDraftIdsSnapshot,
+    () => '',
+  );
+  const draftConversationIds = useMemo(
+    () => new Set(draftIdsSnapshot ? draftIdsSnapshot.split('\n') : []),
+    [draftIdsSnapshot],
+  );
   const [renameTarget, setRenameTarget] = useState<ConversationMeta | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const notificationBase = useMemo(
@@ -695,6 +762,46 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const activeIdRef = useRef<string | null>(null);
   const focusLoadingRef = useRef(false);
   const detailRunning = Boolean(detail?.running);
+  const canAcceptFiles =
+    authState === 'ready' &&
+    view === 'chat' &&
+    detail !== null &&
+    selectedSubagentId === null &&
+    !detail.pendingClarify;
+  useEffect(() => {
+    if (canAcceptFiles) return;
+    dragDepthRef.current = 0;
+    // eslint-disable-next-line react/set-state-in-effect
+    setDraggingFiles(false);
+  }, [canAcceptFiles]);
+  useEffect(() => {
+    if (!draggingFiles) return;
+    const cancel = () => {
+      dragDepthRef.current = 0;
+      setDraggingFiles(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') cancel();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('blur', cancel);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('blur', cancel);
+    };
+  }, [draggingFiles]);
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    const preventFileNavigation = (event: DragEvent) => {
+      if (dragCarriesFiles(event.dataTransfer?.types ?? [])) event.preventDefault();
+    };
+    window.addEventListener('dragover', preventFileNavigation);
+    window.addEventListener('drop', preventFileNavigation);
+    return () => {
+      window.removeEventListener('dragover', preventFileNavigation);
+      window.removeEventListener('drop', preventFileNavigation);
+    };
+  }, [authState]);
   const handleClarifyAnswer = useCallback(
     async (clarifyId: string, values: string[]) => {
       const conversationId = activeIdRef.current;
@@ -1418,6 +1525,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           content: 'pish-bubble-system-content',
         },
       },
+      history: {
+        placement: 'start',
+        variant: 'borderless',
+        shape: 'default',
+        rootClassName: 'pish-bubble-history',
+      },
     }),
     [],
   );
@@ -1570,6 +1683,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         const next = conversations.find((item) => item.id !== conversation.id);
         try {
           await backend.deleteConversation(conversation.id);
+          removeDraft(conversation.id);
           if (activeId === conversation.id) {
             setSettingsOpen(false);
             setSubagentsOpen(false);
@@ -1617,6 +1731,37 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     } catch (error) {
       message.error(errorText(error));
     }
+  };
+
+  const handleMainDragEnter = (event: ReactDragEvent<HTMLElement>) => {
+    if (!dragCarriesFiles(event.dataTransfer.types)) return;
+    event.preventDefault();
+    if (!canAcceptFiles) return;
+    dragDepthRef.current += 1;
+    if (!draggingFiles) setDraggingFiles(true);
+  };
+
+  const handleMainDragOver = (event: ReactDragEvent<HTMLElement>) => {
+    if (!dragCarriesFiles(event.dataTransfer.types)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = canAcceptFiles ? 'copy' : 'none';
+  };
+
+  const handleMainDragLeave = (event: ReactDragEvent<HTMLElement>) => {
+    if (!canAcceptFiles || !draggingFiles) return;
+    if (!dragCarriesFiles(event.dataTransfer.types)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDraggingFiles(false);
+  };
+
+  const handleMainDrop = (event: ReactDragEvent<HTMLElement>) => {
+    const files = event.dataTransfer.files;
+    if (files.length === 0 && !dragCarriesFiles(event.dataTransfer.types)) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDraggingFiles(false);
+    if (!canAcceptFiles || files.length === 0) return;
+    void handleFiles(files);
   };
 
   const handleFiles = async (files: FileList | File[]) => {
@@ -1972,6 +2117,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           onToggleDark={onToggleDark}
           onSearch={(query) => backend.search(query)}
           onSelectSearchHit={handleSearchHit}
+          draftConversationIds={draftConversationIds}
           hasMore={conversationsHasMore}
           loadingMore={loadingMoreConversations}
           onLoadMore={loadMoreConversations}
@@ -2007,13 +2153,20 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           onClose={() => setSidebarOpen(false)}
           onSearch={(query) => backend.search(query)}
           onSelectSearchHit={handleSearchHit}
+          draftConversationIds={draftConversationIds}
           hasMore={conversationsHasMore}
           loadingMore={loadingMoreConversations}
           onLoadMore={loadMoreConversations}
         />
       </Drawer>
 
-      <Layout className="pish-main">
+      <Layout
+        className="pish-main"
+        onDragEnter={handleMainDragEnter}
+        onDragOver={handleMainDragOver}
+        onDragLeave={handleMainDragLeave}
+        onDrop={handleMainDrop}
+      >
         <Layout.Header className="chat-header">
           <Flex align="center" gap={8} style={{ width: '100%', minWidth: 0 }}>
             <Button
@@ -2413,18 +2566,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         </Layout.Content>
 
         {view === 'chat' && detail && !viewingSubagent && (
-          <Layout.Footer
-            className="composer-area"
-            onDragOver={(event) => {
-              if (event.dataTransfer.types.includes('Files')) event.preventDefault();
-            }}
-            onDrop={(event) => {
-              if (event.dataTransfer.files.length > 0) {
-                event.preventDefault();
-                void handleFiles(event.dataTransfer.files);
-              }
-            }}
-          >
+          <Layout.Footer className="composer-area">
             <div className="composer-dock">
               <AnimatePresence initial={false}>
                 {runningSubagentCount > 0 && (
@@ -2637,6 +2779,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             <div className="composer-inner">
               <ComposerInput
                 key={activeId ?? 'composer'}
+                conversationId={activeId ?? ''}
                 pendingClarify={Boolean(detail.pendingClarify)}
                 running={detail.running}
                 hasStagedAttachments={stagedAttachments.length > 0}
@@ -2689,6 +2832,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             />
           </Suspense>
         )}
+        <AnimatePresence>
+          {draggingFiles && canAcceptFiles && (
+            <ChatDropOverlay key="chat-drop-overlay" />
+          )}
+        </AnimatePresence>
       </Layout>
 
       {notificationsDrawerLoaded && (

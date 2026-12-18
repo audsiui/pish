@@ -887,6 +887,7 @@ pub struct CronJobInfo {
     pub id: String,
     pub name: String,
     pub state: String,
+    pub running: bool,
     pub schedule: String,
     pub prompt_preview: String,
     pub prompt: String,

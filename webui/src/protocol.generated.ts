@@ -521,6 +521,7 @@ export interface CronJobInfo {
   originChannel: string;
   prompt: string;
   promptPreview: string;
+  running: boolean;
   schedule: string;
   script?: string | null;
   skills?: string[];

@@ -1127,6 +1127,20 @@ export class GatewayBackend {
     );
   }
 
+  async cronRun(id: string): Promise<void> {
+    await this.request<OkResult>(
+      'cron.run',
+      { id } satisfies CronJobActionParams,
+    );
+  }
+
+  async cronCancel(id: string): Promise<void> {
+    await this.request<OkResult>(
+      'cron.cancel',
+      { id } satisfies CronJobActionParams,
+    );
+  }
+
   async cronRemove(id: string): Promise<void> {
     await this.request<OkResult>(
       'cron.remove',

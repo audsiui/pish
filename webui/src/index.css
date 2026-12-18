@@ -163,6 +163,7 @@ textarea {
 }
 
 .pish-main.ant-layout {
+  position: relative;
   flex: 1;
   min-width: 0;
   height: 100dvh;
@@ -396,30 +397,26 @@ textarea {
   min-height: 0;
 }
 
-.chat-history-more {
-  position: absolute;
-  top: 8px;
-  right: 0;
-  left: 0;
-  z-index: 6;
+.pish-bubble-list .pish-bubble-history.ant-bubble {
+  align-self: center;
+  padding-block: 4px 2px;
+}
+
+.pish-bubble-list .pish-bubble-history .ant-bubble-content {
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.chat-history-more-row {
   display: flex;
   justify-content: center;
-  pointer-events: none;
 }
 
-.chat-history-more .ant-btn {
-  pointer-events: auto;
-  border-color: var(--border);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--text-secondary);
-  box-shadow: var(--shadow-sm), 0 8px 20px rgba(15, 23, 42, 0.08);
-  backdrop-filter: blur(8px);
-}
-
-.chat-history-more .ant-btn:hover {
-  border-color: var(--border-strong);
-  color: var(--text);
+.chat-history-more-btn.ant-btn {
+  min-width: 132px;
+  justify-content: center;
+  margin-bottom: 0;
 }
 
 .chat-jump-bottom {
@@ -3564,4 +3561,169 @@ textarea {
 .memory-entry-drawer .ant-input::placeholder {
   color: var(--text-secondary);
   opacity: 1;
+}
+
+/* ============================ Conversation drafts ============================ */
+
+.conv-draft-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 1px 6px 1px 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.conv-draft-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* ============================ Cron run actions ============================ */
+
+.cron-card-actions {
+  margin-top: -2px;
+}
+
+.cron-run-btn.ant-btn {
+  height: 28px;
+  min-width: 88px;
+  justify-content: center;
+  padding-inline: 8px;
+  border-radius: 8px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.cron-run-btn.ant-btn:hover,
+.cron-run-btn.ant-btn:focus-visible {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cron-run-btn.ant-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.cron-run-btn.ant-btn-dangerous {
+  color: var(--danger);
+}
+
+.cron-run-btn.ant-btn-dangerous:hover,
+.cron-run-btn.ant-btn-dangerous:focus-visible {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.cron-icon-btn.ant-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--text-secondary);
+}
+
+.cron-icon-btn.ant-btn:hover,
+.cron-icon-btn.ant-btn:focus-visible {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+/* ============================ Chat drag & drop overlay ============================ */
+
+.chat-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--app-bg) 72%, transparent);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+
+.chat-drop-overlay::before {
+  content: '';
+  position: absolute;
+  inset: 12px;
+  border: 1.5px dashed color-mix(in srgb, var(--accent) 42%, transparent);
+  border-radius: 16px;
+  pointer-events: none;
+}
+
+.chat-drop-frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: min(380px, 100%);
+  padding: 26px 32px 24px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow:
+    var(--shadow-sm),
+    0 22px 52px -22px rgba(15, 23, 42, 0.38);
+  text-align: center;
+}
+
+[data-theme='dark'] .chat-drop-frame {
+  box-shadow:
+    var(--shadow-sm),
+    0 24px 60px -22px rgba(0, 0, 0, 0.62);
+}
+
+.chat-drop-icon {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  margin-bottom: 4px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 24px;
+  line-height: 1;
+}
+
+.chat-drop-title {
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.chat-drop-sub {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+@media (max-width: 640px) {
+  .chat-drop-overlay {
+    padding: 16px;
+  }
+
+  .chat-drop-overlay::before {
+    inset: 8px;
+  }
+
+  .chat-drop-frame {
+    padding: 22px 20px 20px;
+  }
 }

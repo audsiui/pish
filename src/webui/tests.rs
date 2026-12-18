@@ -2276,6 +2276,7 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
     assert_eq!(jobs.len(), 1, "{listed}");
     assert_eq!(jobs[0]["id"], webui_job.id.as_str());
     assert_eq!(jobs[0]["originChannel"], "webui");
+    assert_eq!(jobs[0]["running"], false);
     assert_eq!(jobs[0]["deliver"], "webui");
     assert_eq!(jobs[0]["prompt"], "webui job\n  第二行详细请求");
     assert_eq!(jobs[0]["promptPreview"], "webui job 第二行详细请求");
@@ -2588,6 +2589,100 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
     assert!(state.cron.jobs.get(&telegram_job.id).unwrap().is_some());
 
     drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_gateway_cron_run_and_cancel_are_channel_isolated() {
+    let dir = temp_webui_dir("gateway-cron-run");
+    let (state, mut trigger_rx) = test_webui_state(&dir).await;
+    let webui_job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("manual run".to_string()),
+            origin_channel: Some("webui".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    let telegram_job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("telegram job".to_string()),
+            origin_channel: Some("telegram".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    let mut conn = gateway::ConnState::default();
+
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.run",
+        serde_json::json!({"id": telegram_job.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_found");
+
+    let started = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.run",
+        serde_json::json!({"id": webui_job.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["ok"], true);
+    let trigger = tokio::time::timeout(std::time::Duration::from_secs(1), trigger_rx.recv())
+        .await
+        .expect("trigger should be queued")
+        .expect("trigger channel open");
+    assert_eq!(trigger.job_id, webui_job.id);
+    assert_eq!(trigger.source, "webui");
+    assert!(trigger.prompt.is_none());
+
+    let execution_id = state
+        .cron
+        .store
+        .create_execution(&webui_job.id, "webui", None)
+        .await
+        .unwrap();
+    let cancel = state.cron.begin(&webui_job.id, &execution_id).unwrap();
+    let listed = gateway::handle_request(&state, &mut conn, "cron.list", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["jobs"][0]["running"], true);
+    let busy = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.run",
+        serde_json::json!({"id": webui_job.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(busy.code, "conflict");
+    gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.cancel",
+        serde_json::json!({"id": webui_job.id}),
+    )
+    .await
+    .unwrap();
+    assert!(cancel.is_cancelled());
+    state.cron.finish(&webui_job.id, &execution_id);
+    let listed = gateway::handle_request(&state, &mut conn, "cron.list", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["jobs"][0]["running"], false);
+
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }

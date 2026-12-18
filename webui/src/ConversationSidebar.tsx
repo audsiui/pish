@@ -29,9 +29,11 @@ import {
   SettingOutlined,
   SunOutlined,
 } from '@ant-design/icons';
+import { AnimatePresence, motion } from 'motion/react';
 import { BrandMark } from './BrandMark';
 import { UiEmptyState } from './UiState';
 import { formatRelativeTime } from './format';
+import { EASE_OUT } from './motionUi';
 import type { ConversationMeta, SearchHit } from './types';
 
 interface ConversationSidebarProps {
@@ -47,6 +49,7 @@ interface ConversationSidebarProps {
   onClose?: () => void;
   onSearch: (query: string) => Promise<SearchHit[]>;
   onSelectSearchHit: (hit: SearchHit) => void;
+  draftConversationIds: ReadonlySet<string>;
   hasMore: boolean;
   loadingMore: boolean;
   onLoadMore: () => Promise<void> | void;
@@ -65,6 +68,7 @@ export function ConversationSidebar({
   onClose,
   onSearch,
   onSelectSearchHit,
+  draftConversationIds,
   hasMore,
   loadingMore,
   onLoadMore,
@@ -100,35 +104,58 @@ export function ConversationSidebar({
     };
   }, [query]);
 
-  const items: ConversationItemType[] = conversations.map((conversation) => ({
-    key: conversation.id,
-    icon: <MessageOutlined />,
-    label: (
-      <Flex vertical gap={2} className="conv-item-body" style={{ width: '100%', minWidth: 0 }}>
-        <Flex align="center" gap={6} style={{ minWidth: 0 }}>
-          <Typography.Text
-            strong
-            ellipsis
-            className="conv-title"
-            style={{ flex: 1, minWidth: 0, fontSize: 14 }}
-          >
-            {conversation.title || '新会话'}
-          </Typography.Text>
-          {conversation.running && (
-            <span aria-label="运行中" style={{ display: 'inline-flex', flex: 'none' }}>
-              <Badge status="processing" />
-            </span>
-          )}
-          <Typography.Text type="secondary" style={{ flex: 'none', fontSize: 12 }}>
-            {formatRelativeTime(conversation.updatedAt)}
-          </Typography.Text>
+  const items: ConversationItemType[] = conversations.map((conversation) => {
+    const hasDraft = draftConversationIds.has(conversation.id);
+    return {
+      key: conversation.id,
+      icon: <MessageOutlined />,
+      label: (
+        <Flex vertical gap={2} className="conv-item-body" style={{ width: '100%', minWidth: 0 }}>
+          <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+            <Typography.Text
+              strong
+              ellipsis
+              className="conv-title"
+              style={{ flex: 1, minWidth: 0, fontSize: 14 }}
+            >
+              {conversation.title || '新会话'}
+            </Typography.Text>
+            {conversation.running && (
+              <span aria-label="运行中" style={{ display: 'inline-flex', flex: 'none' }}>
+                <Badge status="processing" />
+              </span>
+            )}
+            <Typography.Text type="secondary" style={{ flex: 'none', fontSize: 12 }}>
+              {formatRelativeTime(conversation.updatedAt)}
+            </Typography.Text>
+          </Flex>
+          <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+            <AnimatePresence initial={false}>
+              {hasDraft && (
+                <motion.span
+                  className="conv-draft-badge"
+                  initial={{ opacity: 0, scale: 0.92 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.92, transition: { duration: 0.12 } }}
+                  transition={{ duration: 0.14, ease: EASE_OUT }}
+                >
+                  <span className="conv-draft-dot" aria-hidden="true" />
+                  草稿
+                </motion.span>
+              )}
+            </AnimatePresence>
+            <Typography.Text
+              type="secondary"
+              ellipsis
+              style={{ fontSize: 12, flex: 1, minWidth: 0 }}
+            >
+              {conversation.preview || (hasDraft ? '尚未发送' : '还没有消息')}
+            </Typography.Text>
+          </Flex>
         </Flex>
-        <Typography.Text type="secondary" ellipsis style={{ fontSize: 12 }}>
-          {conversation.preview || '还没有消息'}
-        </Typography.Text>
-      </Flex>
-    ),
-  }));
+      ),
+    };
+  });
 
   return (
     <Flex vertical className="sidebar-inner" style={{ width: '100%', height: '100%', minHeight: 0 }}>

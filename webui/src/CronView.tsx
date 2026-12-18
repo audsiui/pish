@@ -1,13 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
+  App as AntdApp,
   Avatar,
   Button,
   Card,
   Descriptions,
+  Dropdown,
   Flex,
   List,
-  Popconfirm,
   Space,
   Tag,
   Tooltip,
@@ -26,19 +27,23 @@ import {
   InboxOutlined,
   LockOutlined,
   MessageOutlined,
+  MoreOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
   SelectOutlined,
+  StopOutlined,
+  SyncOutlined,
+  ThunderboltOutlined,
   UnorderedListOutlined,
   UserOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import { AttachmentGrid } from './AttachmentGrid';
 import { AssistantTurn } from './AssistantTurn';
 import { Markdown } from './Markdown';
-import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
+import { EASE_OUT, FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import { formatRelativeTime } from './format';
 import type {
@@ -59,6 +64,8 @@ export interface CronBackend {
   cronPause(id: string): Promise<void>;
   cronResume(id: string): Promise<void>;
   cronRemove(id: string): Promise<void>;
+  cronRun(id: string): Promise<void>;
+  cronCancel(id: string): Promise<void>;
 }
 
 interface CronViewProps {
@@ -192,6 +199,8 @@ function deliveryLabel(outcome?: string | null): string {
       return '已跳过';
     case 'failed':
       return '投递失败';
+    case 'cancelled':
+      return '已取消';
     case 'local':
       return '本地';
     default:
@@ -210,6 +219,38 @@ function deliveryTargetLabel(deliver: string): string {
     default:
       return deliver || '—';
   }
+}
+
+function runSourceLabel(source: string): string {
+  switch (source) {
+    case 'tick':
+      return '定时触发';
+    case 'webui':
+      return '手动运行';
+    case 'tool':
+      return '工具触发';
+    case 'manual':
+      return '手动运行';
+    default:
+      return source || '—';
+  }
+}
+
+function MotionActionLabel({ text }: { text: string }) {
+  return (
+    <AnimatePresence mode="wait" initial={false}>
+      <motion.span
+        key={text}
+        initial={{ opacity: 0, y: 2 }}
+        animate={{ opacity: 1, y: 0 }}
+        exit={{ opacity: 0, y: -2 }}
+        transition={{ duration: 0.12, ease: EASE_OUT }}
+        style={{ display: 'inline-block' }}
+      >
+        {text}
+      </motion.span>
+    </AnimatePresence>
+  );
 }
 
 function JobDetailCard({ job }: { job: CronJobInfo }) {
@@ -235,9 +276,20 @@ function JobDetailCard({ job }: { job: CronJobInfo }) {
       title={
         <Space size={8} wrap>
           <Typography.Text strong>任务请求</Typography.Text>
-          <Tag color={jobStatusColor(job.state)} variant="filled" style={{ margin: 0 }}>
-            {jobStateLabel(job.state)}
-          </Tag>
+          {job.running ? (
+            <Tag
+              color="processing"
+              variant="filled"
+              icon={<SyncOutlined spin />}
+              style={{ margin: 0 }}
+            >
+              运行中
+            </Tag>
+          ) : (
+            <Tag color={jobStatusColor(job.state)} variant="filled" style={{ margin: 0 }}>
+              {jobStateLabel(job.state)}
+            </Tag>
+          )}
         </Space>
       }
       styles={{ body: { padding: 16 } }}
@@ -438,6 +490,7 @@ export function CronView({
   onError,
 }: CronViewProps) {
   const { token } = theme.useToken();
+  const { modal, message } = AntdApp.useApp();
   const [jobs, setJobs] = useState<CronJobInfo[]>([]);
   const [jobsLoading, setJobsLoading] = useState(true);
   const [jobsError, setJobsError] = useState<string | null>(null);
@@ -461,6 +514,10 @@ export function CronView({
   const onErrorRef = useRef(onError);
   const consumedRef = useRef(onOpenRunConsumed);
   const unavailableRef = useRef(onRunUnavailable);
+  const selectedJobRef = useRef<string | null>(null);
+  useEffect(() => {
+    selectedJobRef.current = selectedJobId;
+  }, [selectedJobId]);
 
   useEffect(() => {
     onErrorRef.current = onError;
@@ -662,12 +719,74 @@ export function CronView({
     }
   };
 
-  const handleAction = async (action: 'pause' | 'resume' | 'remove', job: CronJobInfo) => {
+  const refreshJobsQuietly = async (): Promise<CronJobInfo[] | null> => {
+    try {
+      const loaded = await backend.listCron();
+      setJobs(loaded);
+      setJobsError(null);
+      return loaded;
+    } catch {
+      return null;
+    }
+  };
+
+  const refreshRunsQuietly = async (jobId: string) => {
+    const requestId = ++runsRequestRef.current;
+    try {
+      const loaded = await backend.listCronRuns(jobId, 50);
+      if (requestId === runsRequestRef.current && selectedJobRef.current === jobId) {
+        setRuns(loaded);
+        setRunsJobId(jobId);
+        setRunsError(null);
+      }
+    } catch {
+      // Quiet polling keeps the last good list visible.
+    }
+  };
+
+  const waitForJobState = async (
+    jobId: string,
+    predicate: (job: CronJobInfo | undefined) => boolean,
+    tries = 12,
+  ): Promise<boolean> => {
+    for (let attempt = 0; attempt < tries; attempt += 1) {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, attempt === 0 ? 120 : 250);
+      });
+      const loaded = await refreshJobsQuietly();
+      if (loaded && predicate(loaded.find((job) => job.id === jobId))) {
+        await refreshRunsQuietly(jobId);
+        return true;
+      }
+    }
+    await refreshRunsQuietly(jobId);
+    return false;
+  };
+
+  const handleAction = async (
+    action: 'pause' | 'resume' | 'remove' | 'run' | 'cancel',
+    job: CronJobInfo,
+  ) => {
     setActionBusy(`${action}:${job.id}`);
     try {
       if (action === 'pause') await backend.cronPause(job.id);
       else if (action === 'resume') await backend.cronResume(job.id);
-      else await backend.cronRemove(job.id);
+      else if (action === 'remove') await backend.cronRemove(job.id);
+      else if (action === 'run') {
+        const previousLastRunAt = job.lastRunAt ?? null;
+        await backend.cronRun(job.id);
+        message.success('已触发运行');
+        await waitForJobState(
+          job.id,
+          (current) =>
+            Boolean(current?.running) ||
+            (current?.lastRunAt ?? null) !== previousLastRunAt,
+        );
+      } else {
+        await backend.cronCancel(job.id);
+        message.success('已取消本次运行');
+        await waitForJobState(job.id, (current) => !current?.running, 8);
+      }
       if (action === 'remove' && selectedJobId === job.id) {
         runRequestRef.current += 1;
         setSessionViewOpen(false);
@@ -679,6 +798,26 @@ export function CronView({
         setRuns([]);
       }
       await refreshJobs();
+      if (runDetail && runDetail.run.jobId === job.id && (action === 'cancel' || action === 'run')) {
+        try {
+          const fresh = await backend.getCronRun(runDetail.run.id);
+          setRunDetail((prev) => {
+            if (!prev || prev.run.id !== fresh.run.id) return fresh;
+            const freshIds = new Set(fresh.messages.map((item) => item.id));
+            return {
+              ...fresh,
+              messages: [
+                ...prev.messages.filter((item) => !freshIds.has(item.id)),
+                ...fresh.messages,
+              ],
+              hasMore: prev.hasMore,
+              nextBeforeSeq: prev.nextBeforeSeq,
+            };
+          });
+        } catch {
+          // Refreshing the open run detail is best-effort.
+        }
+      }
       if (action === 'remove') onJobRemoved?.();
     } catch (error) {
       onErrorRef.current(errorText(error));
@@ -686,6 +825,45 @@ export function CronView({
       setActionBusy(null);
     }
   };
+
+  const confirmCancelRun = (job: CronJobInfo) => {
+    modal.confirm({
+      title: '取消本次运行？',
+      content: `将立即中断「${job.name}」当前正在执行的运行。`,
+      okText: '取消运行',
+      cancelText: '继续运行',
+      okButtonProps: { danger: true },
+      centered: true,
+      onOk: () => handleAction('cancel', job),
+    });
+  };
+
+  const confirmRemoveJob = (job: CronJobInfo) => {
+    modal.confirm({
+      title: '删除计划任务',
+      content: '将同时删除该任务的运行记录、通知与 Cron 会话消息，且不可恢复。',
+      okText: '删除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      centered: true,
+      onOk: () => handleAction('remove', job),
+    });
+  };
+
+  const runningJobIdsKey = jobs
+    .filter((job) => job.running)
+    .map((job) => job.id)
+    .join(',');
+  useEffect(() => {
+    if (!runningJobIdsKey) return;
+    const timer = window.setInterval(() => {
+      void refreshJobsQuietly();
+      const currentJobId = selectedJobRef.current;
+      if (currentJobId) void refreshRunsQuietly(currentJobId);
+    }, 2500);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runningJobIdsKey]);
 
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null;
   const runsLoading =
@@ -832,9 +1010,24 @@ export function CronView({
                         >
                           {job.name}
                         </button>
-                        <Tag color={jobStatusColor(job.state)} variant="filled" style={{ margin: 0 }}>
-                          {jobStateLabel(job.state)}
-                        </Tag>
+                        {job.running ? (
+                          <Tag
+                            color="processing"
+                            variant="filled"
+                            icon={<SyncOutlined spin />}
+                            style={{ margin: 0 }}
+                          >
+                            运行中
+                          </Tag>
+                        ) : (
+                          <Tag
+                            color={jobStatusColor(job.state)}
+                            variant="filled"
+                            style={{ margin: 0 }}
+                          >
+                            {jobStateLabel(job.state)}
+                          </Tag>
+                        )}
                       </Flex>
                       <Flex wrap="wrap" gap={12}>
                         <Space size={4}>
@@ -872,43 +1065,99 @@ export function CronView({
                           </Typography.Text>
                         </Flex>
                       )}
-                      <Flex justify="flex-end" gap={6} onClick={(event) => event.stopPropagation()}>
-                        {job.state === 'scheduled' ? (
-                          <Button
-                            size="small"
-                            icon={<PauseCircleOutlined />}
-                            loading={actionBusy === `pause:${job.id}`}
-                            onClick={() => void handleAction('pause', job)}
-                          >
-                            暂停
-                          </Button>
-                        ) : (
-                          <Button
-                            size="small"
-                            icon={<PlayCircleOutlined />}
-                            loading={actionBusy === `resume:${job.id}`}
-                            onClick={() => void handleAction('resume', job)}
-                          >
-                            恢复
-                          </Button>
-                        )}
-                        <Popconfirm
-                          title="删除计划任务"
-                          description="将同时删除该任务的运行记录、通知与 Cron 会话消息，且不可恢复。"
-                          okText="删除"
-                          cancelText="取消"
-                          okButtonProps={{ danger: true }}
-                          onConfirm={() => handleAction('remove', job)}
-                        >
+                      <Flex
+                        align="center"
+                        justify="flex-end"
+                        gap={4}
+                        className="cron-card-actions"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        {job.running ? (
                           <Button
                             size="small"
                             danger
-                            icon={<DeleteOutlined />}
-                            loading={actionBusy === `remove:${job.id}`}
+                            type="text"
+                            className="cron-run-btn"
+                            icon={<StopOutlined />}
+                            loading={actionBusy === `cancel:${job.id}`}
+                            onClick={() => confirmCancelRun(job)}
                           >
-                            删除
+                            <MotionActionLabel
+                              text={
+                                actionBusy === `cancel:${job.id}`
+                                  ? '正在取消'
+                                  : '取消运行'
+                              }
+                            />
                           </Button>
-                        </Popconfirm>
+                        ) : job.state !== 'completed' ? (
+                          <Button
+                            size="small"
+                            type="text"
+                            className="cron-run-btn"
+                            icon={<ThunderboltOutlined />}
+                            loading={actionBusy === `run:${job.id}`}
+                            onClick={() => void handleAction('run', job)}
+                          >
+                            <MotionActionLabel
+                              text={
+                                actionBusy === `run:${job.id}`
+                                  ? '正在启动'
+                                  : '立即运行'
+                              }
+                            />
+                          </Button>
+                        ) : null}
+                        {job.state === 'scheduled' && (
+                          <Tooltip title="暂停任务">
+                            <Button
+                              size="small"
+                              type="text"
+                              className="cron-icon-btn"
+                              icon={<PauseCircleOutlined />}
+                              aria-label="暂停任务"
+                              loading={actionBusy === `pause:${job.id}`}
+                              onClick={() => void handleAction('pause', job)}
+                            />
+                          </Tooltip>
+                        )}
+                        {job.state !== 'scheduled' && job.state !== 'completed' && (
+                          <Tooltip title="恢复任务">
+                            <Button
+                              size="small"
+                              type="text"
+                              className="cron-icon-btn"
+                              icon={<PlayCircleOutlined />}
+                              aria-label="恢复任务"
+                              loading={actionBusy === `resume:${job.id}`}
+                              onClick={() => void handleAction('resume', job)}
+                            />
+                          </Tooltip>
+                        )}
+                        <Dropdown
+                          trigger={['click']}
+                          menu={{
+                            items: [
+                              {
+                                key: 'delete',
+                                label: '删除计划任务',
+                                icon: <DeleteOutlined />,
+                                danger: true,
+                              },
+                            ],
+                            onClick: ({ key }) => {
+                              if (key === 'delete') confirmRemoveJob(job);
+                            },
+                          }}
+                        >
+                          <Button
+                            size="small"
+                            type="text"
+                            className="cron-icon-btn"
+                            icon={<MoreOutlined />}
+                            aria-label="更多任务操作"
+                          />
+                        </Dropdown>
                       </Flex>
                     </Flex>
                   </Card>
@@ -1103,7 +1352,7 @@ export function CronView({
                       {
                         key: 'source',
                         label: '来源',
-                        children: runDetail.run.source,
+                        children: runSourceLabel(runDetail.run.source),
                       },
                       {
                         key: 'start',
@@ -1137,7 +1386,7 @@ export function CronView({
                       },
                     ]}
                   />
-                  {runDetail.run.error && (
+                  {runDetail.run.error && runDetail.run.status !== 'cancelled' && (
                     <Alert
                       type="error"
                       showIcon
@@ -1212,17 +1461,55 @@ export function CronView({
               title={selectedJob?.name ?? '运行记录'}
               subtitle={selectedJob ? undefined : '选择左侧任务查看运行记录'}
               action={
-                <Tooltip title="刷新运行记录">
-                  <Button
-                    type="text"
-                    shape="circle"
-                    icon={<ReloadOutlined spin={runsLoading} />}
-                    loading={runsLoading}
-                    disabled={!selectedJobId}
-                    aria-label="刷新运行记录"
-                    onClick={() => void refreshRuns()}
-                  />
-                </Tooltip>
+                <Space size={4} wrap>
+                  {selectedJob?.running && (
+                    <Button
+                      size="small"
+                      danger
+                      icon={<StopOutlined />}
+                      loading={actionBusy === `cancel:${selectedJob.id}`}
+                      onClick={() => confirmCancelRun(selectedJob)}
+                    >
+                      <MotionActionLabel
+                        text={
+                          actionBusy === `cancel:${selectedJob.id}`
+                            ? '正在取消'
+                            : '取消运行'
+                        }
+                      />
+                    </Button>
+                  )}
+                  {selectedJob?.running === false &&
+                    selectedJob.state !== 'completed' && (
+                      <Button
+                        size="small"
+                        type="primary"
+                        ghost
+                        icon={<ThunderboltOutlined />}
+                        loading={actionBusy === `run:${selectedJob.id}`}
+                        onClick={() => void handleAction('run', selectedJob)}
+                      >
+                        <MotionActionLabel
+                          text={
+                            actionBusy === `run:${selectedJob.id}`
+                              ? '正在启动'
+                              : '立即运行'
+                          }
+                        />
+                      </Button>
+                    )}
+                  <Tooltip title="刷新运行记录">
+                    <Button
+                      type="text"
+                      shape="circle"
+                      icon={<ReloadOutlined spin={runsLoading} />}
+                      loading={runsLoading}
+                      disabled={!selectedJobId}
+                      aria-label="刷新运行记录"
+                      onClick={() => void refreshRuns()}
+                    />
+                  </Tooltip>
+                </Space>
               }
             />
             {paneLoading ? (
@@ -1355,50 +1642,59 @@ export function CronView({
                 ) : (
                   <List
                     dataSource={visibleRuns}
+                    rowKey={(run) => run.id}
                     split={false}
                     style={{ width: '100%' }}
                     renderItem={(run) => (
                       <List.Item style={{ padding: '5px 0', border: 0 }}>
-                        <Card
-                          size="small"
-                          hoverable
-                          role="button"
-                          tabIndex={0}
-                          aria-label={`查看运行详情：${runStatusLabel(run.status)}，${formatTime(run.startedAt ?? run.claimedAt)}`}
+                        <motion.div
                           style={{ width: '100%' }}
-                          styles={{ body: { padding: 12 } }}
-                          onClick={() => void loadRunDetail(run.id)}
-                          onKeyDown={(event) => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                              event.preventDefault();
-                              void loadRunDetail(run.id);
-                            }
-                          }}
+                          initial={{ opacity: 0, y: -4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ duration: 0.18, ease: EASE_OUT }}
                         >
-                          <Flex vertical gap={6}>
-                            <Flex align="center" justify="space-between" gap={8}>
-                              <Tag
-                                color={runStatusColor(run.status)}
-                                variant="filled"
-                                icon={runStatusIcon(run.status)}
-                                style={{ margin: 0 }}
-                              >
-                                {runStatusLabel(run.status)}
-                              </Tag>
+                          <Card
+                            size="small"
+                            hoverable
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`查看运行详情：${runStatusLabel(run.status)}，${formatTime(run.startedAt ?? run.claimedAt)}`}
+                            style={{ width: '100%' }}
+                            styles={{ body: { padding: 12 } }}
+                            onClick={() => void loadRunDetail(run.id)}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter' || event.key === ' ') {
+                                event.preventDefault();
+                                void loadRunDetail(run.id);
+                              }
+                            }}
+                          >
+                            <Flex vertical gap={6}>
+                              <Flex align="center" justify="space-between" gap={8}>
+                                <Tag
+                                  color={runStatusColor(run.status)}
+                                  variant="filled"
+                                  icon={runStatusIcon(run.status)}
+                                  style={{ margin: 0 }}
+                                >
+                                  {runStatusLabel(run.status)}
+                                </Tag>
+                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                  {formatRelativeTime(run.claimedAt)}
+                                </Typography.Text>
+                              </Flex>
                               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                                {formatRelativeTime(run.claimedAt)}
+                                {runSourceLabel(run.source)} ·{' '}
+                                {formatTime(run.startedAt ?? run.claimedAt)}
+                                {runDuration(run) ? ` · ${runDuration(run)}` : ''}
+                              </Typography.Text>
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                              交付：{deliveryLabel(run.deliveryOutcome)}
+                              {run.error && run.status !== 'cancelled' ? ` · ${run.error}` : ''}
                               </Typography.Text>
                             </Flex>
-                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                              {run.source} · {formatTime(run.startedAt ?? run.claimedAt)}
-                              {runDuration(run) ? ` · ${runDuration(run)}` : ''}
-                            </Typography.Text>
-                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                              交付：{deliveryLabel(run.deliveryOutcome)}
-                              {run.error ? ` · ${run.error}` : ''}
-                            </Typography.Text>
-                          </Flex>
-                        </Card>
+                          </Card>
+                        </motion.div>
                       </List.Item>
                     )}
                   />

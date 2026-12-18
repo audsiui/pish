@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::attachments::StoredFile;
 use crate::channel::{ChannelKind, ChannelRoute};
+use crate::cron::service::CronTrigger;
 use crate::daemon::{self, AppState};
 use crate::session::{InterruptOutcome, PromptKind, QueuePlacement, Session};
 use crate::store::{SearchOptions, SearchSort};
@@ -118,6 +119,8 @@ const METHODS: &[&str] = &[
     "conversation.history",
     "conversations.search",
     "cron.list",
+    "cron.run",
+    "cron.cancel",
     "cron.pause",
     "cron.resume",
     "cron.remove",
@@ -675,6 +678,8 @@ pub(crate) async fn handle_request(
         "conversation.history" => history_conversation(state, params).await,
         "conversations.search" => search_conversations(state, params).await,
         "cron.list" => list_cron_jobs(state).await,
+        "cron.run" => cron_job_action(state, params, CronAction::Run).await,
+        "cron.cancel" => cron_job_action(state, params, CronAction::Cancel).await,
         "cron.pause" => cron_job_action(state, params, CronAction::Pause).await,
         "cron.resume" => cron_job_action(state, params, CronAction::Resume).await,
         "cron.remove" => cron_job_action(state, params, CronAction::Remove).await,
@@ -1043,6 +1048,8 @@ async fn search_conversations(state: &Arc<AppState>, params: Value) -> Result<Va
 }
 
 enum CronAction {
+    Run,
+    Cancel,
     Pause,
     Resume,
     Remove,
@@ -1065,6 +1072,29 @@ async fn cron_job_action(
         .resolve_for_channel(&params.id, "webui")
         .map_err(|_| gateway_error("not_found", "计划任务不存在"))?;
     match action {
+        CronAction::Run => {
+            if job.is_completed() {
+                return Err(gateway_error(
+                    "invalid_params",
+                    "计划任务已完成，请新建任务",
+                ));
+            }
+            if state.cron.is_running(&job.id) {
+                return Err(gateway_error("conflict", "计划任务正在运行中"));
+            }
+            state
+                .cron
+                .trigger_tx
+                .send(CronTrigger {
+                    job_id: job.id.clone(),
+                    prompt: None,
+                    source: "webui".to_string(),
+                })
+                .map_err(|_| gateway_error("cron_failed", "计划任务调度器不可用"))?;
+        }
+        CronAction::Cancel => {
+            state.cron.cancel(&job.id);
+        }
         CronAction::Pause => {
             crate::cron::jobs::pause_job(jobs, &job.id, Some("通过 WebUI 暂停".to_string()))
                 .map_err(|err| gateway_error("cron_failed", format!("{err:#}")))?;

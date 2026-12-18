@@ -2019,6 +2019,9 @@
         "promptPreview": {
           "type": "string"
         },
+        "running": {
+          "type": "boolean"
+        },
         "schedule": {
           "type": "string"
         },
@@ -2042,6 +2045,7 @@
         "id",
         "name",
         "state",
+        "running",
         "schedule",
         "promptPreview",
         "prompt",
