@@ -1,0 +1,5 @@
+# Keep a single @ant-design/cssinjs copy so antd and @ant-design/x share one
+# CSS-in-JS cache. Two copies collide on CSS var style tags and remove each
+# other's variables when components unmount.
+overrides:
+  '@ant-design/cssinjs': 2.1.2

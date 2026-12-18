@@ -2886,18 +2886,6 @@ textarea::placeholder {
   background: var(--skeleton-base);
 }
 
-.assistant-turn-fallback {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  max-width: 640px;
-  padding: 8px 0;
-}
-
-.system-notice-fallback {
-  padding: 4px 0;
-}
-
 .ui-chat-skeleton {
   flex: 1;
   width: 100%;
@@ -3006,13 +2994,6 @@ textarea::placeholder {
 
 .runtime-log-skeleton .ui-skeleton {
   background: rgba(226, 232, 240, 0.14);
-}
-
-.page-fallback {
-  flex: 1;
-  min-height: 0;
-  padding: 18px;
-  overflow: hidden;
 }
 
 /* ============================ Mobile essentials ============================ */

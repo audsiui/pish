@@ -1,7 +1,5 @@
 import {
-  Suspense,
   forwardRef,
-  lazy,
   memo,
   startTransition,
   useCallback,
@@ -65,29 +63,31 @@ import {
 } from '@ant-design/icons';
 import zhCN from 'antd/locale/zh_CN';
 import zhCNX from '@ant-design/x/locale/zh_CN';
+import { AssistantTurn } from './AssistantTurn';
 import { AttachmentGrid } from './AttachmentGrid';
 import { BrandMark } from './BrandMark';
 import { ConversationSidebar } from './ConversationSidebar';
+import { CronView } from './CronView';
 import { EmptyState, NoConversation } from './EmptyState';
+import { NotificationsDrawer } from './NotificationsDrawer';
 import { ProcessStrip } from './ProcessStrip';
-import { usePolling } from './usePolling';
+import { ProcessesDrawer } from './ProcessesDrawer';
+import { SettingsDrawer } from './SettingsDrawer';
+import { SettingsPage } from './SettingsPage';
 import { SubagentStrip } from './SubagentStrip';
+import { SubagentView } from './SubagentView';
+import { SubagentsDrawer } from './SubagentsDrawer';
+import { SystemNoticeCard } from './SystemNoticeCard';
 import { TodoPanel } from './TodoPanel';
+import { usePolling } from './usePolling';
 import {
   EASE_OUT,
   FADE_IN_TRANSITION,
   FADE_OUT_TRANSITION,
   MotionFlex,
   PANE_TRANSITION,
-  SKELETON_PULSE,
 } from './motionUi';
-import {
-  UiCardsSkeleton,
-  UiChatSkeleton,
-  UiEmptyState,
-  UiLoadingState,
-  UiSkeleton,
-} from './UiState';
+import { UiChatSkeleton, UiEmptyState, UiLoadingState } from './UiState';
 import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
 import { findFocusMessage, hasTemporaryMessages } from './conversationCache';
 import { applyConversationEvent } from './conversationState';
@@ -117,35 +117,6 @@ import type {
 } from './types';
 
 const backend = new GatewayBackend();
-const AssistantTurn = lazy(() =>
-  import('./AssistantTurn').then((module) => ({ default: module.AssistantTurn })),
-);
-const SystemNoticeCard = lazy(() =>
-  import('./SystemNoticeCard').then((module) => ({ default: module.SystemNoticeCard })),
-);
-const NotificationsDrawer = lazy(() =>
-  import('./NotificationsDrawer').then((module) => ({
-    default: module.NotificationsDrawer,
-  })),
-);
-const ProcessesDrawer = lazy(() =>
-  import('./ProcessesDrawer').then((module) => ({ default: module.ProcessesDrawer })),
-);
-const SettingsDrawer = lazy(() =>
-  import('./SettingsDrawer').then((module) => ({ default: module.SettingsDrawer })),
-);
-const SubagentsDrawer = lazy(() =>
-  import('./SubagentsDrawer').then((module) => ({ default: module.SubagentsDrawer })),
-);
-const CronView = lazy(() =>
-  import('./CronView').then((module) => ({ default: module.CronView })),
-);
-const SettingsPage = lazy(() =>
-  import('./SettingsPage').then((module) => ({ default: module.SettingsPage })),
-);
-const SubagentView = lazy(() =>
-  import('./SubagentView').then((module) => ({ default: module.SubagentView })),
-);
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const CONVERSATION_PAGE_SIZE = 30;
 const HISTORY_PAGE_SIZE = 20;
@@ -328,15 +299,7 @@ const ChatBubbles = memo(function ChatBubbles({
           role: 'system',
           content: (
             <div className="system-message-content" data-message-id={item.id}>
-              <Suspense
-                fallback={
-                  <div className="system-notice-fallback" aria-hidden="true">
-                    <UiSkeleton width="72%" height={14} />
-                  </div>
-                }
-              >
-                <SystemNoticeCard text={item.text} tone={item.tone} />
-              </Suspense>
+              <SystemNoticeCard text={item.text} tone={item.tone} />
             </div>
           ),
         };
@@ -346,23 +309,7 @@ const ChatBubbles = memo(function ChatBubbles({
           role: 'ai',
           content: (
             <div className="assistant-message-content" data-message-id={item.id}>
-              <Suspense
-                fallback={
-                  <motion.div
-                    className="assistant-turn-fallback"
-                    aria-hidden="true"
-                    initial={SKELETON_PULSE.initial}
-                    animate={SKELETON_PULSE.animate}
-                    transition={SKELETON_PULSE.transition}
-                  >
-                    <UiSkeleton width={180} height={12} />
-                    <UiSkeleton width="86%" />
-                    <UiSkeleton width="62%" />
-                  </motion.div>
-                }
-              >
-                <AssistantTurn message={item} onClarifyAnswer={onClarifyAnswer} />
-              </Suspense>
+              <AssistantTurn message={item} onClarifyAnswer={onClarifyAnswer} />
             </div>
           ),
         };
@@ -813,10 +760,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsDrawerLoaded, setSettingsDrawerLoaded] = useState(false);
-  const [notificationsDrawerLoaded, setNotificationsDrawerLoaded] = useState(false);
-  const [subagentsDrawerLoaded, setSubagentsDrawerLoaded] = useState(false);
-  const [processesDrawerLoaded, setProcessesDrawerLoaded] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
   const draftIdsSnapshot = useSyncExternalStore(
@@ -2067,13 +2010,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleOpenSubagents = () => {
-    setSubagentsDrawerLoaded(true);
     setSubagentsOpen(true);
     void refreshSubagents();
   };
 
   const handleOpenProcesses = () => {
-    setProcessesDrawerLoaded(true);
     setProcessesOpen(true);
     void refreshProcesses();
   };
@@ -2081,7 +2022,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const handleOpenSettings = () => {
     // The live subscription already keeps detail, usage and settings current;
     // re-subscribing here would replace loaded history with the latest page.
-    setSettingsDrawerLoaded(true);
     setSettingsOpen(true);
   };
 
@@ -2099,7 +2039,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
 
   const handleSelectProcessFromStrip = (process: BackgroundProcessInfo) => {
     setSelectedProcessId(process.id);
-    setProcessesDrawerLoaded(true);
     setProcessesOpen(true);
     void refreshProcesses();
   };
@@ -2490,7 +2429,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   icon={<BellOutlined />}
                   aria-label="通知"
                   onClick={() => {
-                    setNotificationsDrawerLoaded(true);
                     setNotificationsOpen(true);
                     void refreshNotifications();
                   }}
@@ -2561,89 +2499,35 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               exit={{ opacity: 0, transition: FADE_OUT_TRANSITION }}
               transition={FADE_IN_TRANSITION}
             >
-              <Suspense
-                fallback={
-                  <div className="page-fallback">
-                    <UiCardsSkeleton cards={2} rows={5} />
-                  </div>
-                }
-              >
-                {view === 'settings' ? (
-                  <SettingsPage
-                    backend={backend}
-                    section={settingsSection}
-                    onSectionChange={setSettingsSection}
-                    onSkillsChanged={refreshSkillsList}
-                  />
-                ) : view === 'cron' ? (
-                  <CronView
-                    backend={backend}
-                    openRunId={pendingCronRunId}
-                    onOpenRunConsumed={() => setPendingCronRunId(null)}
-                    onJobRemoved={() => void refreshNotifications()}
-                    onRunUnavailable={() => void refreshNotifications()}
-                    onOpenChat={() => handleSelectView('chat')}
-                    onError={(msg) => message.error(msg)}
-                  />
-                ) : viewingSubagent ? (
-                  <SubagentView
-                    detail={subagentDetail}
-                    loading={subagentLoading}
-                    error={subagentError}
-                    onBack={handleBackToParent}
-                    onOpenList={handleOpenSubagents}
-                    onLoadOlder={handleLoadOlderSubagent}
-                    loadingOlder={subagentHistoryLoading}
-                  />
-                ) : !detail ? (
-                  activeId && activeDetailError ? (
-                    <MotionFlex
-                      flex={1}
-                      align="center"
-                      justify="center"
-                      className="empty-wrap"
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      transition={FADE_IN_TRANSITION}
-                    >
-                      <UiEmptyState
-                        tone="danger"
-                        icon={<CloseCircleOutlined />}
-                        title="会话加载失败"
-                        description={activeDetailError}
-                        actions={
-                          <>
-                            <Button
-                              type="primary"
-                              icon={<ReloadOutlined />}
-                              onClick={() => {
-                                setDetailError(null);
-                                setDetailRetryToken((value) => value + 1);
-                              }}
-                            >
-                              重新加载
-                            </Button>
-                            <Button onClick={() => handleNewConversation()}>新建会话</Button>
-                          </>
-                        }
-                      />
-                    </MotionFlex>
-                  ) : activeId || !booted ? (
-                    <UiChatSkeleton />
-                  ) : (
-                    <MotionFlex
-                      flex={1}
-                      align="center"
-                      justify="center"
-                      className="empty-wrap"
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      transition={FADE_IN_TRANSITION}
-                    >
-                      <NoConversation onNew={() => void handleNewConversation()} />
-                    </MotionFlex>
-                  )
-                ) : detail.messages.length === 0 ? (
+              {view === 'settings' ? (
+                <SettingsPage
+                  backend={backend}
+                  section={settingsSection}
+                  onSectionChange={setSettingsSection}
+                  onSkillsChanged={refreshSkillsList}
+                />
+              ) : view === 'cron' ? (
+                <CronView
+                  backend={backend}
+                  openRunId={pendingCronRunId}
+                  onOpenRunConsumed={() => setPendingCronRunId(null)}
+                  onJobRemoved={() => void refreshNotifications()}
+                  onRunUnavailable={() => void refreshNotifications()}
+                  onOpenChat={() => handleSelectView('chat')}
+                  onError={(msg) => message.error(msg)}
+                />
+              ) : viewingSubagent ? (
+                <SubagentView
+                  detail={subagentDetail}
+                  loading={subagentLoading}
+                  error={subagentError}
+                  onBack={handleBackToParent}
+                  onOpenList={handleOpenSubagents}
+                  onLoadOlder={handleLoadOlderSubagent}
+                  loadingOlder={subagentHistoryLoading}
+                />
+              ) : !detail ? (
+                activeId && activeDetailError ? (
                   <MotionFlex
                     flex={1}
                     align="center"
@@ -2653,29 +2537,75 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     animate={{ opacity: 1 }}
                     transition={FADE_IN_TRANSITION}
                   >
-                    <EmptyState onPrompt={(prompt) => void sendText(prompt)} />
+                    <UiEmptyState
+                      tone="danger"
+                      icon={<CloseCircleOutlined />}
+                      title="会话加载失败"
+                      description={activeDetailError}
+                      actions={
+                        <>
+                          <Button
+                            type="primary"
+                            icon={<ReloadOutlined />}
+                            onClick={() => {
+                              setDetailError(null);
+                              setDetailRetryToken((value) => value + 1);
+                            }}
+                          >
+                            重新加载
+                          </Button>
+                          <Button onClick={() => handleNewConversation()}>新建会话</Button>
+                        </>
+                      }
+                    />
                   </MotionFlex>
+                ) : activeId || !booted ? (
+                  <UiChatSkeleton />
                 ) : (
                   <MotionFlex
-                    vertical
                     flex={1}
-                    className="chat-inner"
+                    align="center"
+                    justify="center"
+                    className="empty-wrap"
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     transition={FADE_IN_TRANSITION}
                   >
-                    <TodoPanel key={detail.meta.id} todos={detail.todos} running={detail.running} />
-                    <ChatBubbles
-                      messages={detail.messages}
-                      bubbleRole={bubbleRole}
-                      onClarifyAnswer={handleClarifyAnswer}
-                      hasMore={detail.hasMore}
-                      loadingHistory={loadingHistory}
-                      onLoadOlder={onLoadOlder}
-                    />
+                    <NoConversation onNew={() => void handleNewConversation()} />
                   </MotionFlex>
-                )}
-              </Suspense>
+                )
+              ) : detail.messages.length === 0 ? (
+                <MotionFlex
+                  flex={1}
+                  align="center"
+                  justify="center"
+                  className="empty-wrap"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={FADE_IN_TRANSITION}
+                >
+                  <EmptyState onPrompt={(prompt) => void sendText(prompt)} />
+                </MotionFlex>
+              ) : (
+                <MotionFlex
+                  vertical
+                  flex={1}
+                  className="chat-inner"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={FADE_IN_TRANSITION}
+                >
+                  <TodoPanel key={detail.meta.id} todos={detail.todos} running={detail.running} />
+                  <ChatBubbles
+                    messages={detail.messages}
+                    bubbleRole={bubbleRole}
+                    onClarifyAnswer={handleClarifyAnswer}
+                    hasMore={detail.hasMore}
+                    loadingHistory={loadingHistory}
+                    onLoadOlder={onLoadOlder}
+                  />
+                </MotionFlex>
+              )}
             </motion.div>
           </AnimatePresence>
         </Layout.Content>
@@ -2990,30 +2920,26 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           </Layout.Footer>
         )}
 
-        {settingsDrawerLoaded && (
-          <Suspense fallback={null}>
-            <SettingsDrawer
-              open={settingsOpen}
-              onClose={() => setSettingsOpen(false)}
-              detail={detail}
-              skills={skills}
-              models={models}
-              modelsLoading={modelsLoading}
-              modelsError={modelsError}
-              onRefreshModels={refreshModels}
-              onModelChange={handleModelChange}
-              onReasoningChange={handleReasoningChange}
-              onCompact={handleCompact}
-              onOpenSkills={() => handleOpenSettingsSection('skills')}
-              onDelete={() => {
-                if (detail) {
-                  setSettingsOpen(false);
-                  confirmDelete(detail.meta);
-                }
-              }}
-            />
-          </Suspense>
-        )}
+        <SettingsDrawer
+          open={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          detail={detail}
+          skills={skills}
+          models={models}
+          modelsLoading={modelsLoading}
+          modelsError={modelsError}
+          onRefreshModels={refreshModels}
+          onModelChange={handleModelChange}
+          onReasoningChange={handleReasoningChange}
+          onCompact={handleCompact}
+          onOpenSkills={() => handleOpenSettingsSection('skills')}
+          onDelete={() => {
+            if (detail) {
+              setSettingsOpen(false);
+              confirmDelete(detail.meta);
+            }
+          }}
+        />
         <AnimatePresence>
           {draggingFiles && canAcceptFiles && (
             <ChatDropOverlay key="chat-drop-overlay" />
@@ -3021,62 +2947,50 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         </AnimatePresence>
       </Layout>
 
-      {notificationsDrawerLoaded && (
-        <Suspense fallback={null}>
-          <NotificationsDrawer
-            open={notificationsOpen}
-            onClose={() => setNotificationsOpen(false)}
-            afterOpenChange={(open) => {
-              if (!open) flushPendingDrawerAction(pendingNotificationsActionRef);
-            }}
-            notifications={notificationOverlay.notifications}
-            unreadCount={notificationOverlay.unreadCount}
-            hasMore={notificationsHasMore}
-            loadingMore={loadingMoreNotifications}
-            onRefresh={refreshNotifications}
-            onLoadMore={loadMoreNotifications}
-            onMarkRead={handleMarkRead}
-            onMarkAll={handleMarkAllRead}
-            onOpenNotification={handleNotificationOpen}
-          />
-        </Suspense>
-      )}
+      <NotificationsDrawer
+        open={notificationsOpen}
+        onClose={() => setNotificationsOpen(false)}
+        afterOpenChange={(open) => {
+          if (!open) flushPendingDrawerAction(pendingNotificationsActionRef);
+        }}
+        notifications={notificationOverlay.notifications}
+        unreadCount={notificationOverlay.unreadCount}
+        hasMore={notificationsHasMore}
+        loadingMore={loadingMoreNotifications}
+        onRefresh={refreshNotifications}
+        onLoadMore={loadMoreNotifications}
+        onMarkRead={handleMarkRead}
+        onMarkAll={handleMarkAllRead}
+        onOpenNotification={handleNotificationOpen}
+      />
 
-      {subagentsDrawerLoaded && (
-        <Suspense fallback={null}>
-          <SubagentsDrawer
-            open={subagentsOpen}
-            onClose={() => setSubagentsOpen(false)}
-            afterOpenChange={(open) => {
-              if (!open) flushPendingDrawerAction(pendingSubagentsActionRef);
-            }}
-            subagents={subagents}
-            runningCount={runningSubagentCount}
-            loading={subagentsLoading}
-            activeSubagentId={selectedSubagentId}
-            onSelect={handleSelectSubagent}
-            onRefresh={refreshSubagents}
-          />
-        </Suspense>
-      )}
+      <SubagentsDrawer
+        open={subagentsOpen}
+        onClose={() => setSubagentsOpen(false)}
+        afterOpenChange={(open) => {
+          if (!open) flushPendingDrawerAction(pendingSubagentsActionRef);
+        }}
+        subagents={subagents}
+        runningCount={runningSubagentCount}
+        loading={subagentsLoading}
+        activeSubagentId={selectedSubagentId}
+        onSelect={handleSelectSubagent}
+        onRefresh={refreshSubagents}
+      />
 
-      {processesDrawerLoaded && (
-        <Suspense fallback={null}>
-          <ProcessesDrawer
-            open={processesOpen}
-            onClose={() => setProcessesOpen(false)}
-            conversationId={activeId}
-            processes={processes}
-            runningCount={runningProcessCount}
-            loading={processesLoading}
-            selectedId={selectedProcessId}
-            onSelect={setSelectedProcessId}
-            onRefresh={refreshProcesses}
-            onError={(msg) => message.error(msg)}
-            backend={backend}
-          />
-        </Suspense>
-      )}
+      <ProcessesDrawer
+        open={processesOpen}
+        onClose={() => setProcessesOpen(false)}
+        conversationId={activeId}
+        processes={processes}
+        runningCount={runningProcessCount}
+        loading={processesLoading}
+        selectedId={selectedProcessId}
+        onSelect={setSelectedProcessId}
+        onRefresh={refreshProcesses}
+        onError={(msg) => message.error(msg)}
+        backend={backend}
+      />
 
       <Modal
         open={renameTarget !== null}
