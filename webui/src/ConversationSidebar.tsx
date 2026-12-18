@@ -1,12 +1,11 @@
-import { useEffect, useEffectEvent, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import {
   Avatar,
   Badge,
   Button,
-  Card,
+  Dropdown,
   Flex,
   Input,
-  List,
   Segmented,
   Space,
   Spin,
@@ -15,13 +14,12 @@ import {
   Typography,
   theme,
 } from 'antd';
-import { Conversations } from '@ant-design/x';
-import type { ConversationItemType } from '@ant-design/x';
 import {
-  CloseOutlined,
   ClockCircleOutlined,
+  CloseOutlined,
   DeleteOutlined,
   EditOutlined,
+  EllipsisOutlined,
   MessageOutlined,
   MoonOutlined,
   PlusOutlined,
@@ -77,6 +75,8 @@ export function ConversationSidebar({
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const itemRefs = useRef(new Map<string, HTMLButtonElement>());
   const search = useEffectEvent(onSearch);
 
   useEffect(() => {
@@ -104,58 +104,20 @@ export function ConversationSidebar({
     };
   }, [query]);
 
-  const items: ConversationItemType[] = conversations.map((conversation) => {
-    const hasDraft = draftConversationIds.has(conversation.id);
-    return {
-      key: conversation.id,
-      icon: <MessageOutlined />,
-      label: (
-        <Flex vertical gap={2} className="conv-item-body" style={{ width: '100%', minWidth: 0 }}>
-          <Flex align="center" gap={6} style={{ minWidth: 0 }}>
-            <Typography.Text
-              strong
-              ellipsis
-              className="conv-title"
-              style={{ flex: 1, minWidth: 0, fontSize: 14 }}
-            >
-              {conversation.title || '新会话'}
-            </Typography.Text>
-            {conversation.running && (
-              <span aria-label="运行中" style={{ display: 'inline-flex', flex: 'none' }}>
-                <Badge status="processing" />
-              </span>
-            )}
-            <Typography.Text type="secondary" style={{ flex: 'none', fontSize: 12 }}>
-              {formatRelativeTime(conversation.updatedAt)}
-            </Typography.Text>
-          </Flex>
-          <Flex align="center" gap={6} style={{ minWidth: 0 }}>
-            <AnimatePresence initial={false}>
-              {hasDraft && (
-                <motion.span
-                  className="conv-draft-badge"
-                  initial={{ opacity: 0, scale: 0.92 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.92, transition: { duration: 0.12 } }}
-                  transition={{ duration: 0.14, ease: EASE_OUT }}
-                >
-                  <span className="conv-draft-dot" aria-hidden="true" />
-                  草稿
-                </motion.span>
-              )}
-            </AnimatePresence>
-            <Typography.Text
-              type="secondary"
-              ellipsis
-              style={{ fontSize: 12, flex: 1, minWidth: 0 }}
-            >
-              {conversation.preview || (hasDraft ? '尚未发送' : '还没有消息')}
-            </Typography.Text>
-          </Flex>
-        </Flex>
-      ),
-    };
-  });
+  const focusSibling = (currentId: string, key: string) => {
+    const index = conversations.findIndex((conversation) => conversation.id === currentId);
+    if (index < 0) return;
+    let nextIndex = index;
+    if (key === 'ArrowDown') nextIndex = Math.min(conversations.length - 1, index + 1);
+    else if (key === 'ArrowUp') nextIndex = Math.max(0, index - 1);
+    else if (key === 'Home') nextIndex = 0;
+    else if (key === 'End') nextIndex = conversations.length - 1;
+    const target = conversations[nextIndex];
+    if (!target) return;
+    itemRefs.current.get(target.id)?.focus();
+  };
+
+  const hasActiveInList = conversations.some((conversation) => conversation.id === activeId);
 
   return (
     <Flex vertical className="sidebar-inner" style={{ width: '100%', height: '100%', minHeight: 0 }}>
@@ -178,7 +140,7 @@ export function ConversationSidebar({
               type="text"
               shape="circle"
               className="icon-btn"
-              icon={dark ? <SunOutlined /> : <MoonOutlined />}
+              icon={dark ? <SunOutlined aria-hidden="true" /> : <MoonOutlined aria-hidden="true" />}
               aria-label="切换主题"
               onClick={onToggleDark}
             />
@@ -188,7 +150,7 @@ export function ConversationSidebar({
               type="text"
               shape="circle"
               className="icon-btn"
-              icon={<CloseOutlined />}
+              icon={<CloseOutlined aria-hidden="true" />}
               aria-label="关闭会话列表"
               onClick={onClose}
             />
@@ -206,7 +168,7 @@ export function ConversationSidebar({
               value: 'chat',
               label: (
                 <Space size={5}>
-                  <MessageOutlined />
+                  <MessageOutlined aria-hidden="true" />
                   <span>会话</span>
                 </Space>
               ),
@@ -215,7 +177,7 @@ export function ConversationSidebar({
               value: 'cron',
               label: (
                 <Space size={5}>
-                  <ClockCircleOutlined />
+                  <ClockCircleOutlined aria-hidden="true" />
                   <span>计划任务</span>
                 </Space>
               ),
@@ -231,7 +193,7 @@ export function ConversationSidebar({
       <div style={{ padding: '0 12px 8px' }}>
         <Input
           allowClear
-          prefix={<SearchOutlined />}
+          prefix={<SearchOutlined aria-hidden="true" />}
           placeholder="搜索会话与消息…"
           value={query}
           onChange={(event) => {
@@ -280,108 +242,186 @@ export function ConversationSidebar({
               />
             )}
             {!searching && hits.length > 0 && (
-              <List
-                dataSource={hits}
-                split={false}
-                renderItem={(hit) => (
-                  <List.Item style={{ padding: '4px 0', border: 0 }}>
-                    <Card
-                      size="small"
-                      hoverable
-                      style={{ width: '100%' }}
-                      styles={{ body: { padding: '8px 10px' } }}
+              <ul className="search-results-list" aria-label="搜索结果">
+                {hits.map((hit) => (
+                  <li key={`${hit.sessionId}-${hit.messageId}`}>
+                    <button
+                      type="button"
+                      className="search-hit-btn"
                       onClick={() => {
                         onSelectSearchHit(hit);
                         setQuery('');
                       }}
                     >
-                      <Flex vertical gap={4}>
-                        <Flex align="center" justify="space-between" gap={6}>
-                          <Typography.Text strong ellipsis style={{ fontSize: 13 }}>
-                            {hit.conversationTitle || '新会话'}
-                          </Typography.Text>
-                          <Tag variant="filled" style={{ margin: 0 }}>
-                            {hit.role}
-                          </Tag>
-                        </Flex>
-                        <Typography.Paragraph
-                          type="secondary"
-                          ellipsis={{ rows: 2 }}
-                          style={{ margin: 0, fontSize: 12 }}
-                        >
-                          {hit.snippet}
-                        </Typography.Paragraph>
-                      </Flex>
-                    </Card>
-                  </List.Item>
-                )}
-              />
+                      <span className="search-hit-head">
+                        <span className="search-hit-title">{hit.conversationTitle || '新会话'}</span>
+                        <Tag variant="filled" style={{ margin: 0 }}>
+                          {hit.role}
+                        </Tag>
+                      </span>
+                      <span className="search-hit-snippet">{hit.snippet}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
             )}
           </Flex>
         ) : (
           <Flex vertical flex={1} style={{ minHeight: 0, overflow: 'hidden' }}>
-            <Conversations
-              items={items}
-              activeKey={activeId ?? undefined}
-              styles={{ creation: { alignItems: 'center' } }}
-              onActiveChange={(key) => onSelect(String(key))}
-              creation={{
-                label: '新建会话',
-                icon: <PlusOutlined />,
-                onClick: onNew,
-              }}
-              menu={(conversation) => ({
-                items: [
-                  { key: 'rename', label: '重命名', icon: <EditOutlined /> },
-                  { key: 'delete', label: '删除', icon: <DeleteOutlined />, danger: true },
-                ],
-                onClick: ({ key }) => {
-                  const target = conversations.find((item) => item.id === conversation.key);
-                  if (!target) return;
-                  onMenu(key === 'delete' ? 'delete' : 'rename', target);
-                },
-              })}
-            />
-            {conversations.length === 0 && (
-              <Flex
-                align="center"
-                gap={10}
-                className="sidebar-empty-note"
-                style={{
-                  margin: '8px 12px',
-                  padding: '10px 12px',
-                  border: `1px solid ${token.colorBorderSecondary}`,
-                  borderRadius: token.borderRadiusLG,
-                  background: token.colorFillQuaternary,
-                }}
-              >
-                <Avatar
-                  shape="square"
-                  icon={<MessageOutlined />}
-                  style={{ background: token.colorFillTertiary, color: token.colorTextSecondary, flex: 'none' }}
-                />
-                <Flex vertical gap={2}>
-                  <Typography.Text strong style={{ fontSize: 13 }}>
-                    还没有会话
-                  </Typography.Text>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    点击上方「新建会话」开始第一次对话。
-                  </Typography.Text>
-                </Flex>
-              </Flex>
-            )}
-            {hasMore && (
-              <Flex justify="center" style={{ padding: '6px 10px', borderTop: `1px solid ${token.colorBorderSecondary}` }}>
-                <Button
-                  type="text"
-                  size="small"
-                  loading={loadingMore}
-                  onClick={() => void onLoadMore()}
+            <div className="conv-list-wrap">
+              <button type="button" className="conv-create-btn" onClick={onNew}>
+                <PlusOutlined aria-hidden="true" />
+                <span>新建会话</span>
+              </button>
+              {conversations.length > 0 && (
+                <ul
+                  className="conv-list"
+                  aria-label="会话列表"
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                      setFocusedId(null);
+                    }
+                  }}
                 >
-                  加载更多会话
-                </Button>
-              </Flex>
-            )}
+                  {conversations.map((conversation, index) => {
+                    const hasDraft = draftConversationIds.has(conversation.id);
+                    const isActive = conversation.id === activeId;
+                    const isTabStop = focusedId
+                      ? focusedId === conversation.id
+                      : isActive || (!hasActiveInList && index === 0);
+                    const title = conversation.title || '新会话';
+                    return (
+                      <li
+                        key={conversation.id}
+                        className={`conv-row${isActive ? ' is-active' : ''}`}
+                      >
+                        <button
+                          ref={(node) => {
+                            if (node) itemRefs.current.set(conversation.id, node);
+                            else itemRefs.current.delete(conversation.id);
+                          }}
+                          type="button"
+                          className="conv-row-main"
+                          tabIndex={isTabStop ? 0 : -1}
+                          aria-current={isActive ? 'true' : undefined}
+                          aria-label={`${title}${conversation.running ? '，运行中' : ''}，${formatRelativeTime(conversation.updatedAt)}${hasDraft ? '，有草稿' : ''}`}
+                          onFocus={() => setFocusedId(conversation.id)}
+                          onKeyDown={(event) => {
+                            if (
+                              event.key === 'ArrowDown' ||
+                              event.key === 'ArrowUp' ||
+                              event.key === 'Home' ||
+                              event.key === 'End'
+                            ) {
+                              event.preventDefault();
+                              focusSibling(conversation.id, event.key);
+                            }
+                          }}
+                          onClick={() => onSelect(conversation.id)}
+                        >
+                          <span className="conv-row-title-line">
+                            <span className="conv-row-title">{title}</span>
+                            {conversation.running && (
+                              <span aria-label="运行中" className="conv-running-mark">
+                                <Badge status="processing" />
+                              </span>
+                            )}
+                            <span className="conv-row-time">
+                              {formatRelativeTime(conversation.updatedAt)}
+                            </span>
+                          </span>
+                          <span className="conv-row-preview-line">
+                            <AnimatePresence initial={false}>
+                              {hasDraft && (
+                                <motion.span
+                                  className="conv-draft-badge"
+                                  initial={{ opacity: 0, scale: 0.92 }}
+                                  animate={{ opacity: 1, scale: 1 }}
+                                  exit={{ opacity: 0, scale: 0.92, transition: { duration: 0.12 } }}
+                                  transition={{ duration: 0.14, ease: EASE_OUT }}
+                                >
+                                  <span className="conv-draft-dot" aria-hidden="true" />
+                                  草稿
+                                </motion.span>
+                              )}
+                            </AnimatePresence>
+                            <span className="conv-row-preview">
+                              {conversation.preview || (hasDraft ? '尚未发送' : '还没有消息')}
+                            </span>
+                          </span>
+                        </button>
+                        <Dropdown
+                          menu={{
+                            items: [
+                              { key: 'rename', label: '重命名', icon: <EditOutlined aria-hidden="true" /> },
+                              {
+                                key: 'delete',
+                                label: '删除',
+                                icon: <DeleteOutlined aria-hidden="true" />,
+                                danger: true,
+                              },
+                            ],
+                            onClick: ({ key }) => onMenu(key === 'delete' ? 'delete' : 'rename', conversation),
+                          }}
+                          trigger={['click']}
+                          placement="bottomRight"
+                        >
+                          <button
+                            type="button"
+                            className="conv-row-menu"
+                            tabIndex={focusedId === conversation.id ? 0 : -1}
+                            aria-label={`会话操作：${title}`}
+                            aria-haspopup="menu"
+                          >
+                            <EllipsisOutlined aria-hidden="true" />
+                          </button>
+                        </Dropdown>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {conversations.length === 0 && (
+                <Flex
+                  align="center"
+                  gap={10}
+                  className="sidebar-empty-note"
+                  style={{
+                    margin: '8px 2px',
+                    padding: '10px 12px',
+                    border: `1px solid ${token.colorBorderSecondary}`,
+                    borderRadius: token.borderRadiusLG,
+                    background: token.colorFillQuaternary,
+                  }}
+                >
+                  <Avatar
+                    shape="square"
+                    icon={<MessageOutlined aria-hidden="true" />}
+                    style={{ background: token.colorFillTertiary, color: token.colorTextSecondary, flex: 'none' }}
+                  />
+                  <Flex vertical gap={2}>
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      还没有会话
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      点击上方「新建会话」开始第一次对话。
+                    </Typography.Text>
+                  </Flex>
+                </Flex>
+              )}
+              {hasMore && (
+                <Flex justify="center" style={{ padding: '6px 10px', borderTop: `1px solid ${token.colorBorderSecondary}` }}>
+                  <Button
+                    type="text"
+                    size="small"
+                    loading={loadingMore}
+                    onClick={() => void onLoadMore()}
+                  >
+                    加载更多会话
+                  </Button>
+                </Flex>
+              )}
+            </div>
           </Flex>
         )}
       </Flex>
@@ -394,7 +434,7 @@ export function ConversationSidebar({
         <Button
           block
           size="middle"
-          icon={<SettingOutlined />}
+          icon={<SettingOutlined aria-hidden="true" />}
           type={view === 'settings' ? 'primary' : 'default'}
           onClick={() => {
             onSelectView('settings');

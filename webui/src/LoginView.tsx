@@ -34,7 +34,7 @@ export function LoginView({
         <Flex vertical gap={18}>
           <Flex vertical align="center" gap={10}>
             <BrandMark size={52} />
-            <Typography.Title level={3} style={{ margin: 0 }}>
+            <Typography.Title level={1} className="login-title">
               pish
             </Typography.Title>
           </Flex>
@@ -44,7 +44,8 @@ export function LoginView({
                 name="token"
                 size="large"
                 type="password"
-                prefix={<LockOutlined />}
+                prefix={<LockOutlined aria-hidden="true" />}
+                aria-label="访问密钥"
                 placeholder="访问密钥"
                 value={token}
                 onChange={(event) => setToken(event.target.value)}

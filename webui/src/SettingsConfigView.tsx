@@ -6,6 +6,7 @@ import {
   Card,
   Flex,
   Input,
+  Segmented,
   Select,
   Space,
   Spin,
@@ -32,6 +33,30 @@ import type {
   SettingsPricingEntry,
   SettingsSnapshot,
 } from './types';
+
+type SettingsScope = 'basic' | 'advanced';
+
+const BASIC_FIELD_KEYS = new Set([
+  'api_base',
+  'api_key',
+  'model',
+  'reasoning_effort',
+  'preset',
+  'workspace',
+  'context_window',
+  'max_output_tokens',
+  'webui.enabled',
+  'webui.host',
+  'webui.port',
+  'webui.token',
+  'telegram.bot_token',
+  'telegram.allowed_user_id',
+  'cron.timezone',
+]);
+
+function isAdvancedField(field: SettingsField): boolean {
+  return !BASIC_FIELD_KEYS.has(field.key);
+}
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -244,6 +269,9 @@ export function SettingsConfigView({
   const { message, modal } = AntdApp.useApp();
   const { token } = theme.useToken();
   const [search, setSearch] = useState('');
+  const [scope, setScope] = useState<SettingsScope>('basic');
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const sectionsRef = useRef<HTMLDivElement | null>(null);
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsLoading, setSettingsLoading] = useState(true);
@@ -393,15 +421,25 @@ export function SettingsConfigView({
   const visibleGroups = groups
     .map(({ group, fields }) => ({
       group,
-      fields: query
-        ? fields.filter((field) =>
-            [field.label, field.key, field.description, group.title, group.description].some(
-              (text) => text.toLowerCase().includes(query),
-            ),
-          )
-        : fields,
+      fields: fields.filter((field) => {
+        if (query) {
+          return [field.label, field.key, field.description, group.title, group.description].some(
+            (text) => text.toLowerCase().includes(query),
+          );
+        }
+        return scope === 'advanced' ? isAdvancedField(field) : !isAdvancedField(field);
+      }),
     }))
     .filter((entry) => entry.fields.length > 0);
+  const visibleGroupKey = visibleGroups.map((entry) => entry.group.id).join('|');
+  const basicCount = groups.reduce(
+    (total, entry) => total + entry.fields.filter((field) => !isAdvancedField(field)).length,
+    0,
+  );
+  const advancedCount = groups.reduce(
+    (total, entry) => total + entry.fields.filter(isAdvancedField).length,
+    0,
+  );
 
   const isPending = (field: SettingsField) =>
     field.key in draft ||
@@ -413,10 +451,64 @@ export function SettingsConfigView({
     return fields.filter(isPending).length;
   };
 
+  const pendingForScope = (target: SettingsScope) =>
+    groups.reduce(
+      (total, entry) =>
+        total +
+        entry.fields.filter(
+          (field) =>
+            (target === 'advanced' ? isAdvancedField(field) : !isAdvancedField(field)) &&
+            isPending(field),
+        ).length,
+      0,
+    );
+
   const pendingCount =
     Object.keys(draft).length + clearSecrets.length + (pricingDirty ? 1 : 0);
+  const hiddenPending = query ? 0 : pendingForScope(scope === 'basic' ? 'advanced' : 'basic');
 
   useUnsavedChangesGuard(pendingCount > 0);
+
+  useEffect(() => {
+    const scroller = sectionsRef.current?.closest('.settings-main') as HTMLElement | null;
+    if (!scroller) return;
+    let frame = 0;
+    const updateActive = () => {
+      frame = 0;
+      const sections = Array.from(scroller.querySelectorAll<HTMLElement>('.settings-section'));
+      if (sections.length === 0) {
+        setActiveGroupId(null);
+        return;
+      }
+      const scrollerTop = scroller.getBoundingClientRect().top;
+      let current = sections[0].id;
+      for (const section of sections) {
+        if (section.getBoundingClientRect().top - scrollerTop <= 150) current = section.id;
+        else break;
+      }
+      setActiveGroupId(current.replace('settings-group-', ''));
+    };
+    const schedule = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(updateActive);
+    };
+    updateActive();
+    scroller.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      scroller.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+    };
+  }, [visibleGroupKey, settingsLoading, scope, query]);
+
+  const handleScopeChange = (next: SettingsScope) => {
+    if (next === scope) return;
+    setScope(next);
+    setActiveGroupId(null);
+    const scroller = sectionsRef.current?.closest('.settings-main') as HTMLElement | null;
+    scroller?.scrollTo({ top: 0 });
+  };
 
   const requestReloadAll = () => {
     if (pendingCount > 0) {
@@ -548,6 +640,7 @@ export function SettingsConfigView({
   };
 
   const scrollToGroup = (id: string) => {
+    setActiveGroupId(id);
     document
       .getElementById(`settings-group-${id}`)
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -574,6 +667,7 @@ export function SettingsConfigView({
       <Flex vertical gap={6} style={{ width: '100%', maxWidth: 420 }}>
         <Flex align="center" gap={8}>
           <Select
+            aria-label={field.label}
             value={current || undefined}
             options={options}
             placeholder={placeholder}
@@ -739,7 +833,7 @@ export function SettingsConfigView({
     >
       <div className="settings-view-header">
         <div>
-          <Typography.Title level={4} className="settings-view-title">
+          <Typography.Title level={2} className="settings-view-title">
             通用设置
           </Typography.Title>
           <Typography.Text type="secondary">
@@ -846,7 +940,8 @@ export function SettingsConfigView({
             <Flex align="center" justify="space-between" gap={12} wrap="wrap">
               <Input
                 allowClear
-                prefix={<SearchOutlined />}
+                prefix={<SearchOutlined aria-hidden="true" />}
+                aria-label="搜索设置项"
                 placeholder="搜索设置项：名称、键名或说明"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
@@ -881,6 +976,29 @@ export function SettingsConfigView({
                   保存配置
                 </Button>
               </Space>
+            </Flex>
+            <Flex align="center" justify="space-between" gap={10} wrap="wrap" className="settings-scope-row">
+              <Segmented
+                aria-label="设置范围"
+                value={scope}
+                onChange={(value) => handleScopeChange(value as SettingsScope)}
+                options={[
+                  { value: 'basic', label: `基础 ${basicCount}` },
+                  { value: 'advanced', label: `高级 ${advancedCount}` },
+                ]}
+              />
+              <span className="settings-scope-hint">
+                {query
+                  ? '搜索覆盖基础与高级设置'
+                  : scope === 'basic'
+                    ? '默认只显示日常设置；压缩、缓存、计费、嵌入等调优项收在「高级」。'
+                    : '高级调优：压缩、缓存、计费、嵌入与重试策略等，修改前请确认理解后果。'}
+              </span>
+              {hiddenPending > 0 && (
+                <span className="settings-hidden-pending">
+                  {scope === 'basic' ? '高级' : '基础'}设置还有 {hiddenPending} 项待保存
+                </span>
+              )}
             </Flex>
             {saveError && (
               <Alert
@@ -919,7 +1037,8 @@ export function SettingsConfigView({
                     <button
                       key={group.id}
                       type="button"
-                      className="settings-group-chip"
+                      className={`settings-group-chip${activeGroupId === group.id ? ' is-active' : ''}`}
+                      aria-current={activeGroupId === group.id ? 'true' : undefined}
                       onClick={() => scrollToGroup(group.id)}
                       title={group.description}
                     >
@@ -929,7 +1048,7 @@ export function SettingsConfigView({
                   );
                 })}
               </div>
-              <div className="settings-sections">
+              <div className="settings-sections" ref={sectionsRef}>
                 {visibleGroups.map(({ group, fields }) => (
                   <section
                     key={group.id}
@@ -993,6 +1112,9 @@ export function SettingsConfigView({
                                     >
                                       {field.key}
                                     </Typography.Text>
+                                    {query && isAdvancedField(field) && (
+                                      <Tag style={{ margin: 0 }}>高级</Tag>
+                                    )}
                                     {pending && (
                                       <Tag color="blue" style={{ margin: 0 }}>
                                         待保存

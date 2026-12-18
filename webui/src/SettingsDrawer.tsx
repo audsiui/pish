@@ -191,6 +191,7 @@ export function SettingsDrawer({
       placement="right"
       size="min(94vw, 600px)"
       rootClassName="settings-drawer"
+      aria-label="会话设置"
       title={
         <Flex align="center" gap={8}>
           <SettingOutlined />
@@ -237,6 +238,7 @@ export function SettingsDrawer({
                 </Flex>
                 <AutoComplete
                   className="settings-model-input"
+                  aria-label="模型"
                   value={modelDraft}
                   options={modelOptions}
                   placeholder="选择或输入模型名"
@@ -317,6 +319,7 @@ export function SettingsDrawer({
                   </Tooltip>
                 </Flex>
                 <Select
+                  aria-label="思考等级"
                   value={reasoningValue}
                   options={REASONING_OPTIONS}
                   placeholder={reasoningPlaceholder}

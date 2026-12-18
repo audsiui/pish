@@ -299,7 +299,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
     >
       <div className="settings-view-header">
         <div>
-          <Typography.Title level={4} className="settings-view-title">
+          <Typography.Title level={2} className="settings-view-title">
             运行与维护
           </Typography.Title>
           <Typography.Text type="secondary">

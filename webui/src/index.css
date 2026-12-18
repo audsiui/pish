@@ -10,11 +10,14 @@
   --surface-2: #f3f5f9;
   --surface-3: #eef1f6;
   --text: #111827;
-  --text-secondary: #5b6474;
-  --text-tertiary: #8a93a3;
+  --text-secondary: #525b6b;
+  --text-tertiary: #5f6878;
   --border: #e4e7ed;
   --border-strong: #d5d9e2;
   --accent: #2563eb;
+  --accent-text: #1d4ed8;
+  --accent-solid: #2563eb;
+  --focus-ring: #1d4ed8;
   --accent-soft: rgba(37, 99, 235, 0.1);
   --accent-softer: rgba(37, 99, 235, 0.06);
   --bubble-user-bg: #2563eb;
@@ -45,11 +48,14 @@
   --surface-2: #1a202a;
   --surface-3: #202734;
   --text: #e6e9ef;
-  --text-secondary: #9ba6b8;
-  --text-tertiary: #6f7b8f;
+  --text-secondary: #a6b1c2;
+  --text-tertiary: #8e99ac;
   --border: #242c38;
   --border-strong: #303a49;
   --accent: #6d9bff;
+  --accent-text: #8fb4ff;
+  --accent-solid: #2563eb;
+  --focus-ring: #93c5fd;
   --accent-soft: rgba(109, 155, 255, 0.16);
   --accent-softer: rgba(109, 155, 255, 0.09);
   --bubble-user-bg: #2f62d8;
@@ -135,6 +141,128 @@ textarea {
 
 .ant-modal-content {
   border-radius: 18px !important;
+}
+
+/* ============================ Focus & A11y ============================ */
+
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 9999;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-180%);
+  transition: transform 0.15s ease;
+}
+
+.skip-link:focus-visible {
+  transform: translateY(0);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.ant-btn:focus-visible,
+.conv-create-btn:focus-visible,
+.conv-row-main:focus-visible,
+.conv-row-menu:focus-visible,
+.search-hit-btn:focus-visible,
+.settings-rail-item:focus-visible,
+.settings-group-chip:focus-visible,
+.chat-jump-bottom:focus-visible {
+  outline: 2px solid var(--focus-ring) !important;
+  outline-offset: 2px;
+}
+
+.ant-input:focus-visible,
+.ant-input-number-input:focus-visible {
+  outline: 2px solid var(--focus-ring) !important;
+  outline-offset: 1px;
+}
+
+.ant-input-affix-wrapper:focus-within {
+  outline: 2px solid var(--focus-ring) !important;
+  outline-offset: 1px;
+}
+
+.ant-input-affix-wrapper input:focus-visible {
+  outline: none !important;
+}
+
+.ant-select-focused .ant-select-selector {
+  outline: 2px solid var(--focus-ring) !important;
+  outline-offset: 1px;
+}
+
+.pish-sender textarea:focus-visible {
+  outline: none !important;
+}
+
+.pish-sender.ant-sender-main:focus-within {
+  border-color: var(--accent) !important;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.ant-input::placeholder,
+textarea::placeholder {
+  color: var(--text-tertiary) !important;
+  opacity: 1;
+}
+
+.ant-select-selection-placeholder {
+  color: var(--text-tertiary) !important;
+  opacity: 1;
+}
+
+.login-title.ant-typography {
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.2;
+}
+
+.ant-tag.ant-tag-filled.ant-tag-success {
+  color: #166534 !important;
+  background: #e6f4ea !important;
+}
+
+.ant-tag.ant-tag-filled.ant-tag-warning {
+  color: #92400e !important;
+  background: #fef3e2 !important;
+}
+
+.ant-tag.ant-tag-filled.ant-tag-error {
+  color: #b91c1c !important;
+  background: #fef2f2 !important;
+}
+
+[data-theme='dark'] .ant-tag.ant-tag-filled.ant-tag-success {
+  color: #86efac !important;
+  background: rgba(74, 222, 128, 0.14) !important;
+}
+
+[data-theme='dark'] .ant-tag.ant-tag-filled.ant-tag-warning {
+  color: #fcd34d !important;
+  background: rgba(251, 191, 36, 0.14) !important;
+}
+
+[data-theme='dark'] .ant-tag.ant-tag-filled.ant-tag-error {
+  color: #fca5a5 !important;
+  background: rgba(248, 113, 113, 0.14) !important;
+}
+
+.ant-segmented:focus-visible {
+  outline: 2px solid var(--focus-ring) !important;
+  outline-offset: 2px;
+}
+
+.ant-segmented-item-input:focus-visible {
+  outline: none !important;
 }
 
 /* ============================ Shell / Layout ============================ */
@@ -270,54 +398,213 @@ textarea {
   background: var(--sidebar-bg);
 }
 
-.sidebar-conversations .ant-conversations {
+.sidebar-conversations .conv-list-wrap {
+  display: flex;
   flex: 1;
+  flex-direction: column;
   width: 100%;
   min-height: 0;
   padding: 4px 10px 10px;
-  gap: 2px;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
+  overflow: hidden;
 }
 
-.sidebar-conversations .ant-conversations-creation {
+.conv-create-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
   min-height: 44px;
   padding: 8px 12px;
   margin-bottom: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
   border-radius: 14px;
-  gap: 8px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: inherit;
   font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
 }
 
-.sidebar-conversations .ant-conversations-item {
-  height: auto;
-  min-height: 58px;
-  padding: 9px 10px;
-  border-radius: 14px;
+.conv-create-btn:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.conv-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  scrollbar-gutter: stable;
+}
+
+.conv-row {
+  display: flex;
   align-items: flex-start;
-  gap: 8px;
+  gap: 2px;
+  border-radius: 14px;
 }
 
-.sidebar-conversations .ant-conversations-icon {
-  display: none;
+.conv-row:hover {
+  background: var(--surface-2);
 }
 
-.sidebar-conversations .ant-conversations-label {
+.conv-row.is-active {
+  background: var(--accent-soft);
+}
+
+.conv-row-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  min-height: 58px;
+  padding: 9px 4px 9px 10px;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.conv-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.conv-row-title {
   flex: 1;
   min-width: 0;
-  overflow: visible;
-  white-space: normal;
-  text-overflow: clip;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.sidebar-conversations .ant-conversations-item-active {
-  background: var(--accent-soft) !important;
-}
-
-.sidebar-conversations .ant-conversations-menu-icon {
+.conv-running-mark {
+  display: inline-flex;
   flex: none;
-  margin-top: 4px;
+}
+
+.conv-row-time {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.conv-row-preview-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.conv-row-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conv-row-menu {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  margin-top: 8px;
+  margin-right: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
   font-size: 17px;
+  cursor: pointer;
+}
+
+.conv-row-menu:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.search-results-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.search-hit-btn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.search-hit-btn:hover {
+  border-color: var(--border-strong);
+}
+
+.search-hit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.search-hit-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-hit-snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .sidebar-empty-note {
@@ -1233,6 +1520,15 @@ textarea {
   text-align: left;
   vertical-align: top;
   line-height: 20px;
+  /* .md sets overflow-wrap: anywhere for prose; inside tables that collapses
+     columns to one-character widths, so restore normal word wrapping here. */
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.md th:first-child,
+.md td:first-child {
+  white-space: nowrap;
 }
 
 .md th {
@@ -1896,6 +2192,18 @@ textarea {
   .settings-drawer .ant-drawer-body {
     padding: 12px 14px 24px !important;
   }
+
+  /* Let wide Markdown tables keep their natural column widths and scroll
+     inside .md-table-wrap instead of crushing the first column into wraps. */
+  .md table {
+    width: max-content;
+    min-width: 100%;
+  }
+
+  .md th,
+  .md td {
+    white-space: nowrap;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2107,8 +2415,8 @@ textarea {
 }
 
 .settings-rail-item.is-active .settings-rail-icon {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .settings-rail-text {
@@ -2182,15 +2490,38 @@ textarea {
   color: var(--text);
 }
 
+.settings-group-chip.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
 .settings-chip-pending {
   min-width: 16px;
   padding: 0 4px;
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #fff;
   font-size: 12px;
   line-height: 16px;
   text-align: center;
+}
+
+.settings-scope-row {
+  margin-top: 10px;
+}
+
+.settings-scope-hint {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settings-hidden-pending {
+  color: var(--warning);
+  font-size: 12px;
+  font-weight: 550;
 }
 
 .card-title-action {
@@ -3573,7 +3904,7 @@ textarea {
   padding: 1px 6px 1px 5px;
   border-radius: 999px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 11px;
   font-weight: 600;
   line-height: 16px;

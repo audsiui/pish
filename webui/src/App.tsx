@@ -1,5 +1,6 @@
 import {
   Suspense,
+  forwardRef,
   lazy,
   memo,
   startTransition,
@@ -10,9 +11,11 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentProps,
   type DragEvent as ReactDragEvent,
   type UIEvent,
 } from 'react';
+import type { TextAreaRef } from 'antd/es/input/TextArea';
 import {
   Alert,
   App as AntdApp,
@@ -460,7 +463,14 @@ export default function App() {
       algorithm: dark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
       token: {
         colorPrimary: '#2563eb',
-        colorInfo: '#2563eb',
+        colorInfo: dark ? '#6d9bff' : '#2563eb',
+        colorLink: dark ? '#8fb4ff' : '#1d4ed8',
+        colorTextDescription: dark ? '#a6b1c2' : '#525b6b',
+        colorTextTertiary: dark ? '#8e99ac' : '#5f6878',
+        colorTextPlaceholder: dark ? '#8e99ac' : '#5f6878',
+        colorSuccess: dark ? '#4ade80' : '#15803d',
+        colorWarning: dark ? '#fbbf24' : '#b45309',
+        colorError: dark ? '#f87171' : '#dc2626',
         borderRadius: 14,
         fontFamily: FONT_FAMILY,
         fontSize: 15,
@@ -550,6 +560,27 @@ interface ComposerInputProps {
   onFiles: (files: FileList | File[]) => Promise<void> | void;
 }
 
+function focusComposerInput(): boolean {
+  const input = document.querySelector<HTMLTextAreaElement>('.pish-sender textarea');
+  if (!input) return false;
+  input.focus();
+  return true;
+}
+
+const ComposerTextArea = forwardRef<TextAreaRef, ComponentProps<typeof Input.TextArea>>(
+  function ComposerTextArea(props, ref) {
+    return (
+      <Input.TextArea
+        {...props}
+        ref={ref}
+        id="pish-composer-input"
+        aria-label="给 pish 发消息"
+        aria-keyshortcuts="Control+/"
+      />
+    );
+  },
+);
+
 const ComposerInput = memo(function ComposerInput({
   conversationId,
   pendingClarify,
@@ -593,6 +624,7 @@ const ComposerInput = memo(function ComposerInput({
       />
       <Sender
         className="pish-sender"
+        components={{ input: ComposerTextArea }}
         value={input}
         onChange={updateInput}
         onSubmit={(value) => void submit(value)}
@@ -614,29 +646,32 @@ const ComposerInput = memo(function ComposerInput({
             className="attach-btn"
             type="text"
             shape="circle"
-            icon={<PaperClipOutlined />}
+            icon={<PaperClipOutlined aria-hidden="true" />}
             aria-label="添加附件"
             disabled={pendingClarify}
             onClick={() => fileInputRef.current?.click()}
           />
         }
-        suffix={(actionNode) => (
-          <>
-            {actionNode}
-            {hasStagedAttachments && !input.trim() ? (
-              <Button
-                className="send-attachments-btn"
-                type="primary"
-                shape="circle"
-                icon={<SendOutlined />}
-                aria-label="发送附件"
-                loading={uploading > 0}
-                disabled={uploading > 0 || pendingClarify}
-                onClick={() => void submit('')}
-              />
-            ) : null}
-          </>
-        )}
+        suffix={(actionNode, info) => {
+          const SendButton = info?.components?.SendButton;
+          return (
+            <>
+              {SendButton ? <SendButton aria-label="发送" /> : actionNode}
+              {hasStagedAttachments && !input.trim() ? (
+                <Button
+                  className="send-attachments-btn"
+                  type="primary"
+                  shape="circle"
+                  icon={<SendOutlined aria-hidden="true" />}
+                  aria-label="发送附件"
+                  loading={uploading > 0}
+                  disabled={uploading > 0 || pendingClarify}
+                  onClick={() => void submit('')}
+                />
+              ) : null}
+            </>
+          );
+        }}
       />
     </>
   );
@@ -751,6 +786,15 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   );
   const [renameTarget, setRenameTarget] = useState<ConversationMeta | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  useEffect(() => {
+    const handleComposerShortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === '/') {
+        if (focusComposerInput()) event.preventDefault();
+      }
+    };
+    window.addEventListener('keydown', handleComposerShortcut);
+    return () => window.removeEventListener('keydown', handleComposerShortcut);
+  }, []);
   const notificationBase = useMemo(
     () => ({ notifications, unreadCount }),
     [notifications, unreadCount],
@@ -2099,6 +2143,15 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
 
   return (
     <Layout className="pish-app" hasSider>
+      <a
+        className="skip-link"
+        href="#pish-composer-input"
+        onClick={(event) => {
+          if (focusComposerInput()) event.preventDefault();
+        }}
+      >
+        跳到输入框
+      </a>
       <Layout.Sider
         className="desktop-sidebar"
         width={304}
@@ -2135,6 +2188,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         closable={false}
         size="min(86vw, 320px)"
         rootClassName="mobile-sidebar-drawer"
+        aria-label="会话列表"
         styles={{
           body: { padding: 0, display: 'flex' },
           header: { display: 'none' },
@@ -2196,7 +2250,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               {viewingSubagent ? (
                 <>
                   <Typography.Title
-                    level={5}
+                    level={1}
                     className="chat-title"
                     ellipsis
                     style={{ margin: 0 }}
@@ -2211,7 +2265,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               ) : view === 'settings' ? (
                 <>
                   <Typography.Title
-                    level={5}
+                    level={1}
                     className="chat-title"
                     ellipsis
                     style={{ margin: 0 }}
@@ -2222,7 +2276,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               ) : view === 'cron' ? (
                 <>
                   <Typography.Title
-                    level={5}
+                    level={1}
                     className="chat-title"
                     ellipsis
                     style={{ margin: 0 }}
@@ -2233,7 +2287,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               ) : detail ? (
                 <>
                   <Typography.Title
-                    level={5}
+                    level={1}
                     className="chat-title"
                     ellipsis
                     style={{ margin: 0 }}
@@ -2248,7 +2302,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               ) : activeId && activeDetailError ? (
                 <>
                   <Typography.Title
-                    level={5}
+                    level={1}
                     className="chat-title"
                     ellipsis
                     style={{ margin: 0 }}
@@ -2262,7 +2316,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               ) : activeId ? (
                 <>
                   <Typography.Title
-                    level={5}
+                    level={1}
                     className="chat-title"
                     ellipsis
                     style={{ margin: 0 }}
@@ -2280,7 +2334,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               ) : (
                 <>
                   <Typography.Title
-                    level={5}
+                    level={1}
                     className="chat-title"
                     ellipsis
                     style={{ margin: 0 }}
@@ -2802,7 +2856,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                         ? '回合运行中 · 新消息会进入排队'
                         : touchInput
                           ? '点 + 添加图片/文件，支持粘贴'
-                          : 'Enter 发送 · Shift+Enter 换行 · 支持拖拽/粘贴图片和文件'}
+                          : 'Enter 发送 · Shift+Enter 换行 · Ctrl+/ 聚焦输入框 · 支持拖拽/粘贴图片和文件'}
               </Typography.Text>
             </div>
           </Layout.Footer>

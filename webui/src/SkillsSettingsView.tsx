@@ -1364,7 +1364,7 @@ export function SkillsSettingsView({
     >
       <div className="settings-view-header">
         <div>
-          <Typography.Title level={4} className="settings-view-title">
+          <Typography.Title level={2} className="settings-view-title">
             技能管理
           </Typography.Title>
           <Typography.Text type="secondary">

@@ -1010,7 +1010,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
     >
       <div className="settings-view-header">
         <div>
-          <Typography.Title level={4} className="settings-view-title">
+          <Typography.Title level={2} className="settings-view-title">
             记忆管理
           </Typography.Title>
           <Typography.Text type="secondary">
