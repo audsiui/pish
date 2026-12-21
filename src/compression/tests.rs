@@ -693,43 +693,58 @@ async fn ineffective_verdict_uses_real_prompt_tokens() {
     harness.cleanup();
 }
 
+async fn seed_tool_round(
+    session: &Arc<Session>,
+    store: &crate::store::Store,
+    call_id: &str,
+    content: &str,
+    status: &str,
+) -> String {
+    let calls = format!(
+        "[{{\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{}}\"}}}}]"
+    );
+    session
+        .push_message_full(store, "assistant", "", Some(&calls), None, None)
+        .await
+        .unwrap();
+    session
+        .push_message_meta(
+            store,
+            "tool",
+            content,
+            None,
+            Some(call_id),
+            Some("read_file"),
+            crate::store::MessageMeta {
+                tool_status: Some(status.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id
+}
+
 async fn prune_fixture(harness: &crate::turn_loop::test_support::Harness) -> String {
     let store = harness.state.sessions.store().clone();
     seed(&harness.session, &store, "user", "first request").await;
     seed(&harness.session, &store, "assistant", "ack").await;
     let mut tool = String::from("UNIQUEPREFIX ");
-    tool.push_str(&"x".repeat(60_000));
-    harness
-        .session
-        .push_message_full(
-            &store,
-            "tool",
-            &tool,
-            None,
-            Some("call-1"),
-            Some("read_file"),
-        )
-        .await
-        .unwrap();
-    seed(&harness.session, &store, "assistant", "done").await;
-    seed(&harness.session, &store, "user", "next request").await;
-    for index in 0..8 {
-        seed(
+    tool.push_str(&"x".repeat(80_000));
+    let tool_id = seed_tool_round(&harness.session, &store, "call-old", &tool, "ok").await;
+    for index in 0..5 {
+        seed_tool_round(
             &harness.session,
             &store,
-            if index % 2 == 0 { "assistant" } else { "tool" },
+            &format!("call-recent-{index}"),
             &format!("small-{index}"),
+            "ok",
         )
         .await;
     }
-    harness
-        .session
-        .messages_snapshot()
-        .into_iter()
-        .find(|message| message.name.as_deref() == Some("read_file"))
-        .expect("tool row")
-        .id
-        .clone()
+    seed(&harness.session, &store, "user", "next request").await;
+    seed(&harness.session, &store, "assistant", "done").await;
+    tool_id
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1026,7 +1041,52 @@ async fn pruning_is_deterministic_across_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prune_commits_only_when_it_clears_threshold() {
+async fn prune_archives_old_tool_output_before_compaction_threshold() {
+    let server = spawn(Vec::new()).await;
+    let harness = test_harness(server.port, |config| {
+        config.context_window = 1_000_000;
+        config.compression_threshold = 0.5;
+        config.compression_keep_last_messages = 2;
+    })
+    .await;
+    let tool_id = prune_fixture(&harness).await;
+    let (events, _rx) = crate::turn::turn_events();
+    let history = harness.session.messages_snapshot();
+    let tokens = budget_tokens(
+        harness.session.usage_anchor().as_ref(),
+        &history,
+        &harness.session.system_prompt(),
+        0,
+    );
+    assert!(
+        tokens < threshold_tokens(&harness.state),
+        "fixture must sit well below the compaction trigger"
+    );
+    let outcome = maybe_prune(
+        &harness.state,
+        &harness.session,
+        &CancellationToken::new(),
+        CompactionPhase::PreApi,
+        tokens,
+        &history,
+        &events,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.pruned, 1, "{outcome:?}");
+    let tool = harness
+        .session
+        .messages_snapshot()
+        .into_iter()
+        .find(|message| message.id == tool_id)
+        .unwrap();
+    assert!(tool.content.starts_with(PRUNED_MARKER), "{}", tool.content);
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_commits_progress_even_when_prompt_stays_over_threshold() {
     let server = spawn(Vec::new()).await;
     let harness = test_harness(server.port, |config| {
         config.context_window = 2_000;
@@ -1034,44 +1094,132 @@ async fn prune_commits_only_when_it_clears_threshold() {
         config.compression_keep_last_messages = 2;
     })
     .await;
+    let store = harness.state.sessions.store().clone();
     let tool_id = prune_fixture(&harness).await;
+    // A large non-tool message keeps the prompt above the threshold even after
+    // the old tool result is archived.
+    seed(&harness.session, &store, "user", "huge context").await;
+    seed(&harness.session, &store, "assistant", &"y".repeat(100_000)).await;
     let before = harness.session.messages_snapshot();
+    let tokens = budget_tokens(
+        harness.session.usage_anchor().as_ref(),
+        &before,
+        &harness.session.system_prompt(),
+        0,
+    );
+    let threshold = threshold_tokens(&harness.state);
+    assert!(tokens > threshold);
     let (events, _rx) = crate::turn::turn_events();
     let outcome = maybe_prune(
         &harness.state,
         &harness.session,
         &CancellationToken::new(),
         CompactionPhase::PreApi,
-        budget_tokens(
-            harness.session.usage_anchor().as_ref(),
-            &harness.session.messages_snapshot(),
-            &harness.session.system_prompt(),
-            0,
-        ),
-        &harness.session.messages_snapshot(),
+        tokens,
+        &before,
         &events,
         None,
     )
     .await
     .unwrap();
-    assert_eq!(outcome.pruned, 0, "prune alone cannot clear the threshold");
-    let after = harness.session.messages_snapshot();
+    assert_eq!(
+        outcome.pruned, 1,
+        "partial pruning must still commit: {outcome:?}"
+    );
     assert!(
+        tokens.saturating_sub(outcome.reclaimed_tokens) > threshold,
+        "the prompt remains over threshold; compaction still has work to do"
+    );
+    let after = harness.session.messages_snapshot();
+    let tool = after.iter().find(|message| message.id == tool_id).unwrap();
+    assert!(tool.content.starts_with(PRUNED_MARKER), "{}", tool.content);
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_protects_errors_and_recent_rounds() {
+    let server = spawn(Vec::new()).await;
+    let harness = test_harness(server.port, |config| {
+        config.context_window = 1_000_000;
+        config.compression_threshold = 0.5;
+        config.compression_keep_last_messages = 2;
+    })
+    .await;
+    let store = harness.state.sessions.store().clone();
+    seed(&harness.session, &store, "user", "investigate").await;
+    let error_content = format!("{{\"error\":\"boom {}\"}}", "e".repeat(80_000));
+    let error_id = seed_tool_round(
+        &harness.session,
+        &store,
+        "call-error",
+        &error_content,
+        "error",
+    )
+    .await;
+    let mut old_ok = String::from("OLDOK ");
+    old_ok.push_str(&"a".repeat(80_000));
+    let old_ok_id = seed_tool_round(&harness.session, &store, "call-old-ok", &old_ok, "ok").await;
+    for index in 0..4 {
+        seed_tool_round(
+            &harness.session,
+            &store,
+            &format!("call-recent-{index}"),
+            &format!("small-{index}"),
+            "ok",
+        )
+        .await;
+    }
+    let recent_content = format!("RECENT {}", "r".repeat(80_000));
+    let recent_id = seed_tool_round(
+        &harness.session,
+        &store,
+        "call-recent-big",
+        &recent_content,
+        "ok",
+    )
+    .await;
+    let history = harness.session.messages_snapshot();
+    let tokens = budget_tokens(
+        harness.session.usage_anchor().as_ref(),
+        &history,
+        &harness.session.system_prompt(),
+        0,
+    );
+    let (events, _rx) = crate::turn::turn_events();
+    let outcome = maybe_prune(
+        &harness.state,
+        &harness.session,
+        &CancellationToken::new(),
+        CompactionPhase::PreApi,
+        tokens,
+        &history,
+        &events,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.pruned, 1, "{outcome:?}");
+    let after = harness.session.messages_snapshot();
+    let by_id = |id: &str| {
         after
             .iter()
-            .all(|message| !message.content.starts_with(PRUNED_MARKER))
+            .find(|message| message.id == id)
+            .expect("seeded row")
+            .clone()
+    };
+    assert_eq!(
+        by_id(&error_id).content,
+        error_content,
+        "errors stay verbatim"
     );
     assert_eq!(
-        after
-            .iter()
-            .find(|message| message.id == tool_id)
-            .unwrap()
-            .content,
-        before
-            .iter()
-            .find(|message| message.id == tool_id)
-            .unwrap()
-            .content
+        by_id(&recent_id).content,
+        recent_content,
+        "recent rounds stay verbatim"
+    );
+    assert!(
+        by_id(&old_ok_id).content.starts_with(PRUNED_MARKER),
+        "the old successful result is archived"
     );
     harness.cleanup();
 }
@@ -1217,7 +1365,7 @@ async fn prune_archives_original_and_updates_fts() {
         .join(format!("{tool_id}.txt"));
     let archived = std::fs::read_to_string(&archive).unwrap();
     assert!(archived.contains("UNIQUEPREFIX"));
-    assert!(archived.len() > 60_000);
+    assert!(archived.len() > 80_000);
     let hits = harness
         .state
         .sessions

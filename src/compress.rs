@@ -6,6 +6,13 @@ pub const SUMMARY_INPUT_MAX_CHARS: usize = 160_000;
 pub const PRUNE_MIN_RESULT_CHARS: usize = 8_000;
 /// A prune pass must reclaim at least this much to be worth the writes.
 pub const PRUNE_MIN_RECLAIM_TOKENS: usize = 4_096;
+/// Older eligible tool output above this cumulative size is archived even when
+/// the prompt is still below the compaction threshold.
+pub const PRUNE_TOOL_OUTPUT_WATERMARK_CHARS: usize = 64 * 1024;
+/// The newest complete tool rounds always stay verbatim.
+pub const PRUNE_KEEP_RECENT_ROUNDS: usize = 5;
+/// Legacy histories without tool-call markers still protect this message tail.
+pub const PRUNE_PROTECTED_TAIL_MESSAGES: usize = 8;
 /// Conservative per-image token estimate; attachments carry no text length.
 pub const IMAGE_TOKEN_ESTIMATE: usize = 1_024;
 
