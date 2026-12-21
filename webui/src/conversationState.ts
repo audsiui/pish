@@ -91,7 +91,7 @@ export function applyConversationEvent(
         if (last && last.kind === 'reasoning' && last.streaming) {
           const parts = message.parts.slice();
           parts[parts.length - 1] = { ...last, text: last.text + event.delta };
-          return { ...message, parts };
+          return { ...message, activity: undefined, parts };
         }
         const parts = finalizeReasoning(message.parts).slice();
         parts.push({
@@ -100,7 +100,7 @@ export function applyConversationEvent(
           streaming: true,
           startedAt: Date.now(),
         });
-        return { ...message, parts };
+        return { ...message, activity: undefined, parts };
       });
 
     case 'text_delta':
@@ -109,11 +109,11 @@ export function applyConversationEvent(
         if (last && last.kind === 'text') {
           const parts = message.parts.slice();
           parts[parts.length - 1] = { ...last, text: last.text + event.delta };
-          return { ...message, parts };
+          return { ...message, activity: undefined, parts };
         }
         const parts = finalizeReasoning(message.parts).slice();
         parts.push({ kind: 'text', text: event.delta });
-        return { ...message, parts };
+        return { ...message, activity: undefined, parts };
       });
 
     case 'tool_started':
@@ -128,7 +128,7 @@ export function applyConversationEvent(
           index: event.index,
           total: event.total,
         });
-        return { ...message, parts };
+        return { ...message, activity: undefined, parts };
       });
 
     case 'tool_completed':
@@ -164,7 +164,7 @@ export function applyConversationEvent(
             selected: [],
           });
         }
-        return { ...message, parts };
+        return { ...message, activity: undefined, parts };
       });
       return { ...updated, pendingClarify: event.clarify };
     }
@@ -234,6 +234,21 @@ export function applyConversationEvent(
       };
     }
 
+    case 'notice': {
+      return updateAssistant(detail, event.messageId, (message) => {
+        const parts = finalizeReasoning(message.parts).slice();
+        parts.push({ kind: 'notice', tone: event.tone, text: event.text });
+        return { ...message, activity: undefined, parts };
+      });
+    }
+
+    case 'activity':
+      return updateAssistant(detail, event.messageId, (message) => {
+        const activity = event.activity ?? undefined;
+        if ((message.activity ?? undefined) === activity) return message;
+        return { ...message, activity };
+      });
+
     case 'system_message': {
       const messages = detail.messages.slice();
       const last = messages[messages.length - 1];
@@ -256,6 +271,7 @@ export function applyConversationEvent(
       const updated = updateAssistant(detail, event.messageId, (message) => ({
         ...message,
         state: 'completed',
+        activity: undefined,
         parts: finalizeReasoning(message.parts),
       }));
       return {
@@ -270,7 +286,7 @@ export function applyConversationEvent(
       const updated = updateAssistant(detail, event.messageId, (message) => {
         const parts = finalizeReasoning(message.parts).slice();
         parts.push({ kind: 'notice', tone: 'warn', text: `已中断（${event.reason}）` });
-        return { ...message, state: 'interrupted', parts };
+        return { ...message, state: 'interrupted', activity: undefined, parts };
       });
       return {
         ...updated,
@@ -284,7 +300,7 @@ export function applyConversationEvent(
       const updated = updateAssistant(detail, event.messageId, (message) => {
         const parts = finalizeReasoning(message.parts).slice();
         parts.push({ kind: 'notice', tone: 'error', text: `失败：${event.error}` });
-        return { ...message, state: 'failed', parts };
+        return { ...message, state: 'failed', activity: undefined, parts };
       });
       return {
         ...updated,

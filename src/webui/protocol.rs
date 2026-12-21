@@ -187,6 +187,34 @@ pub struct UserMessage {
     pub attachments: Vec<AttachmentInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AssistantActivity {
+    /// Waiting for the model to answer; `started_at_ms` anchors the elapsed
+    /// timer shown by surfaces until text/reasoning/tool output arrives.
+    Waiting { started_at_ms: u64 },
+    /// A failed model request is backing off before the next attempt.
+    Retrying {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        reason: String,
+        started_at_ms: u64,
+    },
+    /// Automatic context compaction is running before the next model request.
+    Compacting {
+        phase: String,
+        before_tokens: u64,
+        attempt: u32,
+        max_attempts: u32,
+        started_at_ms: u64,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantMessage {
@@ -199,6 +227,10 @@ pub struct AssistantMessage {
     pub usage: Option<UsageInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentInfo>,
+    /// Ephemeral progress while the bubble is streaming; absent on persisted
+    /// rows and cleared as soon as real output or a terminal state arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<AssistantActivity>,
     /// Persisted row ids merged into this assistant bubble (search jump target).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_ids: Vec<String>,
@@ -389,6 +421,21 @@ pub enum ConversationEvent {
     },
     SystemMessage {
         message: SystemMessage,
+    },
+    /// In-stream notice rendered inside the active assistant bubble (for
+    /// example automatic compaction outcomes), so mid-turn notices keep their
+    /// chronological position above subsequent tool calls and text.
+    Notice {
+        message_id: String,
+        tone: NoticeTone,
+        text: String,
+    },
+    /// Replace or clear the active assistant bubble's ephemeral progress
+    /// indicator (`None` clears it, e.g. when compaction finishes).
+    Activity {
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<AssistantActivity>,
     },
     Completed {
         message_id: String,

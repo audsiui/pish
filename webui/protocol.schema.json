@@ -496,9 +496,125 @@
     "tick_payload"
   ],
   "$defs": {
+    "AssistantActivity": {
+      "oneOf": [
+        {
+          "description": "Waiting for the model to answer; `started_at_ms` anchors the elapsed\ntimer shown by surfaces until text/reasoning/tool output arrives.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "waiting"
+            },
+            "startedAtMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "startedAtMs"
+          ]
+        },
+        {
+          "description": "A failed model request is backing off before the next attempt.",
+          "type": "object",
+          "properties": {
+            "attempt": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "delayMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "retrying"
+            },
+            "maxAttempts": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "reason": {
+              "type": "string"
+            },
+            "startedAtMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "attempt",
+            "maxAttempts",
+            "delayMs",
+            "reason",
+            "startedAtMs"
+          ]
+        },
+        {
+          "description": "Automatic context compaction is running before the next model request.",
+          "type": "object",
+          "properties": {
+            "attempt": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "beforeTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "compacting"
+            },
+            "maxAttempts": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "phase": {
+              "type": "string"
+            },
+            "startedAtMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "phase",
+            "beforeTokens",
+            "attempt",
+            "maxAttempts",
+            "startedAtMs"
+          ]
+        }
+      ]
+    },
     "AssistantMessage": {
       "type": "object",
       "properties": {
+        "activity": {
+          "description": "Ephemeral progress while the bubble is streaming; absent on persisted\nrows and cleared as soon as real output or a terminal state arrives.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AssistantActivity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "at": {
           "type": "string"
         },
@@ -1391,6 +1507,58 @@
           "required": [
             "type",
             "message"
+          ]
+        },
+        {
+          "description": "In-stream notice rendered inside the active assistant bubble (for\nexample automatic compaction outcomes), so mid-turn notices keep their\nchronological position above subsequent tool calls and text.",
+          "type": "object",
+          "properties": {
+            "messageId": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "tone": {
+              "$ref": "#/$defs/NoticeTone"
+            },
+            "type": {
+              "type": "string",
+              "const": "notice"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "tone",
+            "text"
+          ]
+        },
+        {
+          "description": "Replace or clear the active assistant bubble's ephemeral progress\nindicator (`None` clears it, e.g. when compaction finishes).",
+          "type": "object",
+          "properties": {
+            "activity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AssistantActivity"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "activity"
+            }
+          },
+          "required": [
+            "type",
+            "messageId"
           ]
         },
         {

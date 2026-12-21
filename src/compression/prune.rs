@@ -175,31 +175,73 @@ pub(crate) async fn maybe_prune<M: crate::store::MessageRef>(
         return Ok(PruneOutcome::default());
     }
 
-    std::fs::create_dir_all(&archive_dir)?;
-    crate::paths::restrict_dir(&archive_dir);
-    let mut pruned = 0usize;
-    let mut reclaimed = 0usize;
+    let mut jobs: Vec<(Candidate, String)> = Vec::with_capacity(selected.len());
     for candidate in selected {
         if cancel.is_cancelled() {
             break;
         }
-        let archive_path = archive_dir.join(format!("{}.txt", candidate.message_id));
-        let content = &history[candidate.index].message().content;
-        if let Err(err) = crate::paths::write_private(&archive_path, content.as_bytes()) {
-            log::warn!(
-                "归档被裁剪的工具结果失败 {}: {err:#}",
-                archive_path.display()
-            );
-            continue;
+        let content = history[candidate.index].message().content.clone();
+        jobs.push((candidate, content));
+    }
+    if jobs.is_empty() {
+        return Ok(PruneOutcome::default());
+    }
+    // Write the archive files off the async workers in one batch. Keeping the
+    // per-file atomic write + fsync preserves the durability order (archive
+    // first, then the DB rewrite), but the turn task is free to keep yielding.
+    let dir = archive_dir.clone();
+    let write_cancel = cancel.clone();
+    let written =
+        tokio::task::spawn_blocking(move || -> Result<Vec<(Candidate, std::path::PathBuf)>> {
+            std::fs::create_dir_all(&dir)?;
+            crate::paths::restrict_dir(&dir);
+            let mut written = Vec::with_capacity(jobs.len());
+            for (candidate, content) in jobs {
+                if write_cancel.is_cancelled() {
+                    break;
+                }
+                let archive_path = dir.join(format!("{}.txt", candidate.message_id));
+                match crate::paths::write_private(&archive_path, content.as_bytes()) {
+                    Ok(()) => written.push((candidate, archive_path)),
+                    Err(err) => log::warn!(
+                        "归档被裁剪的工具结果失败 {}: {err:#}",
+                        archive_path.display()
+                    ),
+                }
+            }
+            Ok(written)
+        })
+        .await;
+    let written = match written {
+        Ok(Ok(written)) => written,
+        Ok(Err(err)) => return Err(err),
+        Err(err) => {
+            log::warn!("归档被裁剪的工具结果任务失败: {err}");
+            return Ok(PruneOutcome::default());
         }
-        if let Err(err) = store
-            .update_message_content(&candidate.message_id, &candidate.stub, candidate.stub_rough)
-            .await
-        {
-            let _ = std::fs::remove_file(&archive_path);
-            log::warn!("写回裁剪后的工具结果失败: {err:#}");
-            continue;
+    };
+    if written.is_empty() {
+        return Ok(PruneOutcome::default());
+    }
+    let updates: Vec<(String, String, usize)> = written
+        .iter()
+        .map(|(candidate, _)| {
+            (
+                candidate.message_id.clone(),
+                candidate.stub.clone(),
+                candidate.stub_rough,
+            )
+        })
+        .collect();
+    if let Err(err) = store.update_message_contents(&updates).await {
+        for (_, archive_path) in &written {
+            let _ = std::fs::remove_file(archive_path);
         }
+        return Err(err);
+    }
+    let mut pruned = 0usize;
+    let mut reclaimed = 0usize;
+    for (candidate, _) in &written {
         session.replace_message_content(
             &candidate.message_id,
             &candidate.stub,

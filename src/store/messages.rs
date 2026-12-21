@@ -141,18 +141,22 @@ impl Store {
 
     /// Rewrite a message body together with its cached rough token count, so a
     /// request budget never has to fall back to re-encoding the row.
-    pub async fn update_message_content(
-        &self,
-        id: &str,
-        content: &str,
-        rough_text_tokens: usize,
-    ) -> Result<()> {
-        sqlx::query("UPDATE messages SET content = ?, rough_text_tokens = ? WHERE id = ?")
-            .bind(content)
-            .bind(rough_text_tokens as i64)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+    /// Rewrite several message bodies in one transaction so a prune pass pays
+    /// one durable commit instead of one WAL fsync per pruned tool result.
+    pub async fn update_message_contents(&self, updates: &[(String, String, usize)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for (id, content, rough_text_tokens) in updates {
+            sqlx::query("UPDATE messages SET content = ?, rough_text_tokens = ? WHERE id = ?")
+                .bind(content)
+                .bind(*rough_text_tokens as i64)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

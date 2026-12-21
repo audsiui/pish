@@ -1,12 +1,43 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::compress;
 use crate::compression::{self, CompactionPhase};
 use crate::session::Session;
+use tokio_util::sync::CancellationToken;
 
 use super::TurnContext;
 use super::TurnState;
 use super::accounting::record_compaction_usage;
+
+const COMPACTION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Keeps the turn's inactivity watchdog fed while pruning/compression runs.
+/// The summary request can block for minutes; the guard aborts on every exit.
+struct Heartbeat(tokio::task::JoinHandle<()>);
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_heartbeat(
+    activity: Arc<std::sync::Mutex<Instant>>,
+    cancel: CancellationToken,
+) -> Heartbeat {
+    Heartbeat(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(COMPACTION_HEARTBEAT_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if cancel.is_cancelled() {
+                break;
+            }
+            *activity.lock().expect("lock poisoned") = Instant::now();
+        }
+    }))
+}
 
 /// Prune, then summarize until the round's budget fits the trigger, the attempt
 /// budget runs out, or a pass stops cutting the prompt by more than 5%.
@@ -22,6 +53,7 @@ pub(crate) async fn compact_for_round(
     tokens: &mut usize,
     tool_tokens: usize,
 ) {
+    let _heartbeat = spawn_heartbeat(state.activity.clone(), ctx.cancel.clone());
     let threshold = compression::threshold_tokens(&ctx.state);
     match compression::maybe_prune(
         &ctx.state,

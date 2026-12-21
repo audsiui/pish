@@ -54,6 +54,27 @@ export type ClarifyReason = "answered" | "skipped" | "cancelled" | "timed_out";
 export type ClarifyState = "pending" | "settled";
 export type ChatMessage = UserMessage | AssistantMessage | SystemMessage;
 export type UserRole = "user";
+export type AssistantActivity =
+  | {
+      kind: "waiting";
+      startedAtMs: number;
+    }
+  | {
+      attempt: number;
+      delayMs: number;
+      kind: "retrying";
+      maxAttempts: number;
+      reason: string;
+      startedAtMs: number;
+    }
+  | {
+      attempt: number;
+      beforeTokens: number;
+      kind: "compacting";
+      maxAttempts: number;
+      phase: string;
+      startedAtMs: number;
+    };
 export type AssistantRole = "assistant";
 export type AssistantState = "streaming" | "completed" | "interrupted" | "failed";
 export type SystemRole = "system";
@@ -126,6 +147,17 @@ export type ConversationEvent =
   | {
       message: SystemMessage;
       type: "system_message";
+    }
+  | {
+      messageId: string;
+      text: string;
+      tone: NoticeTone;
+      type: "notice";
+    }
+  | {
+      activity?: AssistantActivity | null;
+      messageId: string;
+      type: "activity";
     }
   | {
       messageId: string;
@@ -339,6 +371,11 @@ export interface UserMessage {
   text: string;
 }
 export interface AssistantMessage {
+  /**
+   * Ephemeral progress while the bubble is streaming; absent on persisted
+   * rows and cleared as soon as real output or a terminal state arrives.
+   */
+  activity?: AssistantActivity | null;
   at: string;
   attachments?: AttachmentInfo[];
   id: string;

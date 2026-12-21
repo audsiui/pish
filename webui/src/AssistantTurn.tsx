@@ -31,6 +31,7 @@ import {
   QuestionCircleOutlined,
   ReadOutlined,
   SearchOutlined,
+  SyncOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
 import { AttachmentGrid } from './AttachmentGrid';
@@ -43,6 +44,7 @@ import {
   formatTokens,
 } from './format';
 import type {
+  AssistantActivity,
   AssistantMessage,
   ClarifyChoiceInfo,
   ClarifyPart,
@@ -77,6 +79,94 @@ const TOOL_META: Record<string, { label: string; icon: ReactNode }> = {
   skill_manage: { label: '管理技能', icon: <EditOutlined /> },
   clarify: { label: '提问确认', icon: <QuestionCircleOutlined /> },
 };
+
+const RETRY_REASON_LABELS: Record<string, string> = {
+  rate_limited: '触发限流',
+  server_error: '服务端错误',
+  timeout: '响应超时',
+  transport: '网络异常',
+  stream_error: '流中断',
+  stream_failed_after_output: '输出中断',
+  api_error: '请求失败',
+  empty_response: '空回复',
+  truncated: '回复被截断',
+};
+
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+const ActivityStatus = memo(function ActivityStatus({
+  activity,
+}: {
+  activity: AssistantActivity;
+}) {
+  const { token } = theme.useToken();
+  const now = useNow(true);
+  const elapsedSeconds = Math.max(0, Math.floor((now - activity.startedAtMs) / 1000));
+  let icon: ReactNode = <LoadingOutlined spin style={{ color: token.colorPrimary }} />;
+  let label: string;
+  let meta = '';
+
+  switch (activity.kind) {
+    case 'waiting':
+      label = '正在等待模型响应…';
+      meta = elapsedSeconds >= 2 ? `已等待 ${elapsedSeconds} 秒` : '';
+      break;
+    case 'retrying': {
+      icon = <SyncOutlined spin style={{ color: token.colorWarning }} />;
+      const reason = RETRY_REASON_LABELS[activity.reason] ?? activity.reason;
+      const attempts = `第 ${activity.attempt}/${activity.maxAttempts} 次尝试`;
+      label =
+        activity.reason === 'truncated'
+          ? `回复被截断，正在续写（${attempts}）`
+          : activity.reason === 'empty_response'
+            ? `模型返回空回复，准备重试（${attempts}）`
+            : `模型请求失败（${reason}），准备重试（${attempts}）`;
+      const remainingMs = activity.startedAtMs + activity.delayMs - now;
+      meta =
+        activity.delayMs > 0 && remainingMs > 0
+          ? `${Math.ceil(remainingMs / 1000)} 秒后重试`
+          : '正在重试…';
+      break;
+    }
+    case 'compacting': {
+      const phaseLabel = activity.phase === 'post_tool' ? '工具结果后' : '发送请求前';
+      label = '正在压缩上下文…';
+      meta = `${phaseLabel} · 约 ${formatTokens(activity.beforeTokens)} tokens · 已用 ${elapsedSeconds} 秒`;
+      break;
+    }
+  }
+
+  return (
+    <Flex
+      align="center"
+      wrap="wrap"
+      gap={8}
+      className={`ai-activity ai-activity-${activity.kind}`}
+      role="status"
+      aria-live="polite"
+    >
+      <span className="ai-activity-icon" aria-hidden="true">
+        {icon}
+      </span>
+      <Typography.Text type="secondary" className="ai-activity-label">
+        {label}
+      </Typography.Text>
+      {meta && (
+        <Typography.Text type="secondary" className="ai-activity-meta" aria-hidden="true">
+          {meta}
+        </Typography.Text>
+      )}
+    </Flex>
+  );
+});
 
 const ReasoningBlock = memo(function ReasoningBlock({ part }: { part: ReasoningPart }) {
   const [expanded, setExpanded] = useState(part.streaming);
@@ -633,7 +723,9 @@ export const AssistantTurn = memo(function AssistantTurn({
           return (
             <Alert
               key={`notice-${index}`}
-              type={part.tone === 'info' ? 'info' : 'warning'}
+              type={
+                part.tone === 'info' ? 'info' : part.tone === 'error' ? 'error' : 'warning'
+              }
               showIcon
               title={part.text}
             />
@@ -657,7 +749,10 @@ export const AssistantTurn = memo(function AssistantTurn({
           />
         );
       })}
-      {message.state === 'streaming' && message.parts.length === 0 && (
+      {message.state === 'streaming' && message.activity && (
+        <ActivityStatus activity={message.activity} />
+      )}
+      {message.state === 'streaming' && !message.activity && message.parts.length === 0 && (
         <Flex align="center" gap={8} className="ai-waiting">
           <Spin size="small" />
           <Typography.Text type="secondary">正在准备回复…</Typography.Text>

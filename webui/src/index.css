@@ -1751,6 +1751,36 @@ textarea::placeholder {
   padding: 4px 0;
 }
 
+.ai-activity {
+  min-width: 0;
+  padding: 4px 0;
+}
+
+.ai-activity-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  font-size: 13px;
+}
+
+.ai-activity-label {
+  font-size: 13px;
+}
+
+.ai-activity-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-activity-meta::before {
+  content: '·';
+  opacity: 0.55;
+}
+
 .tool-input-card {
   display: flex;
   flex-direction: column;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,22 +25,22 @@ use crate::store::{SearchOptions, SearchSort};
 use crate::turn::{TurnEvent, TurnInput};
 use crate::webui::hub::HubBroadcast;
 use crate::webui::protocol::{
-    BackgroundProcessInfo, CAP_WS_DELTA_SUBSCRIBE, CAP_WS_GZIP, ClarifyReason, ConnectParams,
-    ConversationClarifyAnswerParams, ConversationCompactResult, ConversationDiscardResult,
-    ConversationEvent, ConversationGetResult, ConversationHistoryParams, ConversationHistoryResult,
-    ConversationIdParams, ConversationInterruptResult, ConversationModelSetParams,
-    ConversationModelSetResult, ConversationReasoningSetParams, ConversationReasoningSetResult,
-    ConversationSendParams, ConversationSendResult, ConversationSubscribeParams,
-    ConversationSubscribeResult, ConversationsCreateResult, ConversationsListParams,
-    ConversationsListResult, ConversationsRenameParams, ConversationsRenameResult,
-    ConversationsSearchParams, ConversationsSearchResult, CronJobActionParams, CronListResult,
-    CronRunDetailResult, CronRunGetParams, CronRunsListParams, CronRunsListResult, EventFrame,
-    EventFrameType, GatewayError, GatewayFeatures, GatewayPolicy, HelloAuth, HelloOk, HelloOkType,
-    HelloSnapshot, MemoryEntryDeleteParams, MemoryEntryGetParams, MemoryEntrySaveParams,
-    MemorySaveParams, ModelsListResult, NoticeTone, NotificationMarkReadParams,
-    NotificationsListParams, NotificationsListResult, OkResult, PROTOCOL_VERSION, PendingClarify,
-    PresetActivateParams, PresetDeleteParams, PresetGetParams, PresetSaveParams,
-    ProcessActionParams, ProcessEntryResult, ProcessLogParams, ProcessLogResult,
+    AssistantActivity, BackgroundProcessInfo, CAP_WS_DELTA_SUBSCRIBE, CAP_WS_GZIP, ClarifyReason,
+    ConnectParams, ConversationClarifyAnswerParams, ConversationCompactResult,
+    ConversationDiscardResult, ConversationEvent, ConversationGetResult, ConversationHistoryParams,
+    ConversationHistoryResult, ConversationIdParams, ConversationInterruptResult,
+    ConversationModelSetParams, ConversationModelSetResult, ConversationReasoningSetParams,
+    ConversationReasoningSetResult, ConversationSendParams, ConversationSendResult,
+    ConversationSubscribeParams, ConversationSubscribeResult, ConversationsCreateResult,
+    ConversationsListParams, ConversationsListResult, ConversationsRenameParams,
+    ConversationsRenameResult, ConversationsSearchParams, ConversationsSearchResult,
+    CronJobActionParams, CronListResult, CronRunDetailResult, CronRunGetParams, CronRunsListParams,
+    CronRunsListResult, EventFrame, EventFrameType, GatewayError, GatewayFeatures, GatewayPolicy,
+    HelloAuth, HelloOk, HelloOkType, HelloSnapshot, MemoryEntryDeleteParams, MemoryEntryGetParams,
+    MemoryEntrySaveParams, MemorySaveParams, ModelsListResult, NoticeTone,
+    NotificationMarkReadParams, NotificationsListParams, NotificationsListResult, OkResult,
+    PROTOCOL_VERSION, PendingClarify, PresetActivateParams, PresetDeleteParams, PresetGetParams,
+    PresetSaveParams, ProcessActionParams, ProcessEntryResult, ProcessLogParams, ProcessLogResult,
     ProcessWriteParams, ProcessesListParams, ProcessesListResult, QueueRemoveParams, RequestFrame,
     ResponseFrame, ResponseFrameType, RuntimeActionParams, RuntimeLogsParams, RuntimeRestartResult,
     RuntimeUpdateCheckResult, RuntimeUpdateResult, SearchHit, SendDelivery, ServerInfo,
@@ -503,6 +503,13 @@ fn now_millis() -> u64 {
 
 fn now_iso() -> String {
     chrono::Local::now().to_rfc3339()
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 async fn require_conversation(state: &AppState, id: &str) -> Result<Arc<Session>, GatewayError> {
@@ -2296,6 +2303,24 @@ async fn flush_bridge_delta(
     state.webui.publish_event(session_id, event).await;
 }
 
+async fn publish_activity(
+    state: &AppState,
+    session_id: &str,
+    message_id: &str,
+    activity: Option<AssistantActivity>,
+) {
+    state
+        .webui
+        .publish_event(
+            session_id,
+            ConversationEvent::Activity {
+                message_id: message_id.to_string(),
+                activity,
+            },
+        )
+        .await;
+}
+
 async fn run_turn_bridge(
     state: Arc<AppState>,
     session: Arc<Session>,
@@ -2312,6 +2337,8 @@ async fn run_turn_bridge(
     let mut pending_kind: Option<PendingDeltaKind> = None;
     let mut pending_buffer = String::new();
     let mut flush_at: Option<tokio::time::Instant> = None;
+    let mut running_tools: HashSet<String> = HashSet::new();
+    let mut compaction_issue_notified = false;
 
     loop {
         let received = if let Some(deadline) = flush_at {
@@ -2364,6 +2391,7 @@ async fn run_turn_bridge(
             && matches!(
                 &event,
                 TurnEvent::Step { .. }
+                    | TurnEvent::ModelWaiting { .. }
                     | TurnEvent::Text { .. }
                     | TurnEvent::Reasoning { .. }
                     | TurnEvent::ToolStarted { .. }
@@ -2443,6 +2471,8 @@ async fn run_turn_bridge(
                 assistant_message_id = Some(message_id.clone());
                 current_turn_id = Some(turn_id.clone());
                 started = true;
+                running_tools.clear();
+                compaction_issue_notified = false;
                 state
                     .webui
                     .publish_event(
@@ -2497,6 +2527,141 @@ async fn run_turn_bridge(
                     )
                     .await;
                 publish_upsert(&state, &session).await;
+            }
+            TurnEvent::ModelWaiting { turn_id } if started => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                publish_activity(
+                    &state,
+                    &session.id,
+                    &message_id,
+                    Some(AssistantActivity::Waiting {
+                        started_at_ms: now_unix_ms(),
+                    }),
+                )
+                .await;
+            }
+            TurnEvent::Retrying {
+                turn_id,
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            } if started => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                publish_activity(
+                    &state,
+                    &session.id,
+                    &message_id,
+                    Some(AssistantActivity::Retrying {
+                        attempt,
+                        max_attempts,
+                        delay_ms,
+                        reason,
+                        started_at_ms: now_unix_ms(),
+                    }),
+                )
+                .await;
+            }
+            TurnEvent::Compaction {
+                turn_id,
+                phase,
+                status,
+                before_tokens,
+                after_tokens,
+                attempt,
+                max_attempts,
+                error,
+            } if started => {
+                let message_id = assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{turn_id}"));
+                if status == "started" {
+                    publish_activity(
+                        &state,
+                        &session.id,
+                        &message_id,
+                        Some(AssistantActivity::Compacting {
+                            phase,
+                            before_tokens,
+                            attempt,
+                            max_attempts,
+                            started_at_ms: now_unix_ms(),
+                        }),
+                    )
+                    .await;
+                } else {
+                    publish_activity(&state, &session.id, &message_id, None).await;
+                    let notice = match status.as_str() {
+                        "completed" => Some((
+                            NoticeTone::Info,
+                            format!(
+                                "上下文已压缩：{} → {} tokens",
+                                format_thousands(before_tokens),
+                                format_thousands(after_tokens)
+                            ),
+                            true,
+                        )),
+                        "pruned" => Some((
+                            NoticeTone::Info,
+                            format!(
+                                "已归档较早的工具输出：{} → {} tokens",
+                                format_thousands(before_tokens),
+                                format_thousands(after_tokens)
+                            ),
+                            true,
+                        )),
+                        "timeout" => Some((
+                            NoticeTone::Error,
+                            format!(
+                                "上下文压缩超时：{}",
+                                error.unwrap_or_else(|| "请稍后重试".to_string())
+                            ),
+                            false,
+                        )),
+                        "failed" => Some((
+                            NoticeTone::Error,
+                            format!(
+                                "上下文压缩失败：{}",
+                                error.unwrap_or_else(|| "未知错误".to_string())
+                            ),
+                            false,
+                        )),
+                        "floor" => Some((
+                            NoticeTone::Warn,
+                            "系统提示与工具定义本身已超过阈值，压缩无法解决；建议新建会话"
+                                .to_string(),
+                            false,
+                        )),
+                        "blocked" | "limit" | "cooldown" => Some((
+                            NoticeTone::Warn,
+                            "上下文接近上限，但当前无法继续压缩；建议新建会话".to_string(),
+                            false,
+                        )),
+                        _ => None,
+                    };
+                    if let Some((tone, text, always)) = notice
+                        && (always || !compaction_issue_notified)
+                    {
+                        if !always {
+                            compaction_issue_notified = true;
+                        }
+                        state
+                            .webui
+                            .publish_event(
+                                &session.id,
+                                ConversationEvent::Notice {
+                                    message_id: message_id.clone(),
+                                    tone,
+                                    text,
+                                },
+                            )
+                            .await;
+                    }
+                }
             }
             TurnEvent::Steered {
                 messages: steered, ..
@@ -2583,6 +2748,7 @@ async fn run_turn_bridge(
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
+                running_tools.insert(call_id.clone());
                 state
                     .webui
                     .publish_event(
@@ -2611,6 +2777,7 @@ async fn run_turn_bridge(
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
+                running_tools.remove(&call_id);
                 let ok = status == "ok";
                 let status = if ok {
                     ToolStatus::Ok
@@ -2632,7 +2799,7 @@ async fn run_turn_bridge(
                     .publish_event(
                         &session.id,
                         ConversationEvent::ToolCompleted {
-                            message_id,
+                            message_id: message_id.clone(),
                             call_id,
                             name,
                             status,
@@ -2642,6 +2809,17 @@ async fn run_turn_bridge(
                         },
                     )
                     .await;
+                if running_tools.is_empty() {
+                    publish_activity(
+                        &state,
+                        &session.id,
+                        &message_id,
+                        Some(AssistantActivity::Waiting {
+                            started_at_ms: now_unix_ms(),
+                        }),
+                    )
+                    .await;
+                }
                 if todo_changed {
                     publish_todos(&state, &session.id).await;
                 }
@@ -2656,6 +2834,7 @@ async fn run_turn_bridge(
                 ..
             } if started => {
                 if let Some(message_id) = &assistant_message_id {
+                    publish_activity(&state, &session.id, message_id, None).await;
                     state
                         .webui
                         .publish_event(

@@ -282,6 +282,77 @@ async fn hub_rejects_cursor_from_previous_run_epoch() {
 }
 
 #[tokio::test]
+async fn hub_live_activity_clears_when_output_arrives() {
+    use crate::webui::protocol::AssistantActivity;
+
+    let hub = WebuiHub::new();
+    let id = "conv-activity";
+    hub.publish_event(
+        id,
+        ConversationEvent::AssistantStarted {
+            message_id: "a1".to_string(),
+            turn_id: "t1".to_string(),
+        },
+    )
+    .await;
+    let activity = AssistantActivity::Waiting {
+        started_at_ms: 1_700_000_000_000,
+    };
+    hub.publish_event(
+        id,
+        ConversationEvent::Activity {
+            message_id: "a1".to_string(),
+            activity: Some(activity.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        hub.live(id).expect("live").assistant.activity,
+        Some(activity)
+    );
+
+    hub.publish_event(
+        id,
+        ConversationEvent::Notice {
+            message_id: "a1".to_string(),
+            tone: NoticeTone::Info,
+            text: "上下文已压缩".to_string(),
+        },
+    )
+    .await;
+    let live = hub.live(id).expect("live");
+    assert!(live.assistant.activity.is_none());
+    assert!(matches!(
+        live.assistant.parts.last(),
+        Some(AssistantPart::Notice { .. })
+    ));
+
+    hub.publish_event(
+        id,
+        ConversationEvent::Activity {
+            message_id: "a1".to_string(),
+            activity: Some(AssistantActivity::Compacting {
+                phase: "pre_api".to_string(),
+                before_tokens: 100,
+                attempt: 1,
+                max_attempts: 3,
+                started_at_ms: 1_700_000_000_000,
+            }),
+        },
+    )
+    .await;
+    hub.publish_event(
+        id,
+        ConversationEvent::TextDelta {
+            message_id: "a1".to_string(),
+            delta: "hello".to_string(),
+        },
+    )
+    .await;
+    assert!(hub.live(id).expect("live").assistant.activity.is_none());
+}
+
+#[tokio::test]
 async fn hub_keeps_tool_attachments_on_live_tool_part() {
     let hub = WebuiHub::new();
     let id = "conv-1";

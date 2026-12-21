@@ -119,6 +119,60 @@ fn strict_stream_options_rejection_is_detected() {
 }
 
 #[tokio::test]
+async fn stream_finishes_after_finish_reason_without_done_or_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_request(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        for chunk in [
+            r#"data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}"#,
+            r#"data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ] {
+            socket
+                .write_all(format!("{chunk}\n\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        socket.flush().await.unwrap();
+        // Keep the connection open without [DONE]: the finish grace must end
+        // the attempt instead of waiting for the 180s idle timeout.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    });
+
+    let provider = Provider::new(&test_config(port), "m");
+    let started = std::time::Instant::now();
+    let turn = tokio::time::timeout(
+        Duration::from_secs(6),
+        provider.stream_chat(
+            vec![user_message("hi")],
+            None,
+            None,
+            None,
+            &CancellationToken::new(),
+            |_| {},
+            |_, _| {},
+        ),
+    )
+    .await
+    .expect("the stream must finish without waiting for socket close")
+    .unwrap();
+    assert_eq!(turn.text, "ok");
+    assert_eq!(turn.finish_reason, FinishReason::Stop);
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "finish grace took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn stream_retries_without_stream_options_and_keeps_usage() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

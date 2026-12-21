@@ -914,6 +914,7 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                             at: row.created_at.clone(),
                             usage: None,
                             attachments: Vec::new(),
+                            activity: None,
                             source_ids: vec![row.id.clone()],
                         }));
                         let index = out.len() - 1;

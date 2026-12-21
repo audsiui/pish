@@ -127,6 +127,11 @@ pub enum TurnEvent {
         iteration: u32,
         max_iterations: u32,
     },
+    /// The turn is about to dispatch a model request and wait for its first
+    /// chunk. Surfaces show an elapsed wait indicator until output arrives.
+    ModelWaiting {
+        turn_id: String,
+    },
     Text {
         turn_id: String,
         text: String,

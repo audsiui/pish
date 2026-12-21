@@ -200,6 +200,12 @@ where
         if cancel.is_cancelled() {
             return Err(ChatError::interrupted());
         }
+        super::emit(
+            ctx,
+            crate::turn::TurnEvent::ModelWaiting {
+                turn_id: ctx.turn_id.clone(),
+            },
+        );
         let activity = state.activity.clone();
         let result = {
             let round_text = &mut state.round_text;

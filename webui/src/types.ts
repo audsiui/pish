@@ -6,6 +6,7 @@ import type {
 } from './protocol.generated';
 
 export type {
+  AssistantActivity,
   AssistantMessage,
   AssistantPart,
   AttachmentInfo,

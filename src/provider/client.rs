@@ -22,8 +22,11 @@ use super::types::{
 };
 use super::{CLIENT_ID, CLIENT_ID_HEADER};
 
-const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const STREAM_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// After a finish_reason chunk, give the provider a brief grace period to send
+/// the trailing usage chunk / [DONE], then finish without waiting for EOF.
+const STREAM_FINISH_GRACE: Duration = Duration::from_secs(2);
 
 /// Why a stream stopped. Mirrors the OpenAI wire values plus a catch-all.
 pub struct Provider {
@@ -189,26 +192,14 @@ impl Provider {
             summarize_roles(&parameters.messages),
         );
         let chat = self.client.chat();
+        // openai_dive's `create_stream` only spawns the eventsource reader and
+        // returns immediately, so the real wait for connection/headers/first
+        // token happens in `stream.next()` below.
         let mut stream = tokio::select! {
             _ = cancel.cancelled() => return Err(ChatError::interrupted()),
-            result = tokio::time::timeout(STREAM_REQUEST_TIMEOUT, chat.create_stream(parameters)) => {
-                match result {
-                    Ok(result) => result.map_err(|err| chat_error(err, *emitted))?,
-                    Err(_) => {
-                        log::warn!(
-                            "模型请求超时: 模型={} 阶段=响应 已等待毫秒=120000 已输出={emitted}",
-                            self.model,
-                        );
-                        return Err(ChatError {
-                            kind: ChatErrorKind::Timeout,
-                            message: "等待模型响应超时（120s）".to_string(),
-                            status: None,
-                            emitted: *emitted,
-                            usage: None,
-                        });
-                    }
-                }
-            },
+            result = chat.create_stream(parameters) => {
+                result.map_err(|err| chat_error(err, *emitted))?
+            }
         };
 
         let mut text = String::new();
@@ -217,6 +208,8 @@ impl Provider {
         let mut calls: Vec<PartialCall> = Vec::new();
         let mut usage: Option<TokenUsage> = None;
         let mut finish_reason: Option<DiveFinishReason> = None;
+        let mut first_chunk = true;
+        let mut finish_deadline: Option<std::time::Instant> = None;
 
         loop {
             tokio::select! {
@@ -227,9 +220,22 @@ impl Provider {
                     emitted: *emitted,
                     usage,
                 }),
-                item = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => {
+                item = async {
+                    if let Some(deadline) = finish_deadline {
+                        tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(deadline),
+                            stream.next(),
+                        )
+                        .await
+                    } else if first_chunk {
+                        tokio::time::timeout(STREAM_FIRST_CHUNK_TIMEOUT, stream.next()).await
+                    } else {
+                        tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()).await
+                    }
+                } => {
                     match item {
                         Ok(Some(Ok(chunk))) => {
+                            first_chunk = false;
                             if let Some(raw) = chunk.usage {
                                 usage = Some(usage_from_openai(&raw));
                             }
@@ -267,6 +273,11 @@ impl Provider {
                                     _ => {}
                                 }
                             }
+                            if finish_reason.is_some() && finish_deadline.is_none() {
+                                finish_deadline = Some(
+                                    std::time::Instant::now() + STREAM_FINISH_GRACE,
+                                );
+                            }
                         }
                         Ok(Some(Err(err))) => {
                             // The provider already named a finish reason, so
@@ -282,16 +293,51 @@ impl Provider {
                         }
                         Ok(None) => break,
                         Err(_) => {
+                            // The finish_reason chunk already completed the
+                            // response; a provider that keeps the SSE socket
+                            // open without [DONE] must not hang the turn for
+                            // the full idle timeout.
+                            if finish_reason.is_some() {
+                                log::info!(
+                                    "模型流在结束标记后未关闭，按完成处理: 模型={} 文本字符={} 思考字符={} 工具调用数={}",
+                                    self.model,
+                                    text.chars().count(),
+                                    reasoning_text.chars().count(),
+                                    calls.len(),
+                                );
+                                break;
+                            }
+                            if first_chunk {
+                                log::warn!(
+                                    "模型请求超时: 模型={} 阶段=响应 已等待毫秒={} 已输出={emitted}",
+                                    self.model,
+                                    STREAM_FIRST_CHUNK_TIMEOUT.as_millis(),
+                                );
+                                return Err(ChatError {
+                                    kind: ChatErrorKind::Timeout,
+                                    message: format!(
+                                        "等待模型响应超时（{}s）",
+                                        STREAM_FIRST_CHUNK_TIMEOUT.as_secs()
+                                    ),
+                                    status: None,
+                                    emitted: *emitted,
+                                    usage,
+                                });
+                            }
                             log::warn!(
-                                "模型流空闲超时: 模型={} 空闲毫秒=180000 已输出={emitted} 文本字符={} 思考字符={} 工具调用数={}",
+                                "模型流空闲超时: 模型={} 空闲毫秒={} 已输出={emitted} 文本字符={} 思考字符={} 工具调用数={}",
                                 self.model,
+                                STREAM_IDLE_TIMEOUT.as_millis(),
                                 text.chars().count(),
                                 reasoning_text.chars().count(),
                                 calls.len(),
                             );
                             return Err(ChatError {
                                 kind: ChatErrorKind::Timeout,
-                                message: "模型流空闲超时（180s）".to_string(),
+                                message: format!(
+                                    "模型流空闲超时（{}s）",
+                                    STREAM_IDLE_TIMEOUT.as_secs()
+                                ),
                                 status: None,
                                 emitted: *emitted,
                                 usage,

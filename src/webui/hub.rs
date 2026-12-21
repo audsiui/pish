@@ -307,6 +307,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
                     at: message.at.clone(),
                     usage: None,
                     attachments: Vec::new(),
+                    activity: None,
                     source_ids: Vec::new(),
                 },
             });
@@ -322,6 +323,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
                     at: String::new(),
                     usage: None,
                     attachments: Vec::new(),
+                    activity: None,
                     source_ids: Vec::new(),
                 },
             });
@@ -329,11 +331,13 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
             live.assistant.state = AssistantState::Streaming;
             live.assistant.parts.clear();
             live.assistant.attachments.clear();
+            live.assistant.activity = None;
         }
         ConversationEvent::ReasoningDelta { delta, .. } => {
             let Some(live) = stream.live.as_mut() else {
                 return;
             };
+            live.assistant.activity = None;
             let parts = &mut live.assistant.parts;
             if let Some(AssistantPart::Reasoning {
                 text,
@@ -356,6 +360,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
             let Some(live) = stream.live.as_mut() else {
                 return;
             };
+            live.assistant.activity = None;
             let parts = &mut live.assistant.parts;
             finalize_reasoning(parts);
             if let Some(AssistantPart::Text { text }) = parts.last_mut() {
@@ -377,6 +382,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
             let Some(live) = stream.live.as_mut() else {
                 return;
             };
+            live.assistant.activity = None;
             let parts = &mut live.assistant.parts;
             finalize_reasoning(parts);
             parts.push(AssistantPart::Tool {
@@ -403,6 +409,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
             let Some(live) = stream.live.as_mut() else {
                 return;
             };
+            live.assistant.activity = None;
             let parts = &mut live.assistant.parts;
             if let Some(AssistantPart::Tool {
                 name: part_name,
@@ -429,6 +436,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
             let Some(live) = stream.live.as_mut() else {
                 return;
             };
+            live.assistant.activity = None;
             let parts = &mut live.assistant.parts;
             finalize_reasoning(parts);
             let PendingClarify {
@@ -498,6 +506,7 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
                     at: String::new(),
                     usage: None,
                     attachments: Vec::new(),
+                    activity: None,
                     source_ids: Vec::new(),
                 },
             });
@@ -510,11 +519,27 @@ fn apply_live_event(stream: &mut ConversationStream, event: &ConversationEvent) 
                 live.assistant.attachments.push(attachment.clone());
             }
         }
+        ConversationEvent::Notice { tone, text, .. } => {
+            if let Some(live) = stream.live.as_mut() {
+                live.assistant.activity = None;
+                finalize_reasoning(&mut live.assistant.parts);
+                live.assistant.parts.push(AssistantPart::Notice {
+                    tone: *tone,
+                    text: text.clone(),
+                });
+            }
+        }
+        ConversationEvent::Activity { activity, .. } => {
+            if let Some(live) = stream.live.as_mut() {
+                live.assistant.activity = activity.clone();
+            }
+        }
         ConversationEvent::Completed { .. }
         | ConversationEvent::Interrupted { .. }
         | ConversationEvent::Failed { .. } => {
             if let Some(live) = stream.live.as_mut() {
                 finalize_reasoning(&mut live.assistant.parts);
+                live.assistant.activity = None;
                 live.assistant.state = match event {
                     ConversationEvent::Completed { .. } => AssistantState::Completed,
                     ConversationEvent::Interrupted { .. } => AssistantState::Interrupted,
