@@ -109,8 +109,9 @@ export default defineConfig({
             },
             {
               name: 'vendor',
-              // CodeMirror and its language modes stay in their own lazy chunks.
-              test: /^(?!.*(?:@codemirror|@lezer|@uiw[\\/](?:react-codemirror|codemirror-extensions)))/,
+              // Only node_modules belongs in vendor, and CodeMirror plus its
+              // language modes stay in their own lazy chunks.
+              test: /^(?!.*(?:@codemirror[\\/]|@lezer[\\/]|@uiw[\\/](?:react-codemirror|codemirror-extensions))).*[\\/]node_modules[\\/]/,
               priority: 10,
             },
           ],
