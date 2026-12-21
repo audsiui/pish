@@ -1232,7 +1232,11 @@ pub struct SubagentResultInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_full_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_full_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed_steer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_steer_full_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

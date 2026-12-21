@@ -180,7 +180,10 @@ pub struct SearchRow {
     pub title: String,
     pub message_id: String,
     pub role: String,
+    /// First 4001 chars of the message content (enough to detect truncation).
     pub content: String,
+    /// Full character length of the message content in the database.
+    pub content_total_chars: i64,
     pub snippet: String,
     pub seq: i64,
     pub created_at: String,

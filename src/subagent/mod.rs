@@ -82,6 +82,12 @@ pub(crate) struct SubagentResult {
     pub cost_usd: f64,
     pub summary_truncated: bool,
     pub summary_full_path: Option<String>,
+    /// Full `error` text when it exceeded the detail cap and was spilled.
+    #[serde(default)]
+    pub error_full_path: Option<String>,
     /// Corrections the parent queued but the finished turn never consumed.
     pub missed_steer: Option<String>,
+    /// Full `missed_steer` text when it exceeded the detail cap and was spilled.
+    #[serde(default)]
+    pub missed_steer_full_path: Option<String>,
 }

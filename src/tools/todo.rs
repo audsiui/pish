@@ -8,7 +8,6 @@ use crate::store::{NewTodo, TodoRow};
 const STATUSES: [&str; 4] = ["pending", "in_progress", "completed", "cancelled"];
 const MAX_TODO_ITEMS: usize = 256;
 const MAX_TODO_CONTENT_CHARS: usize = 4000;
-const TRUNCATION_MARKER: &str = "… [truncated]";
 const INJECTION_HEADER: &str = "[Current task list]";
 const MAX_INJECTION_CHARS: usize = 4000;
 const INJECTION_TRUNCATION_MARKER: &str = "\n… (truncated)";
@@ -22,7 +21,7 @@ pub struct TodoItem {
     #[serde(default)]
     pub id: Option<String>,
     /// Task text; required and non-empty for new items, optional when merge
-    /// updates an existing id. Over 4000 chars is truncated with a notice.
+    /// updates an existing id. Over 4000 chars is rejected with an error.
     #[serde(default)]
     pub content: Option<String>,
     /// One of: pending, in_progress, completed, cancelled (default pending).
@@ -47,7 +46,7 @@ pub struct TodoArgs {
     pub todos: Option<Vec<TodoItem>>,
     /// true: update existing items by id and append new ones (each new item needs
     /// its own id); false (default): replace the whole list. Lists over 256 items
-    /// are truncated and content over 4000 chars is capped, reported in notice.
+    /// are truncated and reported in notice; content over 4000 chars is rejected.
     #[serde(default)]
     pub merge: bool,
 }
@@ -103,15 +102,15 @@ fn canonical_status(raw: &str) -> Option<&'static str> {
         .find(|status| *status == normalized.as_str())
 }
 
-/// Truncate to the head plus a marker; the tail is the least actionable part.
-fn cap_content(content: &str) -> (String, bool) {
-    if content.chars().count() <= MAX_TODO_CONTENT_CHARS {
-        return (content.to_string(), false);
+/// Reject over-long task text instead of silently persisting a truncated
+/// version; the caller can split or shorten it and retry.
+fn check_content(content: &str, id: &str) -> Result<String> {
+    if content.chars().count() > MAX_TODO_CONTENT_CHARS {
+        bail!(
+            "todo content 超过 {MAX_TODO_CONTENT_CHARS} 字符（{id}）；请拆分或精简后再写入，不会截断保存"
+        );
     }
-    let keep = MAX_TODO_CONTENT_CHARS - TRUNCATION_MARKER.chars().count();
-    let mut capped: String = content.chars().take(keep).collect();
-    capped.push_str(TRUNCATION_MARKER);
-    (capped, true)
+    Ok(content.to_string())
 }
 
 /// Turn a submitted list into the exact rows to persist, repairing what can be
@@ -163,13 +162,7 @@ fn normalize_write(
                 .map(str::trim)
                 .filter(|content| !content.is_empty())
             {
-                let (content, truncated) = cap_content(content);
-                if truncated {
-                    notices.push(format!(
-                        "content 超过 {MAX_TODO_CONTENT_CHARS} 字符已截断：{id}"
-                    ));
-                }
-                draft.content = content;
+                draft.content = check_content(content, id)?;
             }
             if let Some(raw) = item.status.as_deref() {
                 match canonical_status(raw) {
@@ -301,12 +294,7 @@ fn new_draft(
     else {
         bail!("todo content 不能为空（第 {position} 项）");
     };
-    let (content, truncated) = cap_content(content);
-    if truncated {
-        notices.push(format!(
-            "content 超过 {MAX_TODO_CONTENT_CHARS} 字符已截断：{id}"
-        ));
-    }
+    let content = check_content(content, id)?;
     let status = match item.status.as_deref() {
         None => "pending",
         Some(raw) => match canonical_status(raw) {
@@ -571,20 +559,27 @@ mod tests {
     }
 
     #[test]
-    fn replace_assigns_missing_ids_and_caps_content() {
-        let long = "x".repeat(5000);
-        let submitted = vec![
-            item(None, Some("first"), None, None),
-            item(None, Some(long.as_str()), None, None),
-        ];
-        let (drafts, notice) = normalize_write(&[], &submitted, false).unwrap();
-
+    fn replace_assigns_missing_ids_and_rejects_oversized_content() {
+        let submitted = vec![item(None, Some("first"), None, None)];
+        let (drafts, _) = normalize_write(&[], &submitted, false).unwrap();
         assert_eq!(drafts[0].id, "item1");
-        assert_eq!(drafts[1].id, "item2");
-        assert_eq!(drafts[1].content.chars().count(), MAX_TODO_CONTENT_CHARS);
-        assert!(drafts[1].content.ends_with(TRUNCATION_MARKER));
-        let notice = notice.expect("truncation must be reported");
-        assert!(notice.contains("截断"), "{notice}");
+
+        let long = "x".repeat(MAX_TODO_CONTENT_CHARS + 1);
+        let submitted = vec![item(None, Some(long.as_str()), None, None)];
+        let err = normalize_write(&[], &submitted, false).unwrap_err();
+        assert!(err.to_string().contains("4000"), "{err}");
+        assert!(err.to_string().contains("不会截断"), "{err}");
+
+        // Merge updates take the same validation path.
+        let current = vec![row("a", "short", "pending", None)];
+        let submitted = vec![item(Some("a"), Some(long.as_str()), None, None)];
+        let err = normalize_write(&current, &submitted, true).unwrap_err();
+        assert!(err.to_string().contains("4000"), "{err}");
+
+        let exact = "x".repeat(MAX_TODO_CONTENT_CHARS);
+        let submitted = vec![item(None, Some(exact.as_str()), None, None)];
+        let (drafts, _) = normalize_write(&[], &submitted, false).unwrap();
+        assert_eq!(drafts[0].content.chars().count(), MAX_TODO_CONTENT_CHARS);
     }
 
     #[test]

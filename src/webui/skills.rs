@@ -202,7 +202,7 @@ fn read_skill_md(dir: &Path) -> Result<String> {
 
 fn file_list(dir: &Path) -> Vec<SkillFileInfo> {
     let mut files = Vec::new();
-    for (group, paths) in skill_tools::linked_files(dir) {
+    for (group, paths) in skill_tools::linked_files_capped(dir).0 {
         for relative in paths {
             let bytes = std::fs::metadata(dir.join(&relative))
                 .map(|metadata| metadata.len())

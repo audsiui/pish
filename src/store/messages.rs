@@ -173,6 +173,28 @@ impl Store {
         Ok(())
     }
 
+    /// Read one stored message by id, including archived rows (a search hit may
+    /// itself be archived). Used to page through a long message body.
+    pub async fn load_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<MessageRow>> {
+        let row = sqlx::query_as::<_, MessageRow>(
+            "SELECT id, session_id, role, content, tool_calls, tool_call_id, name, seq,
+                    created_at, finish_reason, tool_status, tool_duration_ms, attachments_json,
+                    reasoning_content, reasoning_carrier, rough_text_tokens, image_count,
+                    is_preset, files_json
+             FROM messages
+             WHERE id = ? AND session_id = ? AND archived IN (0, 1)",
+        )
+        .bind(message_id)
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     /// Read the window of stored rows around one search hit so the model can
     /// see what the match was part of. Archived (compressed-away) rows are
     /// included: the hit may itself be archived.

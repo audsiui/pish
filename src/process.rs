@@ -43,6 +43,10 @@ pub struct ProcessOutput {
     #[serde(flatten)]
     pub info: ProcessInfo,
     pub output: String,
+    /// The retained in-memory output dropped its beginning (or a page was
+    /// bounded). When true, `full_output_path` points to the spill file.
+    pub truncated: bool,
+    pub full_output_path: Option<PathBuf>,
 }
 
 /// WebUI-tailored log view: retained output tail plus whether older text was
@@ -109,6 +113,11 @@ struct ProcessState {
     /// Character position in the cumulative output a poll has consumed.
     read_offset: usize,
     truncated: bool,
+    /// On-demand spill file: created the first time output exceeds
+    /// `MAX_OUTPUT`, so the full history remains readable through `process log`.
+    spill: Option<crate::spill::Spill>,
+    spill_failed: bool,
+    spill_dir: Option<PathBuf>,
     script_path: Option<PathBuf>,
 }
 
@@ -205,6 +214,9 @@ impl ProcessRegistry {
             buffer_chars: 0,
             read_offset: 0,
             truncated: false,
+            spill: None,
+            spill_failed: false,
+            spill_dir: Some(script_dir.join("spill")),
             script_path: Some(script_path),
         }));
         self.inner.lock().await.insert(id.clone(), state.clone());
@@ -510,6 +522,8 @@ async fn poll_state(state: Arc<Mutex<ProcessState>>) -> Result<ProcessOutput> {
     Ok(ProcessOutput {
         info: state.info.clone(),
         output,
+        truncated: state.truncated,
+        full_output_path: spill_path(&state),
     })
 }
 
@@ -518,16 +532,38 @@ async fn log_state(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<ProcessOutput> {
-    let state = state.lock().await;
-    let output = stripped_output(&state);
+    let (info, truncated, full_output_path, fallback) = {
+        let mut state = state.lock().await;
+        if let Some(spill) = state.spill.as_mut() {
+            spill.flush();
+        }
+        (
+            state.info.clone(),
+            state.truncated,
+            spill_path(&state),
+            stripped_output(&state),
+        )
+    };
+    let output = match &full_output_path {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(raw) => strip_ansi_escapes::strip_str(&raw),
+            Err(err) => {
+                log::warn!("读取后台进程输出文件失败 {}: {err}", path.display());
+                fallback
+            }
+        },
+        None => fallback,
+    };
     let page = page_lines(
         &output,
         offset.unwrap_or(0),
         limit.unwrap_or(200).clamp(1, 5000),
     );
     Ok(ProcessOutput {
-        info: state.info.clone(),
+        info,
         output: page,
+        truncated,
+        full_output_path,
     })
 }
 
@@ -693,7 +729,34 @@ async fn kill_state_locked(state: &mut ProcessState) -> bool {
 }
 
 fn append_output(state: &mut ProcessState, text: &str) {
+    if text.is_empty() {
+        return;
+    }
     let added = text.chars().count();
+    // Start spilling on the first append that would overflow the retained
+    // buffer. At this point `output_chars == buffer_chars` (nothing has been
+    // dropped yet), so `state.output` still holds the complete output so far.
+    if state.spill.is_none()
+        && !state.spill_failed
+        && state.output_chars == state.buffer_chars
+        && state.buffer_chars.saturating_add(added) > MAX_OUTPUT
+        && let Some(dir) = state.spill_dir.clone()
+    {
+        crate::spill::prune_spills(&dir);
+        match crate::spill::Spill::for_process(&dir, &state.info.id) {
+            Ok(mut spill) => {
+                spill.write(&state.output);
+                state.spill = Some(spill);
+            }
+            Err(err) => {
+                state.spill_failed = true;
+                log::warn!("无法创建后台进程输出落盘文件: {err:#}");
+            }
+        }
+    }
+    if let Some(spill) = &mut state.spill {
+        spill.write(text);
+    }
     state.output.push_str(text);
     state.output_chars = state.output_chars.saturating_add(added);
     state.buffer_chars = state.buffer_chars.saturating_add(added);
@@ -709,6 +772,13 @@ fn append_output(state: &mut ProcessState, text: &str) {
         state.buffer_chars = MAX_OUTPUT;
         state.truncated = true;
     }
+}
+
+fn spill_path(state: &ProcessState) -> Option<PathBuf> {
+    state
+        .truncated
+        .then(|| state.spill.as_ref().map(|spill| spill.path().to_path_buf()))
+        .flatten()
 }
 
 /// Output produced since the previous poll, mapped from the cumulative
@@ -735,6 +805,8 @@ fn process_snapshot(state: &ProcessState) -> ProcessOutput {
     ProcessOutput {
         info: state.info.clone(),
         output: stripped_output(state),
+        truncated: state.truncated,
+        full_output_path: spill_path(state),
     }
 }
 
@@ -822,7 +894,7 @@ async fn notify(
     notice_tx: Option<UnboundedSender<SessionNotice>>,
     origin: Option<ChannelRoute>,
 ) {
-    let (tail, truncated) = {
+    let (tail, truncated, full_output_path) = {
         let state = state.lock().await;
         let tail = state
             .output
@@ -833,12 +905,22 @@ async fn notify(
             .chars()
             .rev()
             .collect::<String>();
-        (strip_ansi_escapes::strip_str(&tail), state.truncated)
+        (
+            strip_ansi_escapes::strip_str(&tail),
+            state.truncated,
+            spill_path(&state),
+        )
     };
     let note = if truncated {
-        "\n（输出已截断）"
+        match full_output_path {
+            Some(path) => format!(
+                "\n（输出已截断；完整输出保存于 {}，可用 read_file 或 process log 读取）",
+                path.display()
+            ),
+            None => "\n（输出已截断）".to_string(),
+        }
     } else {
-        ""
+        String::new()
     };
     let text = format!(
         "[IMPORTANT: 后台进程 {} 结束] exit={:?}\n命令: {}\n输出尾部:\n{}{}",
@@ -885,8 +967,49 @@ mod tests {
             buffer_chars: 0,
             read_offset: 0,
             truncated: false,
+            spill: None,
+            spill_failed: false,
+            spill_dir: None,
             script_path: None,
         }
+    }
+
+    #[tokio::test]
+    async fn process_output_spills_and_log_pages_full_history() {
+        let dir = std::env::temp_dir().join(format!("pish-process-spill-{}", Uuid::new_v4()));
+        let mut initial = test_state();
+        initial.info.id = "proc-spill".to_string();
+        initial.spill_dir = Some(dir.join("spill"));
+        let state = Arc::new(Mutex::new(initial));
+        let body = format!("{}\nEND-MARKER\n", "a".repeat(MAX_OUTPUT + 10));
+        {
+            let mut state = state.lock().await;
+            append_output(&mut state, &body);
+        }
+        let path = {
+            let state = state.lock().await;
+            spill_path(&state).expect("spill path")
+        };
+        assert!(path.ends_with("proc-proc-spill.log"), "{path:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+
+        let head = log_state(state.clone(), Some(0), Some(1)).await.unwrap();
+        assert!(head.truncated);
+        assert_eq!(head.full_output_path.as_deref(), Some(path.as_path()));
+        assert_eq!(head.output, "a".repeat(MAX_OUTPUT + 10));
+        let tail = log_state(state.clone(), Some(1), Some(1)).await.unwrap();
+        assert_eq!(tail.output, "END-MARKER");
+
+        let polled = poll_state(state).await.unwrap();
+        assert!(polled.truncated);
+        assert!(
+            polled.output.starts_with("[...truncated...]\n"),
+            "{}",
+            polled.output
+        );
+        assert!(polled.output.contains("END-MARKER"), "{}", polled.output);
+        assert_eq!(polled.full_output_path.as_deref(), Some(path.as_path()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -51,10 +51,11 @@ pub(crate) fn format_result_notice(delegation_id: &str, results: &[SubagentResul
             let _ = write!(out, "\n未送达的插话: {}", steer.trim());
         }
     }
-    if results
-        .iter()
-        .any(|result| result.summary_full_path.is_some())
-    {
+    if results.iter().any(|result| {
+        result.summary_full_path.is_some()
+            || result.error_full_path.is_some()
+            || result.missed_steer_full_path.is_some()
+    }) {
         out.push_str("\n\n[处理这些结果；需要更多细节时用 read_file 读上面给出的完整输出路径。]");
     }
     out
@@ -99,7 +100,9 @@ mod tests {
             cost_usd: 0.0,
             summary_truncated: false,
             summary_full_path: None,
+            error_full_path: None,
             missed_steer: None,
+            missed_steer_full_path: None,
         }
     }
 

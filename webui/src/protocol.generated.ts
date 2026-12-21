@@ -1173,8 +1173,10 @@ export interface SubagentResultInfo {
   costUsd: number;
   durationSeconds: number;
   error?: string | null;
+  errorFullPath?: string | null;
   exitReason: string;
   missedSteer?: string | null;
+  missedSteerFullPath?: string | null;
   model: string;
   promptTokens: number;
   status: string;

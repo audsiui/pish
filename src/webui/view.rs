@@ -257,7 +257,9 @@ pub fn subagent_info(
         cost_usd: result.cost_usd,
         summary_truncated: result.summary_truncated,
         summary_full_path: result.summary_full_path.clone(),
+        error_full_path: result.error_full_path.clone(),
         missed_steer: result.missed_steer.clone(),
+        missed_steer_full_path: result.missed_steer_full_path.clone(),
     });
     let status = if row.status == "running" {
         live.map(|snapshot| snapshot.status.clone())

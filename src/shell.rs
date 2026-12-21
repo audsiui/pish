@@ -8,15 +8,15 @@ use std::process::Stdio;
 #[cfg(windows)]
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 
+use crate::spill::{Spill, prune_spills};
+
 pub const MAX_OUTPUT: usize = 30_000;
 const HEAD_RATIO: f64 = 0.4;
-const SPILL_CAP: usize = 5_000_000;
-const SPILL_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 #[cfg(test)]
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 const INTERRUPTED: &str = "Command interrupted";
@@ -403,7 +403,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .open(path)
         .with_context(|| format!("无法写入 shell 脚本: {}", path.display()))?;
-    restrict_file(&file);
+    crate::paths::restrict_file(&file);
     file.write_all(bytes)
         .with_context(|| format!("无法写入 shell 脚本: {}", path.display()))?;
     Ok(())
@@ -541,10 +541,7 @@ impl ShellCollector {
     }
 
     fn render(&mut self, suffix: &str) -> (String, bool, Option<PathBuf>, usize) {
-        let spill_path = self.spill.take().map(|mut spill| {
-            let _ = spill.file.flush();
-            spill.path
-        });
+        let spill_path = self.spill.take().map(Spill::finish);
         let truncated = self.total_chars > self.max_chars;
         let mut text = String::new();
         if !truncated {
@@ -578,51 +575,6 @@ impl ShellCollector {
         text.push_str(suffix);
         let output = strip_ansi_escapes::strip_str(&text);
         (output, truncated, spill_path, self.total_chars)
-    }
-}
-
-struct Spill {
-    file: std::fs::File,
-    path: PathBuf,
-    chars: usize,
-    capped: bool,
-}
-
-impl Spill {
-    fn new(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("无法创建输出目录: {}", dir.display()))?;
-        let path = dir.join(format!("out-{}.log", uuid::Uuid::new_v4().simple()));
-        let file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("无法创建输出文件: {}", path.display()))?;
-        restrict_file(&file);
-        Ok(Self {
-            file,
-            path,
-            chars: 0,
-            capped: false,
-        })
-    }
-
-    fn write(&mut self, text: &str) {
-        if self.capped {
-            return;
-        }
-        let count = text.chars().count();
-        if self.chars.saturating_add(count) > SPILL_CAP {
-            let _ = self.file.write_all(b"\n[output file truncated]\n");
-            self.capped = true;
-            return;
-        }
-        if let Err(err) = self.file.write_all(text.as_bytes()) {
-            log::warn!("写入命令输出落盘文件失败: {err}");
-            self.capped = true;
-            return;
-        }
-        self.chars += count;
     }
 }
 
@@ -738,26 +690,6 @@ fn persist_cwd(state_dir: &Path, cwd: &Path) {
     }
 }
 
-pub(crate) fn prune_spills(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let Ok(modified) = meta.modified() else {
-            continue;
-        };
-        if let Ok(age) = now.duration_since(modified)
-            && age > SPILL_MAX_AGE
-        {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
 #[cfg(unix)]
 pub(crate) fn restrict_dir(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -766,15 +698,6 @@ pub(crate) fn restrict_dir(path: &Path) {
 
 #[cfg(not(unix))]
 pub(crate) fn restrict_dir(_path: &Path) {}
-
-#[cfg(unix)]
-fn restrict_file(file: &std::fs::File) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn restrict_file(_file: &std::fs::File) {}
 
 #[cfg(test)]
 mod tests {
@@ -905,10 +828,10 @@ mod tests {
         } else {
             "printf partial; sleep 30"
         };
-        // 5s covers a loaded CI machine's PowerShell startup; the command
+        // 10s covers a loaded machine's PowerShell startup; the command
         // itself sleeps far longer than the timeout.
         let out = shell
-            .run_with_timeout(command, &cancel, Duration::from_secs(5))
+            .run_with_timeout(command, &cancel, Duration::from_secs(10))
             .await
             .unwrap();
         assert_eq!(out.exit_code, Some(124));

@@ -41,8 +41,21 @@ const MAX_DETAIL_CHARS: usize = 4_000;
 
 fn apply_result_cap(results: &mut [SubagentResult], paths: &PishPaths, cap: usize) {
     for result in results.iter_mut() {
-        apply_detail_cap(&mut result.error);
-        apply_detail_cap(&mut result.missed_steer);
+        let subagent_id = result.subagent_id.clone();
+        apply_detail_cap(
+            &mut result.error,
+            &mut result.error_full_path,
+            paths,
+            &subagent_id,
+            "error",
+        );
+        apply_detail_cap(
+            &mut result.missed_steer,
+            &mut result.missed_steer_full_path,
+            paths,
+            &subagent_id,
+            "missed-steer",
+        );
         let Some(summary) = result.summary.clone() else {
             continue;
         };
@@ -54,14 +67,37 @@ fn apply_result_cap(results: &mut [SubagentResult], paths: &PishPaths, cap: usiz
     }
 }
 
-fn apply_detail_cap(field: &mut Option<String>) {
+fn apply_detail_cap(
+    field: &mut Option<String>,
+    full_path: &mut Option<String>,
+    paths: &PishPaths,
+    subagent_id: &str,
+    kind: &str,
+) {
     let Some(text) = field.as_deref() else {
         return;
     };
-    if text.chars().count() <= MAX_DETAIL_CHARS {
+    let total = text.chars().count();
+    if total <= MAX_DETAIL_CHARS {
         return;
     }
-    *field = Some(cap_text(text, MAX_DETAIL_CHARS));
+    let dir = paths.home.join("cache").join("delegation");
+    let target = dir.join(format!("subagent-{subagent_id}-{kind}.txt"));
+    if std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&target, text))
+        .is_ok()
+    {
+        let path = target.display().to_string();
+        *full_path = Some(path.clone());
+        let head: String = text.chars().take(MAX_DETAIL_CHARS).collect();
+        *field = Some(format!(
+            "{head}... [truncated {} chars]\nFull output saved to: {path} (use read_file/search_files/terminal to read it)",
+            total - MAX_DETAIL_CHARS
+        ));
+    } else {
+        log::warn!("写入子代理详情完整输出失败: {kind} {subagent_id}");
+        *field = Some(cap_text(text, MAX_DETAIL_CHARS));
+    }
 }
 
 /// Truncate to `max_chars`, appending a marker with the omitted character count.
@@ -168,7 +204,9 @@ mod tests {
             cost_usd: 0.0,
             summary_truncated: false,
             summary_full_path: None,
+            error_full_path: None,
             missed_steer: None,
+            missed_steer_full_path: None,
         }
     }
 
@@ -250,10 +288,26 @@ mod tests {
                 .contains("[... middle omitted ...]")
         );
         let error = results[0].error.as_deref().unwrap();
-        assert!(error.contains("[truncated"));
-        assert!(error.chars().count() < 20_000);
+        assert!(error.contains("[truncated"), "{error}");
+        assert!(error.contains("read_file"), "{error}");
+        let error_path = results[0]
+            .error_full_path
+            .clone()
+            .expect("error spill path");
+        assert_eq!(
+            std::fs::read_to_string(&error_path).unwrap(),
+            "error line\n".repeat(10_000)
+        );
         let steer = results[0].missed_steer.as_deref().unwrap();
-        assert!(steer.contains("[truncated"));
+        assert!(steer.contains("[truncated"), "{steer}");
+        let steer_path = results[0]
+            .missed_steer_full_path
+            .clone()
+            .expect("steer spill path");
+        assert_eq!(
+            std::fs::read_to_string(&steer_path).unwrap(),
+            "steer line\n".repeat(10_000)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

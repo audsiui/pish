@@ -120,6 +120,8 @@ fn unknown_result(task_index: usize, subagent_id: &str, session_id: &str) -> Sub
         cost_usd: 0.0,
         summary_truncated: false,
         summary_full_path: None,
+        error_full_path: None,
         missed_steer: None,
+        missed_steer_full_path: None,
     }
 }

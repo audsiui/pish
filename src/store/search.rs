@@ -178,6 +178,7 @@ impl Store {
         let sql = format!(
             "SELECT m.session_id, s.title, m.id AS message_id, m.role,
                     substr(m.content, 1, 4001) AS content,
+                    length(m.content) AS content_total_chars,
                     snippet({index}, 0, '[', ']', ' … ', 12) AS snippet,
                     m.seq, m.created_at
              FROM {index}
@@ -218,6 +219,7 @@ impl Store {
         let mut sql = String::from(
             "SELECT m.session_id, s.title, m.id AS message_id, m.role,
                     substr(m.content, 1, 4001) AS content,
+                    length(m.content) AS content_total_chars,
                     substr(m.content, max(1, instr(m.content, ?) - 40), 120) AS snippet,
                     m.seq, m.created_at
              FROM messages m

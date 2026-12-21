@@ -4728,10 +4728,22 @@
             "null"
           ]
         },
+        "errorFullPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "exitReason": {
           "type": "string"
         },
         "missedSteer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "missedSteerFullPath": {
           "type": [
             "string",
             "null"

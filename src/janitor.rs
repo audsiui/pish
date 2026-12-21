@@ -28,6 +28,9 @@ const TRANSIENT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// A directory without a DB row must be at least this old before removal.
 const ORPHAN_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Spilled subagent summaries/details under `cache/delegation/` are cleaned
+/// by age.
+const CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Per-channel notification inbox cap; older rows are pruned on maintenance.
 const NOTIFICATION_KEEP_PER_CHANNEL: i64 = 500;
 
@@ -66,7 +69,7 @@ pub(crate) async fn run_with_ages(
             }
             let dir = entry.path();
             let id = entry.file_name().to_string_lossy().into_owned();
-            crate::shell::prune_spills(&dir.join("spill"));
+            crate::spill::prune_spills(&dir.join("spill"));
             report.transient_removed += prune_transient(&dir, transient_age);
             if older_than(&dir, orphan_age)
                 && !store.session_exists(&id).await?
@@ -76,6 +79,12 @@ pub(crate) async fn run_with_ages(
                 report.orphan_dirs_removed += 1;
             }
         }
+    }
+
+    let delegation_cache = paths.home.join("cache").join("delegation");
+    let removed_cache = prune_cache(&delegation_cache, CACHE_MAX_AGE);
+    if removed_cache > 0 {
+        log::info!("清理 {removed_cache} 个过期子代理输出缓存");
     }
 
     match store
@@ -106,6 +115,23 @@ pub(crate) async fn run_with_ages(
         }
     }
     Ok(report)
+}
+
+fn prune_cache(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_file())
+            && older_than(&path, max_age)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn prune_transient(dir: &Path, max_age: Duration) -> usize {
@@ -185,6 +211,24 @@ mod tests {
             attachments: home.join("attachments"),
             home,
         }
+    }
+
+    #[test]
+    fn prune_cache_removes_only_expired_files() {
+        let dir = std::env::temp_dir().join(format!("pish-janitor-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.txt");
+        let fresh = dir.join("fresh.txt");
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&fresh, "fresh").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        drop(file);
+        assert_eq!(prune_cache(&dir, Duration::from_secs(60)), 1);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

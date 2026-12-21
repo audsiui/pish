@@ -192,7 +192,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
     let tools = vec![
         tool(
             "read_file",
-            "Read a text file with line numbers. offset is 1-based (default 1); limit pages lines (default 2000, max 5000). truncated=true when content is incomplete (more lines remain, a long line is clipped, or the response is cut short). Refuses binary content and files over 32 MiB. Decodes UTF-8/UTF-8 BOM/UTF-16 LE/BE; legacy 8-bit files return lossily as encoding='legacy' and cannot be rewritten. Consecutive pages covering the whole file set full_read=true and allow write_file to overwrite it.",
+            "Read a text file with line numbers. offset is 1-based (default 1); limit pages lines (default 2000, max 5000). truncated=true when content is incomplete; next_offset is the next line to request. A single line over 100000 chars is clipped and returns a hint to read it with terminal. Refuses binary content and files over 32 MiB. Decodes UTF-8/UTF-8 BOM/UTF-16 LE/BE; legacy 8-bit files return lossily as encoding='legacy' and cannot be rewritten. Consecutive pages covering the whole file set full_read=true and allow write_file to overwrite it.",
             schema::<fs::ReadFileArgs>(),
         ),
         tool(
@@ -212,17 +212,17 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "list_files",
-            "List files under a directory, honoring hidden-file and ignore rules (.gitignore/.ignore/Git excludes); an explicit file path is returned even if hidden or ignored and bypasses glob filtering. Optional glob matches workspace-relative or absolute paths. limit defaults to 1000, max 5000; order=discovery (default) or modified (newest-first, full scan). Returns files, total_count, truncated and optional limit_reason; when the walk stopped early or some paths failed to scan, total_count_is_lower_bound is true and warning lists failures.",
+            "List files under a directory, honoring hidden-file and ignore rules (.gitignore/.ignore/Git excludes); an explicit file path is returned even if hidden or ignored and bypasses glob filtering. Optional glob matches workspace-relative or absolute paths. limit defaults to 1000, max 5000; offset skips files (default 0, max 100000); order=discovery (default) or modified (newest-first, full scan). Returns files, total_count, truncated, next_offset when more remain and optional limit_reason; when the walk stopped early or some paths failed to scan, total_count_is_lower_bound is true and warning lists failures.",
             schema::<search::ListFilesArgs>(),
         ),
         tool(
             "search_files",
-            "Regex-search file contents (Rust regex, line-based; no multi-line, look-around, or backreferences), honoring hidden-file and ignore rules (.gitignore/.ignore/Git excludes); an explicit file path is searched even if hidden or ignored. Optional glob matches workspace-relative or absolute paths. output_mode=content (default) returns path:line:match rows plus context rows; count returns per-file hit counts. limit defaults to 200, max 1000; context is capped at 10, offset at 100,000; long lines are clipped at 4000 chars. Returns matches/counts, total_count, truncated; total_count_is_lower_bound is true when truncated or some paths failed to scan, with warning.",
+            "Regex-search file contents (Rust regex, line-based; no multi-line, look-around, or backreferences), honoring hidden-file and ignore rules (.gitignore/.ignore/Git excludes); an explicit file path is searched even if hidden or ignored. Optional glob matches workspace-relative or absolute paths. output_mode=content (default) returns path:line:match rows plus context rows; count returns per-file hit counts. limit defaults to 200, max 1000; context is capped at 10, offset at 100,000 and pages results; long lines are clipped at 4000 chars (clipped_lines and hint point to read_file for the full line). Returns matches/counts, total_count, truncated; total_count_is_lower_bound is true when truncated or some paths failed to scan, with warning.",
             schema::<search::SearchFilesArgs>(),
         ),
         tool(
             "session_search",
-            "Search or read past conversations. Telegram/WebUI turns only see sessions in the same channel; unbound turns see all channels. Search and session lists exclude cron, subagent and preset messages; single-session reads reject cron sessions and channel mismatches. Modes: query searches (optional session_id restricts); no arguments lists recent sessions; with session_id, around_message_id returns a window around a hit, before_seq pages older messages, and neither returns the latest messages. Query syntax: keywords (implicit AND), \"quoted phrases\", AND/OR/NOT, prefix*; multi-term plain queries retry any term when AND misses. sort=relevance|newest|oldest; limit default 20, max 100; truncated items carry *_truncated flags.",
+            "Search or read past conversations. Telegram/WebUI turns only see sessions in the same channel; unbound turns see all channels. Search and session lists exclude cron, subagent and preset messages; single-session reads reject cron sessions and channel mismatches. Modes: query searches (optional session_id restricts); no arguments lists recent sessions; with session_id, message_id reads one message (content_offset/content_limit and tool_calls_offset/tool_calls_limit page long content and tool_calls JSON), around_message_id returns a window around a hit, before_seq pages older messages, and neither returns the latest messages. Query syntax: keywords (implicit AND), \"quoted phrases\", AND/OR/NOT, prefix*; multi-term plain queries retry any term when AND misses. sort=relevance|newest|oldest; limit default 20, max 100. Query hits cap content at 4000 chars and return content_total_chars/content_next_offset; continue with session_id+message_id+content_offset. before/after are previews (1200/200 chars); open one by its id via message_id. Message reads return content_total_chars/content_next_offset and tool_calls_total_chars/tool_calls_next_offset.",
             schema::<session::SessionSearchArgs>(),
         ),
         tool(
@@ -232,12 +232,12 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "terminal",
-            "Run a shell command (PowerShell on Windows, bash on Linux). By default cwd and env changes persist across calls; passing workdir overrides the directory for this call only and disables cwd/env persistence for this call. timeout is seconds (default 180, clamped 1-3600). When truncated=true, full_output_path points to a spill file. background=true starts a managed process (manage with process); notify (default true) requests a completion notice when it exits (suppressed for subagent turns).",
+            "Run a shell command (PowerShell on Windows, bash on Linux). By default cwd and env changes persist across calls; passing workdir overrides the directory for this call only and disables cwd/env persistence for this call. timeout is seconds (default 180, clamped 1-3600). When truncated=true, full_output_path points to a spill file (full output up to 5000000 chars; files older than 7 days are cleaned). background=true starts a managed process (manage with process); notify (default true) requests a completion notice when it exits (suppressed for subagent turns).",
             schema::<TerminalArgs>(),
         ),
         tool(
             "process",
-            "Manage background processes started with terminal background=true. Actions: list (this session), poll (status + new output since last poll), log (paged output), wait (until exit or timeout, default 30s; returns timed_out), kill, write (raw stdin), submit (stdin + newline), close (stdin EOF; process keeps running). id is required for all actions except list; data is required for write/submit. See schema for offset/limit/timeout defaults.",
+            "Manage background processes started with terminal background=true. Actions: list (this session), poll (status + new output since last poll), log (paged output; reads the spill file when present), wait (until exit or timeout, default 30s; returns timed_out), kill, write (raw stdin), submit (stdin + newline), close (stdin EOF; process keeps running). id is required for all actions except list; data is required for write/submit. Output beyond the 100000-char memory buffer sets truncated=true and full_output_path to the spill file (up to 5000000 chars; 7-day cleanup); read/search that path for earlier output. See schema for offset/limit/timeout defaults.",
             schema::<ProcessArgs>(),
         ),
         tool(
@@ -252,7 +252,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "todo_list",
-            "Track multi-step work (3+ steps) or several user tasks; for 'all N items' tasks, list every instance separately. No todos reads the current list. With todos: merge=false (default) replaces the whole list; merge=true updates existing items by id and appends new items (each new item needs its own id). Status is pending/in_progress/completed/cancelled (default pending); keep one in_progress, mark completed only after verification, and cancel failed items before adding revised ones. Returns {todos, summary, notice?}; repairs and truncation are reported in notice. When todo_list has no visible result in the conversation, active items are re-injected as '[Current task list]'.",
+            "Track multi-step work (3+ steps) or several user tasks; for 'all N items' tasks, list every instance separately. No todos reads the current list. With todos: merge=false (default) replaces the whole list; merge=true updates existing items by id and appends new items (each new item needs its own id). Status is pending/in_progress/completed/cancelled (default pending); keep one in_progress, mark completed only after verification, and cancel failed items before adding revised ones. Item content over 4000 chars is rejected with an error instead of being truncated; lists over 256 items are truncated and reported in notice. Returns {todos, summary, notice?}; repairs are reported in notice. When todo_list has no visible result in the conversation, active items are re-injected as '[Current task list]'.",
             schema::<todo::TodoArgs>(),
         ),
         tool(
@@ -282,7 +282,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "skill_view",
-            "Load a skill's SKILL.md or one linked file by name (category/name when ambiguous); file_path defaults to SKILL.md and must stay inside the skill directory. Returns skill metadata, content, linked_files, total_chars, offset, returned_chars, truncated and next_offset. Each call returns at most 100,000 chars (limit default/max 100,000); when truncated=true, call again with offset=next_offset.",
+            "Load a skill's SKILL.md or one linked file by name (category/name when ambiguous); file_path defaults to SKILL.md and must stay inside the skill directory (files >1 MiB are refused). Returns skill metadata, content, linked_files, linked_files_truncated, total_chars, offset, returned_chars, truncated and next_offset. Each call returns at most 100,000 chars (limit default/max 100,000); when truncated=true, call again with offset=next_offset.",
             schema::<skills::SkillViewArgs>(),
         ),
         tool(
@@ -297,7 +297,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "delegate_task",
-            "Spawn background subagents with their own conversation and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. Actions: spawn (default; needs tasks or goal), list (live children of this session), result (exactly one of delegation_id or subagent_id), steer (subagent_id + message), stop (subagent_id). A subagent cannot delegate further, and ids must belong to this session. Spawned results are delivered automatically as a notice after your turn; do not poll in a loop. Pass every path and constraint; verify external side effects yourself.",
+            "Spawn background subagents with their own conversation and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. Actions: spawn (default; needs tasks or goal), list (live children of this session), result (exactly one of delegation_id or subagent_id), steer (subagent_id + message), stop (subagent_id). A subagent cannot delegate further, and ids must belong to this session. Spawned results are delivered automatically as a notice after your turn; do not poll in a loop. Truncated child summaries, errors and missed steers spill full text to *_full_path (readable with read_file/search_files/terminal). Pass every path and constraint; verify external side effects yourself.",
             schema::<delegation::DelegateTaskArgs>(),
         ),
         tool(
@@ -842,6 +842,36 @@ mod schema_tests {
         }
         assert!(todo.contains("needs its own id"), "{todo}");
         assert!(todo.contains("[Current task list]"), "{todo}");
+        assert!(todo.contains("rejected"), "{todo}");
+
+        let read_file = description("read_file");
+        assert!(read_file.contains("next_offset"), "{read_file}");
+        assert!(read_file.contains("terminal"), "{read_file}");
+        let list_files = description("list_files");
+        assert!(list_files.contains("offset"), "{list_files}");
+        assert!(list_files.contains("next_offset"), "{list_files}");
+        let search_files = description("search_files");
+        assert!(search_files.contains("clipped_lines"), "{search_files}");
+        assert!(search_files.contains("hint"), "{search_files}");
+        let session_search = description("session_search");
+        for field in [
+            "message_id",
+            "content_offset",
+            "content_next_offset",
+            "tool_calls_offset",
+        ] {
+            assert!(
+                session_search.contains(field),
+                "{field} missing: {session_search}"
+            );
+        }
+        let process = description("process");
+        assert!(process.contains("full_output_path"), "{process}");
+        let skill_view = description("skill_view");
+        assert!(
+            skill_view.contains("linked_files_truncated"),
+            "{skill_view}"
+        );
     }
 
     #[test]

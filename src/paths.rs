@@ -156,13 +156,13 @@ pub fn restrict_path(path: &Path) {
 pub fn restrict_path(_path: &Path) {}
 
 #[cfg(unix)]
-fn restrict_file(file: &std::fs::File) {
+pub(crate) fn restrict_file(file: &std::fs::File) {
     use std::os::unix::fs::PermissionsExt;
     let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
 }
 
 #[cfg(not(unix))]
-fn restrict_file(_file: &std::fs::File) {}
+pub(crate) fn restrict_file(_file: &std::fs::File) {}
 
 #[cfg(test)]
 mod tests {

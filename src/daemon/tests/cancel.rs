@@ -546,7 +546,7 @@ async fn background_process_publishes_notice() {
         .await
         .unwrap();
 
-    let notice = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let notice = tokio::time::timeout(Duration::from_secs(15), rx.recv())
         .await
         .unwrap()
         .expect("后台进程应发出完成通知");

@@ -316,7 +316,9 @@ async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) ->
         cost_usd: (after.estimated_cost_usd - before.estimated_cost_usd).max(0.0),
         summary_truncated: false,
         summary_full_path: None,
+        error_full_path: None,
         missed_steer: (!missed.is_empty()).then(|| missed.join("\n")),
+        missed_steer_full_path: None,
     };
     // The child is idle and its transcript is durable: drop it from the cache
     // so a batch of children cannot evict the parent conversation.
@@ -431,7 +433,9 @@ fn failed_result(
         cost_usd: 0.0,
         summary_truncated: false,
         summary_full_path: None,
+        error_full_path: None,
         missed_steer: None,
+        missed_steer_full_path: None,
     }
 }
 
@@ -454,6 +458,8 @@ fn panic_result(meta: (String, String, usize, String)) -> SubagentResult {
         cost_usd: 0.0,
         summary_truncated: false,
         summary_full_path: None,
+        error_full_path: None,
         missed_steer: None,
+        missed_steer_full_path: None,
     }
 }

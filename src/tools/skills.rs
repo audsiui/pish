@@ -99,6 +99,7 @@ fn skill_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     crate::skill_usage::record_view(&runtime.paths, &meta.name);
     let (content, total_chars, offset, returned_chars, truncated, next_offset) =
         paginate_skill_content(&full, args.offset, args.limit);
+    let (linked_files, linked_files_truncated) = linked_files_capped(&meta.dir);
     Ok(json!({
         "name": meta.name,
         "description": meta.description,
@@ -110,7 +111,8 @@ fn skill_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         "returned_chars": returned_chars,
         "truncated": truncated,
         "next_offset": next_offset,
-        "linked_files": linked_files(&meta.dir),
+        "linked_files": linked_files,
+        "linked_files_truncated": linked_files_truncated,
     }))
 }
 
@@ -461,28 +463,42 @@ pub fn clip_skill_description(desc: &str, limit: usize) -> String {
 }
 
 /// Files shipped next to SKILL.md, grouped by kind, as skill-relative paths.
-pub(crate) fn linked_files(base: &Path) -> BTreeMap<String, Vec<String>> {
+/// The second value reports whether any group or the total hit a display cap
+/// and was shortened.
+pub(crate) fn linked_files_capped(base: &Path) -> (BTreeMap<String, Vec<String>>, bool) {
     let mut groups = BTreeMap::new();
     let mut total = 0usize;
+    let mut truncated = false;
     for (group, extensions, recursive) in LINKED_SPECS {
+        let dir = base.join(group);
         if total >= LINKED_TOTAL_LIMIT {
+            if dir.is_dir() {
+                let mut probe = Vec::new();
+                collect_linked(base, &dir, extensions, recursive, &mut probe, 1);
+                if !probe.is_empty() {
+                    truncated = true;
+                }
+            }
             break;
         }
-        let dir = base.join(group);
         if !dir.is_dir() {
             continue;
         }
+        let cap = LINKED_GROUP_LIMIT.min(LINKED_TOTAL_LIMIT - total);
         let mut files = Vec::new();
-        collect_linked(base, &dir, extensions, recursive, &mut files);
+        collect_linked(base, &dir, extensions, recursive, &mut files, cap + 1);
         files.sort();
-        files.truncate(LINKED_GROUP_LIMIT.min(LINKED_TOTAL_LIMIT - total));
+        if files.len() > cap {
+            files.truncate(cap);
+            truncated = true;
+        }
         if files.is_empty() {
             continue;
         }
         total += files.len();
         groups.insert(group.to_string(), files);
     }
-    groups
+    (groups, truncated)
 }
 
 fn collect_linked(
@@ -491,14 +507,18 @@ fn collect_linked(
     extensions: &[&str],
     recursive: bool,
     files: &mut Vec<String>,
+    limit: usize,
 ) {
+    if files.len() >= limit {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut entries = entries.flatten().collect::<Vec<_>>();
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        if files.len() >= LINKED_GROUP_LIMIT {
+        if files.len() >= limit {
             return;
         }
         let path = entry.path();
@@ -507,7 +527,7 @@ fn collect_linked(
         };
         if kind.is_dir() {
             if recursive {
-                collect_linked(base, &path, extensions, recursive, files);
+                collect_linked(base, &path, extensions, recursive, files, limit);
             }
             continue;
         }
@@ -986,7 +1006,8 @@ mod tests {
         std::fs::write(dir.join("assets").join("nested").join("logo.png"), "png").unwrap();
 
         let meta = resolve_skill(&skills, "doc-skill").unwrap();
-        let linked = linked_files(&meta.dir);
+        let (linked, truncated) = linked_files_capped(&meta.dir);
+        assert!(!truncated);
         assert_eq!(
             linked["references"],
             vec!["references/api.md".to_string()],
@@ -998,6 +1019,20 @@ mod tests {
             !linked.contains_key("templates"),
             "empty groups are dropped: {linked:?}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn linked_files_reports_cap_truncation() {
+        let root = std::env::temp_dir().join(format!("pish-skill-linked-cap-{}", Uuid::new_v4()));
+        let dir = root.join("doc-skill");
+        std::fs::create_dir_all(dir.join("references")).unwrap();
+        for index in 0..101 {
+            std::fs::write(dir.join("references").join(format!("f{index:03}.md")), "x").unwrap();
+        }
+        let (linked, truncated) = linked_files_capped(&dir);
+        assert!(truncated);
+        assert_eq!(linked["references"].len(), LINKED_GROUP_LIMIT);
         let _ = std::fs::remove_dir_all(root);
     }
 

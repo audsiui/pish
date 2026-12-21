@@ -315,12 +315,14 @@ fn read_file_ctx(
     let limit = args.limit.unwrap_or(2000).clamp(1, 5000);
     let start = offset.saturating_sub(1).min(total);
     let end = (start + limit).min(total);
-    let (content, truncated, rendered) = render_lines(&lines, start, end);
+    let (content, truncated, rendered, clipped_line) = render_lines(&lines, start, end);
     // Every page accounts for the lines it fully rendered, so reading all
     // pages authorizes a later overwrite exactly like one full read did.
     let full_read = session.mark_read(&path, content_hash(&bytes), start, start + rendered, total);
+    let next_offset =
+        (clipped_line.is_none() && start + rendered < total).then_some(start + rendered + 1);
 
-    Ok(json!({
+    let mut result = json!({
         "path": path.display().to_string(),
         "content": content,
         "total_lines": total,
@@ -333,29 +335,42 @@ fn read_file_ctx(
             TextEncoding::Utf16Be => "utf-16be",
             TextEncoding::Legacy => "legacy",
         },
-    }))
+    });
+    if let Some(next) = next_offset {
+        result["next_offset"] = json!(next);
+    }
+    if let Some(line) = clipped_line {
+        result["hint"] = json!(format!(
+            "第 {line} 行超过单次 {} 字符上限，read_file 无法继续翻这一行；请改用 terminal 分段读取该行。",
+            MAX_READ_CHARS
+        ));
+    }
+    Ok(result)
 }
 
-fn render_lines(lines: &[&str], start: usize, end: usize) -> (String, bool, usize) {
+fn render_lines(lines: &[&str], start: usize, end: usize) -> (String, bool, usize, Option<usize>) {
     let mut content = String::new();
     let mut used = 0usize;
     let mut rendered = 0usize;
     let mut truncated = end < lines.len();
+    let mut clipped_line = None;
     for (index, line) in lines[start..end].iter().enumerate() {
-        let entry = format!("{:>6}\t{}\n", start + index + 1, line);
+        let line_number = start + index + 1;
+        let entry = format!("{line_number:>6}\t{line}\n");
         let width = entry.chars().count();
         let remaining = MAX_READ_CHARS.saturating_sub(used);
         if width > remaining {
             content.extend(entry.chars().take(remaining));
             content.push_str("\n[truncated]\n");
             truncated = true;
+            clipped_line = Some(line_number);
             break;
         }
         used += width;
         content.push_str(&entry);
         rendered += 1;
     }
-    (content, truncated, rendered)
+    (content, truncated, rendered, clipped_line)
 }
 
 pub async fn write_file(runtime: &ToolRuntime, args: Value) -> String {
@@ -688,6 +703,7 @@ mod tests {
         .unwrap();
         assert_eq!(first["full_read"], json!(false), "{first}");
         assert_eq!(first["total_lines"], json!(6000), "{first}");
+        assert_eq!(first["next_offset"], json!(5001), "{first}");
 
         let refused = write_file_inner(
             &runtime,
@@ -710,6 +726,16 @@ mod tests {
         );
         assert!(written.is_ok(), "{:?}", written.err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "replaced\n");
+
+        let long_path = dir.join("long.txt");
+        std::fs::write(&long_path, "x".repeat(120_000)).unwrap();
+        let long = read_file_inner(&runtime, json!({"path": "long.txt"})).unwrap();
+        assert_eq!(long["truncated"], json!(true), "{long}");
+        assert!(long.get("next_offset").is_none(), "{long}");
+        assert!(
+            long["hint"].as_str().unwrap().contains("terminal"),
+            "{long}"
+        );
         harness.cleanup();
     }
 
@@ -741,11 +767,12 @@ mod tests {
     fn read_file_caps_returned_content() {
         let big = "x".repeat(60_000);
         let lines = vec![big.as_str(), big.as_str(), big.as_str()];
-        let (content, truncated, rendered) = render_lines(&lines, 0, lines.len());
+        let (content, truncated, rendered, clipped) = render_lines(&lines, 0, lines.len());
         assert!(truncated);
         assert!(content.ends_with("[truncated]\n"));
         assert!(content.chars().count() <= MAX_READ_CHARS + 16);
         assert_eq!(rendered, 1, "the clipped line does not count as read");
+        assert_eq!(clipped, Some(2), "the clipped line number is reported");
     }
 
     #[test]

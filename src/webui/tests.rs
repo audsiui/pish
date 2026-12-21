@@ -3534,7 +3534,9 @@ async fn webui_subagents_list_and_get_are_channel_scoped() {
         cost_usd: 0.012,
         summary_truncated: false,
         summary_full_path: None,
+        error_full_path: None,
         missed_steer: None,
+        missed_steer_full_path: None,
     };
     store
         .finish_subagent_run(

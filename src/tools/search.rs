@@ -26,6 +26,8 @@ pub struct ListFilesArgs {
     pub glob: Option<String>,
     /// Maximum number of files to return (default 1000, clamped 1-5000).
     pub limit: Option<usize>,
+    /// Files to skip before applying `limit` (default 0, capped at 100000).
+    pub offset: Option<usize>,
     /// `discovery` (default) is fast traversal order; `modified` sorts newest
     /// first and scans the whole tree.
     pub order: Option<String>,
@@ -84,6 +86,7 @@ async fn list_files_task(runtime: &ToolRuntime, args: Value) -> Result<Value> {
         .map(|path| resolve_path(&workspace, path))
         .unwrap_or_else(|| workspace.clone());
     let limit = args.limit.unwrap_or(1000).clamp(1, 5000);
+    let offset = args.offset.unwrap_or(0).min(100_000);
     let order = match args.order.as_deref().unwrap_or("discovery") {
         "discovery" => ListOrder::Discovery,
         "modified" => ListOrder::Modified,
@@ -91,7 +94,7 @@ async fn list_files_task(runtime: &ToolRuntime, args: Value) -> Result<Value> {
     };
     let glob = args.glob;
     tokio::task::spawn_blocking(move || {
-        list_files_blocking(&workspace, &base, glob.as_deref(), limit, order)
+        list_files_blocking(&workspace, &base, glob.as_deref(), limit, offset, order)
     })
     .await
     .map_err(|err| anyhow!("list_files 任务失败: {err}"))?
@@ -102,25 +105,31 @@ fn list_files_blocking(
     base: &Path,
     glob: Option<&str>,
     limit: usize,
+    offset: usize,
     order: ListOrder,
 ) -> Result<Value> {
     let globset = build_glob(glob)?;
 
     if base.is_file() {
+        let files = if offset == 0 {
+            vec![display_path(workspace, base)]
+        } else {
+            Vec::new()
+        };
         return Ok(json!({
-            "files": [display_path(workspace, base)],
+            "files": files,
             "total_count": 1,
             "truncated": false,
         }));
     }
 
-    // Discovery can stop one past the limit: that is enough to prove more
-    // files exist. Modified order needs the whole tree to sort correctly.
+    // Discovery can stop one past the requested page: that is enough to prove
+    // more files exist. Modified order needs the whole tree to sort correctly.
     let scan_all = order == ListOrder::Modified;
     let cap = if scan_all {
         usize::MAX
     } else {
-        limit.saturating_add(1)
+        offset.saturating_add(limit).saturating_add(1)
     };
     let mut entries: Vec<(SystemTime, String)> = Vec::new();
     let mut walk_errors = 0usize;
@@ -163,9 +172,11 @@ fn list_files_blocking(
     if scan_all {
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     }
-    let truncated = total_count > limit;
+    let truncated = total_count > offset.saturating_add(limit);
+    entries.drain(..offset.min(entries.len()));
     entries.truncate(limit);
     let files: Vec<String> = entries.into_iter().map(|(_, path)| path).collect();
+    let next_offset = truncated.then_some(offset.saturating_add(files.len()));
 
     let mut result = json!({
         "files": files,
@@ -174,6 +185,7 @@ fn list_files_blocking(
     });
     if truncated {
         result["limit_reason"] = json!("result_limit");
+        result["next_offset"] = json!(next_offset);
     }
     // A capped discovery walk only knows more files exist; walk errors mean
     // the count may be missing files in either order.
@@ -324,6 +336,7 @@ fn search_files_blocking(
         SearchOutput::Content => content_blocks.len() > offset.saturating_add(limit),
         SearchOutput::Count => file_counts.len() > offset.saturating_add(limit),
     };
+    let mut clipped_lines = 0usize;
 
     let mut result = match output {
         SearchOutput::Content => {
@@ -351,6 +364,10 @@ fn search_files_blocking(
                 .into_iter()
                 .flat_map(|block| block.rows)
                 .collect();
+            clipped_lines = rows
+                .iter()
+                .filter(|row| row.contains("[… line truncated]"))
+                .count();
             json!({
                 "matches": rows,
                 "total_count": total_count,
@@ -374,6 +391,20 @@ fn search_files_blocking(
     };
     if truncated {
         result["limit_reason"] = json!("result_limit");
+    }
+    let mut hints = Vec::new();
+    if clipped_lines > 0 {
+        result["clipped_lines"] = json!(clipped_lines);
+        hints.push(
+            "匹配行超过 4000 字符已裁剪；用 read_file path=<匹配行的路径> offset=<行号> limit=1 读取完整行。",
+        );
+    }
+    if truncated && offset >= 100_000 {
+        result["offset_limit_reached"] = json!(true);
+        hints.push("offset 已达 100000 上限；请用 path 或 glob 缩小范围继续搜索。");
+    }
+    if !hints.is_empty() {
+        result["hint"] = json!(hints.join(" "));
     }
     // A capped scan or any skipped path means the count is incomplete.
     if truncated || failed > 0 || walk_errors > 0 {
@@ -565,7 +596,8 @@ mod tests {
         fs::write(workspace.join("visible.txt"), "secret").unwrap();
 
         let listed =
-            list_files_blocking(&workspace, &workspace, None, 100, ListOrder::Discovery).unwrap();
+            list_files_blocking(&workspace, &workspace, None, 100, 0, ListOrder::Discovery)
+                .unwrap();
         let files = listed["files"].as_array().unwrap();
         assert!(files.iter().any(|file| file == "visible.txt"), "{listed}");
         assert!(
@@ -605,6 +637,7 @@ mod tests {
             &workspace.join(".git/config"),
             None,
             100,
+            0,
             ListOrder::Discovery,
         )
         .unwrap();
@@ -746,7 +779,7 @@ mod tests {
         fs::write(workspace.join("b.txt"), "b").unwrap();
 
         let listed =
-            list_files_blocking(&workspace, &workspace, None, 2, ListOrder::Discovery).unwrap();
+            list_files_blocking(&workspace, &workspace, None, 2, 0, ListOrder::Discovery).unwrap();
         assert_eq!(listed["total_count"], 2, "{listed}");
         assert_eq!(listed["truncated"], false, "{listed}");
         assert!(listed.get("limit_reason").is_none(), "{listed}");
@@ -755,19 +788,73 @@ mod tests {
     }
 
     #[test]
-    fn list_discovery_truncation_reports_lower_bound() {
+    fn list_discovery_truncation_reports_lower_bound_and_next_offset() {
         let workspace = temp_workspace("list-truncated");
         for name in ["a.txt", "b.txt", "c.txt"] {
             fs::write(workspace.join(name), "x").unwrap();
         }
 
         let listed =
-            list_files_blocking(&workspace, &workspace, None, 2, ListOrder::Discovery).unwrap();
+            list_files_blocking(&workspace, &workspace, None, 2, 0, ListOrder::Discovery).unwrap();
         assert_eq!(listed["total_count"], 3, "{listed}");
         assert_eq!(listed["truncated"], true, "{listed}");
         assert_eq!(listed["total_count_is_lower_bound"], true, "{listed}");
         assert_eq!(listed["limit_reason"], "result_limit", "{listed}");
+        assert_eq!(listed["next_offset"], 2, "{listed}");
 
+        let page =
+            list_files_blocking(&workspace, &workspace, None, 2, 2, ListOrder::Discovery).unwrap();
+        assert_eq!(page["files"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(page["truncated"], false, "{page}");
+        assert!(page.get("next_offset").is_none(), "{page}");
+
+        let collect = |offset| {
+            let value = list_files_blocking(
+                &workspace,
+                &workspace,
+                None,
+                2,
+                offset,
+                ListOrder::Discovery,
+            )
+            .unwrap();
+            (
+                value["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|file| file.as_str().unwrap().to_string())
+                    .collect::<Vec<_>>(),
+                value["next_offset"].as_u64().map(|value| value as usize),
+            )
+        };
+        let (first, next) = collect(0);
+        let (second, rest) = collect(next.unwrap());
+        let mut all = first;
+        all.extend(second);
+        all.sort();
+        assert_eq!(
+            all,
+            vec!["a.txt", "b.txt", "c.txt"],
+            "paging covers every file"
+        );
+        assert!(rest.is_none());
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn list_modified_offset_pages_sorted_results() {
+        let workspace = temp_workspace("list-modified-offset");
+        for (name, mtime) in [("a.txt", 1_000), ("b.txt", 2_000), ("c.txt", 3_000)] {
+            fs::write(workspace.join(name), "x").unwrap();
+            set_mtime(&workspace.join(name), mtime);
+        }
+        let page =
+            list_files_blocking(&workspace, &workspace, None, 2, 1, ListOrder::Modified).unwrap();
+        assert_eq!(page["files"], json!(["b.txt", "a.txt"]), "{page}");
+        assert_eq!(page["total_count"], 3, "{page}");
+        assert_eq!(page["truncated"], false, "{page}");
         let _ = fs::remove_dir_all(workspace);
     }
 
@@ -782,7 +869,7 @@ mod tests {
         set_mtime(&new, 2_000);
 
         let listed =
-            list_files_blocking(&workspace, &workspace, None, 10, ListOrder::Modified).unwrap();
+            list_files_blocking(&workspace, &workspace, None, 10, 0, ListOrder::Modified).unwrap();
         assert_eq!(listed["files"], json!(["new.txt", "old.txt"]), "{listed}");
         assert_eq!(listed["total_count"], 2, "{listed}");
         assert_eq!(listed["truncated"], false, "{listed}");
@@ -810,6 +897,11 @@ mod tests {
         .unwrap();
         let rendered = found.to_string();
         assert!(rendered.contains("line truncated"), "{rendered}");
+        assert!(found["clipped_lines"].as_u64().unwrap() >= 1, "{found}");
+        assert!(
+            found["hint"].as_str().unwrap().contains("read_file"),
+            "{found}"
+        );
         assert!(
             !rendered.contains(&"x".repeat(20_000)),
             "an unbounded line must not reach the result"
