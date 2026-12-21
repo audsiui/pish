@@ -506,6 +506,7 @@ interface ComposerInputProps {
   conversationId: string;
   pendingClarify: boolean;
   running: boolean;
+  touchInput: boolean;
   hasStagedAttachments: boolean;
   uploading: number;
   steerDefault: boolean;
@@ -543,6 +544,7 @@ const ComposerInput = memo(function ComposerInput({
   conversationId,
   pendingClarify,
   running,
+  touchInput,
   hasStagedAttachments,
   uploading,
   steerDefault,
@@ -582,6 +584,21 @@ const ComposerInput = memo(function ComposerInput({
     }
   };
 
+  const handleKeyDown = (event: ReactKeyboardEvent<Element>) => {
+    if (!touchInput) return;
+    if (
+      event.key === 'Enter' &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
+      // On touch keyboards there is no Shift modifier; the return key should
+      // insert a newline instead of sending. Use the send button to submit.
+      return false;
+    }
+  };
+
   return (
     <>
       <input
@@ -603,6 +620,7 @@ const ComposerInput = memo(function ComposerInput({
           value={input}
           onChange={updateInput}
           onSubmit={(value) => void submit(value)}
+          onKeyDown={handleKeyDown}
           onPasteFile={(files) => void onFiles(files)}
           submitType="enter"
           autoSize={{ minRows: 1, maxRows: 5 }}
@@ -2886,6 +2904,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 conversationId={activeId ?? ''}
                 pendingClarify={Boolean(detail.pendingClarify)}
                 running={detail.running}
+                touchInput={touchInput}
                 hasStagedAttachments={stagedAttachments.length > 0}
                 uploading={uploading}
                 steerDefault={steerDefault}

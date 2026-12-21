@@ -379,6 +379,18 @@ export function ConversationSidebar({
                       </li>
                     );
                   })}
+                  {hasMore && (
+                    <li className="conv-load-more">
+                      <Button
+                        type="text"
+                        size="small"
+                        loading={loadingMore}
+                        onClick={() => void onLoadMore()}
+                      >
+                        加载更多会话
+                      </Button>
+                    </li>
+                  )}
                 </ul>
               )}
               {conversations.length === 0 && (
@@ -407,18 +419,6 @@ export function ConversationSidebar({
                       点击上方「新建会话」开始第一次对话。
                     </Typography.Text>
                   </Flex>
-                </Flex>
-              )}
-              {hasMore && (
-                <Flex justify="center" style={{ padding: '6px 10px', borderTop: `1px solid ${token.colorBorderSecondary}` }}>
-                  <Button
-                    type="text"
-                    size="small"
-                    loading={loadingMore}
-                    onClick={() => void onLoadMore()}
-                  >
-                    加载更多会话
-                  </Button>
                 </Flex>
               )}
             </div>

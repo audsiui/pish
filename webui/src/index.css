@@ -446,6 +446,16 @@ textarea::placeholder {
   scrollbar-gutter: stable;
 }
 
+.conv-load-more {
+  display: flex;
+  flex: none;
+  justify-content: center;
+  margin-top: 4px;
+  padding: 6px 0 2px;
+  border-top: 1px solid var(--border);
+  list-style: none;
+}
+
 .conv-row {
   display: flex;
   align-items: flex-start;
@@ -1180,7 +1190,7 @@ textarea::placeholder {
   z-index: 25;
   flex: none;
   width: 100%;
-  padding: 6px 10px calc(8px + var(--safe-bottom));
+  padding: 6px 10px 8px;
   background: var(--chat-bg);
 }
 
