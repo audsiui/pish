@@ -28,6 +28,9 @@
     "connect": {
       "$ref": "#/$defs/ConnectParams"
     },
+    "context_usage_info": {
+      "$ref": "#/$defs/ContextUsageInfo"
+    },
     "conversation_detail": {
       "$ref": "#/$defs/ConversationDetail"
     },
@@ -385,6 +388,7 @@
     "assistant_part",
     "settings",
     "usage",
+    "context_usage_info",
     "skills_list",
     "skill_usage_info",
     "skill_catalog_entry",
@@ -1105,6 +1109,89 @@
         "client"
       ]
     },
+    "ContextUsageInfo": {
+      "type": "object",
+      "properties": {
+        "compressionThreshold": {
+          "description": "Prompt size that triggers automatic context compression.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "contextWindow": {
+          "description": "Configured context window size.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "messageCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "messageTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reservedOutputTokens": {
+          "description": "Output tokens reserved from the window for the next response.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source": {
+          "$ref": "#/$defs/ContextUsageSource"
+        },
+        "systemPromptTokens": {
+          "description": "Rough composition estimates. They are informational and may differ from\n`used_tokens` because provider counts include chat-template overhead.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "toolTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usedTokens": {
+          "description": "Tokens the next model request is expected to occupy in the context window.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "usedTokens",
+        "contextWindow",
+        "reservedOutputTokens",
+        "compressionThreshold",
+        "systemPromptTokens",
+        "toolTokens",
+        "messageTokens",
+        "messageCount",
+        "source"
+      ]
+    },
+    "ContextUsageSource": {
+      "oneOf": [
+        {
+          "description": "Provider-reported prompt/completion counts, nothing appended since.",
+          "type": "string",
+          "const": "provider"
+        },
+        {
+          "description": "Provider baseline plus rough estimates for rows appended since.",
+          "type": "string",
+          "const": "provider_delta"
+        },
+        {
+          "description": "Rough local estimate only, with no usable provider anchor yet.",
+          "type": "string",
+          "const": "estimated"
+        }
+      ]
+    },
     "ConversationClarifyAnswerParams": {
       "type": "object",
       "properties": {
@@ -1145,6 +1232,9 @@
     "ConversationDetail": {
       "type": "object",
       "properties": {
+        "contextUsage": {
+          "$ref": "#/$defs/ContextUsageInfo"
+        },
         "hasMore": {
           "type": "boolean"
         },
@@ -1215,6 +1305,7 @@
         "messages",
         "queue",
         "settings",
+        "contextUsage",
         "usage",
         "subagentUsage",
         "running",
@@ -1471,6 +1562,23 @@
             "type",
             "messageId",
             "usage"
+          ]
+        },
+        {
+          "description": "The session's current context-window occupancy changed (new message,\ntool output, compaction, or provider usage anchor).",
+          "type": "object",
+          "properties": {
+            "contextUsage": {
+              "$ref": "#/$defs/ContextUsageInfo"
+            },
+            "type": {
+              "type": "string",
+              "const": "context_usage"
+            }
+          },
+          "required": [
+            "type",
+            "contextUsage"
           ]
         },
         {

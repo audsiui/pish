@@ -1294,9 +1294,234 @@ textarea::placeholder {
   }
 }
 
+.composer-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 6px;
+}
+
+.composer-meta .composer-hint {
+  flex: 1 1 260px;
+  min-width: 0;
+  margin: 0 !important;
+  font-size: 12px;
+  text-align: center;
+}
+
 .composer-hint {
   color: var(--text-tertiary);
   line-height: 1.4;
+}
+
+.context-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  order: 2;
+  height: 24px;
+  margin-left: auto;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    color 0.16s ease;
+}
+
+button.context-meter:hover,
+button.context-meter:focus-visible {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+button.context-meter:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.context-meter-track {
+  position: relative;
+  flex: none;
+  width: 54px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.context-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.context-meter-threshold {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 1.5px;
+  margin-left: -0.75px;
+  border-radius: 2px;
+  background: var(--text-tertiary);
+  opacity: 0.7;
+}
+
+.context-meter-warning .context-meter-fill {
+  background: var(--warning);
+}
+
+.context-meter-warning .context-meter-label {
+  color: var(--warning);
+}
+
+.context-meter-danger .context-meter-fill {
+  background: var(--danger);
+}
+
+.context-meter-danger .context-meter-label {
+  color: var(--danger);
+}
+
+.context-meter-count {
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-meter-tooltip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 210px;
+  font-size: 12px;
+}
+
+.context-meter-tooltip-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.context-meter-tooltip-row span {
+  opacity: 0.8;
+}
+
+.context-meter-tooltip-row b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-meter-tooltip-note {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.18);
+  opacity: 0.78;
+  font-size: 11px;
+}
+
+.context-usage-card.is-warning {
+  border-color: color-mix(in srgb, var(--warning) 34%, var(--border));
+}
+
+.context-usage-card.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--border));
+}
+
+.context-usage-bar {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-3);
+}
+
+.context-usage-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.context-usage-card.is-warning .context-usage-fill {
+  background: var(--warning);
+}
+
+.context-usage-card.is-danger .context-usage-fill {
+  background: var(--danger);
+}
+
+.context-usage-threshold {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 2px;
+  background: var(--text-secondary);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+.context-usage-breakdown {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.context-usage-breakdown-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.context-usage-breakdown-row span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.context-usage-breakdown-row b {
+  flex: none;
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 640px) {
+  .composer-meta {
+    justify-content: center;
+  }
+
+  .composer-meta .composer-hint {
+    flex-basis: 100%;
+  }
+
+  .context-meter {
+    order: 1;
+    margin-left: 0;
+  }
+
+  .context-usage-breakdown {
+    grid-template-columns: 1fr;
+  }
 }
 
 .paused-banner.ant-alert {

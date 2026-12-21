@@ -30,6 +30,19 @@ export function formatDurationMs(ms: number): string {
   return `${Math.max(0.1, ms / 1000).toFixed(1)} 秒`;
 }
 
+export function formatCompactTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  if (value >= 1_000_000) {
+    const scaled = value / 1_000_000;
+    return `${scaled >= 10 ? Math.round(scaled) : Number(scaled.toFixed(1))}M`;
+  }
+  if (value >= 1_000) {
+    const scaled = value / 1_000;
+    return `${scaled >= 100 ? Math.round(scaled) : Number(scaled.toFixed(1))}K`;
+  }
+  return String(Math.round(value));
+}
+
 export function formatRelativeTime(iso: string): string {
   const date = new Date(iso);
   const now = new Date();

@@ -2321,6 +2321,17 @@ async fn publish_activity(
         .await;
 }
 
+async fn publish_context_usage(state: &AppState, session: &Arc<Session>) {
+    let context_usage = view::context_usage_info(state, session);
+    state
+        .webui
+        .publish_event(
+            &session.id,
+            ConversationEvent::ContextUsage { context_usage },
+        )
+        .await;
+}
+
 async fn run_turn_bridge(
     state: Arc<AppState>,
     session: Arc<Session>,
@@ -2541,6 +2552,7 @@ async fn run_turn_bridge(
                     }),
                 )
                 .await;
+                publish_context_usage(&state, &session).await;
             }
             TurnEvent::Retrying {
                 turn_id,
@@ -2595,6 +2607,7 @@ async fn run_turn_bridge(
                     .await;
                 } else {
                     publish_activity(&state, &session.id, &message_id, None).await;
+                    publish_context_usage(&state, &session).await;
                     let notice = match status.as_str() {
                         "completed" => Some((
                             NoticeTone::Info,
@@ -2820,6 +2833,7 @@ async fn run_turn_bridge(
                     )
                     .await;
                 }
+                publish_context_usage(&state, &session).await;
                 if todo_changed {
                     publish_todos(&state, &session.id).await;
                 }
@@ -2910,11 +2924,13 @@ async fn run_turn_bridge(
                         },
                     )
                     .await;
+                publish_context_usage(&state, &session).await;
             }
             TurnEvent::Completed { turn_id, .. } if started => {
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
+                publish_context_usage(&state, &session).await;
                 state
                     .webui
                     .publish_event(&session.id, ConversationEvent::Completed { message_id })
@@ -2932,6 +2948,7 @@ async fn run_turn_bridge(
                     "lease_lost" => "回合租约丢失".to_string(),
                     other => other.to_string(),
                 };
+                publish_context_usage(&state, &session).await;
                 state
                     .webui
                     .publish_event(
@@ -2946,6 +2963,7 @@ async fn run_turn_bridge(
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
+                publish_context_usage(&state, &session).await;
                 state
                     .webui
                     .publish_event(&session.id, ConversationEvent::Failed { message_id, error })

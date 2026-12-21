@@ -4,6 +4,8 @@ use anyhow::Result;
 
 use crate::attachments::{StoredFile, StoredImage};
 use crate::channel::ChannelKind;
+use crate::compress;
+use crate::compression;
 use crate::cron::jobs::CronJob;
 use crate::cron::store::ExecutionRow;
 use crate::daemon::AppState;
@@ -19,10 +21,11 @@ use crate::subagent::registry::SubagentSnapshot;
 use crate::webui::protocol::{
     AssistantMessage, AssistantPart, AssistantRole, AssistantState, AttachmentInfo, AttachmentKind,
     BackgroundProcessInfo, ChatMessage, ClarifyChoiceInfo, ClarifyReason, ClarifyState,
-    ConversationDetail, ConversationMeta, ConversationSettings, CronJobInfo, CronRunInfo,
-    NoticeTone, NotificationInfo, PendingClarify, PendingSteer, QueueItem, SkillInfo, SubagentInfo,
-    SubagentLiveInfo, SubagentResultInfo, SubagentRetryInfo, SystemMessage, SystemRole, TodoInfo,
-    ToolStatus, UsageInfo, UserMessage, UserRole,
+    ContextUsageInfo, ContextUsageSource, ConversationDetail, ConversationMeta,
+    ConversationSettings, CronJobInfo, CronRunInfo, NoticeTone, NotificationInfo, PendingClarify,
+    PendingSteer, QueueItem, SkillInfo, SubagentInfo, SubagentLiveInfo, SubagentResultInfo,
+    SubagentRetryInfo, SystemMessage, SystemRole, TodoInfo, ToolStatus, UsageInfo, UserMessage,
+    UserRole,
 };
 
 /// Groups of raw rows rendered as one logical chat turn; the initial snapshot
@@ -515,6 +518,118 @@ pub(crate) fn effective_reasoning(
         .unwrap_or(ReasoningLevel::Auto)
 }
 
+fn protocol_context_source(source: compression::ContextUsageSource) -> ContextUsageSource {
+    match source {
+        compression::ContextUsageSource::Provider => ContextUsageSource::Provider,
+        compression::ContextUsageSource::ProviderDelta => ContextUsageSource::ProviderDelta,
+        compression::ContextUsageSource::Estimated => ContextUsageSource::Estimated,
+    }
+}
+
+fn build_context_usage(
+    state: &AppState,
+    used: usize,
+    source: compression::ContextUsageSource,
+    system_prompt_tokens: usize,
+    tool_tokens: usize,
+    message_tokens: usize,
+    message_count: usize,
+) -> ContextUsageInfo {
+    let context_window = state.config.context_window;
+    let to_u64 = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+    ContextUsageInfo {
+        used_tokens: to_u64(used).min(context_window),
+        context_window,
+        reserved_output_tokens: u64::from(state.config.max_output_tokens.unwrap_or(0)),
+        compression_threshold: to_u64(compression::threshold_tokens(state)),
+        system_prompt_tokens: to_u64(system_prompt_tokens),
+        tool_tokens: to_u64(tool_tokens),
+        message_tokens: to_u64(message_tokens),
+        message_count: to_u64(message_count),
+        source: protocol_context_source(source),
+    }
+}
+
+/// Context occupancy for a cached session, using the exact budget the turn
+/// loop uses before sending a request (provider anchor + appended delta, or a
+/// rough estimate if no usable anchor exists).
+pub(crate) fn context_usage_info(state: &AppState, session: &Arc<Session>) -> ContextUsageInfo {
+    let history = session.messages_snapshot();
+    let system_prompt = session.system_prompt();
+    let tool_tokens =
+        crate::daemon::tool_payload_for(state, session.toolsets().as_deref(), &[]).tokens;
+    let anchor = session.usage_anchor();
+    let (used, source) =
+        compression::context_usage(anchor.as_ref(), &history, &system_prompt, tool_tokens);
+    let system_prompt_tokens = compress::estimate_tokens_rough(&system_prompt);
+    let message_tokens = history
+        .iter()
+        .map(|row| compress::message_tokens(row))
+        .fold(0usize, usize::saturating_add);
+    build_context_usage(
+        state,
+        used,
+        source,
+        system_prompt_tokens,
+        tool_tokens,
+        message_tokens,
+        history.len(),
+    )
+}
+
+fn context_usage_from_row(
+    state: &AppState,
+    row: &crate::store::SessionRow,
+    toolsets: Option<&[String]>,
+    message_count: i64,
+    rough_text_tokens: i64,
+    image_count: i64,
+) -> ContextUsageInfo {
+    let tool_tokens = crate::daemon::tool_payload_for(state, toolsets, &[]).tokens;
+    let system_prompt_tokens = compress::estimate_tokens_rough(&row.system_prompt);
+    let message_tokens = usize::try_from(rough_text_tokens.max(0))
+        .unwrap_or(usize::MAX)
+        .saturating_add(
+            usize::try_from(image_count.max(0))
+                .unwrap_or(usize::MAX)
+                .saturating_mul(compress::IMAGE_TOKEN_ESTIMATE),
+        );
+    let anchor = row
+        .usage_anchor_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<compression::UsageAnchor>(raw).ok())
+        .filter(|anchor| {
+            anchor.revision == compression::ANCHOR_REVISION && anchor.prompt_tokens > 0
+        });
+    let (used, source) = match anchor {
+        Some(anchor) => (
+            usize::try_from(
+                anchor
+                    .prompt_tokens
+                    .saturating_sub(anchor.hint_tokens)
+                    .saturating_add(anchor.completion_tokens),
+            )
+            .unwrap_or(usize::MAX),
+            compression::ContextUsageSource::Provider,
+        ),
+        None => (
+            system_prompt_tokens
+                .saturating_add(tool_tokens)
+                .saturating_add(message_tokens),
+            compression::ContextUsageSource::Estimated,
+        ),
+    };
+    build_context_usage(
+        state,
+        used,
+        source,
+        system_prompt_tokens,
+        tool_tokens,
+        message_tokens,
+        usize::try_from(message_count.max(0)).unwrap_or(0),
+    )
+}
+
 pub async fn conversation_detail(
     state: &AppState,
     session: &Arc<Session>,
@@ -529,6 +644,7 @@ pub async fn conversation_detail(
     .await?;
     let mut messages = page.messages;
     merge_live_messages(state, &session.id, &mut messages);
+    let context_usage = context_usage_info(state, session);
 
     let pending_clarify = session
         .pending_clarify_info()
@@ -573,6 +689,7 @@ pub async fn conversation_detail(
         pending_clarify,
         settings: ConversationSettings { reasoning },
         usage,
+        context_usage,
         subagent_usage,
         running,
         paused: session.is_queue_paused(),
@@ -643,6 +760,21 @@ pub async fn conversation_detail_by_id(
     };
     let subagent_usage = usage_info_from_totals(&store.subagent_usage(id).await?);
     let todos = store.list_todos(id).await?.iter().map(todo_info).collect();
+    let runtime = store.session_runtime(id).await?;
+    let toolsets = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.toolsets_json.as_deref())
+        .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
+    let (message_count, rough_text_tokens, image_count) =
+        store.active_message_estimates(id).await?;
+    let context_usage = context_usage_from_row(
+        state,
+        &row,
+        toolsets.as_deref(),
+        message_count,
+        rough_text_tokens,
+        image_count,
+    );
     let meta = ConversationMeta {
         id: row.id,
         title: row.title,
@@ -660,6 +792,7 @@ pub async fn conversation_detail_by_id(
         pending_clarify: None,
         settings: ConversationSettings { reasoning },
         usage,
+        context_usage,
         subagent_usage,
         running,
         paused: row.queue_paused != 0,

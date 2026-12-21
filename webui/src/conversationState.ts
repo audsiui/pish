@@ -249,6 +249,9 @@ export function applyConversationEvent(
         return { ...message, activity };
       });
 
+    case 'context_usage':
+      return { ...detail, contextUsage: event.contextUsage };
+
     case 'system_message': {
       const messages = detail.messages.slice();
       const last = messages[messages.length - 1];

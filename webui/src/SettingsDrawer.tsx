@@ -29,6 +29,7 @@ import {
   SettingOutlined,
 } from '@ant-design/icons';
 import { UiEmptyState } from './UiState';
+import { ContextUsageCard } from './ContextUsageCard';
 import { REASONING_FALLBACK_LABELS, REASONING_OPTIONS } from './constants';
 import {
   cacheHitRate,
@@ -330,6 +331,8 @@ export function SettingsDrawer({
               </Flex>
             </Flex>
           </Card>
+
+          <ContextUsageCard usage={detail.contextUsage} />
 
           <Card
             size="small"

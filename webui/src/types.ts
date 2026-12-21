@@ -20,6 +20,8 @@ export type {
   ConversationEvent,
   ConversationMeta,
   ConversationSettings,
+  ContextUsageInfo,
+  ContextUsageSource,
   CronJobInfo,
   CronRunDetailResult,
   CronRunGetParams,

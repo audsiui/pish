@@ -333,6 +333,37 @@ pub struct ConversationSettings {
     pub reasoning: ReasoningLevel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextUsageSource {
+    /// Provider-reported prompt/completion counts, nothing appended since.
+    Provider,
+    /// Provider baseline plus rough estimates for rows appended since.
+    ProviderDelta,
+    /// Rough local estimate only, with no usable provider anchor yet.
+    Estimated,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsageInfo {
+    /// Tokens the next model request is expected to occupy in the context window.
+    pub used_tokens: u64,
+    /// Configured context window size.
+    pub context_window: u64,
+    /// Output tokens reserved from the window for the next response.
+    pub reserved_output_tokens: u64,
+    /// Prompt size that triggers automatic context compression.
+    pub compression_threshold: u64,
+    /// Rough composition estimates. They are informational and may differ from
+    /// `used_tokens` because provider counts include chat-template overhead.
+    pub system_prompt_tokens: u64,
+    pub tool_tokens: u64,
+    pub message_tokens: u64,
+    pub message_count: u64,
+    pub source: ContextUsageSource,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationDetail {
@@ -343,6 +374,7 @@ pub struct ConversationDetail {
     pub steers: Vec<PendingSteer>,
     pub pending_clarify: Option<PendingClarify>,
     pub settings: ConversationSettings,
+    pub context_usage: ContextUsageInfo,
     pub usage: UsageInfo,
     pub subagent_usage: UsageInfo,
     pub running: bool,
@@ -414,6 +446,11 @@ pub enum ConversationEvent {
     Usage {
         message_id: String,
         usage: UsageInfo,
+    },
+    /// The session's current context-window occupancy changed (new message,
+    /// tool output, compaction, or provider usage anchor).
+    ContextUsage {
+        context_usage: ContextUsageInfo,
     },
     AttachmentAdded {
         message_id: String,
@@ -1646,6 +1683,7 @@ pub struct ProtocolExport {
     pub assistant_part: AssistantPart,
     pub settings: ConversationSettings,
     pub usage: UsageInfo,
+    pub context_usage_info: ContextUsageInfo,
     pub skills_list: SkillsListResult,
     pub skill_usage_info: SkillUsageInfo,
     pub skill_catalog_entry: SkillCatalogEntry,

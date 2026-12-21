@@ -116,6 +116,43 @@ impl UsageAnchor {
     }
 }
 
+/// Where the displayed context occupancy came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextUsageSource {
+    /// Provider-reported prompt and completion counts for the last request;
+    /// no rows were appended since.
+    Provider,
+    /// Provider-reported baseline plus a rough estimate for rows appended
+    /// since the anchored request.
+    ProviderDelta,
+    /// Rough local estimate only (no usable provider anchor yet).
+    Estimated,
+}
+
+fn anchored_tokens<M: crate::store::MessageRef>(
+    anchor: &UsageAnchor,
+    history: &[M],
+) -> (usize, bool) {
+    let mut tokens = anchor
+        .prompt_tokens
+        .saturating_sub(anchor.hint_tokens)
+        .saturating_add(anchor.completion_tokens) as usize;
+    let mut appended = &history[anchor.base_len..];
+    // The response that produced the anchor is itself the first appended row
+    // on the next request; its output is already in `completion_tokens`.
+    if appended
+        .first()
+        .is_some_and(|row| row.message().role == "assistant")
+    {
+        appended = &appended[1..];
+    }
+    let has_appended = !appended.is_empty();
+    tokens = appended.iter().fold(tokens, |total, row| {
+        total.saturating_add(compress::message_tokens(row.message()))
+    });
+    (tokens, has_appended)
+}
+
 /// Prompt size for the request about to be sent.
 ///
 /// With a valid anchor this is the provider's own count plus the rows appended
@@ -130,25 +167,36 @@ pub(crate) fn budget_tokens<M: crate::store::MessageRef>(
     if let Some(anchor) = anchor.filter(|anchor| {
         anchor.matches(history) && anchor.matches_context(system_prompt, tool_tokens)
     }) {
-        let mut tokens = anchor
-            .prompt_tokens
-            .saturating_sub(anchor.hint_tokens)
-            .saturating_add(anchor.completion_tokens) as usize;
-        let mut appended = &history[anchor.base_len..];
-        // The response that produced the anchor is itself the first appended
-        // row on the next request; its output is already in `completion_tokens`.
-        if appended
-            .first()
-            .is_some_and(|row| row.message().role == "assistant")
-        {
-            appended = &appended[1..];
-        }
-        tokens = appended.iter().fold(tokens, |total, row| {
-            total.saturating_add(compress::message_tokens(row.message()))
-        });
-        return tokens;
+        return anchored_tokens(anchor, history).0;
     }
     compress::estimate_request_tokens(system_prompt, history, tool_tokens)
+}
+
+/// Context occupancy plus its provenance, using the same budget the turn loop
+/// checks before a request so the UI meter and compaction trigger agree.
+pub(crate) fn context_usage<M: crate::store::MessageRef>(
+    anchor: Option<&UsageAnchor>,
+    history: &[M],
+    system_prompt: &str,
+    tool_tokens: usize,
+) -> (usize, ContextUsageSource) {
+    if let Some(anchor) = anchor.filter(|anchor| {
+        anchor.matches(history) && anchor.matches_context(system_prompt, tool_tokens)
+    }) {
+        let (tokens, has_appended) = anchored_tokens(anchor, history);
+        return (
+            tokens,
+            if has_appended {
+                ContextUsageSource::ProviderDelta
+            } else {
+                ContextUsageSource::Provider
+            },
+        );
+    }
+    (
+        compress::estimate_request_tokens(system_prompt, history, tool_tokens),
+        ContextUsageSource::Estimated,
+    )
 }
 
 /// What the cheap gates decide before any provider work.

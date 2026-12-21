@@ -141,6 +141,19 @@ impl Store {
 
     /// Rewrite a message body together with its cached rough token count, so a
     /// request budget never has to fall back to re-encoding the row.
+    /// Rough token makeup of active rows for a session that is not loaded in
+    /// memory: `(message_count, rough_text_tokens_sum, image_count_sum)`.
+    pub async fn active_message_estimates(&self, session_id: &str) -> Result<(i64, i64, i64)> {
+        let row = sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT COUNT(*), COALESCE(SUM(rough_text_tokens), 0), COALESCE(SUM(image_count), 0)
+             FROM messages WHERE session_id = ? AND archived = 0",
+        )
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     /// Rewrite several message bodies in one transaction so a prune pass pays
     /// one durable commit instead of one WAL fsync per pruned tool result.
     pub async fn update_message_contents(&self, updates: &[(String, String, usize)]) -> Result<()> {

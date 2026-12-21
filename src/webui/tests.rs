@@ -21,8 +21,8 @@ use crate::webui::gateway;
 use crate::webui::hub::WebuiHub;
 use crate::webui::protocol::{
     AssistantPart, AssistantState, AttachmentInfo, AttachmentKind, ChatMessage, ClarifyReason,
-    ClarifyState, ConversationEvent, ConversationMeta, NoticeTone, ToolStatus, UserMessage,
-    UserRole,
+    ClarifyState, ContextUsageSource, ConversationEvent, ConversationMeta, NoticeTone, ToolStatus,
+    UserMessage, UserRole,
 };
 use crate::webui::view;
 
@@ -350,6 +350,137 @@ async fn hub_live_activity_clears_when_output_arrives() {
     )
     .await;
     assert!(hub.live(id).expect("live").assistant.activity.is_none());
+}
+
+#[tokio::test]
+async fn conversation_context_usage_tracks_anchor_and_appended_rows() {
+    let dir = temp_webui_dir("context-usage");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let store = state.sessions.store();
+    let session = state
+        .sessions
+        .create("m", "system prompt".to_string())
+        .await
+        .unwrap();
+    session
+        .push_message(store, "user", "hello context")
+        .await
+        .unwrap();
+
+    let detail = view::conversation_detail(&state, &session).await.unwrap();
+    let usage = detail.context_usage;
+    assert_eq!(usage.context_window, 128_000);
+    assert_eq!(usage.reserved_output_tokens, 0);
+    assert_eq!(usage.compression_threshold, 64_000);
+    assert_eq!(usage.source, ContextUsageSource::Estimated);
+    assert_eq!(usage.message_count, 1);
+    assert!(usage.tool_tokens > 0);
+    assert!(
+        usage.used_tokens >= usage.system_prompt_tokens + usage.tool_tokens + usage.message_tokens
+    );
+
+    let history = session.messages_snapshot();
+    let last = history.last().unwrap();
+    let tool_tokens =
+        crate::daemon::tool_payload_for(&state, session.toolsets().as_deref(), &[]).tokens;
+    let anchor = crate::compression::UsageAnchor {
+        prompt_tokens: 5_000,
+        completion_tokens: 120,
+        base_len: history.len(),
+        base_last_id: last.id.clone(),
+        base_last_seq: last.seq,
+        revision: crate::compression::ANCHOR_REVISION,
+        system_prompt_hash: crate::compression::system_prompt_hash(&session.system_prompt()),
+        tool_tokens: tool_tokens as u64,
+        hint_tokens: 50,
+    };
+    session.set_usage_anchor(store, &anchor).await.unwrap();
+    let detail = view::conversation_detail(&state, &session).await.unwrap();
+    assert_eq!(detail.context_usage.source, ContextUsageSource::Provider);
+    assert_eq!(detail.context_usage.used_tokens, 5_070);
+
+    session
+        .push_message(store, "user", "another message after the anchor")
+        .await
+        .unwrap();
+    let detail = view::conversation_detail(&state, &session).await.unwrap();
+    assert_eq!(
+        detail.context_usage.source,
+        ContextUsageSource::ProviderDelta
+    );
+    assert!(detail.context_usage.used_tokens > 5_070);
+    assert_eq!(detail.context_usage.message_count, 2);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn uncached_conversation_context_usage_uses_anchor_or_estimate() {
+    let dir = temp_webui_dir("context-usage-uncached");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let sid = "uncached-context";
+    let store = state.sessions.store();
+    store
+        .create_session_with_kind_channel(sid, "Context", "m", "system prompt", "user", "webui")
+        .await
+        .unwrap();
+    let content = "x".repeat(400);
+    store
+        .insert_message_with_meta(
+            "m1",
+            sid,
+            crate::store::NewMessage {
+                role: "user",
+                content: &content,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            MessageMeta::default(),
+        )
+        .await
+        .unwrap();
+
+    let detail = view::conversation_detail_by_id(&state, sid)
+        .await
+        .unwrap()
+        .unwrap();
+    let usage = detail.context_usage;
+    assert_eq!(usage.context_window, 128_000);
+    assert_eq!(usage.source, ContextUsageSource::Estimated);
+    assert_eq!(usage.message_count, 1);
+    assert!(usage.message_tokens >= 80);
+    assert!(usage.tool_tokens > 0);
+    assert!(
+        usage.used_tokens >= usage.system_prompt_tokens + usage.tool_tokens + usage.message_tokens
+    );
+
+    let anchor = crate::compression::UsageAnchor {
+        prompt_tokens: 777,
+        completion_tokens: 23,
+        base_len: 1,
+        base_last_id: "m1".to_string(),
+        base_last_seq: 1,
+        revision: crate::compression::ANCHOR_REVISION,
+        system_prompt_hash: 0,
+        tool_tokens: 0,
+        hint_tokens: 0,
+    };
+    let anchor_json = serde_json::to_string(&anchor).unwrap();
+    store
+        .set_usage_anchor(sid, Some(&anchor_json))
+        .await
+        .unwrap();
+    let detail = view::conversation_detail_by_id(&state, sid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.context_usage.source, ContextUsageSource::Provider);
+    assert_eq!(detail.context_usage.used_tokens, 800);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

@@ -78,6 +78,7 @@ export type AssistantActivity =
 export type AssistantRole = "assistant";
 export type AssistantState = "streaming" | "completed" | "interrupted" | "failed";
 export type SystemRole = "system";
+export type ContextUsageSource = "provider" | "provider_delta" | "estimated";
 /**
  * Thinking budget a model request may ask for. `Auto` means "inherit":
  * neither the session nor the config forces a level, and the request omits
@@ -138,6 +139,10 @@ export type ConversationEvent =
       messageId: string;
       type: "usage";
       usage: UsageInfo;
+    }
+  | {
+      contextUsage: ContextUsageInfo;
+      type: "context_usage";
     }
   | {
       attachment: AttachmentInfo;
@@ -216,6 +221,7 @@ export interface ProtocolExport {
   clarify_choice_info: ClarifyChoiceInfo;
   compact_result: ConversationCompactResult;
   connect: ConnectParams;
+  context_usage_info: ContextUsageInfo;
   conversation_detail: ConversationDetail;
   conversation_discard: ConversationDiscardResult;
   conversation_event: ConversationEvent;
@@ -424,7 +430,35 @@ export interface ClientInfo {
   platform: string;
   version: string;
 }
+export interface ContextUsageInfo {
+  /**
+   * Prompt size that triggers automatic context compression.
+   */
+  compressionThreshold: number;
+  /**
+   * Configured context window size.
+   */
+  contextWindow: number;
+  messageCount: number;
+  messageTokens: number;
+  /**
+   * Output tokens reserved from the window for the next response.
+   */
+  reservedOutputTokens: number;
+  source: ContextUsageSource;
+  /**
+   * Rough composition estimates. They are informational and may differ from
+   * `used_tokens` because provider counts include chat-template overhead.
+   */
+  systemPromptTokens: number;
+  toolTokens: number;
+  /**
+   * Tokens the next model request is expected to occupy in the context window.
+   */
+  usedTokens: number;
+}
 export interface ConversationDetail {
+  contextUsage: ContextUsageInfo;
   hasMore: boolean;
   messages: ChatMessage[];
   meta: ConversationMeta;

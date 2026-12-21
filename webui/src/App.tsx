@@ -66,6 +66,7 @@ import zhCNX from '@ant-design/x/locale/zh_CN';
 import { AssistantTurn } from './AssistantTurn';
 import { AttachmentGrid } from './AttachmentGrid';
 import { BrandMark } from './BrandMark';
+import { ContextUsageMeter } from './ContextUsageMeter';
 import { ConversationSidebar } from './ConversationSidebar';
 import { CronView } from './CronView';
 import { EmptyState, NoConversation } from './EmptyState';
@@ -2892,25 +2893,24 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 onSend={sendText}
                 onFiles={handleFiles}
               />
-              <Typography.Text
-                type="secondary"
-                className="composer-hint"
-                style={{ display: 'block', marginTop: 6, fontSize: 12, textAlign: 'center' }}
-              >
-                {detail.pendingClarify
-                  ? '请先在上方卡片中回答或跳过'
-                  : uploading > 0
-                    ? '附件上传中…'
-                    : detail.paused
-                      ? '队列已暂停 · 请先丢弃未知回合'
-                      : detail.running
-                        ? steerDefault
-                          ? '回合运行中 · Enter 插话 · Ctrl/Cmd+Enter 排队'
-                          : '回合运行中 · Enter 排队 · Ctrl/Cmd+Enter 插话'
-                        : touchInput
-                          ? '点 + 添加图片/文件，支持粘贴'
-                          : 'Enter 发送 · Shift+Enter 换行 · Ctrl+/ 聚焦输入框 · 支持拖拽/粘贴图片和文件'}
-              </Typography.Text>
+              <Flex align="center" gap={10} wrap className="composer-meta">
+                <Typography.Text type="secondary" className="composer-hint">
+                  {detail.pendingClarify
+                    ? '请先在上方卡片中回答或跳过'
+                    : uploading > 0
+                      ? '附件上传中…'
+                      : detail.paused
+                        ? '队列已暂停 · 请先丢弃未知回合'
+                        : detail.running
+                          ? steerDefault
+                            ? '回合运行中 · Enter 插话 · Ctrl/Cmd+Enter 排队'
+                            : '回合运行中 · Enter 排队 · Ctrl/Cmd+Enter 插话'
+                          : touchInput
+                            ? '点 + 添加图片/文件，支持粘贴'
+                            : 'Enter 发送 · Shift+Enter 换行 · Ctrl+/ 聚焦输入框 · 支持拖拽/粘贴图片和文件'}
+                </Typography.Text>
+                <ContextUsageMeter usage={detail.contextUsage} onClick={handleOpenSettings} />
+              </Flex>
             </div>
           </Layout.Footer>
         )}
