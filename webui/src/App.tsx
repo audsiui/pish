@@ -117,7 +117,6 @@ import type {
 } from './types';
 
 const backend = new GatewayBackend();
-const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const CONVERSATION_PAGE_SIZE = 30;
 const HISTORY_PAGE_SIZE = 20;
 const SUBAGENT_PAGE_SIZE = 50;
@@ -693,7 +692,7 @@ const ChatDropOverlay = memo(function ChatDropOverlay() {
           <CloudUploadOutlined />
         </span>
         <span className="chat-drop-title">松开以添加图片或文件</span>
-        <span className="chat-drop-sub">单个文件最大 25 MiB · 按 Esc 取消</span>
+        <span className="chat-drop-sub">按 Esc 取消</span>
       </motion.div>
     </motion.div>
   );
@@ -1803,10 +1802,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     }
     const list = Array.from(files);
     for (const file of list) {
-      if (file.size > MAX_ATTACHMENT_BYTES) {
-        message.error(`${file.name || '附件'} 超过 25 MiB 上限`);
-        continue;
-      }
       setUploading((value) => value + 1);
       try {
         const attachment = await backend.uploadAttachment(conversationId, file);

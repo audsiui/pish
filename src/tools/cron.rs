@@ -44,13 +44,13 @@ pub struct CronJobArgs {
     /// rejected.
     #[serde(default)]
     pub repeat: Option<i64>,
-    /// Delivery target: `webui`, `telegram`, or `local`; must match the caller
-    /// channel. create defaults to the caller channel; update omitted keeps the
-    /// current target.
+    /// Delivery target: `webui` or `telegram`; must match the caller channel.
+    /// create defaults to the caller channel; update omitted keeps the current
+    /// target.
     #[serde(default)]
     pub deliver: Option<String>,
-    /// Delivery target for failure notices: `webui`, `telegram`, or `local`; must
-    /// match the caller channel. Omit to follow `deliver`.
+    /// Delivery target for failure notices: `webui` or `telegram`; must match
+    /// the caller channel. Omit to follow `deliver`.
     #[serde(default)]
     pub failure_deliver: Option<String>,
     /// Skills injected into the run prompt in order. update omitted keeps the
@@ -221,7 +221,10 @@ fn caller_delivery_arg(
         return Ok(Some(String::new()));
     }
     let target = DeliveryTarget::parse(&normalized)
-        .map_err(|_| format!("{field} 只能是 webui、telegram 或 local: {raw}"))?;
+        .map_err(|_| format!("{field} 只能是 webui 或 telegram: {raw}"))?;
+    if target == DeliveryTarget::Local {
+        return Err(format!("{field} 只能是 webui 或 telegram: {raw}"));
+    }
     let caller = caller_channel(runtime);
     if target.channel_kind() != caller {
         let expected = caller.as_str();

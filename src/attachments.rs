@@ -506,9 +506,6 @@ pub fn load_images(
     Ok(images)
 }
 
-/// Hard cap for one browser upload or agent-sent file.
-pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
-
 /// User- or agent-visible file attachment metadata.
 ///
 /// `path` is an absolute local path for generic files so the model transcript
@@ -663,13 +660,6 @@ fn store_upload_with(
     if !valid_session_id(session_id) {
         bail!("非法会话 ID");
     }
-    if data.len() > MAX_UPLOAD_BYTES {
-        bail!(
-            "附件过大（{} 字节），上限 {} MiB",
-            data.len(),
-            MAX_UPLOAD_BYTES / (1024 * 1024)
-        );
-    }
     let name = sanitize_upload_name(name);
     let hint = normalize_mime(mime_hint);
     let inferred = upload_mime(&name);
@@ -779,13 +769,6 @@ pub fn store_sent_file(paths: &PishPaths, session_id: &str, source: &Path) -> Re
         .with_context(|| format!("读取待发送文件失败: {}", source.display()))?;
     if !metadata.is_file() {
         bail!("不是普通文件: {}", source.display());
-    }
-    if metadata.len() > MAX_UPLOAD_BYTES as u64 {
-        bail!(
-            "文件过大（{} 字节），上限 {} MiB",
-            metadata.len(),
-            MAX_UPLOAD_BYTES / (1024 * 1024)
-        );
     }
     let name = source
         .file_name()

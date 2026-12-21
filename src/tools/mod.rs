@@ -192,12 +192,12 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
     let tools = vec![
         tool(
             "read_file",
-            "Read a text file with line numbers. offset is 1-based (default 1); limit pages large files (default 2000, max 5000). Output caps at 100,000 characters; truncated=true when more lines remain beyond the page, the cap is hit, or a long line is clipped. Files over 32 MiB and binary content are refused. Decodes UTF-8, UTF-8 BOM and UTF-16 LE/BE; legacy 8-bit files are returned lossily with encoding='legacy' and cannot be rewritten. Returns path, content, total_lines, truncated, full_read and encoding. Reading consecutive pages that cover the whole file sets full_read=true and lets write_file overwrite it.",
+            "Read a text file with line numbers. offset is 1-based (default 1); limit pages large files (default 2000, max 5000). truncated=true when the returned content is incomplete (more lines remain, a long line is clipped, or the response is cut short). Files over 32 MiB and binary content are refused. Decodes UTF-8, UTF-8 BOM and UTF-16 LE/BE; legacy 8-bit files are returned lossily with encoding='legacy' and cannot be rewritten. Returns path, content, total_lines, truncated, full_read and encoding. Reading consecutive pages that cover the whole file sets full_read=true and lets write_file overwrite it.",
             schema::<fs::ReadFileArgs>(),
         ),
         tool(
             "view_image",
-            "View a local image file (png/jpg/jpeg/webp/gif by extension; must be a regular file <=10 MiB). Large dimensions or bytes may be downscaled/re-encoded to fit. Returns either {ok, path, mode:'aux', description} with a text description, or {ok, path, mode:'main', attachment, image, note} which attaches the image to the next message. Fails on unsupported extension, missing/non-regular/oversized/broken image, or an empty description.",
+            "View a local image file (png/jpg/jpeg/webp/gif by extension). Returns either {ok, path, mode:'aux', description} with a text description, or {ok, path, mode:'main', attachment, image, note} which attaches the image to the next message. Fails on unsupported extension, missing/non-regular/undecodable image, or an empty description.",
             schema::<image::ViewImageArgs>(),
         ),
         tool(
@@ -222,7 +222,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "session_search",
-            "Search or read past conversations. Visible scope: Telegram/WebUI turns only see sessions in the same channel; local/unbound turns see all channels. Search and session lists exclude cron and subagent sessions, and internal preset messages are not searchable; single-session reads reject cron sessions and channel mismatches. Modes: query returns hits with before/after previews and a hint (optional session_id restricts the search); session_id + around_message_id returns a scroll window around a message; session_id with before_seq pages older messages; session_id alone returns the latest messages; no arguments lists recent sessions. Query syntax: keywords (implicit AND), \"quoted phrases\", AND/OR/NOT, prefix*; multi-term plain queries retry any term when the AND search misses. sort=relevance|newest|oldest; limit default 20 max 100; message and preview content is truncated with *_truncated flags.",
+            "Search or read past conversations. Visible scope: Telegram/WebUI turns only see sessions in the same channel; unbound turns see all channels. Search and session lists exclude cron and subagent sessions, and internal preset messages are not searchable; single-session reads reject cron sessions and channel mismatches. Modes: query returns hits with before/after previews and a hint (optional session_id restricts the search); session_id + around_message_id returns a scroll window around a message; session_id with before_seq pages older messages; session_id alone returns the latest messages; no arguments lists recent sessions. Query syntax: keywords (implicit AND), \"quoted phrases\", AND/OR/NOT, prefix*; multi-term plain queries retry any term when the AND search misses. sort=relevance|newest|oldest; limit default 20 max 100; message and preview content is truncated with *_truncated flags.",
             schema::<session::SessionSearchArgs>(),
         ),
         tool(
@@ -232,7 +232,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "terminal",
-            "Run a shell command (PowerShell on Windows, bash on Linux). By default cwd and env changes persist across calls; passing workdir overrides the directory for this call only and disables cwd/env persistence for this call. timeout is seconds (default 180, clamped 1-3600). Output is capped at 100,000 chars; when truncated=true, full_output_path points to a spill file. background=true starts a managed process and returns its process info; notify (default true) requests a completion notice when it exits (suppressed for subagent turns).",
+            "Run a shell command (PowerShell on Windows, bash on Linux). By default cwd and env changes persist across calls; passing workdir overrides the directory for this call only and disables cwd/env persistence for this call. timeout is seconds (default 180, clamped 1-3600). When truncated=true, full_output_path points to a spill file. background=true starts a managed process and returns its process info; notify (default true) requests a completion notice when it exits (suppressed for subagent turns).",
             schema::<TerminalArgs>(),
         ),
         tool(
@@ -242,12 +242,12 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "send_file",
-            "Send a file to the current chat as a downloadable attachment. Supported only on Telegram and WebUI turns; errors on Local, missing origin, or Telegram without a sender. path is absolute or workspace-relative and must be an existing regular file (WebUI max 25 MiB; Telegram max 50 MiB). WebUI returns {ok, sent, name, size, mime}; Telegram returns the delivery result.",
+            "Send a file to the current chat as a downloadable attachment. Supported only on Telegram and WebUI turns; errors on missing origin or Telegram without a sender. path is absolute or workspace-relative and must be an existing regular file (Telegram max 50 MiB). WebUI returns {ok, sent, name, size, mime}; Telegram returns the delivery result.",
             schema::<SendFileArgs>(),
         ),
         tool(
             "clarify",
-            "Ask the user 1-5 structured questions when a decision blocks progress and tools cannot resolve it. Each question offers up to 4 choices or is open-ended/free text; each choice is a plain label or {label, description, preview}, where description/preview are Markdown shown by rich surfaces such as the WebUI (limits: label 8,000, description 2,000, preview 8,000 chars; blank choices are dropped and all-blank choices are an error). multi_select allows several picks when choices exist. Telegram supports free-text/Other answers; every surface can skip. Needs a live chat; returns {responses:[{question, choices_offered, status, user_response}], outcome} where status is answered/skipped/unanswered and outcome is submitted/timed_out/cancelled/unavailable, or {error, outcome:'error'} if another question is still pending; the timeout is shared across questions, so unanswered questions remain unanswered. Not for background or cron work.",
+            "Ask the user 1-5 structured questions when a decision blocks progress and tools cannot resolve it. Each question offers up to 4 choices or is open-ended/free text; each choice is a plain label or {label, description, preview}, where description/preview are Markdown shown by rich surfaces such as the WebUI (limits: label 8,000, description 2,000, preview 8,000 chars; blank choices are dropped and all-blank choices are an error). multi_select allows several picks when choices exist. Telegram supports free-text/Other answers; choice questions can be skipped on all surfaces, and WebUI can skip any question (an open-ended Telegram question must be answered or the turn stopped). Needs a live chat; returns {responses:[{question, choices_offered, status, user_response}], outcome} where status is answered/skipped/unanswered and outcome is submitted/timed_out/cancelled/unavailable, or {error, outcome:'error'} if another question is still pending; the timeout is shared across questions, so unanswered questions remain unanswered. Not for background or cron work.",
             schema::<clarify::ClarifyArgs>(),
         ),
         tool(
@@ -297,12 +297,12 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "delegate_task",
-            "Spawn background subagents with their own conversation, terminal and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. spawn (default) needs tasks or goal; each goal must be non-empty and <=16,000 chars, context <=32,000 chars; a batch must fit free child slots (caps 1-32) and a subagent cannot delegate further. Actions: spawn, list (live children of this session), result (exactly one of delegation_id or subagent_id; own session's children only), steer (subagent_id + non-empty message), stop (subagent_id). Spawned results are delivered automatically as a notice after your turn; you may use action=list or action=result once on demand to inspect progress or finished results, but do not poll in a loop. Pass every path and constraint; verify external side effects yourself.",
+            "Spawn background subagents with their own conversation and toolset; only final summaries return. Use for independent parallel or output-heavy work, not single calls or tasks needing user input. spawn (default) needs tasks or goal; each goal must be non-empty and <=16,000 chars, context <=32,000 chars; a batch must fit free child slots (caps 1-32) and a subagent cannot delegate further. Actions: spawn, list (live children of this session), result (exactly one of delegation_id or subagent_id; own session's children only), steer (subagent_id + non-empty message), stop (subagent_id). Spawned results are delivered automatically as a notice after your turn; you may use action=list or action=result once on demand to inspect progress or finished results, but do not poll in a loop. Pass every path and constraint; verify external side effects yourself.",
             schema::<delegation::DelegateTaskArgs>(),
         ),
         tool(
             "cronjob_manage",
-            "Manage scheduled jobs for the current channel. Use for work that must run later, repeatedly, on a schedule, or only when a script/URL monitor changes; do not schedule work you can complete now in this turn. Actions: create (requires schedule and at least one of prompt/script/skills), list, update (requires job_id), pause/resume/remove/run/cancel (require job_id), status, runs (optional job_id), incidents, notepad (requires job_id), doctor, tick. deliver/failure_deliver must be webui/telegram/local and match the caller channel. update: omitted fields stay unchanged; paused=false resumes; enabled_toolsets omitted stays unchanged (valid names: terminal, file, session, skills, memory, todo, vision, messaging, cronjob, delegation, clarify), [] disables all tools, clear_enabled_toolsets=true restores all tools. repeat: max runs; recurring jobs run forever for 0/negative/omitted, one-shot schedules run once (0/negative/omitted treated as 1). paused_reason and reason are synonyms. monitor (one script path or http/https URL) and no_agent (requires script) are mutually exclusive. run executes immediately and an optional prompt is appended as run context. Job final responses are delivered automatically to the configured target.",
+            "Manage scheduled jobs for the current channel. Use for work that must run later, repeatedly, on a schedule, or only when a script/URL monitor changes; do not schedule work you can complete now in this turn. Actions: create (requires schedule and at least one of prompt/script/skills), list, update (requires job_id), pause/resume/remove/run/cancel (require job_id), status, runs (optional job_id), incidents, notepad (requires job_id), doctor, tick. deliver/failure_deliver must be webui/telegram and match the caller channel. update: omitted fields stay unchanged; paused=false resumes; enabled_toolsets omitted stays unchanged (valid names: terminal, file, session, skills, memory, todo, vision, messaging, cronjob, delegation, clarify), [] disables all tools, clear_enabled_toolsets=true restores all tools. repeat: max runs; recurring jobs run forever for 0/negative/omitted, one-shot schedules run once (0/negative/omitted treated as 1). paused_reason and reason are synonyms. monitor (one script path or http/https URL) and no_agent (requires script) are mutually exclusive. run executes immediately and an optional prompt is appended as run context. Job final responses are delivered automatically to the configured target.",
             schema::<cron::CronJobArgs>(),
         ),
     ];
@@ -437,7 +437,7 @@ pub struct ProcessArgs {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SendFileArgs {
     /// Path to the file, absolute or workspace-relative; must be an existing
-    /// regular file (WebUI max 25 MiB, Telegram max 50 MiB).
+    /// regular file (Telegram max 50 MiB).
     pub path: String,
 }
 
@@ -826,7 +826,7 @@ mod schema_tests {
         );
         let view_image = description("view_image");
         assert!(!view_image.contains("vision_model"), "{view_image}");
-        assert!(view_image.contains("10 MiB"), "{view_image}");
+        assert!(!view_image.contains("10 MiB"), "{view_image}");
 
         let clarify = description("clarify");
         assert!(

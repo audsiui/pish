@@ -6,13 +6,12 @@ use super::{ToolRuntime, parse_args, result_json};
 use crate::attachments::StoredImage;
 use crate::turn::ImageData;
 
-const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const VISION_PROMPT: &str = "Describe this image for another agent. Include visible text, UI layout, errors, and anything actionable. Be concise but complete.";
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ViewImageArgs {
     /// Image path, absolute or relative to the workspace; must be a regular
-    /// file with extension png/jpg/jpeg/webp/gif and at most 10 MiB.
+    /// file with extension png/jpg/jpeg/webp/gif.
     pub path: String,
 }
 
@@ -81,13 +80,6 @@ fn load_image(path: &Path) -> Result<ImageData> {
     if !metadata.is_file() {
         bail!("不是普通文件: {}", path.display());
     }
-    if metadata.len() > MAX_IMAGE_BYTES {
-        bail!(
-            "图片过大（{} 字节），上限 {} 字节",
-            metadata.len(),
-            MAX_IMAGE_BYTES
-        );
-    }
     let mime = mime_for(path)?;
     let data = std::fs::read(path).with_context(|| format!("读取图片失败: {}", path.display()))?;
     Ok(ImageData {
@@ -135,22 +127,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_extension() {
+    fn accepts_large_image_for_later_compression() {
         let dir = temp_dir();
-        let path = dir.join("note.txt");
-        std::fs::write(&path, b"text").unwrap();
-        assert!(load_image(&path).is_err());
+        let path = dir.join("big.png");
+        let bytes = vec![b'x'; 10 * 1024 * 1024 + 1];
+        std::fs::write(&path, &bytes).unwrap();
+        let image = load_image(&path).unwrap();
+        assert_eq!(image.data.len(), bytes.len());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn rejects_oversized_image() {
+    fn rejects_unsupported_extension() {
         let dir = temp_dir();
-        let path = dir.join("big.png");
-        std::fs::File::create(&path)
-            .unwrap()
-            .set_len(MAX_IMAGE_BYTES + 1)
-            .unwrap();
+        let path = dir.join("note.txt");
+        std::fs::write(&path, b"text").unwrap();
         assert!(load_image(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }

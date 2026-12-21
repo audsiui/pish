@@ -91,9 +91,7 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/ws", any(ws_upgrade))
         .route(
             "/api/conversations/{id}/attachments",
-            post(upload_attachment).layer(DefaultBodyLimit::max(
-                crate::attachments::MAX_UPLOAD_BYTES + 4096,
-            )),
+            post(upload_attachment).layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/api/conversations/{id}/attachments/{attachment_id}",
@@ -299,17 +297,15 @@ async fn upload_attachment(
     if !session_is_webui_conversation(&state, &id).await {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response();
     }
-    let bytes = match to_bytes(body, crate::attachments::MAX_UPLOAD_BYTES).await {
+    let bytes = match to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(err) => {
+            log::warn!("读取上传附件失败: {err}");
             return (
-                StatusCode::PAYLOAD_TOO_LARGE,
+                StatusCode::BAD_REQUEST,
                 Json(json!({
-                    "error": "too_large",
-                    "message": format!(
-                        "附件过大，上限 {} MiB",
-                        crate::attachments::MAX_UPLOAD_BYTES / (1024 * 1024)
-                    )
+                    "error": "invalid_attachment",
+                    "message": "读取上传内容失败"
                 })),
             )
                 .into_response();

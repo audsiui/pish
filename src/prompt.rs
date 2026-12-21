@@ -65,7 +65,6 @@ fn build_prompt(
 
     stable.push(text::RESULT_HONESTY_GUIDANCE.to_string());
     if has_tools {
-        stable.push(text::TASK_COMPLETION_GUIDANCE.to_string());
         stable.push(text::PARALLEL_TOOL_CALL_GUIDANCE.to_string());
     }
     if !cron && toolsets::allows(toolsets, "memory") {
@@ -389,8 +388,8 @@ mod tests {
 
         let prompt = build(&paths, &Config::default(), &workspace);
 
-        assert!(prompt.contains("# Finishing the job"), "{prompt}");
         assert!(prompt.contains("# Honest results"), "{prompt}");
+        assert!(!prompt.contains("# Finishing the job"), "{prompt}");
         assert!(prompt.contains("# Parallel tool calls"), "{prompt}");
         assert!(prompt.contains("session_search"), "{prompt}");
         assert!(prompt.contains("persistent memory"), "{prompt}");
@@ -416,7 +415,6 @@ mod tests {
             None,
         );
         for absent in [
-            "# Finishing the job",
             "# Tool-use enforcement",
             "# Execution discipline",
             "instead of cat/head/tail",

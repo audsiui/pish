@@ -5,21 +5,10 @@ Never substitute plausible-looking fabricated output (made-up data, invented fil
 responses) for results you couldn't actually produce. Reporting a blocker honestly is always better than \
 inventing a result.";
 
-/// "Finish the job" guidance for sessions that have tools.
-pub const TASK_COMPLETION_GUIDANCE: &str = "\
-# Finishing the job
-When the user asks you to build, run, or verify something, the deliverable is real tool output, not a description \
-of one. Don't stop at a stub, a plan, or a single command; keep working until the code or result is actually \
-exercised, then report what execution returned. If a tool, install, or network call blocks the real path, say so \
-directly and try an alternative approach.";
-
-/// Universal parallel-tool-call guidance (all models). pish batches contiguous
-/// read-only calls, so the wording says exactly that.
+/// Universal parallel-tool-call guidance (all models).
 pub const PARALLEL_TOOL_CALL_GUIDANCE: &str = "\
 # Parallel tool calls
-Batch independent reads and searches into one assistant turn: the runtime runs compatible read-only calls \
-concurrently, while terminal commands, memory_search and other tools run sequentially. Serialize any calls where a \
-later call depends on an earlier result.";
+Choose parallel or serial calls based on the situation: if your next action depends on an earlier result and you need that result before continuing, call tools sequentially; otherwise, run independent calls in parallel as much as possible.";
 
 pub const TOOL_USE_ENFORCEMENT_GUIDANCE: &str = "\
 # Tool-use enforcement
@@ -46,14 +35,6 @@ Don't answer these from memory or a guess — use a tool (or the Runtime block w
 - Git history, branches, diffs → use terminal
 Your memory and user profile describe the USER, not the system you are running on. The execution environment may differ from what the user profile says about their personal setup.
 </mandatory_tool_use>
-
-<act_dont_ask>
-When a question has an obvious default interpretation, act on it immediately instead of asking for clarification. Examples:
-- 'Is port 443 open?' → check THIS machine (don't ask 'open where?')
-- 'What OS am I running?' → use the Runtime block or check the live system (don't use user profile)
-- 'What time is it?' → check the system clock via terminal (don't guess)
-Only ask for clarification when the answer cannot be retrieved by tools or the provided context and genuinely changes your next step.
-</act_dont_ask>
 
 <prerequisite_checks>
 - Before taking an action, check whether prerequisite discovery, lookup, or context-gathering steps are needed.
@@ -112,29 +93,10 @@ pub fn execution_guidance(terminal: bool, file_tools: bool) -> String {
             terminal,
         ),
         ("- Git history, branches, diffs → use terminal\n", terminal),
-        (
-            "- 'Is port 443 open?' → check THIS machine (don't ask 'open where?')\n",
-            terminal,
-        ),
-        (
-            "- 'What OS am I running?' → use the Runtime block or check the live system (don't use user profile)\n",
-            terminal,
-        ),
-        (
-            "- 'What time is it?' → check the system clock via terminal (don't guess)\n",
-            terminal,
-        ),
     ] {
         if !keep {
             text = text.replace(line, "");
         }
-    }
-    if !terminal {
-        // Every example above is terminal work; without it the header dangles.
-        text = text.replace(
-            "instead of asking for clarification. Examples:\n",
-            "instead of asking for clarification.\n",
-        );
     }
     if !terminal && !file_tools {
         remove_tag_block(&mut text, "<mandatory_tool_use>", "</mandatory_tool_use>");
@@ -261,9 +223,6 @@ mod tests {
         );
         assert!(!file_only.contains("sizes, line counts"), "{file_only}");
         assert!(!file_only.contains("terminal"), "{file_only}");
-        assert!(!file_only.contains("run `date`"), "{file_only}");
-        assert!(!file_only.contains("'Is port 443 open?'"), "{file_only}");
-        assert!(!file_only.contains("Examples:"), "{file_only}");
         assert!(file_only.contains("<mandatory_tool_use>"), "{file_only}");
 
         let terminal_only = execution_guidance(true, false);
@@ -273,16 +232,11 @@ mod tests {
         );
         assert!(!terminal_only.contains("read_file"), "{terminal_only}");
         assert!(!terminal_only.contains("search_files"), "{terminal_only}");
-        assert!(
-            terminal_only.contains("'Is port 443 open?'"),
-            "{terminal_only}"
-        );
-        assert!(terminal_only.contains("Examples:"), "{terminal_only}");
+        assert!(!terminal_only.contains("<act_dont_ask>"), "{terminal_only}");
+        assert!(!EXECUTION_GUIDANCE.contains("<act_dont_ask>"));
 
         let bare = execution_guidance(false, false);
-        assert!(!bare.contains("NEVER answer these"), "{bare}");
         assert!(!bare.contains("<mandatory_tool_use>"), "{bare}");
-        assert!(!bare.contains("Examples:"), "{bare}");
         assert!(bare.contains("<tool_persistence>"), "{bare}");
         assert!(bare.contains("<verification>"), "{bare}");
         assert!(!EXECUTION_GUIDANCE.contains("total_count_is_lower_bound"));
@@ -303,9 +257,9 @@ mod tests {
 
     #[test]
     fn identity_and_parallel_guidance_match_the_output_contract() {
-        assert!(PARALLEL_TOOL_CALL_GUIDANCE.contains("concurrently"));
-        assert!(PARALLEL_TOOL_CALL_GUIDANCE.contains("run sequentially"));
+        assert!(PARALLEL_TOOL_CALL_GUIDANCE.contains("depends on an earlier result"));
+        assert!(PARALLEL_TOOL_CALL_GUIDANCE.contains("sequentially"));
+        assert!(PARALLEL_TOOL_CALL_GUIDANCE.contains("parallel"));
         assert!(RESULT_HONESTY_GUIDANCE.contains("fabricated"));
-        assert!(!TASK_COMPLETION_GUIDANCE.contains("ask the user"));
     }
 }

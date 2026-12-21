@@ -72,7 +72,7 @@ pub(crate) fn validate_job(
     for (label, value) in targets {
         let target = match DeliveryTarget::parse(value) {
             Ok(target) => target,
-            Err(_) => bail!("{label} 只能是 telegram、local 或 webui: {value}"),
+            Err(_) => bail!("{label} 只能是 telegram 或 webui: {value}"),
         };
         // Legacy jobs could route their failure notices to the other old
         // channel (`telegram` vs `local`). Keep accepting those two while
