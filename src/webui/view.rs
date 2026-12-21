@@ -20,8 +20,8 @@ use crate::subagent::SubagentResult;
 use crate::subagent::registry::SubagentSnapshot;
 use crate::webui::protocol::{
     AssistantMessage, AssistantPart, AssistantRole, AssistantState, AttachmentInfo, AttachmentKind,
-    BackgroundProcessInfo, ChatMessage, ClarifyChoiceInfo, ClarifyReason, ClarifyState,
-    ContextUsageInfo, ContextUsageSource, ConversationDetail, ConversationMeta,
+    AttachmentPreviewKind, BackgroundProcessInfo, ChatMessage, ClarifyChoiceInfo, ClarifyReason,
+    ClarifyState, ContextUsageInfo, ContextUsageSource, ConversationDetail, ConversationMeta,
     ConversationSettings, CronJobInfo, CronRunInfo, NoticeTone, NotificationInfo, PendingClarify,
     PendingSteer, QueueItem, SkillInfo, SubagentInfo, SubagentLiveInfo, SubagentResultInfo,
     SubagentRetryInfo, SystemMessage, SystemRole, TodoInfo, ToolStatus, UsageInfo, UserMessage,
@@ -84,13 +84,25 @@ pub fn skills_list(state: &AppState) -> Vec<SkillInfo> {
         .collect()
 }
 
+fn preview_kind_of(file: &StoredFile) -> Option<AttachmentPreviewKind> {
+    crate::attachments::preview_kind(&file.name, &file.mime).map(|kind| match kind {
+        crate::attachments::PreviewKind::Image => AttachmentPreviewKind::Image,
+        crate::attachments::PreviewKind::Audio => AttachmentPreviewKind::Audio,
+        crate::attachments::PreviewKind::Video => AttachmentPreviewKind::Video,
+        crate::attachments::PreviewKind::Text => AttachmentPreviewKind::Text,
+        crate::attachments::PreviewKind::Pdf => AttachmentPreviewKind::Pdf,
+        crate::attachments::PreviewKind::Docx => AttachmentPreviewKind::Docx,
+        crate::attachments::PreviewKind::Spreadsheet => AttachmentPreviewKind::Spreadsheet,
+    })
+}
+
 fn attachment_info_for_session(session_id: Option<&str>, file: &StoredFile) -> AttachmentInfo {
     match session_id {
         Some(session_id) => attachment_info_from_file(session_id, file),
         None => AttachmentInfo {
             id: file.id.clone(),
             name: file.name.clone(),
-            mime: file.mime.clone(),
+            mime: crate::attachments::resolved_mime(&file.name, &file.mime),
             size: file.size,
             kind: if file.is_image() {
                 AttachmentKind::Image
@@ -100,6 +112,7 @@ fn attachment_info_for_session(session_id: Option<&str>, file: &StoredFile) -> A
             url: String::new(),
             width: file.width,
             height: file.height,
+            preview_kind: preview_kind_of(file),
         },
     }
 }
@@ -312,12 +325,13 @@ pub fn attachment_info_from_file(session_id: &str, file: &StoredFile) -> Attachm
     AttachmentInfo {
         id: file.id.clone(),
         name: file.name.clone(),
-        mime: file.mime.clone(),
+        mime: crate::attachments::resolved_mime(&file.name, &file.mime),
         size: file.size,
         kind,
         url: format!("/api/conversations/{session_id}/attachments/{}", file.id),
         width: file.width,
         height: file.height,
+        preview_kind: preview_kind_of(file),
     }
 }
 
@@ -359,6 +373,7 @@ pub(crate) fn attachment_info_from_image(session_id: &str, image: &StoredImage) 
         url,
         width: (image.width > 0).then_some(image.width),
         height: (image.height > 0).then_some(image.height),
+        preview_kind: Some(AttachmentPreviewKind::Image),
     }
 }
 

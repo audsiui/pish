@@ -378,31 +378,97 @@ fn content_disposition(disposition: &str, name: &str) -> String {
     )
 }
 
-fn file_response(name: &str, mime: &str, data: Vec<u8>, inline: bool) -> Response {
+fn file_response(
+    name: &str,
+    mime: &str,
+    data: Vec<u8>,
+    kind: Option<crate::attachments::PreviewKind>,
+) -> Response {
     let mut response = Response::new(Body::from(data));
-    let content_type = if mime.is_empty() {
-        "application/octet-stream"
-    } else {
-        mime
+    let content_type = match kind {
+        // Text-like files are always served as plain text so the browser
+        // displays them (including Markdown/JSON/code/HTML sources) instead of
+        // downloading or executing them.
+        Some(crate::attachments::PreviewKind::Text) => "text/plain; charset=utf-8".to_string(),
+        _ if mime.is_empty() => "application/octet-stream".to_string(),
+        _ => mime.to_string(),
     };
-    if let Ok(value) = HeaderValue::from_str(content_type) {
+    if let Ok(value) = HeaderValue::from_str(&content_type) {
         response.headers_mut().insert(header::CONTENT_TYPE, value);
     }
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
     );
-    let disposition = if inline { "inline" } else { "attachment" };
+    let disposition = if kind.is_some() {
+        "inline"
+    } else {
+        "attachment"
+    };
     if let Ok(value) = HeaderValue::from_str(&content_disposition(disposition, name)) {
         response
             .headers_mut()
             .insert(header::CONTENT_DISPOSITION, value);
     }
     response
+}
+
+enum ByteRange {
+    Full,
+    Partial { start: usize, end: usize },
+    Unsatisfiable,
+}
+
+fn parse_byte_range(header: &str, len: usize) -> ByteRange {
+    let spec = header.trim();
+    let Some(rest) = spec.strip_prefix("bytes=") else {
+        return ByteRange::Full;
+    };
+    if rest.contains(',') {
+        return ByteRange::Full;
+    }
+    let Some((start, end)) = rest.split_once('-') else {
+        return ByteRange::Full;
+    };
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() {
+        let Ok(suffix) = end.parse::<usize>() else {
+            return ByteRange::Full;
+        };
+        if suffix == 0 || len == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Partial {
+            start: len.saturating_sub(suffix),
+            end: len - 1,
+        };
+    }
+    let Ok(start) = start.parse::<usize>() else {
+        return ByteRange::Full;
+    };
+    if start >= len {
+        return ByteRange::Unsatisfiable;
+    }
+    let end = if end.is_empty() {
+        len - 1
+    } else {
+        match end.parse::<usize>() {
+            Ok(end) => end.min(len - 1),
+            Err(_) => return ByteRange::Full,
+        }
+    };
+    if end < start {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Partial { start, end }
 }
 
 async fn download_attachment(
@@ -428,7 +494,39 @@ async fn download_attachment(
     .await;
     match result {
         Ok(Ok((stored, data))) => {
-            let mut response = file_response(&stored.name, &stored.mime, data, stored.is_image());
+            let kind = crate::attachments::preview_kind(&stored.name, &stored.mime);
+            let mime = crate::attachments::resolved_mime(&stored.name, &stored.mime);
+            let total = data.len();
+            let byte_range = headers
+                .get(header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| parse_byte_range(value, total))
+                .unwrap_or(ByteRange::Full);
+            let mut response = match byte_range {
+                ByteRange::Unsatisfiable => {
+                    let mut response = Response::new(Body::empty());
+                    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                        response.headers_mut().insert(header::CONTENT_RANGE, value);
+                    }
+                    return response;
+                }
+                ByteRange::Partial { start, end } => {
+                    let mut response =
+                        file_response(&stored.name, &mime, data[start..=end].to_vec(), kind);
+                    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    if let Ok(value) =
+                        HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+                    {
+                        response.headers_mut().insert(header::CONTENT_RANGE, value);
+                    }
+                    if let Ok(value) = HeaderValue::from_str(&(end - start + 1).to_string()) {
+                        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+                    }
+                    response
+                }
+                ByteRange::Full => file_response(&stored.name, &mime, data, kind),
+            };
             // Upload ids are generated once and never rewritten, so a URL
             // always addresses the same bytes; cache privately in the browser.
             response.headers_mut().insert(
@@ -481,7 +579,12 @@ async fn download_image(
                 "image/gif" => "image.gif",
                 _ => "image.png",
             };
-            let mut response = file_response(name, &image.mime, image.data, true);
+            let mut response = file_response(
+                name,
+                &image.mime,
+                image.data,
+                Some(crate::attachments::PreviewKind::Image),
+            );
             // Images are addressed by content hash, so a given URL never
             // changes bytes; browsers can reuse them across sessions.
             response.headers_mut().insert(

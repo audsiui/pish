@@ -576,22 +576,213 @@ fn sanitize_upload_name(name: &str) -> String {
     }
 }
 
-fn upload_mime(name: &str) -> String {
-    let extension = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+/// How the WebUI can display an attachment in place instead of downloading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewKind {
+    Image,
+    Audio,
+    Video,
+    Text,
+    Pdf,
+    Docx,
+    Spreadsheet,
+}
+
+fn extension_of(name: &str) -> String {
+    let file_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    file_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+pub fn upload_mime(name: &str) -> String {
+    let file_name = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    if matches!(
+        file_name.as_str(),
+        "dockerfile" | "containerfile" | "makefile" | "gnumakefile"
+    ) {
+        return "text/plain".to_string();
+    }
+    let extension = extension_of(name);
     match extension.as_str() {
         "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
+        "jpg" | "jpeg" | "jpe" | "jfif" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
-        "txt" | "log" => "text/plain",
-        "md" => "text/markdown",
-        "json" => "application/json",
-        "csv" => "text/csv",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+
+        "mp3" => "audio/mpeg",
+        "wav" | "wave" => "audio/wav",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "weba" => "audio/webm",
+
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "doc" => "application/msword",
+        "rtf" => "application/rtf",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xlsm" => "application/vnd.ms-excel.sheet.macroEnabled.12",
+        "xlsb" => "application/vnd.ms-excel.sheet.binary.macroEnabled.12",
+        "xls" => "application/vnd.ms-excel",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "ppt" => "application/vnd.ms-powerpoint",
+
+        "txt" | "text" | "log" | "ini" | "cfg" | "conf" | "properties" | "env" | "lock"
+        | "gitignore" | "dockerignore" | "editorconfig" | "gitattributes" | "gitmodules"
+        | "srt" | "ass" | "sub" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "json" => "application/json",
+        "jsonl" | "ndjson" => "application/x-ndjson",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "scss" => "text/x-scss",
+        "sass" => "text/x-sass",
+        "less" => "text/x-less",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "jsx" => "text/jsx",
+        "ts" => "text/typescript",
+        "tsx" => "text/tsx",
+        "vue" => "text/x-vue",
+        "svelte" => "text/x-svelte",
+        "astro" => "text/x-astro",
+        "py" | "pyw" => "text/x-python",
+        "rs" => "text/x-rust",
+        "go" => "text/x-go",
+        "java" => "text/x-java",
+        "c" | "h" => "text/x-c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "text/x-c++",
+        "cs" => "text/x-csharp",
+        "rb" => "text/x-ruby",
+        "php" => "text/x-php",
+        "swift" => "text/x-swift",
+        "kt" | "kts" => "text/x-kotlin",
+        "scala" => "text/x-scala",
+        "lua" => "text/x-lua",
+        "pl" | "pm" => "text/x-perl",
+        "r" => "text/x-r",
+        "jl" => "text/x-julia",
+        "dart" => "text/x-dart",
+        "ex" | "exs" => "text/x-elixir",
+        "erl" | "hrl" => "text/x-erlang",
+        "hs" => "text/x-haskell",
+        "clj" | "cljs" | "cljc" => "text/x-clojure",
+        "fs" | "fsx" => "text/x-fsharp",
+        "vb" => "text/x-vb",
+        "sql" => "text/x-sql",
+        "graphql" | "gql" => "application/graphql",
+        "proto" => "text/x-protobuf",
+        "sh" | "bash" | "zsh" | "fish" | "ksh" => "text/x-shellscript",
+        "ps1" | "psm1" | "psd1" => "text/x-powershell",
+        "bat" | "cmd" => "text/x-batch",
+        "rst" => "text/x-rst",
+        "adoc" | "asciidoc" => "text/x-asciidoc",
+        "tex" => "text/x-tex",
+        "diff" | "patch" => "text/x-diff",
+        "vtt" => "text/vtt",
+        "asm" | "s" => "text/x-assembly",
+        "groovy" | "gradle" => "text/x-groovy",
+
         "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "gzip" | "tgz" => "application/gzip",
+        "bz2" => "application/x-bzip2",
+        "xz" => "application/x-xz",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
         _ => "application/octet-stream",
     }
     .to_string()
+}
+
+/// Stored MIME if usable; otherwise infer it from the file name. Legacy rows
+/// written before the MIME table grew still carry `application/octet-stream`.
+pub fn resolved_mime(name: &str, mime: &str) -> String {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() || base == "application/octet-stream" {
+        upload_mime(name)
+    } else {
+        base
+    }
+}
+
+/// Browser-native or frontend-rendered preview category. Unknown formats,
+/// legacy Office binaries and downloads fall through to `None`.
+pub fn preview_kind(name: &str, mime: &str) -> Option<PreviewKind> {
+    match extension_of(name).as_str() {
+        "docx" => return Some(PreviewKind::Docx),
+        "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" | "csv" | "tsv" => {
+            return Some(PreviewKind::Spreadsheet);
+        }
+        _ => {}
+    }
+    let mime = resolved_mime(name, mime);
+    match mime.as_str() {
+        "image/png"
+        | "image/jpeg"
+        | "image/gif"
+        | "image/webp"
+        | "image/avif"
+        | "image/bmp"
+        | "image/x-icon"
+        | "image/vnd.microsoft.icon"
+        | "image/svg+xml" => Some(PreviewKind::Image),
+        "audio/mpeg" | "audio/mp3" | "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/ogg"
+        | "audio/mp4" | "audio/x-m4a" | "audio/aac" | "audio/flac" | "audio/webm" => {
+            Some(PreviewKind::Audio)
+        }
+        "video/mp4" | "video/x-m4v" | "video/webm" | "video/ogg" => Some(PreviewKind::Video),
+        "application/pdf" => Some(PreviewKind::Pdf),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+            Some(PreviewKind::Docx)
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.ms-excel.sheet.macroEnabled.12"
+        | "application/vnd.ms-excel.sheet.binary.macroEnabled.12"
+        | "application/vnd.ms-excel"
+        | "application/vnd.oasis.opendocument.spreadsheet"
+        | "text/csv"
+        | "text/tab-separated-values" => Some(PreviewKind::Spreadsheet),
+        "application/json"
+        | "application/xml"
+        | "application/x-ndjson"
+        | "application/yaml"
+        | "application/x-yaml"
+        | "application/toml"
+        | "application/javascript"
+        | "application/x-javascript"
+        | "application/typescript"
+        | "application/graphql" => Some(PreviewKind::Text),
+        _ if mime.starts_with("text/") => Some(PreviewKind::Text),
+        _ => None,
+    }
 }
 
 fn normalize_mime(raw: Option<&str>) -> Option<String> {
@@ -615,8 +806,13 @@ fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Only these raster types go through the image decode/normalize path. Other
+/// `image/*` files (SVG, AVIF, ...) stay byte-for-byte attachments.
 fn is_image_mime(mime: &str) -> bool {
-    mime.starts_with("image/")
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
 }
 
 /// How image bytes are handled when persisting an upload.
@@ -703,10 +899,14 @@ fn store_upload_with(
         }
     } else {
         write_file_private(&data_path, data)?;
+        let mime = match hint {
+            Some(hint) if hint != "application/octet-stream" => hint,
+            _ => inferred,
+        };
         StoredFile {
             id: id.clone(),
             name,
-            mime: hint.unwrap_or(inferred),
+            mime,
             size: data.len() as u64,
             kind: "file".to_string(),
             width: None,
@@ -1185,6 +1385,69 @@ mod tests {
         assert!(load_upload(&paths, "s", "../escape").is_err());
         assert!(load_upload(&paths, "../escape", &file.id).is_err());
         assert!(store_upload(&paths, "../escape", "x.txt", Some("text/plain"), b"x").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn browser_preview_classification_and_mime_fallbacks() {
+        assert_eq!(upload_mime("song.MP3"), "audio/mpeg");
+        assert_eq!(upload_mime("clip.mp4"), "video/mp4");
+        assert_eq!(upload_mime("notes.md"), "text/markdown");
+        assert_eq!(upload_mime("data.json"), "application/json");
+        assert_eq!(upload_mime("Dockerfile"), "text/plain");
+        assert_eq!(
+            resolved_mime("song.mp3", "application/octet-stream"),
+            "audio/mpeg"
+        );
+        assert_eq!(
+            preview_kind("song.mp3", "application/octet-stream"),
+            Some(PreviewKind::Audio)
+        );
+        assert_eq!(
+            preview_kind("clip.mp4", "application/octet-stream"),
+            Some(PreviewKind::Video)
+        );
+        assert_eq!(
+            preview_kind("report.pdf", "application/pdf"),
+            Some(PreviewKind::Pdf)
+        );
+        assert_eq!(
+            preview_kind("report.docx", "application/octet-stream"),
+            Some(PreviewKind::Docx)
+        );
+        assert_eq!(
+            preview_kind("sheet.csv", "text/plain"),
+            Some(PreviewKind::Spreadsheet)
+        );
+        assert_eq!(
+            preview_kind("data.json", "application/json"),
+            Some(PreviewKind::Text)
+        );
+        assert_eq!(
+            preview_kind("page.html", "text/html"),
+            Some(PreviewKind::Text)
+        );
+        assert_eq!(preview_kind("archive.zip", "application/zip"), None);
+        assert_eq!(
+            preview_kind(
+                "slides.pptx",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            ),
+            None
+        );
+        assert_eq!(preview_kind("legacy.doc", "application/msword"), None);
+
+        let dir =
+            std::env::temp_dir().join(format!("pish-preview-mime-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        let source = dir.join("voice.mp3");
+        std::fs::write(&source, b"ID3-test").unwrap();
+        let sent = store_sent_file(&paths, "s", &source).unwrap();
+        assert_eq!(sent.mime, "audio/mpeg");
+        assert_eq!(sent.kind, "file");
+        let (_, data) = load_upload(&paths, "s", &sent.id).unwrap();
+        assert_eq!(data, b"ID3-test");
         let _ = std::fs::remove_dir_all(dir);
     }
 

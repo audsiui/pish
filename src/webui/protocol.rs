@@ -34,6 +34,18 @@ pub enum AttachmentKind {
     File,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentPreviewKind {
+    Image,
+    Audio,
+    Video,
+    Text,
+    Pdf,
+    Docx,
+    Spreadsheet,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentInfo {
@@ -47,6 +59,9 @@ pub struct AttachmentInfo {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Inline preview category; absent when the file should be downloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_kind: Option<AttachmentPreviewKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

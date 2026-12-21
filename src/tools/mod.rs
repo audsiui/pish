@@ -242,7 +242,7 @@ fn all_definitions() -> Vec<ChatCompletionTool> {
         ),
         tool(
             "send_file",
-            "Send a file to the current chat as a downloadable attachment. Supported only on Telegram and WebUI turns; errors on missing origin or Telegram without a sender. path is absolute or workspace-relative and must be an existing regular file (Telegram max 50 MiB). WebUI returns {ok, sent, name, size, mime}; Telegram returns the delivery result.",
+            "Send a file to the current chat as an attachment. Supported only on Telegram and WebUI turns; errors on missing origin or Telegram without a sender. path is absolute or workspace-relative and must be an existing regular file (Telegram max 50 MiB). WebUI previews browser-viewable formats (images, audio, video, text/code, PDF, DOCX, spreadsheets) inline and downloads unsupported formats; returns {ok, sent, name, size, mime}. Telegram returns the delivery result.",
             schema::<SendFileArgs>(),
         ),
         tool(

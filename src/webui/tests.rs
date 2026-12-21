@@ -20,9 +20,9 @@ use crate::webui::auth::{self, AuthState};
 use crate::webui::gateway;
 use crate::webui::hub::WebuiHub;
 use crate::webui::protocol::{
-    AssistantPart, AssistantState, AttachmentInfo, AttachmentKind, ChatMessage, ClarifyReason,
-    ClarifyState, ContextUsageSource, ConversationEvent, ConversationMeta, NoticeTone, ToolStatus,
-    UserMessage, UserRole,
+    AssistantPart, AssistantState, AttachmentInfo, AttachmentKind, AttachmentPreviewKind,
+    ChatMessage, ClarifyReason, ClarifyState, ContextUsageSource, ConversationEvent,
+    ConversationMeta, NoticeTone, ToolStatus, UserMessage, UserRole,
 };
 use crate::webui::view;
 
@@ -191,6 +191,7 @@ async fn hub_tracks_replay_window_and_live_parts() {
                 url: "/api/conversations/conv-1/attachments/f1".to_string(),
                 width: None,
                 height: None,
+                preview_kind: Some(AttachmentPreviewKind::Text),
             },
         },
     )
@@ -529,6 +530,7 @@ async fn hub_keeps_tool_attachments_on_live_tool_part() {
         url: format!("/api/conversations/{id}/images/{}", "b".repeat(64)),
         width: Some(8),
         height: Some(8),
+        preview_kind: Some(AttachmentPreviewKind::Image),
     };
     let output = ToolOutput {
         text: "image metadata".to_string(),
@@ -1177,6 +1179,10 @@ fn history_renders_file_attachments_without_exposing_local_paths() {
     };
     assert_eq!(first.attachments.len(), 1);
     assert_eq!(first.attachments[0].kind, AttachmentKind::File);
+    assert_eq!(
+        first.attachments[0].preview_kind,
+        Some(AttachmentPreviewKind::Text)
+    );
     assert_eq!(
         first.attachments[0].url,
         "/api/conversations/s/attachments/file-1"
@@ -3113,6 +3119,155 @@ async fn webui_gateway_notifications_list_and_mark_read() {
         1
     );
 
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_attachment_preview_headers_and_ranges() {
+    let dir = temp_webui_dir("preview-headers");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "system".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let auth = Arc::new(AuthState::new("token".to_string()));
+    let cookie = auth.create_session();
+    let server = super::ServerState {
+        app: state.clone(),
+        auth,
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("{}={cookie}", auth::SESSION_COOKIE)).unwrap(),
+    );
+
+    let text = crate::attachments::store_upload(
+        &state.paths,
+        &session.id,
+        "notes.json",
+        Some("application/json"),
+        br#"{"ok":true}"#,
+    )
+    .unwrap();
+    let response = super::download_attachment(
+        State(server.clone()),
+        Path((session.id.clone(), text.id.clone())),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("inline;")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(header::ACCEPT_RANGES)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "bytes"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], br#"{"ok":true}"#);
+
+    let archive = crate::attachments::store_upload(
+        &state.paths,
+        &session.id,
+        "bundle.zip",
+        Some("application/zip"),
+        b"PK-test",
+    )
+    .unwrap();
+    let response = super::download_attachment(
+        State(server.clone()),
+        Path((session.id.clone(), archive.id.clone())),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+
+    let audio = crate::attachments::store_upload(
+        &state.paths,
+        &session.id,
+        "clip.mp3",
+        Some("application/octet-stream"),
+        b"0123456789",
+    )
+    .unwrap();
+    assert_eq!(audio.mime, "audio/mpeg");
+    let mut range_headers = headers.clone();
+    range_headers.insert(header::RANGE, HeaderValue::from_static("bytes=2-5"));
+    let response = super::download_attachment(
+        State(server.clone()),
+        Path((session.id.clone(), audio.id.clone())),
+        range_headers,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "bytes 2-5/10"
+    );
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("inline;")
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"2345");
+
+    let mut bad_range_headers = headers;
+    bad_range_headers.insert(header::RANGE, HeaderValue::from_static("bytes=50-"));
+    let response = super::download_attachment(
+        State(server),
+        Path((session.id.clone(), audio.id.clone())),
+        bad_range_headers,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    drop(session);
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }

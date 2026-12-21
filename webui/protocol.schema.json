@@ -923,6 +923,17 @@
         "name": {
           "type": "string"
         },
+        "previewKind": {
+          "description": "Inline preview category; absent when the file should be downloaded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttachmentPreviewKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "size": {
           "type": "integer",
           "format": "uint64",
@@ -954,6 +965,18 @@
       "enum": [
         "image",
         "file"
+      ]
+    },
+    "AttachmentPreviewKind": {
+      "type": "string",
+      "enum": [
+        "image",
+        "audio",
+        "video",
+        "text",
+        "pdf",
+        "docx",
+        "spreadsheet"
       ]
     },
     "BackgroundProcessInfo": {

@@ -11,6 +11,7 @@ export type {
   AssistantPart,
   AttachmentInfo,
   AttachmentKind,
+  AttachmentPreviewKind,
   BackgroundProcessInfo,
   ChatMessage,
   ClarifyChoiceInfo,

@@ -48,6 +48,7 @@ export type AssistantPart =
       total: number;
     };
 export type AttachmentKind = "image" | "file";
+export type AttachmentPreviewKind = "image" | "audio" | "video" | "text" | "pdf" | "docx" | "spreadsheet";
 export type ToolStatus = "running" | "ok" | "error";
 export type NoticeTone = "info" | "warn" | "error";
 export type ClarifyReason = "answered" | "skipped" | "cancelled" | "timed_out";
@@ -343,6 +344,10 @@ export interface AttachmentInfo {
   kind: AttachmentKind;
   mime: string;
   name: string;
+  /**
+   * Inline preview category; absent when the file should be downloaded.
+   */
+  previewKind?: AttachmentPreviewKind | null;
   size: number;
   url: string;
   width?: number | null;
