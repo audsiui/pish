@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 
-pub const MAX_OUTPUT: usize = 100_000;
+pub const MAX_OUTPUT: usize = 30_000;
 const HEAD_RATIO: f64 = 0.4;
 const SPILL_CAP: usize = 5_000_000;
 const SPILL_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
