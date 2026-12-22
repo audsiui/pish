@@ -30,6 +30,7 @@ import {
   PaperClipOutlined,
   QuestionCircleOutlined,
   ReadOutlined,
+  ReloadOutlined,
   SearchOutlined,
   SyncOutlined,
   ThunderboltOutlined,
@@ -706,9 +707,11 @@ const UsageFooter = memo(function UsageFooter({ message }: { message: AssistantM
 export const AssistantTurn = memo(function AssistantTurn({
   message,
   onClarifyAnswer,
+  onRetry,
 }: {
   message: AssistantMessage;
   onClarifyAnswer: (clarifyId: string, values: string[]) => Promise<void>;
+  onRetry?: () => void;
 }) {
   return (
     <Flex vertical gap={8} className={`ai-turn ai-state-${message.state}`}>
@@ -760,6 +763,16 @@ export const AssistantTurn = memo(function AssistantTurn({
       )}
       <AttachmentGrid attachments={message.attachments} />
       <UsageFooter message={message} />
+      {onRetry && (message.state === 'failed' || message.state === 'interrupted') && (
+        <Flex align="center" gap={8} wrap className="ai-recovery-actions">
+          <Button size="small" icon={<ReloadOutlined />} onClick={onRetry}>
+            重试
+          </Button>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            撤回上一条提问并重新发送
+          </Typography.Text>
+        </Flex>
+      )}
     </Flex>
   );
 });

@@ -498,4 +498,53 @@ impl Store {
         tx.commit().await?;
         Ok(())
     }
+
+    /// Remove every active row from `from_seq` onward from the prompt while
+    /// keeping it for search/audit (`archived = 1`), like a compaction archive.
+    /// Returns the archived row ids so a failed re-send can restore them.
+    pub async fn archive_active_messages_from(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+    ) -> Result<Vec<String>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM messages
+             WHERE session_id = ? AND archived = 0 AND seq >= ?
+             ORDER BY seq ASC, id ASC",
+        )
+        .bind(session_id)
+        .bind(from_seq)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !ids.is_empty() {
+            sqlx::query(
+                "UPDATE messages SET archived = 1
+                 WHERE session_id = ? AND archived = 0 AND seq >= ?",
+            )
+            .bind(session_id)
+            .bind(from_seq)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(ids)
+    }
+
+    /// Undo [`Store::archive_active_messages_from`] when a follow-up send was
+    /// refused before any turn row was written.
+    pub async fn restore_archived_messages(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for id in ids {
+            sqlx::query("UPDATE messages SET archived = 0 WHERE id = ? AND archived = 1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
 }

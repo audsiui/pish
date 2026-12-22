@@ -783,6 +783,474 @@ fn history_messages_strip_partial_markers() {
     ));
 }
 
+#[test]
+fn history_renders_failed_turn_boundary_as_failed_notice() {
+    let user = MessageRow {
+        id: "u1".to_string(),
+        role: "user".to_string(),
+        content: "please answer".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        ..Default::default()
+    };
+    let failed = MessageRow {
+        id: "a1".to_string(),
+        role: "assistant".to_string(),
+        content: "[Previous turn ended before a reply was produced.]".to_string(),
+        finish_reason: Some("failed_turn".to_string()),
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+        ..Default::default()
+    };
+    let messages = view::history_messages(&[Arc::new(user), Arc::new(failed)]);
+    let ChatMessage::Assistant(turn) = &messages[1] else {
+        panic!("expected assistant message");
+    };
+    assert_eq!(turn.state, AssistantState::Failed);
+    assert!(
+        !turn
+            .parts
+            .iter()
+            .any(|part| matches!(part, AssistantPart::Text { .. })),
+        "internal boundary placeholder must stay hidden: {:?}",
+        turn.parts
+    );
+    assert!(matches!(
+        turn.parts.as_slice(),
+        [AssistantPart::Notice { tone: NoticeTone::Error, text }]
+            if text.contains("重试") && text.contains("撤回")
+    ));
+}
+
+#[tokio::test]
+async fn webui_conversation_rewind_archives_tail_and_returns_editor_payload() {
+    let dir = temp_webui_dir("rewind");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let store = state.sessions.store();
+    let first = session.push_message(store, "user", "first").await.unwrap();
+    session
+        .push_message(store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let second = session.push_message(store, "user", "second").await.unwrap();
+    session
+        .push_message_meta(
+            store,
+            "assistant",
+            "[Previous turn ended before a reply was produced.]",
+            None,
+            None,
+            None,
+            MessageMeta {
+                finish_reason: Some("failed_turn".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut conn = gateway::ConnState::default();
+    // A busy session refuses the rewind before touching any history.
+    let (events, _rx) = crate::turn::turn_events();
+    assert!(matches!(
+        session
+            .begin_or_enqueue(
+                crate::session::QueuedPrompt {
+                    admission_id: uuid::Uuid::new_v4().to_string(),
+                    turn_id: uuid::Uuid::new_v4().to_string(),
+                    input: crate::turn::TurnInput::text("blocker"),
+                    kind: crate::session::PromptKind::User,
+                    created_at: crate::store::now(),
+                    cancel: CancellationToken::new(),
+                    events,
+                    from_steer: false,
+                },
+                crate::session::QueuePlacement::Back,
+                8,
+            )
+            .unwrap(),
+        crate::session::StartOutcome::Started(_)
+    ));
+    let busy = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.rewind",
+        serde_json::json!({"id": session.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(busy.code, "invalid_state");
+    assert!(busy.message.contains("运行"), "{}", busy.message);
+    assert_eq!(session.messages_snapshot().len(), 4);
+    session.finish_turn();
+
+    let before = state.webui.subscribe_cursor(&session.id, None, None).0;
+    let rewound = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.rewind",
+        serde_json::json!({"id": session.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rewound["editorText"], "second");
+    assert_eq!(rewound["archivedMessages"], 2);
+    assert_eq!(session.messages_snapshot().len(), 2);
+    assert_eq!(store.load_messages(&session.id).await.unwrap().len(), 2);
+    // Archived rows stay in the database for search/audit.
+    assert!(
+        store
+            .load_message(&session.id, &second.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let (latest, replay, gap) =
+        state
+            .webui
+            .subscribe_cursor(&session.id, Some(before), Some(state.webui.epoch()));
+    assert!(!gap);
+    assert_eq!(latest, before + 1);
+    match &replay.last().expect("snapshot event").event {
+        ConversationEvent::Snapshot { conversation } => {
+            assert_eq!(conversation.messages.len(), 2);
+        }
+        other => panic!("expected snapshot event, got {other:?}"),
+    }
+
+    // Rewinding an explicit older user message cuts everything from that row on.
+    let older = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.rewind",
+        serde_json::json!({"id": session.id, "messageId": first.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(older["editorText"], "first");
+    assert_eq!(older["archivedMessages"], 2);
+    assert!(session.messages_snapshot().is_empty());
+    let empty = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.retry",
+        serde_json::json!({"id": session.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(empty.code, "invalid_state");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_conversation_rewind_uses_user_offset_for_live_messages() {
+    let dir = temp_webui_dir("rewind-offset");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let store = state.sessions.store();
+    session.push_message(store, "user", "first").await.unwrap();
+    session
+        .push_message(store, "assistant", "first answer")
+        .await
+        .unwrap();
+    session.push_message(store, "user", "second").await.unwrap();
+    session
+        .push_message(store, "assistant", "second answer")
+        .await
+        .unwrap();
+    let mut conn = gateway::ConnState::default();
+    // Live bubbles carry temporary ids; the client targets them by offset
+    // counting user turns back from the newest.
+    let rewound = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.rewind",
+        serde_json::json!({"id": session.id, "userOffset": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rewound["editorText"], "first");
+    assert_eq!(rewound["archivedMessages"], 4);
+    assert!(session.messages_snapshot().is_empty());
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_conversation_retry_refuses_notice_turn_instead_of_rewinding_previous_prompt() {
+    let dir = temp_webui_dir("retry-notice");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let store = state.sessions.store();
+    session
+        .push_message(store, "user", "real question")
+        .await
+        .unwrap();
+    session
+        .push_message(store, "assistant", "real answer")
+        .await
+        .unwrap();
+    session
+        .push_message_meta(
+            store,
+            "user",
+            "background notice",
+            None,
+            None,
+            None,
+            MessageMeta {
+                finish_reason: Some("notice".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .push_message_meta(
+            store,
+            "assistant",
+            "[Previous turn ended before a reply was produced.]",
+            None,
+            None,
+            None,
+            MessageMeta {
+                finish_reason: Some("failed_turn".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    let mut conn = gateway::ConnState::default();
+    for method in ["conversation.retry", "conversation.rewind"] {
+        let error = gateway::handle_request(
+            &state,
+            &mut conn,
+            method,
+            serde_json::json!({"id": session.id}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_state", "{method}: {}", error.message);
+        assert!(
+            error.message.contains("后台通知"),
+            "{method}: {}",
+            error.message
+        );
+    }
+    let after: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    assert_eq!(after, before, "refused retry must keep the transcript");
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_conversation_retry_does_not_rewind_on_replayed_submission_id() {
+    let dir = temp_webui_dir("retry-replay");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let store = state.sessions.store();
+    session.push_message(store, "user", "first").await.unwrap();
+    session
+        .push_message(store, "assistant", "first answer")
+        .await
+        .unwrap();
+    session.push_message(store, "user", "second").await.unwrap();
+    session
+        .push_message_meta(
+            store,
+            "assistant",
+            "[Previous turn ended before a reply was produced.]",
+            None,
+            None,
+            None,
+            MessageMeta {
+                finish_reason: Some("failed_turn".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let admission_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &admission_id,
+            session_id: &session.id,
+            submission_id: "retry-replay-1",
+            text: "second",
+            origin: Some("webui:test"),
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&admission_id, "turn-replay-1")
+        .await
+        .unwrap();
+    store
+        .finish_admission(
+            &admission_id,
+            crate::store::AdmissionStatus::Completed,
+            "completed",
+            None,
+        )
+        .await
+        .unwrap();
+    let before: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    let mut conn = gateway::ConnState::default();
+    let replayed = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.retry",
+        serde_json::json!({
+            "id": session.id,
+            "submissionId": "retry-replay-1",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replayed["admissionId"], admission_id);
+    assert_eq!(replayed["turnId"], "turn-replay-1");
+    assert_eq!(replayed["queued"], false);
+    let after: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    assert_eq!(after, before, "replayed retry must not archive history");
+    assert_eq!(store.load_messages(&session.id).await.unwrap().len(), 4);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_conversation_retry_rewinds_and_resends_latest_prompt() {
+    use crate::turn_loop::test_support::{spawn, stop_stream, text_stream};
+    let dir = temp_webui_dir("retry");
+    let server = spawn(vec![stop_stream(&text_stream("fresh reply"))]).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{}/v1", server.port);
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let store = state.sessions.store();
+    session.push_message(store, "user", "first").await.unwrap();
+    session
+        .push_message(store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let second = session.push_message(store, "user", "second").await.unwrap();
+    session
+        .push_message_meta(
+            store,
+            "assistant",
+            "[Previous turn ended before a reply was produced.]",
+            None,
+            None,
+            None,
+            MessageMeta {
+                finish_reason: Some("failed_turn".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut conn = gateway::ConnState::default();
+    let started = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.retry",
+        serde_json::json!({"id": session.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["queued"], false, "{started}");
+    assert_eq!(started["steered"], false, "{started}");
+    assert!(
+        started["admissionId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let rows = store.load_messages(&session.id).await.unwrap();
+        let done = rows
+            .iter()
+            .any(|row| row.role == "assistant" && row.content.contains("fresh reply"));
+        if done && !session.is_busy() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("retried turn did not finish: {rows:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let rows = store.load_messages(&session.id).await.unwrap();
+    let contents: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.role.as_str(), row.content.as_str()))
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            ("user", "first"),
+            ("assistant", "first answer"),
+            ("user", "second"),
+            ("assistant", "fresh reply"),
+        ]
+    );
+    // The old failed turn is archived, not deleted.
+    assert!(
+        store
+            .load_message(&session.id, &second.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn channel_queries_are_isolated() {
     let dir = std::env::temp_dir().join(format!("pish-webui-channels-{}", uuid::Uuid::new_v4()));
@@ -1330,6 +1798,16 @@ async fn test_webui_state(
     Arc<AppState>,
     tokio::sync::mpsc::UnboundedReceiver<CronTrigger>,
 ) {
+    test_webui_state_with(dir, |_| {}).await
+}
+
+async fn test_webui_state_with(
+    dir: &std::path::Path,
+    tweak: impl FnOnce(&mut Config),
+) -> (
+    Arc<AppState>,
+    tokio::sync::mpsc::UnboundedReceiver<CronTrigger>,
+) {
     let paths = PishPaths {
         home: dir.to_path_buf(),
         config: dir.join("config.json"),
@@ -1344,7 +1822,7 @@ async fn test_webui_state(
     paths.ensure().unwrap();
     let workspace = dir.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
-    let config = Config {
+    let mut config = Config {
         api_base: "http://127.0.0.1:1/v1".to_string(),
         api_key: "k".to_string(),
         model: "m".to_string(),
@@ -1358,6 +1836,7 @@ async fn test_webui_state(
         cron: CronConfig::default(),
         ..Config::default()
     };
+    tweak(&mut config);
     let store = Store::open(&paths).await.unwrap();
     let (cron, trigger_rx) = CronService::new(&paths, &config).await.unwrap();
     let state = Arc::new(AppState {

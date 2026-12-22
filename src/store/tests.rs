@@ -51,6 +51,67 @@ async fn load_messages_latest_returns_tail_oldest_first() {
 }
 
 #[tokio::test]
+async fn archive_active_messages_from_soft_deletes_tail_and_restores() {
+    let dir = std::env::temp_dir().join(format!("pish-store-archive-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session_with_kind_channel("s1", "Archive", "mock", "system", "user", "webui")
+        .await
+        .unwrap();
+    for index in 1..=4 {
+        store
+            .insert_message(
+                &format!("m{index}"),
+                "s1",
+                NewMessage {
+                    role: if index % 2 == 0 { "assistant" } else { "user" },
+                    content: &format!("message {index}"),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let archived = store.archive_active_messages_from("s1", 3).await.unwrap();
+    assert_eq!(archived, vec!["m3".to_string(), "m4".to_string()]);
+    let active = store.load_messages("s1").await.unwrap();
+    assert_eq!(
+        active.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        vec!["m1", "m2"]
+    );
+    // Archived rows stay reachable for search/audit.
+    assert!(store.load_message("s1", "m3").await.unwrap().is_some());
+    // New rows keep advancing past archived sequences instead of colliding.
+    let inserted = store
+        .insert_message(
+            "m5",
+            "s1",
+            NewMessage {
+                role: "user",
+                content: "message 5",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted.seq, 5);
+    store.restore_archived_messages(&archived).await.unwrap();
+    let restored = store.load_messages("s1").await.unwrap();
+    assert_eq!(
+        restored
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1", "m2", "m3", "m4", "m5"]
+    );
+}
+
+#[tokio::test]
 async fn synthetic_view_image_rows_are_hidden_from_previews_and_visibility() {
     let dir = std::env::temp_dir().join(format!("pish-store-synthetic-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

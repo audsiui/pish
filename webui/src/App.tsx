@@ -60,6 +60,7 @@ import {
   SettingOutlined,
   StopOutlined,
   SyncOutlined,
+  UndoOutlined,
 } from '@ant-design/icons';
 import zhCN from 'antd/locale/zh_CN';
 import zhCNX from '@ant-design/x/locale/zh_CN';
@@ -148,6 +149,9 @@ interface ChatBubblesProps {
   messages: ChatMessage[];
   bubbleRole: NonNullable<BubbleListProps['role']>;
   onClarifyAnswer: (clarifyId: string, values: string[]) => Promise<void>;
+  canMutate: boolean;
+  onRewind: (userOffset: number) => void;
+  onRetry: () => void;
   hasMore: boolean;
   loadingHistory: boolean;
   onLoadOlder: () => void;
@@ -155,7 +159,15 @@ interface ChatBubblesProps {
 
 const bubbleItemCache = new WeakMap<
   ChatMessage,
-  { onClarifyAnswer: ChatBubblesProps['onClarifyAnswer']; item: BubbleItemType }
+  {
+    onClarifyAnswer: ChatBubblesProps['onClarifyAnswer'];
+    onRewind: ChatBubblesProps['onRewind'];
+    onRetry: ChatBubblesProps['onRetry'];
+    canMutate: boolean;
+    userOffsetSignature: string;
+    retryAssistantId: string | null;
+    item: BubbleItemType;
+  }
 >();
 
 function lastMessageSignature(messages: ChatMessage[]): string {
@@ -183,6 +195,9 @@ const ChatBubbles = memo(function ChatBubbles({
   messages,
   bubbleRole,
   onClarifyAnswer,
+  canMutate,
+  onRewind,
+  onRetry,
   hasMore,
   loadingHistory,
   onLoadOlder,
@@ -265,14 +280,62 @@ const ChatBubbles = memo(function ChatBubbles({
     });
   };
 
+  const userOffsetById = useMemo(() => {
+    const offsets = new Map<string, number>();
+    let userCount = 0;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message.role !== 'user') continue;
+      offsets.set(message.id, userCount);
+      userCount += 1;
+    }
+    return offsets;
+  }, [messages]);
+  const userOffsetSignature = useMemo(
+    () =>
+      messages
+        .filter((message) => message.role === 'user')
+        .map((message) => `${message.id}:${userOffsetById.get(message.id) ?? 0}`)
+        .join('|'),
+    [messages, userOffsetById],
+  );
+  let retryAssistantId: string | null = null;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.role === 'system') continue;
+    if (message.role === 'assistant') {
+      if (message.state === 'failed' || message.state === 'interrupted') {
+        // Only offer retry when this assistant bubble answers a real user
+        // message (not a background-notice system bubble).
+        let previous = index - 1;
+        while (previous >= 0 && messages[previous].role === 'system') previous -= 1;
+        if (previous >= 0 && messages[previous].role === 'user') {
+          retryAssistantId = message.id;
+        }
+      }
+      break;
+    }
+    break;
+  }
+
   const items = useMemo<BubbleItemType[]>(() => {
     const messageItems = messages.map((item) => {
       const cached = bubbleItemCache.get(item);
-      if (cached && cached.onClarifyAnswer === onClarifyAnswer) {
+      if (
+        cached &&
+        cached.onClarifyAnswer === onClarifyAnswer &&
+        cached.onRewind === onRewind &&
+        cached.onRetry === onRetry &&
+        cached.canMutate === canMutate &&
+        cached.userOffsetSignature === userOffsetSignature &&
+        cached.retryAssistantId === retryAssistantId
+      ) {
         return cached.item;
       }
       let bubble: BubbleItemType;
       if (item.role === 'user') {
+        const isLatestUser = (userOffsetById.get(item.id) ?? 0) === 0;
+        const userOffset = userOffsetById.get(item.id) ?? 0;
         bubble = {
           key: item.id,
           role: 'user',
@@ -290,6 +353,28 @@ const ChatBubbles = memo(function ChatBubbles({
                 {item.text}
               </Typography.Text>
               <AttachmentGrid attachments={item.attachments} compact />
+              {canMutate && (
+                <Flex align="center" gap={2} justify="flex-end" className="user-message-actions">
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<UndoOutlined />}
+                    onClick={() => onRewind(userOffset)}
+                  >
+                    撤回
+                  </Button>
+                  {isLatestUser && (
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<ReloadOutlined />}
+                      onClick={onRetry}
+                    >
+                      重发
+                    </Button>
+                  )}
+                </Flex>
+              )}
             </Flex>
           ),
         };
@@ -309,12 +394,24 @@ const ChatBubbles = memo(function ChatBubbles({
           role: 'ai',
           content: (
             <div className="assistant-message-content" data-message-id={item.id}>
-              <AssistantTurn message={item} onClarifyAnswer={onClarifyAnswer} />
+              <AssistantTurn
+                message={item}
+                onClarifyAnswer={onClarifyAnswer}
+                onRetry={canMutate && item.id === retryAssistantId ? onRetry : undefined}
+              />
             </div>
           ),
         };
       }
-      bubbleItemCache.set(item, { onClarifyAnswer, item: bubble });
+      bubbleItemCache.set(item, {
+        onClarifyAnswer,
+        onRewind,
+        onRetry,
+        canMutate,
+        userOffsetSignature,
+        retryAssistantId,
+        item: bubble,
+      });
       return bubble;
     });
     if (!hasMore) return messageItems;
@@ -337,7 +434,19 @@ const ChatBubbles = memo(function ChatBubbles({
       ),
     };
     return [historyItem, ...messageItems];
-  }, [messages, onClarifyAnswer, hasMore, loadingHistory, onLoadOlder]);
+  }, [
+    messages,
+    onClarifyAnswer,
+    canMutate,
+    onRewind,
+    onRetry,
+    userOffsetById,
+    userOffsetSignature,
+    retryAssistantId,
+    hasMore,
+    loadingHistory,
+    onLoadOlder,
+  ]);
   return (
     <div className="chat-bubbles-shell" ref={shellRef}>
       <Bubble.List
@@ -510,6 +619,8 @@ interface ComposerInputProps {
   hasStagedAttachments: boolean;
   uploading: number;
   steerDefault: boolean;
+  prefill: { text: string; seq: number } | null;
+  onPrefillConsumed: () => void;
   onSteerDefaultChange: (steer: boolean) => void;
   onSend: (
     raw: string,
@@ -548,6 +659,8 @@ const ComposerInput = memo(function ComposerInput({
   hasStagedAttachments,
   uploading,
   steerDefault,
+  prefill,
+  onPrefillConsumed,
   onSteerDefaultChange,
   onSend,
   onFiles,
@@ -556,6 +669,23 @@ const ComposerInput = memo(function ComposerInput({
     conversationId ? getDraft(conversationId) : '',
   );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (!prefill) return;
+    // The recalled prompt is an external draft replacement (rewind); the
+    // composer must adopt it even though it was not typed in this component.
+    // eslint-disable-next-line react/set-state-in-effect
+    setInput(prefill.text);
+    if (conversationId) setDraft(conversationId, prefill.text);
+    onPrefillConsumed();
+    window.requestAnimationFrame(() => {
+      const inputElement = document.querySelector<HTMLTextAreaElement>(
+        '.pish-sender textarea',
+      );
+      if (!inputElement) return;
+      inputElement.focus();
+      inputElement.setSelectionRange(inputElement.value.length, inputElement.value.length);
+    });
+  }, [prefill, conversationId, onPrefillConsumed]);
 
   const updateInput = (value: string) => {
     setInput(value);
@@ -772,6 +902,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [processesOpen, setProcessesOpen] = useState(false);
   const [selectedProcessId, setSelectedProcessId] = useState<string | null>(null);
   const [stagedAttachments, setStagedAttachments] = useState<AttachmentInfo[]>([]);
+  const [composerPrefill, setComposerPrefill] = useState<{
+    conversationId: string;
+    text: string;
+    seq: number;
+  } | null>(null);
   const [uploading, setUploading] = useState(0);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [discarding, setDiscarding] = useState(false);
@@ -810,6 +945,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   >(notificationBase, applyNotificationRead);
   const activeIdRef = useRef<string | null>(null);
   const focusLoadingRef = useRef(false);
+  const composerPrefillSeqRef = useRef(0);
+  const messageActionBusyRef = useRef(false);
   const detailRunning = Boolean(detail?.running);
   const canAcceptFiles =
     authState === 'ready' &&
@@ -863,6 +1000,76 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     },
     [message],
   );
+  const clearComposerPrefill = useCallback(() => {
+    setComposerPrefill(null);
+  }, []);
+  const handleRewindMessage = useCallback(
+    (userOffset: number) => {
+      const conversationId = activeIdRef.current;
+      if (!conversationId || messageActionBusyRef.current) return;
+      modal.confirm({
+        title: '撤回这条消息？',
+        content:
+          '这条消息以及其后的回复会从当前对话上下文中移除，消息内容会放回输入框供你修改后重新发送。',
+        okText: '撤回并编辑',
+        cancelText: '取消',
+        centered: true,
+        onOk: async () => {
+          if (messageActionBusyRef.current) return;
+          messageActionBusyRef.current = true;
+          try {
+            const result = await backend.rewindConversation(conversationId, {
+              userOffset,
+            });
+            setDraft(conversationId, result.editorText);
+            if (activeIdRef.current !== conversationId) return;
+            setStagedAttachments(result.editorAttachments ?? []);
+            composerPrefillSeqRef.current += 1;
+            setComposerPrefill({
+              conversationId,
+              text: result.editorText,
+              seq: composerPrefillSeqRef.current,
+            });
+            try {
+              const loaded = await backend.getConversation(conversationId);
+              if (activeIdRef.current === conversationId) setDetail(loaded);
+            } catch {
+              // The rewind snapshot event still refreshes the subscribed view.
+            }
+            message.success('已撤回，可在输入框中修改后重新发送');
+          } catch (error) {
+            message.error(errorText(error));
+          } finally {
+            messageActionBusyRef.current = false;
+          }
+        },
+      });
+    },
+    [message, modal],
+  );
+  const handleRetryMessage = useCallback(() => {
+    if (messageActionBusyRef.current) return;
+    const conversationId = activeIdRef.current;
+    if (!conversationId) return;
+    messageActionBusyRef.current = true;
+    void (async () => {
+      try {
+        const result = await backend.retryConversation(conversationId);
+        if (activeIdRef.current !== conversationId) return;
+        if (result.paused) {
+          message.warning('会话队列已暂停：请先点击上方“丢弃未知回合”恢复');
+        } else if (result.queued) {
+          message.info(`已撤回上一条提问并排队（第 ${result.position ?? 1} 位）`);
+        } else {
+          message.success('已撤回上一条提问并重新发送');
+        }
+      } catch (error) {
+        if (activeIdRef.current === conversationId) message.error(errorText(error));
+      } finally {
+        messageActionBusyRef.current = false;
+      }
+    })();
+  }, [message]);
   const loadOlderRef = useRef<() => void>(() => undefined);
   const onLoadOlder = useCallback(() => {
     loadOlderRef.current();
@@ -1622,6 +1829,15 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   if (authState === 'login') {
     return <LoginView onLogin={handleLogin} />;
   }
+
+  const canMutateMessages =
+    view === 'chat' &&
+    detail !== null &&
+    !detail.running &&
+    !detail.paused &&
+    !detail.pendingClarify &&
+    detail.queue.length === 0 &&
+    (detail.steers?.length ?? 0) === 0;
 
   const selectConversation = (id: string) => {
     const apply = () => {
@@ -2614,6 +2830,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     messages={detail.messages}
                     bubbleRole={bubbleRole}
                     onClarifyAnswer={handleClarifyAnswer}
+                    canMutate={canMutateMessages}
+                    onRewind={handleRewindMessage}
+                    onRetry={handleRetryMessage}
                     hasMore={detail.hasMore}
                     loadingHistory={loadingHistory}
                     onLoadOlder={onLoadOlder}
@@ -2908,6 +3127,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 hasStagedAttachments={stagedAttachments.length > 0}
                 uploading={uploading}
                 steerDefault={steerDefault}
+                prefill={
+                  composerPrefill && composerPrefill.conversationId === activeId
+                    ? { text: composerPrefill.text, seq: composerPrefill.seq }
+                    : null
+                }
+                onPrefillConsumed={clearComposerPrefill}
                 onSteerDefaultChange={setSteerDefault}
                 onSend={sendText}
                 onFiles={handleFiles}

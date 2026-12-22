@@ -453,6 +453,8 @@ fn help_lists_refresh_and_steer() {
     assert!(COMMANDS.iter().any(|(n, _)| *n == "refresh"));
     assert!(HELP.contains("/steer"));
     assert!(COMMANDS.iter().any(|(n, _)| *n == "steer"));
+    assert!(HELP.contains("/retry"));
+    assert!(COMMANDS.iter().any(|(n, _)| *n == "retry"));
 }
 
 #[test]

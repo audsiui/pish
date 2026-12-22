@@ -1091,6 +1091,22 @@ textarea::placeholder {
   min-width: 0;
 }
 
+.user-message-actions {
+  margin-top: 2px;
+}
+
+.user-message-actions .ant-btn {
+  height: 24px;
+  padding-inline: 6px;
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 12px;
+}
+
+.user-message-actions .ant-btn:hover {
+  color: #ffffff !important;
+  background: rgba(255, 255, 255, 0.16) !important;
+}
+
 .system-message-content {
   width: 100%;
   min-width: 0;
@@ -2130,6 +2146,10 @@ button.context-meter:focus-visible {
 }
 
 .ai-footer {
+  padding-top: 2px;
+}
+
+.ai-recovery-actions {
   padding-top: 2px;
 }
 

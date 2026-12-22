@@ -58,6 +58,15 @@
     "conversation_meta": {
       "$ref": "#/$defs/ConversationMeta"
     },
+    "conversation_retry": {
+      "$ref": "#/$defs/ConversationRetryParams"
+    },
+    "conversation_rewind": {
+      "$ref": "#/$defs/ConversationRewindParams"
+    },
+    "conversation_rewind_result": {
+      "$ref": "#/$defs/ConversationRewindResult"
+    },
     "conversation_send": {
       "$ref": "#/$defs/ConversationSendParams"
     },
@@ -412,6 +421,9 @@
     "conversation_subscribe_result",
     "conversation_send",
     "conversation_send_result",
+    "conversation_rewind",
+    "conversation_rewind_result",
+    "conversation_retry",
     "conversation_interrupt",
     "clarify_answer",
     "model_set",
@@ -2046,6 +2058,79 @@
       },
       "required": [
         "id"
+      ]
+    },
+    "ConversationRetryParams": {
+      "description": "Rewind the selected user turn and immediately resubmit the same text and\nattachments as a fresh turn.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "submissionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "ConversationRewindParams": {
+      "description": "Rewind the active transcript to just before a user message, returning its\neditable payload. `user_offset` counts rewindable user turns back from the\nnewest (0 = newest) and lets live clients target messages whose bubble still\ncarries a temporary id; `message_id` addresses a persisted row directly.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "userOffset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "ConversationRewindResult": {
+      "type": "object",
+      "properties": {
+        "archivedMessages": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "editorAttachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AttachmentInfo"
+          }
+        },
+        "editorText": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "editorText",
+        "archivedMessages"
       ]
     },
     "ConversationSendParams": {

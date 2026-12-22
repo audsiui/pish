@@ -1091,20 +1091,26 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                         started_at: None,
                     });
                 }
-                let (content, partial) =
-                    if let Some(stripped) = row.content.strip_suffix("\n\n[interrupted]") {
-                        (
-                            stripped,
-                            Some((AssistantState::Interrupted, NoticeTone::Warn, "本轮已中断")),
-                        )
-                    } else if let Some(stripped) = row.content.strip_suffix("\n\n[failed]") {
-                        (
-                            stripped,
-                            Some((AssistantState::Failed, NoticeTone::Error, "本轮处理失败")),
-                        )
+                let (content, partial) = if row.finish_reason.as_deref() == Some("failed_turn") {
+                    let text = if row.content.contains("after tool execution") {
+                        "本轮处理中途失败，部分操作可能已经执行，请先确认结果后再重试"
                     } else {
-                        (row.content.as_str(), None)
+                        "本轮处理失败，可点击重试或撤回提问"
                     };
+                    ("", Some((AssistantState::Failed, NoticeTone::Error, text)))
+                } else if let Some(stripped) = row.content.strip_suffix("\n\n[interrupted]") {
+                    (
+                        stripped,
+                        Some((AssistantState::Interrupted, NoticeTone::Warn, "本轮已中断")),
+                    )
+                } else if let Some(stripped) = row.content.strip_suffix("\n\n[failed]") {
+                    (
+                        stripped,
+                        Some((AssistantState::Failed, NoticeTone::Error, "本轮处理失败")),
+                    )
+                } else {
+                    (row.content.as_str(), None)
+                };
                 if !content.trim().is_empty() {
                     message.parts.push(AssistantPart::Text {
                         text: content.to_string(),

@@ -20,9 +20,11 @@ use crate::attachments::StoredFile;
 use crate::channel::{ChannelKind, ChannelRoute};
 use crate::cron::service::CronTrigger;
 use crate::daemon::{self, AppState};
-use crate::session::{DeliveryMode, InterruptOutcome, PromptKind, QueuePlacement, Session};
-use crate::store::{SearchOptions, SearchSort};
-use crate::turn::{TurnEvent, TurnInput};
+use crate::session::{
+    DeliveryMode, InterruptOutcome, PromptKind, QueuePlacement, Session, retryable_text,
+};
+use crate::store::{MessageRow, SearchOptions, SearchSort};
+use crate::turn::{ImageData, TurnEvent, TurnInput};
 use crate::webui::hub::HubBroadcast;
 use crate::webui::protocol::{
     AssistantActivity, BackgroundProcessInfo, CAP_WS_DELTA_SUBSCRIBE, CAP_WS_GZIP, ClarifyReason,
@@ -30,7 +32,8 @@ use crate::webui::protocol::{
     ConversationDiscardResult, ConversationEvent, ConversationGetResult, ConversationHistoryParams,
     ConversationHistoryResult, ConversationIdParams, ConversationInterruptResult,
     ConversationModelSetParams, ConversationModelSetResult, ConversationReasoningSetParams,
-    ConversationReasoningSetResult, ConversationSendParams, ConversationSendResult,
+    ConversationReasoningSetResult, ConversationRetryParams, ConversationRewindParams,
+    ConversationRewindResult, ConversationSendParams, ConversationSendResult,
     ConversationSubscribeParams, ConversationSubscribeResult, ConversationsCreateResult,
     ConversationsListParams, ConversationsListResult, ConversationsRenameParams,
     ConversationsRenameResult, ConversationsSearchParams, ConversationsSearchResult,
@@ -101,6 +104,8 @@ const METHODS: &[&str] = &[
     "conversation.subscribe",
     "conversation.unsubscribe",
     "conversation.send",
+    "conversation.rewind",
+    "conversation.retry",
     "conversation.interrupt",
     "conversation.clarify.answer",
     "conversation.model.set",
@@ -608,6 +613,8 @@ pub(crate) async fn handle_request(
             to_json(OkResult { ok: true })
         }
         "conversation.send" => send_message(state, params).await,
+        "conversation.rewind" => rewind_conversation(state, params).await,
+        "conversation.retry" => retry_conversation(state, params).await,
         "conversation.interrupt" => interrupt_conversation(state, params).await,
         "conversation.clarify.answer" => clarify_answer(state, params).await,
         "conversation.model.set" => set_model(state, params).await,
@@ -2004,6 +2011,238 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         details: None,
         retryable: Some(true),
     })?;
+    if !outcome.steered {
+        spawn_turn_bridge(state.clone(), session.clone(), text, attachments, false, rx);
+    }
+    if outcome.queued {
+        state
+            .webui
+            .publish_event(
+                &session.id,
+                ConversationEvent::QueueUpdated {
+                    queue: view::queue_items(&session),
+                },
+            )
+            .await;
+        publish_upsert(state, &session).await;
+    } else if outcome.steered {
+        publish_upsert(state, &session).await;
+    }
+    to_json(ConversationSendResult {
+        queued: outcome.queued,
+        steered: outcome.steered,
+        position: outcome.queued.then_some(outcome.position),
+        admission_id: outcome.admission_id,
+        turn_id: outcome.turn_id,
+        paused: outcome.paused,
+    })
+}
+
+async fn publish_conversation_snapshot(state: &AppState, session: &Arc<Session>) {
+    if let Ok(detail) = view::conversation_detail(state, session).await {
+        state
+            .webui
+            .publish_event(
+                &session.id,
+                ConversationEvent::Snapshot {
+                    conversation: Box::new(detail),
+                },
+            )
+            .await;
+    }
+}
+
+fn rewind_error(message: impl Into<String>) -> GatewayError {
+    GatewayError {
+        code: "invalid_state".to_string(),
+        message: message.into(),
+        details: None,
+        retryable: None,
+    }
+}
+
+/// Rebuild the model-facing input for a rewound user row. Uploaded attachments
+/// are refreshed from their sidecars; images come from the replay copy saved by
+/// the original turn, falling back to the upload bytes for legacy rows.
+fn retry_input_from_row(
+    state: &AppState,
+    session: &Session,
+    row: &MessageRow,
+) -> std::result::Result<TurnInput, String> {
+    let files = crate::attachments::parse_stored_files(row.files_json.as_deref());
+    let stored_images_json = row
+        .attachments_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|json| !json.is_empty() && *json != "[]");
+    let mut images = match stored_images_json {
+        Some(json) => {
+            crate::attachments::load_images(&state.paths.attachments, &session.id, Some(json))
+                .map_err(|err| format!("原消息的图片附件无法读取: {err:#}"))?
+        }
+        None => Vec::new(),
+    };
+    let mut attachments = Vec::with_capacity(files.len());
+    for file in files {
+        let stored = match crate::attachments::load_upload_meta(&state.paths, &session.id, &file.id)
+        {
+            Ok(meta) => meta,
+            Err(_) => file,
+        };
+        if stored_images_json.is_none() && stored.is_image() {
+            let (meta, data) =
+                crate::attachments::load_upload(&state.paths, &session.id, &stored.id)
+                    .map_err(|err| format!("原消息的图片附件无法读取: {err:#}"))?;
+            images.push(ImageData {
+                mime: meta.mime.clone(),
+                data,
+            });
+            attachments.push(meta);
+        } else {
+            attachments.push(stored);
+        }
+    }
+    let text = retryable_text(&row.content).to_string();
+    if text.trim().is_empty() && attachments.is_empty() && images.is_empty() {
+        return Err("原消息没有可重发的内容".to_string());
+    }
+    Ok(TurnInput {
+        text,
+        images,
+        attachments,
+        background: false,
+        origin: Some(ChannelRoute::WebUi {
+            session_id: session.id.clone(),
+        }),
+        origin_message_id: None,
+        clarify: true,
+    })
+}
+
+async fn rewind_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationRewindParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    let target = session
+        .rewind_target(params.message_id.as_deref(), params.user_offset)
+        .map_err(rewind_error)?;
+    let archived = session
+        .rewind_to_message(state.sessions.store(), &target)
+        .await
+        .map_err(internal_error)?;
+    log::info!(
+        "WebUI 会话撤回消息: 会话={} 消息={} 归档消息数={}",
+        session.id,
+        target.id,
+        archived.len(),
+    );
+    publish_conversation_snapshot(state, &session).await;
+    publish_upsert(state, &session).await;
+    let editor_attachments = crate::attachments::parse_stored_files(target.files_json.as_deref())
+        .iter()
+        .map(|file| view::attachment_info_from_file(&session.id, file))
+        .collect();
+    to_json(ConversationRewindResult {
+        editor_text: retryable_text(&target.content).to_string(),
+        editor_attachments,
+        archived_messages: archived.len() as u32,
+    })
+}
+
+async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    let params: ConversationRetryParams = parse_params(params)?;
+    let session = require_conversation(state, &params.id).await?;
+    if session.pending_clarify_info().is_some() {
+        return Err(gateway_error(
+            "clarify_pending",
+            "请先回答当前 Clarify 问题",
+        ));
+    }
+    // A replayed retry request (same submission id) must not archive the
+    // current transcript a second time just to hit an existing admission.
+    if let Some(submission_id) = params.submission_id.as_deref()
+        && let Some(existing) = state
+            .sessions
+            .store()
+            .admission_by_submission(&session.id, submission_id)
+            .await
+            .map_err(internal_error)?
+    {
+        if existing.status == "cancelled" {
+            return Err(GatewayError {
+                code: "submission_cancelled".to_string(),
+                message: "这次重试提交已取消，请重新发起重试".to_string(),
+                details: None,
+                retryable: Some(true),
+            });
+        }
+        log::info!(
+            "WebUI 重复重发请求命中已有 admission: 会话={} admission={} 状态={}",
+            session.id,
+            existing.id,
+            existing.status,
+        );
+        return to_json(ConversationSendResult {
+            queued: existing.status == "queued",
+            steered: false,
+            position: None,
+            admission_id: existing.id,
+            turn_id: existing.turn_id.unwrap_or_default(),
+            paused: session.is_queue_paused(),
+        });
+    }
+    let target = session
+        .rewind_target(params.message_id.as_deref(), None)
+        .map_err(rewind_error)?;
+    let input = retry_input_from_row(state, &session, &target).map_err(rewind_error)?;
+    let archived = session
+        .rewind_to_message(state.sessions.store(), &target)
+        .await
+        .map_err(internal_error)?;
+    log::info!(
+        "WebUI 会话撤回并重发: 会话={} 原消息={} 归档消息数={}",
+        session.id,
+        target.id,
+        archived.len(),
+    );
+    publish_conversation_snapshot(state, &session).await;
+    session.set_clarify_available(true);
+    let text = input.text.clone();
+    let attachments = input.attachments.clone();
+    let (events, rx) = crate::turn::turn_events();
+    let cancel = CancellationToken::new();
+    let outcome = match daemon::submit_turn_with_delivery(
+        state.clone(),
+        session.clone(),
+        input,
+        cancel,
+        events,
+        PromptKind::User,
+        QueuePlacement::Back,
+        params.submission_id,
+        DeliveryMode::Queue,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // The resend never reached the queue: put the archived rows back so
+            // a failed retry leaves the transcript exactly as it was.
+            if let Err(restore_err) = session
+                .restore_rewind(state.sessions.store(), &archived)
+                .await
+            {
+                log::error!("重发提交失败后恢复撤回消息失败: {restore_err:#}");
+            }
+            publish_conversation_snapshot(state, &session).await;
+            publish_upsert(state, &session).await;
+            return Err(GatewayError {
+                code: "submit_failed".to_string(),
+                message: error,
+                details: None,
+                retryable: Some(true),
+            });
+        }
+    };
     if !outcome.steered {
         spawn_turn_bridge(state.clone(), session.clone(), text, attachments, false, rx);
     }

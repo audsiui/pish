@@ -27,6 +27,8 @@ pish 是单 daemon + 运维 CLI + Telegram/WebUI 的个人 AI agent。日常对�
 
 插话与排队：回合运行中，WebUI 默认发送插话（输入框旁可切换为排队，`Ctrl/Cmd+Enter` 临时使用另一种方式）；Telegram 用 `/steer <text>` 插话，普通消息仍进入队列。插话不会打断正在进行的模型请求或工具，而是在当前步骤结束后的下一个安全边界生效；子代理结果和后台终端任务完成通知在父会话运行中也会作为插话送入。步数预算用尽时未生效的插话会转为下一回合执行。
 
+错误重试与撤回：模型请求遇到限流、超时、连接失败、5xx，或代理包装成 400/404/422 的 transient 错误时，会自动指数退避重试（最多 5 次尝试；可重试状态会尽量遵守 `Retry-After`，超过 120s 则直接失败交由用户决定；上下文溢出会先压缩再重试；鉴权失败、配额耗尽、参数校验错误不重试）。仍然失败时：WebUI 可点失败气泡的“重试”，或用户消息上的“撤回/重发”；Telegram 用 `/retry` 撤回上一轮提问并重新发送。撤回会把该提问及之后的回复从活动上下文软归档（保留搜索与审计），消息文本和附件放回输入框供修改（Telegram 直接重发原文）。
+
 记忆和技能由 AI 通过 `memory`、`memory_manage`、`memory_search`、`memory_view`、`memory_list`、`skill_manage` 等工具管理；Telegram 没有 `/memory` 和 `/learn` 命令。记忆库通过 `memory_search` / `memory_list` / `memory_view` 按需检索；`memory.recall_interval` 大于 0 且会话启用 memory 工具集时，普通用户回合会额外自动召回相关条目（首次非寒暄消息查询，之后每 N 轮刷新并在中间复用缓存；记忆库写入或向量补全后会立即刷新；重排分数低于 `memory.recall_min_rerank_score` 的不注入），cron、子代理、后台通知和寒暄/确认消息不自动查。用户明确说“记住这件事”“忘掉那条”或“把这套流程存成技能”时，AI 会在当前回合完成对应操作。后台 self-review 受 `review.enabled` 控制，按 `memory.nudge_interval` 和 `skills.creation_nudge_interval` 触发，不替代当前回合操作。
 
 安装和更新位置：

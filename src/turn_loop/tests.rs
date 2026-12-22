@@ -46,6 +46,34 @@ async fn retries_server_errors_then_completes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retries_transient_proxy_errors_wrapped_as_bad_request() {
+    // OpenAI-compatible proxies often report an upstream outage as HTTP 400
+    // with a transient provider message. The status alone must not end a turn
+    // that can recover on the next attempt.
+    let bad_request = (
+        "400 Bad Request".to_string(),
+        "application/json".to_string(),
+        r#"{"error":{"message":"upstream error: provider returned error, please try again","type":"upstream_error"}}"#.to_string(),
+    );
+    let server = spawn(vec![bad_request, stop_stream(&text_stream("recovered"))]).await;
+    let harness = harness(server.port, |_| {}).await;
+    let (outcome, events) = harness.run_text("hello").await;
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    assert!(
+        events_have_retry(&events, "server_error"),
+        "turn-level retry event missing: {events:?}"
+    );
+    assert!(
+        outcome
+            .final_response
+            .as_deref()
+            .is_some_and(|text| text.contains("recovered")),
+        "{outcome:?}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_bank_recall_is_injected_once_and_skipped_for_trivial_prompts() {
     let mut server = spawn(vec![
         stop_stream(&text_stream("ok")),

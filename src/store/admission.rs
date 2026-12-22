@@ -130,6 +130,25 @@ impl Store {
         Ok(())
     }
 
+    pub async fn admission_by_submission(
+        &self,
+        session_id: &str,
+        submission_id: &str,
+    ) -> Result<Option<AdmissionRow>> {
+        let row = sqlx::query_as::<_, AdmissionRow>(
+            "SELECT id, session_id, submission_id, seq, status, text, origin, kind, delivery,
+                    images_json, files_json, turn_id, created_at, started_at, finished_at, error,
+                    exit_reason, prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
+                    estimated_cost_usd
+             FROM turn_admissions WHERE session_id = ? AND submission_id = ?",
+        )
+        .bind(session_id)
+        .bind(submission_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     #[cfg(test)]
     pub async fn get_admission(&self, id: &str) -> Result<Option<AdmissionRow>> {
         let row = sqlx::query_as::<_, AdmissionRow>(

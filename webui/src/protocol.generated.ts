@@ -232,6 +232,9 @@ export interface ProtocolExport {
   conversation_id: ConversationIdParams;
   conversation_interrupt: ConversationInterruptResult;
   conversation_meta: ConversationMeta;
+  conversation_retry: ConversationRetryParams;
+  conversation_rewind: ConversationRewindParams;
+  conversation_rewind_result: ConversationRewindResult;
   conversation_send: ConversationSendParams;
   conversation_send_result: ConversationSendResult;
   conversation_subscribe: ConversationSubscribeParams;
@@ -544,6 +547,31 @@ export interface ConversationIdParams {
 export interface ConversationInterruptResult {
   message?: string | null;
   ok: boolean;
+}
+/**
+ * Rewind the selected user turn and immediately resubmit the same text and
+ * attachments as a fresh turn.
+ */
+export interface ConversationRetryParams {
+  id: string;
+  messageId?: string | null;
+  submissionId?: string | null;
+}
+/**
+ * Rewind the active transcript to just before a user message, returning its
+ * editable payload. `user_offset` counts rewindable user turns back from the
+ * newest (0 = newest) and lets live clients target messages whose bubble still
+ * carries a temporary id; `message_id` addresses a persisted row directly.
+ */
+export interface ConversationRewindParams {
+  id: string;
+  messageId?: string | null;
+  userOffset?: number | null;
+}
+export interface ConversationRewindResult {
+  archivedMessages: number;
+  editorAttachments?: AttachmentInfo[];
+  editorText: string;
 }
 export interface ConversationSendParams {
   attachmentIds?: string[];

@@ -3,12 +3,159 @@ use std::sync::Arc;
 use anyhow::Result;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, MessageId};
+use tokio_util::sync::CancellationToken;
 
+use crate::channel::ChannelRoute;
 use crate::daemon::{self, AppState};
+use crate::session::{PromptKind, QueuePlacement, retryable_text};
+use crate::turn::TurnInput;
 
-use super::events::telegram_compaction_events;
+use super::events::{telegram_compaction_events, telegram_events};
 use super::sending::{reply, send_markdown_path};
 use super::session_route::current_route_session;
+
+/// Telegram `/retry`: rewind the latest user-originated turn and immediately
+/// resend its text and images as a fresh turn. On submit failure the archived
+/// rows are restored so the transcript is never left truncated.
+pub(crate) async fn cmd_retry(
+    state: Arc<AppState>,
+    bot: &Bot,
+    chat_id: ChatId,
+    route: &str,
+    trigger: MessageId,
+) -> Result<()> {
+    let Some(session) = current_route_session(&state, route).await? else {
+        reply(
+            bot,
+            chat_id,
+            "当前没有会话；先发一条消息或 /new。",
+            Some(trigger),
+        )
+        .await?;
+        return Ok(());
+    };
+    let submission_id = format!("telegram:retry:{}:{}", chat_id.0, trigger.0);
+    if state
+        .sessions
+        .store()
+        .admission_by_submission(&session.id, &submission_id)
+        .await?
+        .is_some()
+    {
+        // Telegram redelivered the same /retry update: the first one already
+        // rewound and submitted, so the transcript must not be cut again.
+        log::info!(
+            "Telegram 忽略重复重试请求: 会话={} 提交={submission_id}",
+            session.id
+        );
+        return Ok(());
+    }
+    let target = match session.rewind_target(None, None) {
+        Ok(target) => target,
+        Err(err) => {
+            reply(bot, chat_id, &format!("无法重试：{err}"), Some(trigger)).await?;
+            return Ok(());
+        }
+    };
+    let images = match crate::attachments::load_images(
+        &state.paths.attachments,
+        &session.id,
+        target.attachments_json.as_deref(),
+    ) {
+        Ok(images) => images,
+        Err(err) => {
+            reply(
+                bot,
+                chat_id,
+                &format!("无法重试：原消息的图片附件无法读取: {err:#}"),
+                Some(trigger),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let input = TurnInput {
+        text: retryable_text(&target.content).to_string(),
+        images,
+        attachments: crate::attachments::parse_stored_files(target.files_json.as_deref()),
+        background: false,
+        origin: Some(ChannelRoute::Telegram { chat_id: chat_id.0 }),
+        origin_message_id: Some(trigger.0),
+        clarify: true,
+    };
+    let archived = match session
+        .rewind_to_message(state.sessions.store(), &target)
+        .await
+    {
+        Ok(archived) => archived,
+        Err(err) => {
+            reply(bot, chat_id, &format!("撤回失败：{err:#}"), Some(trigger)).await?;
+            return Ok(());
+        }
+    };
+    session.set_clarify_available(true);
+    let (events, event_rx) = crate::turn::turn_events();
+    tokio::spawn(telegram_events(
+        state.clone(),
+        bot.clone(),
+        chat_id,
+        trigger,
+        session.clone(),
+        event_rx,
+    ));
+    match daemon::submit_turn(
+        state.clone(),
+        session.clone(),
+        input,
+        CancellationToken::new(),
+        events,
+        PromptKind::User,
+        QueuePlacement::Back,
+        Some(submission_id),
+    )
+    .await
+    {
+        Ok(outcome) => {
+            log::info!(
+                "Telegram 撤回并重试: 会话={} 原消息={} 归档数={} 已启动={} 已排队={}",
+                session.id,
+                target.id,
+                archived.len(),
+                outcome.started,
+                outcome.queued,
+            );
+            if outcome.queued {
+                reply(
+                    bot,
+                    chat_id,
+                    &format!("已撤回上一轮，并排队（第 {} 位）", outcome.position),
+                    Some(trigger),
+                )
+                .await?;
+            }
+        }
+        Err(err) => {
+            log::warn!(
+                "Telegram 重试提交失败，恢复已撤回消息: 会话={} 错误={err}",
+                session.id
+            );
+            if let Err(restore_err) = session
+                .restore_rewind(state.sessions.store(), &archived)
+                .await
+            {
+                log::error!("恢复已撤回的 Telegram 消息失败: {restore_err:#}");
+            }
+            reply(
+                bot,
+                chat_id,
+                &format!("重试提交失败，已恢复原消息：{err}"),
+                Some(trigger),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) async fn cmd_restart(
     state: Arc<AppState>,

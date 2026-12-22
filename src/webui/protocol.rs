@@ -767,6 +767,41 @@ pub struct ConversationSendResult {
     pub paused: bool,
 }
 
+/// Rewind the active transcript to just before a user message, returning its
+/// editable payload. `user_offset` counts rewindable user turns back from the
+/// newest (0 = newest) and lets live clients target messages whose bubble still
+/// carries a temporary id; `message_id` addresses a persisted row directly.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRewindParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRewindResult {
+    pub editor_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub editor_attachments: Vec<AttachmentInfo>,
+    pub archived_messages: u32,
+}
+
+/// Rewind the selected user turn and immediately resubmit the same text and
+/// attachments as a fresh turn.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRetryParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationInterruptResult {
@@ -1726,6 +1761,9 @@ pub struct ProtocolExport {
     pub conversation_subscribe_result: ConversationSubscribeResult,
     pub conversation_send: ConversationSendParams,
     pub conversation_send_result: ConversationSendResult,
+    pub conversation_rewind: ConversationRewindParams,
+    pub conversation_rewind_result: ConversationRewindResult,
+    pub conversation_retry: ConversationRetryParams,
     pub conversation_interrupt: ConversationInterruptResult,
     pub clarify_answer: ConversationClarifyAnswerParams,
     pub model_set: ConversationModelSetParams,

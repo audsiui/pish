@@ -12,7 +12,7 @@ use crate::tools::skills;
 use crate::turn::TurnInput;
 
 use super::commands_ops::{
-    cmd_compact, cmd_discard, cmd_queue, cmd_restart, cmd_status, cmd_update, cmd_usage,
+    cmd_compact, cmd_discard, cmd_queue, cmd_restart, cmd_retry, cmd_status, cmd_update, cmd_usage,
 };
 use super::dispatch::HELP;
 use super::events::interrupt_message;
@@ -240,6 +240,9 @@ pub(crate) async fn handle_command(
                 )
                 .await?;
             }
+        }
+        "/retry" => {
+            cmd_retry(state, bot, chat_id, route, trigger).await?;
         }
         "/steer" => {
             if arg.is_empty() {

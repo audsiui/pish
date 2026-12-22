@@ -14,6 +14,9 @@ import type {
   ConversationModelSetResult,
   ConversationReasoningSetParams,
   ConversationReasoningSetResult,
+  ConversationRetryParams,
+  ConversationRewindParams,
+  ConversationRewindResult,
   ConversationSendParams,
   ConversationSendResult,
   ConversationSubscribeParams,
@@ -1043,6 +1046,36 @@ export class GatewayBackend {
       ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
       ...(delivery ? { delivery } : {}),
     } satisfies ConversationSendParams);
+    return {
+      queued: result.queued,
+      steered: Boolean(result.steered),
+      position: result.position ?? undefined,
+      paused: result.paused,
+    };
+  }
+
+  async rewindConversation(
+    id: string,
+    options: { messageId?: string; userOffset?: number } = {},
+  ): Promise<ConversationRewindResult> {
+    return this.request<ConversationRewindResult>('conversation.rewind', {
+      id,
+      ...(options.messageId ? { messageId: options.messageId } : {}),
+      ...(options.userOffset != null ? { userOffset: options.userOffset } : {}),
+    } satisfies ConversationRewindParams);
+  }
+
+  async retryConversation(id: string, messageId?: string): Promise<{
+    queued: boolean;
+    steered: boolean;
+    position?: number;
+    paused: boolean;
+  }> {
+    const result = await this.request<ConversationSendResult>('conversation.retry', {
+      id,
+      submissionId: randomId(),
+      ...(messageId ? { messageId } : {}),
+    } satisfies ConversationRetryParams);
     return {
       queued: result.queued,
       steered: Boolean(result.steered),

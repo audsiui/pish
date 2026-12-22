@@ -159,6 +159,19 @@ fn api_body(raw: &str) -> String {
                 parts.push(text.to_string());
             }
         }
+        // Keep structured retry hints; the retry policy parses them from the
+        // flattened message.
+        for key in ["retry_after", "retry_after_seconds"] {
+            match error.get(key) {
+                Some(serde_json::Value::Number(number)) => {
+                    parts.push(format!("{key}: {number}"));
+                }
+                Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
+                    parts.push(format!("{key}: {}", text.trim()));
+                }
+                _ => {}
+            }
+        }
         if !parts.is_empty() {
             return parts.join(" | ");
         }
@@ -168,7 +181,7 @@ fn api_body(raw: &str) -> String {
 
 #[cfg(test)]
 pub fn is_retryable_status(status: u16) -> bool {
-    status == 429 || (500..600).contains(&status)
+    matches!(status, 408 | 409 | 425 | 429) || (500..600).contains(&status)
 }
 
 pub(crate) fn rejects_reasoning_effort(err: &ChatError) -> bool {
@@ -213,4 +226,22 @@ pub(super) fn stream_options_rejected(status: u16, body: &str) -> bool {
         ]
         .iter()
         .any(|needle| body.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_body_keeps_structured_retry_after_hint() {
+        let body = api_body(
+            r#"{"error":{"message":"Rate limit reached","type":"rate_limit_error","retry_after":30}}"#,
+        );
+        assert!(body.contains("Rate limit reached"), "{body}");
+        assert!(body.contains("retry_after: 30"), "{body}");
+        assert_eq!(
+            crate::turn_loop::retry::retry_after_seconds(&body),
+            Some(30)
+        );
+    }
 }

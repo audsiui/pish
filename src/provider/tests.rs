@@ -69,6 +69,8 @@ fn sse(chunks: &[&str]) -> String {
 
 #[test]
 fn retryable_statuses() {
+    assert!(is_retryable_status(408));
+    assert!(is_retryable_status(409));
     assert!(is_retryable_status(429));
     assert!(is_retryable_status(500));
     assert!(is_retryable_status(503));

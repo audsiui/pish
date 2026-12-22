@@ -8,6 +8,7 @@ mod model;
 mod queue;
 mod reasoning;
 mod review;
+mod rewind;
 mod state;
 mod turns;
 mod usage;
@@ -27,3 +28,4 @@ pub use model::{
 
 pub use manager::SessionManager;
 pub use model::Session;
+pub(crate) use rewind::retryable_text;
