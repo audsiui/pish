@@ -28,7 +28,7 @@ use super::overflow::{local_overflow_message, provider_overflow_message};
 use super::retry;
 use super::{
     TurnContext, TurnExitReason, TurnOutcome, TurnState, TurnStatus, TurnStep, WATCHDOG_INTERVAL,
-    cancellation_reason, derive_title, emit, interruption_reason,
+    cancellation_reason, emit, interruption_reason,
 };
 
 /// Run one full turn: lease, prompt replay, model/tool rounds, compression,
@@ -231,9 +231,16 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     // A session may already carry synthetic preset turns; the title is still
     // derived from the first real user message because the title starts empty.
     if !session.is_subagent() && !ctx.input.background && session.info().title.trim().is_empty() {
-        let title = derive_title(&stored_text);
+        let title = crate::title::derive_title(&stored_text);
         if let Err(err) = session.set_title(&store, &title).await {
             log::warn!("设置会话标题失败: {err:#}");
+        } else {
+            crate::title::spawn_generate(
+                state_handle.clone(),
+                session.clone(),
+                stored_text.clone(),
+                title,
+            );
         }
     }
     let _ = store.touch_session(&session.id).await;

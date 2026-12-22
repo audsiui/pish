@@ -67,6 +67,7 @@ async fn test_state(
         webui: Arc::new(crate::webui::WebuiHub::new()),
         ipc_token: None,
         handoff_requested: AtomicBool::new(false),
+        auto_title: false,
     });
     (state, trigger_rx)
 }

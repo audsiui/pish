@@ -213,6 +213,7 @@ async fn test_app_with(api_port: u16, telegram: TelegramConfig) -> (Arc<AppState
         webui: Arc::new(crate::webui::WebuiHub::new()),
         ipc_token: None,
         handoff_requested: AtomicBool::new(false),
+        auto_title: false,
     });
     let session = state
         .sessions
@@ -260,6 +261,7 @@ async fn stop_interrupts_running_turn() {
         webui: Arc::new(crate::webui::WebuiHub::new()),
         ipc_token: None,
         handoff_requested: AtomicBool::new(false),
+        auto_title: false,
     });
     let session = state
         .sessions
@@ -443,6 +445,7 @@ async fn notice_turn_is_admitted() {
         webui: Arc::new(crate::webui::WebuiHub::new()),
         ipc_token: None,
         handoff_requested: AtomicBool::new(false),
+        auto_title: false,
     });
     let session = state
         .sessions

@@ -111,6 +111,9 @@ pub(crate) struct AppState {
     #[cfg_attr(unix, allow(dead_code))]
     pub(crate) ipc_token: Option<String>,
     pub(crate) handoff_requested: AtomicBool,
+    /// Background AI title naming; tests disable it so fake model servers only
+    /// see the expected conversation requests.
+    pub(crate) auto_title: bool,
 }
 
 /// The request-side tool surface and its token cost.
@@ -459,6 +462,7 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         telegram_health,
         ipc_token,
         handoff_requested: AtomicBool::new(false),
+        auto_title: true,
     });
     if let Some(client) = telegram_client {
         let _ = state.telegram_client.set(client);

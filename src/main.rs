@@ -38,6 +38,7 @@ mod spill;
 mod store;
 mod subagent;
 mod telegram;
+mod title;
 mod tools;
 mod transcript;
 mod turn;

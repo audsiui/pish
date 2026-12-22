@@ -1858,6 +1858,7 @@ async fn test_webui_state_with(
         webui: Arc::new(WebuiHub::new()),
         ipc_token: None,
         handoff_requested: std::sync::atomic::AtomicBool::new(false),
+        auto_title: false,
     });
     (state, trigger_rx)
 }

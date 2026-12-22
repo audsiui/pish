@@ -302,11 +302,3 @@ pub(crate) fn cancellation_reason(ctx: &TurnContext) -> String {
         .clone()
         .unwrap_or_else(|| "user_stop".to_string())
 }
-
-pub(crate) fn derive_title(text: &str) -> String {
-    let first_line = text.lines().next().unwrap_or("").trim();
-    if first_line.is_empty() {
-        return "新对话".to_string();
-    }
-    first_line.chars().take(50).collect()
-}
