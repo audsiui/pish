@@ -117,9 +117,7 @@ async fn generate_and_apply(
         log::debug!("跳过自动会话标题：会话已被重命名 会话={}", session.id);
         return Ok(());
     }
-    session
-        .set_title(state.sessions.store(), &title)
-        .await?;
+    session.set_title(state.sessions.store(), &title).await?;
     publish_webui_meta(state, session).await;
     log::info!(
         "自动生成会话标题: 会话={} 标题={:?} 模型={}",
