@@ -113,7 +113,6 @@ import type {
   ReasoningLevel,
   BackgroundProcessInfo,
   SearchHit,
-  SkillInfo,
   SubagentDetailResult,
   SubagentInfo,
 } from './types';
@@ -879,7 +878,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     backend.getConnectionStatus(),
   );
   const [connectionRecovered, setConnectionRecovered] = useState(false);
-  const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [models, setModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -1412,12 +1410,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             setNotificationsHasMore(result.notifications.length >= NOTIFICATION_PAGE_SIZE);
           })
           .catch(() => undefined);
-        void backend
-          .listSkills()
-          .then((loaded) => {
-            if (!disposed) setSkills(loaded);
-          })
-          .catch(() => undefined);
         return;
       }
       if (event.type === 'notification_created') {
@@ -1490,15 +1482,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         if (!disposed) message.error(errorText(error));
       } finally {
         if (!disposed) setBooted(true);
-      }
-    })();
-
-    void (async () => {
-      try {
-        const loadedSkills = await backend.listSkills();
-        if (!disposed) setSkills(loadedSkills);
-      } catch (error) {
-        if (!disposed) message.error(errorText(error));
       }
     })();
 
@@ -2255,18 +2238,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     setSettingsOpen(true);
   };
 
-  const handleOpenSettingsSection = (section: SettingsSection) => {
-    setSettingsSection(section);
-    handleSelectView('settings');
-  };
-
-  const refreshSkillsList = () => {
-    void backend
-      .listSkills()
-      .then((loaded) => setSkills(loaded))
-      .catch(() => undefined);
-  };
-
   const handleSelectProcessFromStrip = (process: BackgroundProcessInfo) => {
     setSelectedProcessId(process.id);
     setProcessesOpen(true);
@@ -2734,7 +2705,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   backend={backend}
                   section={settingsSection}
                   onSectionChange={setSettingsSection}
-                  onSkillsChanged={refreshSkillsList}
                 />
               ) : view === 'cron' ? (
                 <CronView
@@ -3163,7 +3133,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}
           detail={detail}
-          skills={skills}
           models={models}
           modelsLoading={modelsLoading}
           modelsError={modelsError}
@@ -3171,7 +3140,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           onModelChange={handleModelChange}
           onReasoningChange={handleReasoningChange}
           onCompact={handleCompact}
-          onOpenSkills={() => handleOpenSettingsSection('skills')}
           onDelete={() => {
             if (detail) {
               setSettingsOpen(false);

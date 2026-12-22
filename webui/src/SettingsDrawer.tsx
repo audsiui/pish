@@ -6,8 +6,6 @@ import {
   Card,
   Drawer,
   Flex,
-  Input,
-  List,
   Progress,
   Select,
   Space,
@@ -19,13 +17,10 @@ import {
 import { motion } from 'motion/react';
 import {
   ApartmentOutlined,
-  ArrowRightOutlined,
   CompressOutlined,
   DeleteOutlined,
-  ExperimentOutlined,
   InfoCircleOutlined,
   ReloadOutlined,
-  SearchOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
 import { UiEmptyState } from './UiState';
@@ -37,13 +32,12 @@ import {
   formatCost,
   formatTokens,
 } from './format';
-import type { ConversationDetail, ReasoningLevel, SkillInfo } from './types';
+import type { ConversationDetail, ReasoningLevel } from './types';
 
 interface SettingsDrawerProps {
   open: boolean;
   onClose: () => void;
   detail: ConversationDetail | null;
-  skills: SkillInfo[];
   models: string[];
   modelsLoading: boolean;
   modelsError: string | null;
@@ -51,7 +45,6 @@ interface SettingsDrawerProps {
   onModelChange: (model: string) => Promise<void>;
   onReasoningChange: (level: ReasoningLevel) => Promise<void>;
   onCompact: () => Promise<void>;
-  onOpenSkills: () => void;
   onDelete: () => void;
 }
 
@@ -94,7 +87,6 @@ export function SettingsDrawer({
   open,
   onClose,
   detail,
-  skills,
   models,
   modelsLoading,
   modelsError,
@@ -102,13 +94,11 @@ export function SettingsDrawer({
   onModelChange,
   onReasoningChange,
   onCompact,
-  onOpenSkills,
   onDelete,
 }: SettingsDrawerProps) {
   const { token } = theme.useToken();
   const [compacting, setCompacting] = useState(false);
   const [modelEdit, setModelEdit] = useState<{ source: string; value: string } | null>(null);
-  const [skillQuery, setSkillQuery] = useState('');
   const modelSource = detail ? `${detail.meta.id}:${detail.meta.model}` : '';
   const modelDraft =
     detail && modelEdit?.source === modelSource ? modelEdit.value : (detail?.meta.model ?? '');
@@ -137,15 +127,6 @@ export function SettingsDrawer({
   const modelOptions = Array.from(
     new Set([...(detail ? [detail.meta.model] : []), ...models].filter(Boolean)),
   ).map((model) => ({ value: model, label: model }));
-
-  const normalizedSkillQuery = skillQuery.trim().toLowerCase();
-  const visibleSkills = normalizedSkillQuery
-    ? skills.filter(
-        (skill) =>
-          skill.name.toLowerCase().includes(normalizedSkillQuery) ||
-          skill.description.toLowerCase().includes(normalizedSkillQuery),
-      )
-    : skills;
 
   const subagentUsage = detail?.subagentUsage;
   const combinedUsage = detail
@@ -426,98 +407,6 @@ export function SettingsDrawer({
                 </Card>
               )}
             </Flex>
-          </Card>
-
-          <Card
-            size="small"
-            className="settings-section"
-            title={
-              <Flex align="center" gap={8}>
-                <Typography.Text strong>可用技能</Typography.Text>
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  {normalizedSkillQuery
-                    ? `${visibleSkills.length}/${skills.length}`
-                    : `${skills.length} 个`}
-                </Typography.Text>
-              </Flex>
-            }
-            extra={
-              <Button
-                type="link"
-                size="small"
-                style={{ padding: 0 }}
-                onClick={onOpenSkills}
-              >
-                管理技能 <ArrowRightOutlined />
-              </Button>
-            }
-            styles={{ body: { padding: 16 } }}
-          >
-            {skills.length === 0 ? (
-              <UiEmptyState
-                compact
-                icon={<ExperimentOutlined />}
-                title="暂无可用技能"
-                description="在会话中创建技能后，共享技能列表会显示在这里。"
-              />
-            ) : (
-              <Flex vertical gap={10}>
-                <Input
-                  allowClear
-                  prefix={<SearchOutlined />}
-                  placeholder="搜索技能名称或描述…"
-                  value={skillQuery}
-                  onChange={(event) => setSkillQuery(event.target.value)}
-                  aria-label="搜索技能"
-                />
-                {visibleSkills.length === 0 ? (
-                  <UiEmptyState
-                    compact
-                    icon={<SearchOutlined />}
-                    title="没有匹配的技能"
-                    description="换个关键词试试，或清空搜索查看全部技能。"
-                    actions={
-                      <Button size="small" onClick={() => setSkillQuery('')}>
-                        清空搜索
-                      </Button>
-                    }
-                  />
-                ) : (
-                  <div
-                    className="scroll-stable"
-                    style={{ maxHeight: 'min(38vh, 340px)', overflowY: 'auto', paddingRight: 4 }}
-                  >
-                    <List
-                      size="small"
-                      dataSource={visibleSkills}
-                      split={false}
-                      renderItem={(skill) => (
-                        <List.Item style={{ padding: '5px 0', border: 0 }}>
-                          <Card
-                            size="small"
-                            style={{ width: '100%' }}
-                            styles={{ body: { padding: '8px 10px' } }}
-                          >
-                            <Flex vertical gap={2}>
-                              <Typography.Text strong style={{ fontSize: 13 }}>
-                                {skill.name}
-                              </Typography.Text>
-                              <Typography.Paragraph
-                                type="secondary"
-                                ellipsis={{ rows: 2 }}
-                                style={{ margin: 0, fontSize: 12, lineHeight: 1.5 }}
-                              >
-                                {skill.description}
-                              </Typography.Paragraph>
-                            </Flex>
-                          </Card>
-                        </List.Item>
-                      )}
-                    />
-                  </div>
-                )}
-              </Flex>
-            )}
           </Card>
 
           <Card
