@@ -113,6 +113,9 @@ const REQUEST_TIMEOUT_MS = 60_000;
 const CONNECT_TIMEOUT_MS = 15_000;
 const WS_DELTA_SUBSCRIBE_CAP = 'ws.delta-subscribe';
 const CONVERSATION_CACHE_LIMIT = 5;
+/** Server ticks every 15s; three missed ticks mean the socket is half-open. */
+const LIVENESS_TIMEOUT_MS = 45_000;
+const LIVENESS_CHECK_INTERVAL_MS = 5_000;
 
 export type GatewayConnectionStatus =
   | 'idle'
@@ -203,11 +206,25 @@ export class GatewayBackend {
   private readonly resyncing = new Set<string>();
   private reconnectAttempts = 0;
   private reconnectTimer: number | null = null;
+  private livenessTimer: number | null = null;
+  private lastFrameAt = 0;
   private manualClose = false;
   private hasConnected = false;
   private authLostHandler: (() => void) | null = null;
   private connectionStatus: GatewayConnectionStatus = 'idle';
   private readonly connectionListeners = new Set<(status: GatewayConnectionStatus) => void>();
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        if (this.manualClose || !this.hasConnected) return;
+        if (this.ws && this.ready && this.ws.readyState === WebSocket.OPEN) return;
+        this.reconnectAttempts = 0;
+        this.clearReconnectTimer();
+        void this.connect().catch(() => undefined);
+      });
+    }
+  }
 
   setAuthLostHandler(handler: (() => void) | null): void {
     this.authLostHandler = handler;
@@ -238,8 +255,21 @@ export class GatewayBackend {
 
   private notifyAuthLost(): void {
     this.hasConnected = false;
+    this.ready = false;
     this.conversationCache.clear();
+    this.clearReconnectTimer();
+    this.stopLivenessWatch();
     this.setConnectionStatus('disconnected');
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      try {
+        ws.close(1000, 'auth_lost');
+      } catch {
+        // The socket may already be closed.
+      }
+    }
+    this.rejectPending(new AuthRequiredError('登录已过期，请重新登录'));
     this.authLostHandler?.();
   }
 
@@ -379,9 +409,18 @@ export class GatewayBackend {
     this.manualClose = true;
     this.ready = false;
     this.hasConnected = false;
+    this.clearReconnectTimer();
+    this.stopLivenessWatch();
     this.setConnectionStatus('disconnected');
-    this.ws?.close(1000, 'logout');
+    const ws = this.ws;
     this.ws = null;
+    if (ws) {
+      try {
+        ws.close(1000, 'logout');
+      } catch {
+        // The socket may already be closed.
+      }
+    }
     this.conversationCache.clear();
     this.rejectPending(new AuthRequiredError('已退出登录'));
   }
@@ -389,17 +428,67 @@ export class GatewayBackend {
   async connect(): Promise<void> {
     if (this.ws && this.ready && this.ws.readyState === WebSocket.OPEN) return;
     if (this.connecting) return this.connecting;
-    this.connecting = this.connectInner().finally(() => {
-      this.connecting = null;
-    });
+    this.connecting = this.connectInner()
+      .catch((error: unknown) => {
+        // Any failed attempt must keep the reconnect chain alive, no matter
+        // whether it was started by the backoff timer or by an ordinary
+        // request that raced with it.
+        if (!(error instanceof AuthRequiredError) && this.hasConnected && !this.manualClose) {
+          this.setConnectionStatus('reconnecting');
+          this.scheduleReconnect();
+        }
+        throw error;
+      })
+      .finally(() => {
+        this.connecting = null;
+      });
     return this.connecting;
   }
 
-  private async connectInner(): Promise<void> {
+  private clearReconnectTimer(): void {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+  }
+
+  private stopLivenessWatch(): void {
+    if (this.livenessTimer !== null) {
+      window.clearInterval(this.livenessTimer);
+      this.livenessTimer = null;
+    }
+  }
+
+  private startLivenessWatch(): void {
+    this.stopLivenessWatch();
+    this.lastFrameAt = Date.now();
+    this.livenessTimer = window.setInterval(() => {
+      const ws = this.ws;
+      if (!ws || !this.ready || ws.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - this.lastFrameAt <= LIVENESS_TIMEOUT_MS) return;
+      this.handleStaleConnection(ws);
+    }, LIVENESS_CHECK_INTERVAL_MS);
+  }
+
+  /** Tear down a half-open socket whose close event may never arrive. */
+  private handleStaleConnection(ws: WebSocket): void {
+    if (this.ws !== ws) return;
+    this.ws = null;
+    this.ready = false;
+    this.stopLivenessWatch();
+    try {
+      ws.close();
+    } catch {
+      // The socket is already unusable.
+    }
+    this.rejectPending(new Error('连接心跳超时'));
+    if (this.manualClose) return;
+    this.setConnectionStatus(this.hasConnected ? 'reconnecting' : 'disconnected');
+    this.scheduleReconnect();
+  }
+
+  private async connectInner(): Promise<void> {
+    this.clearReconnectTimer();
     this.manualClose = false;
     this.setConnectionStatus(this.hasConnected ? 'reconnecting' : 'connecting');
     const ticket = await this.fetchTicket();
@@ -450,8 +539,14 @@ export class GatewayBackend {
         };
         void this.sendFrame<HelloOk>('connect', client, CONNECT_TIMEOUT_MS).then(
           (hello) => {
+            if (this.ws !== ws) {
+              finishReject(new Error('WebSocket 连接已被替换'));
+              ws.close();
+              return;
+            }
             this.ready = true;
             this.reconnectAttempts = 0;
+            this.startLivenessWatch();
             this.setConnectionStatus('connected');
             for (const meta of hello.snapshot?.conversations ?? []) {
               this.emitGlobal({ type: 'conversation_upsert', meta });
@@ -479,6 +574,10 @@ export class GatewayBackend {
         });
       };
       ws.onmessage = (event: MessageEvent) => {
+        if (this.ws !== ws) return;
+        // Any inbound frame (including the 15s heartbeat tick) proves the
+        // connection is alive.
+        this.lastFrameAt = Date.now();
         const data: unknown = event.data;
         if (typeof data === 'string') {
           enqueueMessage(() => {
@@ -497,18 +596,26 @@ export class GatewayBackend {
         if (!opened) finishReject(new Error('WebSocket 连接失败'));
       };
       ws.onclose = (event: CloseEvent) => {
-        if (this.ws === ws) {
-          this.ws = null;
-          this.ready = false;
-        }
         window.clearTimeout(timeout);
+        if (this.ws !== ws) {
+          // A stale socket must not reject the active handshake or schedule
+          // duplicate reconnects.
+          finishReject(new Error(`WebSocket 连接失败 (${event.code})`));
+          return;
+        }
+        this.ws = null;
+        this.ready = false;
+        this.stopLivenessWatch();
         this.rejectPending(new Error(`连接已断开 (${event.code})`));
         if (!opened) {
           finishReject(new Error(`WebSocket 连接失败 (${event.code})`));
         }
         if (this.manualClose) return;
-        if (event.code === 1000) return;
-        this.setConnectionStatus(this.hasConnected ? 'reconnecting' : 'disconnected');
+        if (!this.hasConnected) {
+          this.setConnectionStatus('disconnected');
+          return;
+        }
+        this.setConnectionStatus('reconnecting');
         this.scheduleReconnect();
       };
     });
@@ -532,17 +639,15 @@ export class GatewayBackend {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null) return;
+    if (this.manualClose || this.reconnectTimer !== null) return;
     const delay = Math.min(10_000, 800 * 2 ** Math.min(this.reconnectAttempts, 4));
     this.reconnectAttempts += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      void this.connect().catch((error: unknown) => {
-        if (error instanceof AuthRequiredError) {
-          this.notifyAuthLost();
-        } else {
-          this.scheduleReconnect();
-        }
+      if (this.manualClose) return;
+      void this.connect().catch(() => {
+        // connect() reschedules non-auth failures itself; auth loss already
+        // reached notifyAuthLost through fetchTicket.
       });
     }, delay);
   }
