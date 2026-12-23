@@ -14,9 +14,16 @@ use super::events::{telegram_compaction_events, telegram_events};
 use super::sending::{reply, send_markdown_path};
 use super::session_route::current_route_session;
 
+/// Guidance shown when the user sends or steers while a restart-interrupted
+/// turn still pauses the session queue.
+pub(crate) const PAUSED_RECOVERY_GUIDANCE: &str = "上一回合因程序重启或中断没有正常结束，结果可能不完整。发送 /retry 可重试上一轮，发送 /discard 可丢弃未知回合并继续。已有排队消息时，请先用 /queue clear 清空再 /retry；/status 可查看当前状态。";
+
 /// Telegram `/retry`: rewind the latest user-originated turn and immediately
-/// resend its text and images as a fresh turn. On submit failure the archived
-/// rows are restored so the transcript is never left truncated.
+/// resend its text and images as a fresh turn. After a restart-interrupted turn
+/// it first marks the unknown admission interrupted and resumes the queue, then
+/// rewinds and resends the last real prompt (skipping the recovery notice). On
+/// submit failure the archived rows are restored so the transcript is never
+/// left truncated.
 pub(crate) async fn cmd_retry(
     state: Arc<AppState>,
     bot: &Bot,
@@ -50,7 +57,7 @@ pub(crate) async fn cmd_retry(
         );
         return Ok(());
     }
-    let target = match session.rewind_target(None, None) {
+    let target = match session.recovery_retry_target(None) {
         Ok(target) => target,
         Err(err) => {
             reply(bot, chat_id, &format!("无法重试：{err}"), Some(trigger)).await?;
@@ -82,6 +89,19 @@ pub(crate) async fn cmd_retry(
         origin: Some(ChannelRoute::Telegram { chat_id: chat_id.0 }),
         origin_message_id: Some(trigger.0),
         clarify: true,
+    };
+    let recovered = match daemon::resolve_recovery_pause(&state, &session).await {
+        Ok(recovered) => recovered,
+        Err(err) => {
+            reply(
+                bot,
+                chat_id,
+                &format!("无法解除恢复暂停：{err:#}"),
+                Some(trigger),
+            )
+            .await?;
+            return Ok(());
+        }
     };
     let archived = match session
         .rewind_to_message(state.sessions.store(), &target)
@@ -117,12 +137,13 @@ pub(crate) async fn cmd_retry(
     {
         Ok(outcome) => {
             log::info!(
-                "Telegram 撤回并重试: 会话={} 原消息={} 归档数={} 已启动={} 已排队={}",
+                "Telegram 撤回并重试: 会话={} 原消息={} 归档数={} 已启动={} 已排队={} 恢复暂停={}",
                 session.id,
                 target.id,
                 archived.len(),
                 outcome.started,
                 outcome.queued,
+                recovered,
             );
             if outcome.queued {
                 reply(
@@ -478,13 +499,12 @@ pub(crate) async fn cmd_discard(
         if let Ok(session) = state.sessions.resume(&session.id).await {
             daemon::start_next_queued(&state, &session);
         }
-        reply(
-            bot,
-            chat_id,
-            &format!("已丢弃 {resolved} 个未知回合"),
-            Some(trigger),
-        )
-        .await?;
+        let text = if resolved > 0 {
+            format!("已丢弃 {resolved} 个未知回合并恢复队列")
+        } else {
+            "当前没有待丢弃的未知回合".to_string()
+        };
+        reply(bot, chat_id, &text, Some(trigger)).await?;
     } else {
         reply(bot, chat_id, "当前没有会话。", Some(trigger)).await?;
     }

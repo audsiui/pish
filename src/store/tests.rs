@@ -687,9 +687,11 @@ async fn fts_usage_and_recovery() {
     assert!(row.interrupted_at.is_some());
     let messages = store.load_messages("s1").await.unwrap();
     assert!(
-        messages
-            .iter()
-            .any(|message| message.role == "user" && message.content.contains("中断")),
+        messages.iter().any(|message| {
+            message.role == "user"
+                && message.content == crate::store::RECOVERY_NOTICE
+                && message.content.contains("结果可能不完整")
+        }),
         "recovery notice should be a visible user message: {messages:?}"
     );
 

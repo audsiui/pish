@@ -49,12 +49,24 @@ pub(crate) struct RuntimeReport {
     pub pid: u32,
     pub sessions: i64,
     pub usage: UsageTotals,
+    #[serde(default)]
+    pub pricing_configured: bool,
+    #[serde(default)]
+    pub current_model_priced: bool,
+    #[serde(default)]
+    pub unpriced_models: Vec<String>,
     pub update: UpdateInfo,
 }
 
 impl RuntimeReport {
     pub(crate) async fn collect(state: &AppState) -> Result<Self> {
         let store = state.sessions.store();
+        let usage_by_model = store.usage_by_model().await?;
+        let unpriced_models = usage_by_model
+            .into_iter()
+            .filter(|(model, _)| !state.config.pricing.contains_key(model))
+            .map(|(model, _)| model)
+            .collect();
         Ok(Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             home: state.paths.home.clone(),
@@ -70,6 +82,9 @@ impl RuntimeReport {
             pid: std::process::id(),
             sessions: store.session_count().await?,
             usage: store.usage_totals().await?,
+            pricing_configured: !state.config.pricing.is_empty(),
+            current_model_priced: state.config.pricing.contains_key(&state.config.model),
+            unpriced_models,
             update: state.update.lock().expect("lock poisoned").clone(),
         })
     }
@@ -254,7 +269,7 @@ fn usage_rows(report: &SessionReport) -> Rows {
     if !report.model_priced {
         rows.push((
             "注意".to_string(),
-            "当前模型未配置价格，新增费用按 0 计".to_string(),
+            "当前模型未配置价格，估算费用按 0 计（不代表真实花费）".to_string(),
         ));
     }
     rows.push((
@@ -282,29 +297,72 @@ fn usage_rows(report: &SessionReport) -> Rows {
     }
 }
 
+/// Explain when estimated cost cannot be trusted: no pricing configured at
+/// all, or specific models with recorded usage lacking a price entry.
+fn pricing_warning(runtime: &RuntimeReport) -> Option<String> {
+    if !runtime.pricing_configured {
+        let mut text = "未配置任何模型价格，估算费用按 0 计，不代表真实花费".to_string();
+        if !runtime.unpriced_models.is_empty() {
+            text.push_str(&format!(
+                "；已使用模型缺价格：{}",
+                runtime.unpriced_models.join("、")
+            ));
+        }
+        return Some(text);
+    }
+    if !runtime.unpriced_models.is_empty() {
+        return Some(format!(
+            "以下已使用模型未配置价格，其费用按 0 计：{}",
+            runtime.unpriced_models.join("、")
+        ));
+    }
+    None
+}
+
+fn global_cost_text(runtime: &RuntimeReport) -> String {
+    if runtime.pricing_configured {
+        money(runtime.usage.estimated_cost_usd)
+    } else {
+        "未配置价格，估算按 0 计".to_string()
+    }
+}
+
 fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows {
     let title = format!("pish {} · daemon {}", runtime.version, runtime.pid);
     let Some(report) = session else {
-        return Rows {
-            title,
-            rows: vec![
-                ("会话".to_string(), "无".to_string()),
-                (
-                    "模型".to_string(),
-                    format!(
-                        "{} · 推理 {}",
-                        runtime.model,
-                        reasoning_text(None, runtime.reasoning_effort.as_deref())
-                    ),
+        let mut rows = vec![
+            ("会话".to_string(), "无".to_string()),
+            (
+                "模型".to_string(),
+                format!(
+                    "{} · 推理 {}",
+                    runtime.model,
+                    reasoning_text(None, runtime.reasoning_effort.as_deref())
                 ),
-                (
-                    "工作区".to_string(),
-                    runtime.workspace.display().to_string(),
+            ),
+            (
+                "工作区".to_string(),
+                runtime.workspace.display().to_string(),
+            ),
+            (
+                "用量".to_string(),
+                format!(
+                    "输入 {} · 输出 {} · 合计 {} · 缓存命中 {} · 思考 {}",
+                    thousands(runtime.usage.prompt_tokens.max(0) as u64),
+                    thousands(runtime.usage.completion_tokens.max(0) as u64),
+                    thousands(runtime.usage.total_tokens.max(0) as u64),
+                    thousands(runtime.usage.cached_tokens.max(0) as u64),
+                    thousands(runtime.usage.reasoning_tokens.max(0) as u64),
                 ),
-                ("Telegram".to_string(), telegram_text(runtime)),
-                ("更新".to_string(), update_text(&runtime.update)),
-            ],
-        };
+            ),
+            ("估算费用".to_string(), global_cost_text(runtime)),
+        ];
+        if let Some(warning) = pricing_warning(runtime) {
+            rows.push(("计费提示".to_string(), warning));
+        }
+        rows.push(("Telegram".to_string(), telegram_text(runtime)));
+        rows.push(("更新".to_string(), update_text(&runtime.update)));
+        return Rows { title, rows };
     };
     let info = &report.session;
     let sub = &report.subagent_usage;
@@ -384,21 +442,30 @@ fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows
         state.push_str(" · 自审中");
     }
     if info.queue_paused {
-        state.push_str(" · 已暂停");
+        state.push_str(" · 队列已暂停");
     }
     rows.push(("状态".to_string(), state));
+    if info.queue_paused {
+        rows.push((
+            "恢复".to_string(),
+            "发送 /retry 重试上一轮，或发送 /discard 丢弃未知回合继续".to_string(),
+        ));
+    }
     if let Some(summary) = report.review_last_summary.as_deref() {
         rows.push(("最近自审".to_string(), summary.to_string()));
     }
     let mut cost = format!(
         "{}（全局 {}）",
         money(session_cost),
-        money(runtime.usage.estimated_cost_usd)
+        global_cost_text(runtime)
     );
     if !report.model_priced {
-        cost.push_str(" · 当前模型未配置价格");
+        cost.push_str(" · 当前模型未配置价格，按 0 计");
     }
     rows.push(("费用".to_string(), cost));
+    if let Some(warning) = pricing_warning(runtime) {
+        rows.push(("计费提示".to_string(), warning));
+    }
     rows.push((
         "工作区".to_string(),
         runtime.workspace.display().to_string(),
@@ -511,6 +578,9 @@ mod tests {
                 reasoning_tokens: 5_000,
                 estimated_cost_usd: 1.234567,
             },
+            pricing_configured: true,
+            current_model_priced: true,
+            unpriced_models: Vec::new(),
             update: UpdateInfo::default(),
         }
     }
@@ -557,9 +627,59 @@ mod tests {
         report.model_priced = false;
         let text = usage_markdown(&report);
         assert!(
-            text.contains("- **注意**：当前模型未配置价格，新增费用按 0 计"),
+            text.contains("- **注意**：当前模型未配置价格，估算费用按 0 计（不代表真实花费）"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn status_markdown_warns_when_pricing_is_missing_or_partial() {
+        let report = sample_session_report();
+        let mut runtime = sample_runtime_report();
+        runtime.pricing_configured = false;
+        runtime.current_model_priced = false;
+        runtime.unpriced_models = vec!["alpha-model".to_string(), "beta-model".to_string()];
+
+        let text = status_markdown(&runtime, Some(&report));
+        assert!(
+            text.contains("- **费用**：$0.012345（全局 未配置价格，估算按 0 计）"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "- **计费提示**：未配置任何模型价格，估算费用按 0 计，不代表真实花费；已使用模型缺价格：alpha-model、beta-model"
+            ),
+            "{text}"
+        );
+
+        let runtime_only = status_markdown(&runtime, None);
+        assert!(
+            runtime_only.contains("- **估算费用**：未配置价格，估算按 0 计"),
+            "{runtime_only}"
+        );
+        assert!(runtime_only.contains("已使用模型缺价格：alpha-model、beta-model"));
+
+        runtime.pricing_configured = true;
+        runtime.unpriced_models = vec!["beta-model".to_string()];
+        let partial = status_markdown(&runtime, Some(&report));
+        assert!(
+            partial.contains("- **计费提示**：以下已使用模型未配置价格，其费用按 0 计：beta-model"),
+            "{partial}"
+        );
+    }
+
+    #[test]
+    fn status_markdown_without_session_shows_global_usage() {
+        let runtime = sample_runtime_report();
+        let text = status_markdown(&runtime, None);
+        assert!(
+            text.contains(
+                "- **用量**：输入 100,000 · 输出 20,000 · 合计 120,000 · 缓存命中 30,000 · 思考 5,000"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("- **估算费用**：$1.234567"), "{text}");
+        assert!(!text.contains("计费提示"), "{text}");
     }
 
     #[test]
@@ -596,6 +716,20 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("- **更新**：未检查"), "{text}");
+    }
+
+    #[test]
+    fn status_markdown_shows_recovery_guidance_when_paused() {
+        let mut report = sample_session_report();
+        report.session.queue_paused = true;
+        let runtime = sample_runtime_report();
+        let text = status_markdown(&runtime, Some(&report));
+        assert!(
+            text.contains("- **状态**：空闲 · 队列 0 · 队列已暂停"),
+            "{text}"
+        );
+        assert!(text.contains("/retry"), "{text}");
+        assert!(text.contains("/discard"), "{text}");
     }
 
     #[test]

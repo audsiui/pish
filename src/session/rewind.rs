@@ -3,11 +3,18 @@ use crate::store::is_synthetic_image_row;
 use crate::store::{MessageRow, Store};
 use anyhow::Result;
 
+/// Synthetic recovery notice written after a daemon restart interrupted a turn.
+/// It is not a human prompt, so retry skips it instead of resending the notice.
+fn is_recovery_notice_row(row: &MessageRow) -> bool {
+    row.role == "user" && row.content.starts_with("[pish 通知] 上一回合")
+}
+
 /// Rows that represent a real human prompt and can be rewound out of context.
 fn is_rewindable_user_row(row: &MessageRow) -> bool {
     row.role == "user"
         && !row.is_preset
         && !is_synthetic_image_row(row)
+        && !is_recovery_notice_row(row)
         && !matches!(
             row.finish_reason.as_deref(),
             Some("notice" | "view_image" | "failed_turn" | "files_attached" | "steering")
@@ -24,12 +31,15 @@ pub(crate) fn retryable_text(content: &str) -> &str {
 }
 
 impl Session {
-    pub(crate) fn ensure_rewindable(&self) -> std::result::Result<(), String> {
+    fn ensure_rewindable(&self, allow_paused: bool) -> std::result::Result<(), String> {
         if self.is_busy() {
             return Err("对话正在运行，请先停止或等待完成".to_string());
         }
-        if self.is_queue_paused() {
-            return Err("队列已暂停，请先丢弃未知回合".to_string());
+        if !allow_paused && self.is_queue_paused() {
+            return Err(
+                "上一回合被程序重启或中断打断，队列已暂停：请先丢弃未知回合，或重试上一轮"
+                    .to_string(),
+            );
         }
         if self.info().active_turn.is_some() {
             return Err("对话正在运行，请先停止或等待完成".to_string());
@@ -49,12 +59,13 @@ impl Session {
     ///   (works for live WebUI bubbles that still carry a temporary id);
     /// - neither: the newest human prompt, refusing to fall back past a
     ///   background-notice turn.
-    pub(crate) fn rewind_target(
+    fn rewind_target_inner(
         &self,
         message_id: Option<&str>,
         user_offset: Option<u32>,
+        allow_paused: bool,
     ) -> std::result::Result<MessageRow, String> {
-        self.ensure_rewindable()?;
+        self.ensure_rewindable(allow_paused)?;
         let messages = self.messages_snapshot();
         if let Some(id) = message_id {
             let row = messages
@@ -79,6 +90,7 @@ impl Session {
             row.role == "user"
                 && !row.is_preset
                 && !is_synthetic_image_row(row)
+                && !is_recovery_notice_row(row)
                 && !row.content.starts_with("[Steering checkpoint]")
         });
         let Some(row) = boundary else {
@@ -88,6 +100,24 @@ impl Session {
             return Err("当前回合是后台通知，不能撤回或重试".to_string());
         }
         Ok((**row).clone())
+    }
+
+    pub(crate) fn rewind_target(
+        &self,
+        message_id: Option<&str>,
+        user_offset: Option<u32>,
+    ) -> std::result::Result<MessageRow, String> {
+        self.rewind_target_inner(message_id, user_offset, false)
+    }
+
+    /// Recovery retry may target the interrupted prompt while the queue is
+    /// still paused; the caller clears the pause before rewinding.
+    pub(crate) fn recovery_retry_target(
+        &self,
+        message_id: Option<&str>,
+    ) -> std::result::Result<MessageRow, String> {
+        let allow_paused = self.is_queue_paused();
+        self.rewind_target_inner(message_id, None, allow_paused)
     }
 
     /// Archive the target user turn and everything after it, then refresh the

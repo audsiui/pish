@@ -549,6 +549,154 @@ fn media_kind_routes_by_extension() {
 }
 
 #[test]
+fn paused_recovery_guidance_names_both_actions() {
+    let hint = super::commands_ops::PAUSED_RECOVERY_GUIDANCE;
+    assert!(hint.contains("/retry"), "{hint}");
+    assert!(hint.contains("/discard"), "{hint}");
+    assert!(hint.contains("中断"), "{hint}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_command_recovers_paused_session_without_duplicate_execution() {
+    use crate::turn_loop::test_support::{harness, spawn, stop_stream, text_stream};
+    let server = spawn(vec![stop_stream(&text_stream("fresh reply"))]).await;
+    let harness = harness(server.port, |config| {
+        config.review.enabled = false;
+    })
+    .await;
+    let state = harness.state.clone();
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "telegram")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    state.sessions.set_route("telegram:42", &id).await.unwrap();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let second = session
+        .push_message(&store, "user", "second")
+        .await
+        .unwrap();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "crashed-1",
+            text: "second",
+            origin: Some("telegram:42"),
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    let report = store.recover_turn_runtime().await.unwrap();
+    assert_eq!(report.paused_sessions, vec![id.clone()]);
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+    assert!(session.is_queue_paused());
+
+    let bot = teloxide::Bot::new("test-token")
+        .set_api_url(reqwest::Url::parse("http://127.0.0.1:1/").unwrap());
+    super::commands_ops::cmd_retry(
+        state.clone(),
+        &bot,
+        ChatId(42),
+        "telegram:42",
+        MessageId(77),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .get_admission(&crash_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::store::AdmissionStatus::Interrupted.as_str()
+    );
+    assert_eq!(
+        store.get_session(&id).await.unwrap().unwrap().queue_paused,
+        0
+    );
+    assert!(!session.is_queue_paused());
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let rows = store.load_messages(&id).await.unwrap();
+        let done = rows
+            .iter()
+            .any(|row| row.role == "assistant" && row.content.contains("fresh reply"));
+        if done && !session.is_busy() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("Telegram retry turn did not finish: {rows:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let rows = store.load_messages(&id).await.unwrap();
+    let contents: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.role.as_str(), row.content.as_str()))
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            ("user", "first"),
+            ("assistant", "first answer"),
+            ("user", "second"),
+            ("assistant", "fresh reply"),
+        ],
+        "recovery notice and interrupted tail must be archived before resending"
+    );
+    assert!(
+        store.load_message(&id, &second.id).await.unwrap().is_some(),
+        "the original prompt stays archived for audit"
+    );
+
+    // Telegram redelivering the same /retry update must not rewind again.
+    let before: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    super::commands_ops::cmd_retry(
+        state.clone(),
+        &bot,
+        ChatId(42),
+        "telegram:42",
+        MessageId(77),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after: Vec<String> = store
+        .load_messages(&id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    assert_eq!(
+        after, before,
+        "a redelivered /retry must reuse the existing admission"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(harness.dir);
+}
+
+#[test]
 fn outbound_targets_must_match_whitelist() {
     let config = TelegramConfig {
         bot_token: "token".to_string(),

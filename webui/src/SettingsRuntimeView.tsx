@@ -27,7 +27,13 @@ import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiState';
 import { motion } from 'motion/react';
 import { usePolling } from './usePolling';
 import { describeError } from './utils/errors';
-import type { RuntimeLogsResult, RuntimeStatus, UpdateStatusInfo } from './types';
+import type {
+  RuntimeLogsResult,
+  RuntimeStatus,
+  RuntimeUsageSummary,
+  UpdateStatusInfo,
+  UsageBreakdownInfo,
+} from './types';
 
 const TELEGRAM_STATE_LABELS: Record<string, string> = {
   disabled: '未启用',
@@ -36,6 +42,107 @@ const TELEGRAM_STATE_LABELS: Record<string, string> = {
   stopped: '已停止',
   error: '异常',
 };
+
+const SOURCE_KIND_LABELS: Record<string, string> = {
+  user: '用户对话',
+  cron: '定时任务',
+  subagent: '子代理',
+  ephemeral: '临时会话',
+};
+
+function sourceKindLabel(name: string): string {
+  return SOURCE_KIND_LABELS[name] ?? (name || '未知来源');
+}
+
+function modelLabel(name: string): string {
+  return name || '未知模型';
+}
+
+function UsageBreakdownList({
+  rows,
+  labelFor,
+}: {
+  rows: UsageBreakdownInfo[];
+  labelFor: (name: string) => string;
+}) {
+  if (rows.length === 0) {
+    return (
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        暂无用量记录
+      </Typography.Text>
+    );
+  }
+  return (
+    <Flex vertical gap={6}>
+      {rows.map((row) => (
+        <Flex
+          key={row.name}
+          justify="space-between"
+          align="baseline"
+          gap={12}
+          wrap
+          style={{
+            padding: '6px 10px',
+            borderRadius: 6,
+            background: 'rgba(128, 128, 128, 0.06)',
+          }}
+        >
+          <Typography.Text strong style={{ fontSize: 13 }}>
+            {labelFor(row.name)}
+          </Typography.Text>
+          <Typography.Text style={{ fontSize: 12 }}>
+            {formatTokens(row.usage.promptTokens)} 输入 · {formatTokens(row.usage.completionTokens)} 输出 ·{' '}
+            {formatTokens(row.usage.totalTokens)} 合计 · {formatTokens(row.usage.cachedTokens)} 缓存 ·{' '}
+            {formatTokens(row.usage.reasoningTokens)} 思考 · {formatCost(row.usage.estimatedCostUsd)}
+          </Typography.Text>
+        </Flex>
+      ))}
+    </Flex>
+  );
+}
+
+function UsagePricingAlert({ summary, model }: { summary: RuntimeUsageSummary; model: string }) {
+  const hasUnpricedUsedModels = summary.unpricedModels.length > 0;
+  const needsWarning =
+    !summary.pricingConfigured || hasUnpricedUsedModels || !summary.currentModelPriced;
+  if (!needsWarning) return null;
+
+  const title = !summary.pricingConfigured
+    ? '未配置模型价格，估算费用不可见（按 0 计）'
+    : !summary.currentModelPriced
+      ? `当前默认模型 ${model} 未配置价格，估算费用不可信`
+      : '部分已使用模型缺少价格，估算费用偏低';
+
+  return (
+    <Alert
+      type="warning"
+      showIcon
+      title={title}
+      description={
+        <Flex vertical gap={6}>
+          <span>
+            {!summary.pricingConfigured
+              ? '未配置任何模型价格，下方估算费用按 0 计，不代表真实花费；请在“模型计费”中填写输入、输出与缓存单价。'
+              : '缺少价格的模型其费用按 0 计，估算费用不代表真实花费；请在“模型计费”中补充这些模型。'}
+          </span>
+          {!summary.currentModelPriced && (
+            <span>当前默认模型 {model} 未配置价格，之后新产生的用量费用会按 0 计。</span>
+          )}
+          {hasUnpricedUsedModels && (
+            <Space size={4} wrap>
+              <span>已使用但缺少价格的模型：</span>
+              {summary.unpricedModels.map((name) => (
+                <Tag key={name} style={{ margin: 0 }}>
+                  {name}
+                </Tag>
+              ))}
+            </Space>
+          )}
+        </Flex>
+      }
+    />
+  );
+}
 
 function sleep(ms: number): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -263,6 +370,11 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
     });
   };
 
+  const usageSummary = status?.usageSummary ?? null;
+  const pricingIncomplete =
+    usageSummary !== null &&
+    (!usageSummary.pricingConfigured || usageSummary.unpricedModels.length > 0);
+
   const restartAlert = status?.restartRequired ? (
     <Alert
       type="warning"
@@ -443,7 +555,13 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
               {
                 key: 'sessions',
                 label: '会话与用量',
-                children: `${status.sessions} 个会话 · ${formatTokens(status.usage.totalTokens)} tokens · ${formatCost(status.usage.costUsd)}`,
+                children: `${status.sessions} 个会话 · ${formatTokens(status.usage.totalTokens)} tokens · ${
+                  pricingIncomplete
+                    ? !usageSummary?.pricingConfigured
+                      ? '估算费用不可见（未配置价格）'
+                      : `估算 ${formatCost(status.usage.costUsd)}（部分模型缺价格）`
+                    : `估算 ${formatCost(status.usage.costUsd)}`
+                }`,
               },
               {
                 key: 'update',
@@ -471,6 +589,84 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
             </Button>
           }
         />
+      )}
+
+      {status && usageSummary && (
+        <Card
+          size="small"
+          title="用量统计"
+          extra={
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              全部会话累计
+            </Typography.Text>
+          }
+        >
+          <Flex vertical gap={14}>
+            <UsagePricingAlert summary={usageSummary} model={status.model} />
+            <Descriptions
+              size="small"
+              column={{ xs: 1, sm: 2, md: 3 }}
+              colon={false}
+              items={[
+                {
+                  key: 'prompt',
+                  label: '输入 tokens',
+                  children: formatTokens(usageSummary.totals.promptTokens),
+                },
+                {
+                  key: 'completion',
+                  label: '输出 tokens',
+                  children: formatTokens(usageSummary.totals.completionTokens),
+                },
+                {
+                  key: 'total',
+                  label: '合计 tokens',
+                  children: formatTokens(usageSummary.totals.totalTokens),
+                },
+                {
+                  key: 'cached',
+                  label: '缓存命中 tokens',
+                  children: formatTokens(usageSummary.totals.cachedTokens),
+                },
+                {
+                  key: 'reasoning',
+                  label: '思考 tokens',
+                  children: formatTokens(usageSummary.totals.reasoningTokens),
+                },
+                {
+                  key: 'cost',
+                  label: '估算费用',
+                  children: !usageSummary.pricingConfigured ? (
+                    <Typography.Text type="warning">
+                      不可见（未配置模型价格，按 0 计）
+                    </Typography.Text>
+                  ) : pricingIncomplete ? (
+                    <Space size={6} wrap>
+                      <span>{formatCost(usageSummary.totals.estimatedCostUsd)}</span>
+                      <Tag color="warning" style={{ margin: 0 }}>
+                        缺价模型按 0 计，实际更高
+                      </Tag>
+                    </Space>
+                  ) : (
+                    formatCost(usageSummary.totals.estimatedCostUsd)
+                  ),
+                },
+              ]}
+            />
+            <Flex vertical gap={8}>
+              <Typography.Text strong>按来源</Typography.Text>
+              <UsageBreakdownList rows={usageSummary.bySource} labelFor={sourceKindLabel} />
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                按会话类型拆分。后台自审、压缩摘要等调用会直接累加到所属会话，无法单独拆分；
+                子代理使用独立会话，因此单独列出。用量会持续累计，刷新运行状态即可更新。
+              </Typography.Text>
+            </Flex>
+            <Flex vertical gap={8}>
+              <Typography.Text strong>按模型</Typography.Text>
+              <UsageBreakdownList rows={usageSummary.byModel} labelFor={modelLabel} />
+            </Flex>
+          </Flex>
+        </Card>
       )}
 
       <Card size="small" title="运维操作">

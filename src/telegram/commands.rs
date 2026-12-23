@@ -12,7 +12,8 @@ use crate::tools::skills;
 use crate::turn::TurnInput;
 
 use super::commands_ops::{
-    cmd_compact, cmd_discard, cmd_queue, cmd_restart, cmd_retry, cmd_status, cmd_update, cmd_usage,
+    PAUSED_RECOVERY_GUIDANCE, cmd_compact, cmd_discard, cmd_queue, cmd_restart, cmd_retry,
+    cmd_status, cmd_update, cmd_usage,
 };
 use super::dispatch::HELP;
 use super::events::interrupt_message;
@@ -273,7 +274,7 @@ pub(crate) async fn handle_command(
                 reply(
                     bot,
                     chat_id,
-                    "上一回合结果未知：请先发送 /discard 再继续",
+                    &format!("当前无法插话：{PAUSED_RECOVERY_GUIDANCE}"),
                     Some(trigger),
                 )
                 .await?;
@@ -327,7 +328,7 @@ pub(crate) async fn handle_command(
                         reply(
                             bot,
                             chat_id,
-                            "上一回合结果未知：请先发送 /discard 再继续",
+                            &format!("消息已排队，但队列已暂停：{PAUSED_RECOVERY_GUIDANCE}"),
                             Some(trigger),
                         )
                         .await?;

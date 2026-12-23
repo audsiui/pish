@@ -117,7 +117,7 @@ pub async fn switch_session(state: &AppState, route: &str, target: Arc<Session>)
     let mut message = format!("已恢复会话: {}", info.id);
     if let Some(when) = info.interrupted_at.as_deref() {
         message.push_str(&format!(
-            "\n提示: 上一回合在 {when} 因 daemon 中断结束；未完成部分可能不完整，未完成的工具调用会标记为结果未知。"
+            "\n提示: 上一回合在 {when} 因程序重启或中断没有正常结束，结果可能不完整。发送 /retry 可重试上一轮，发送 /discard 可丢弃未知回合继续，/status 查看当前状态。"
         ));
         if let Err(err) = target.clear_interrupted(state.sessions.store()).await {
             log::warn!("清理 interrupted_at 失败: {err:#}");

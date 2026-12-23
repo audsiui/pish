@@ -3808,6 +3808,10 @@
         "usage": {
           "$ref": "#/$defs/UsageInfo"
         },
+        "usageSummary": {
+          "description": "Global usage ledger with per-source and per-model breakdowns plus\npricing coverage metadata.",
+          "$ref": "#/$defs/RuntimeUsageSummary"
+        },
         "version": {
           "type": "string"
         },
@@ -3826,6 +3830,7 @@
         "telegramState",
         "sessions",
         "usage",
+        "usageSummary",
         "update",
         "service",
         "restartRequired"
@@ -3859,6 +3864,51 @@
         "started",
         "message",
         "update"
+      ]
+    },
+    "RuntimeUsageSummary": {
+      "type": "object",
+      "properties": {
+        "byModel": {
+          "description": "Usage split by the model stored on each session.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UsageBreakdownInfo"
+          }
+        },
+        "bySource": {
+          "description": "Usage split by `sessions.kind`. Background review calls accrue onto\ntheir owning session, so they are included in that kind rather than\nreported as a separate source.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UsageBreakdownInfo"
+          }
+        },
+        "currentModelPriced": {
+          "description": "True when the daemon's current default model has configured pricing.",
+          "type": "boolean"
+        },
+        "pricingConfigured": {
+          "description": "True when at least one model has pricing configured.",
+          "type": "boolean"
+        },
+        "totals": {
+          "$ref": "#/$defs/UsageTotalsInfo"
+        },
+        "unpricedModels": {
+          "description": "Models with recorded usage that have no entry in `pricing`, sorted by\nname. Their estimated cost is zero because no price is known.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "totals",
+        "bySource",
+        "byModel",
+        "pricingConfigured",
+        "currentModelPriced",
+        "unpricedModels"
       ]
     },
     "SearchHit": {
@@ -5096,6 +5146,22 @@
         "currentVersion"
       ]
     },
+    "UsageBreakdownInfo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Session kind (`user`, `cron`, `subagent`, `ephemeral`) or model name.",
+          "type": "string"
+        },
+        "usage": {
+          "$ref": "#/$defs/UsageTotalsInfo"
+        }
+      },
+      "required": [
+        "name",
+        "usage"
+      ]
+    },
     "UsageInfo": {
       "type": "object",
       "properties": {
@@ -5130,6 +5196,49 @@
         "totalTokens",
         "cachedTokens",
         "costUsd"
+      ]
+    },
+    "UsageTotalsInfo": {
+      "description": "Aggregate token and estimated-cost ledger for one bucket. Token breakdowns\nfollow the stored `sessions` columns; `estimated_cost_usd` stays the stored\nestimate and is zero for models without configured pricing.",
+      "type": "object",
+      "properties": {
+        "cachedTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "completionTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "estimatedCostUsd": {
+          "type": "number",
+          "format": "double"
+        },
+        "promptTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reasoningTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "totalTokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "promptTokens",
+        "completionTokens",
+        "totalTokens",
+        "cachedTokens",
+        "reasoningTokens",
+        "estimatedCostUsd"
       ]
     },
     "UserMessage": {

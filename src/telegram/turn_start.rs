@@ -66,8 +66,14 @@ pub(crate) async fn start_turn(
                 outcome.position,
             );
             if outcome.paused {
-                bot.send_message(chat_id, "上一回合结果未知：请先发送 /discard 再继续")
-                    .await?;
+                bot.send_message(
+                    chat_id,
+                    format!(
+                        "消息已排队，但队列已暂停：{}",
+                        super::commands_ops::PAUSED_RECOVERY_GUIDANCE
+                    ),
+                )
+                .await?;
             } else if outcome.queued {
                 bot.send_message(chat_id, format!("已排队（第 {} 位）", outcome.position))
                     .await?;

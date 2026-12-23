@@ -17,8 +17,9 @@ use crate::daemon::AppState;
 use crate::paths::PishPaths;
 use crate::usage::ModelPrice;
 use crate::webui::protocol::{
-    RuntimeLogsResult, RuntimeStatus, ServiceStatusInfo, SettingsField, SettingsFieldKind,
-    SettingsGroup, SettingsPricingEntry, SettingsSnapshot, UpdateStatusInfo, UsageInfo,
+    RuntimeLogsResult, RuntimeStatus, RuntimeUsageSummary, ServiceStatusInfo, SettingsField,
+    SettingsFieldKind, SettingsGroup, SettingsPricingEntry, SettingsSnapshot, UpdateStatusInfo,
+    UsageBreakdownInfo, UsageInfo, UsageTotalsInfo,
 };
 
 struct GroupSpec {
@@ -1294,8 +1295,32 @@ pub(crate) fn update_status_info(info: &crate::update::UpdateInfo) -> UpdateStat
     }
 }
 
+fn usage_totals_info(totals: &crate::store::UsageTotals) -> UsageTotalsInfo {
+    UsageTotalsInfo {
+        prompt_tokens: totals.prompt_tokens.max(0) as u64,
+        completion_tokens: totals.completion_tokens.max(0) as u64,
+        total_tokens: totals.total_tokens.max(0) as u64,
+        cached_tokens: totals.cached_tokens.max(0) as u64,
+        reasoning_tokens: totals.reasoning_tokens.max(0) as u64,
+        estimated_cost_usd: totals.estimated_cost_usd,
+    }
+}
+
+fn usage_breakdown(groups: Vec<(String, crate::store::UsageTotals)>) -> Vec<UsageBreakdownInfo> {
+    groups
+        .into_iter()
+        .map(|(name, usage)| UsageBreakdownInfo {
+            name,
+            usage: usage_totals_info(&usage),
+        })
+        .collect()
+}
+
 pub(crate) async fn runtime_status(state: &AppState) -> Result<RuntimeStatus> {
     let report = crate::report::RuntimeReport::collect(state).await?;
+    let store = state.sessions.store();
+    let by_source = usage_breakdown(store.usage_by_kind().await?);
+    let by_model = usage_breakdown(store.usage_by_model().await?);
     let service = crate::service::status(&state.paths);
     let log_file = crate::cli::logs::latest_log(&state.paths)
         .ok()
@@ -1304,6 +1329,14 @@ pub(crate) async fn runtime_status(state: &AppState) -> Result<RuntimeStatus> {
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         });
+    let usage_summary = RuntimeUsageSummary {
+        totals: usage_totals_info(&report.usage),
+        by_source,
+        by_model,
+        pricing_configured: report.pricing_configured,
+        current_model_priced: report.current_model_priced,
+        unpriced_models: report.unpriced_models.clone(),
+    };
     Ok(RuntimeStatus {
         version: report.version,
         pid: report.pid,
@@ -1324,6 +1357,7 @@ pub(crate) async fn runtime_status(state: &AppState) -> Result<RuntimeStatus> {
             cached_tokens: report.usage.cached_tokens.max(0) as u64,
             cost_usd: report.usage.estimated_cost_usd,
         },
+        usage_summary,
         update: update_status_info(&report.update),
         service: ServiceStatusInfo {
             installed: service.installed,

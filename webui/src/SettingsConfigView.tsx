@@ -18,6 +18,7 @@ import {
 } from 'antd';
 import {
   CloseCircleOutlined,
+  PoweroffOutlined,
   ReloadOutlined,
   RollbackOutlined,
   SaveOutlined,
@@ -36,6 +37,12 @@ import type {
 } from './types';
 
 type SettingsScope = 'basic' | 'advanced';
+
+function sleep(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  window.setTimeout(resolve, ms);
+  return promise;
+}
 
 const BASIC_FIELD_KEYS = new Set([
   'api_base',
@@ -279,6 +286,7 @@ export function SettingsConfigView({
   const [saving, setSaving] = useState(false);
   const [pruning, setPruning] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [restartAction, setRestartAction] = useState<'restart' | 'reconnect' | null>(null);
   const [externalStale, setExternalStale] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -312,10 +320,10 @@ export function SettingsConfigView({
     await fetchModels(refresh, useDraftProvider);
   };
 
-  const fetchSettings = async () => {
+  const fetchSettings = async (): Promise<boolean> => {
     try {
       const next = await backend.getSettings();
-      if (disposedRef.current) return;
+      if (disposedRef.current) return false;
       setSettings(next);
       setSettingsError(null);
       setSaveError(null);
@@ -324,8 +332,10 @@ export function SettingsConfigView({
       setClearSecrets([]);
       const pricingField = next.fields.find((field) => field.kind === 'pricing');
       setPricingDraft(pricingField ? pricingEntriesForSettings(next) : null);
+      return true;
     } catch (error) {
       if (!disposedRef.current) setSettingsError(describeError(error));
+      return false;
     } finally {
       if (!disposedRef.current) setSettingsLoading(false);
     }
@@ -571,7 +581,7 @@ export function SettingsConfigView({
       const nextPricing = next.fields.find((field) => field.kind === 'pricing');
       setPricingDraft(nextPricing ? pricingEntriesForSettings(next) : null);
       if (next.restartRequired) {
-        message.success('配置已保存；重启 daemon 后生效');
+        message.success('配置已保存；需重启 daemon 后生效');
       } else {
         message.success('配置已保存');
       }
@@ -583,6 +593,65 @@ export function SettingsConfigView({
     } finally {
       if (!disposedRef.current) setSaving(false);
     }
+  };
+
+  const waitForRestartReconnect = async () => {
+    setRestartAction('reconnect');
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      await sleep(1500);
+      if (disposedRef.current) return;
+      try {
+        await backend.getRuntimeStatus();
+        if (disposedRef.current) return;
+        const refreshed = await fetchSettings();
+        if (disposedRef.current) return;
+        if (!refreshed) continue;
+        setRestartAction(null);
+        message.success('daemon 已重新连接，配置已生效');
+        void loadModels(true);
+        return;
+      } catch {
+        // daemon still restarting; keep polling until it answers again
+      }
+    }
+    if (disposedRef.current) return;
+    setRestartAction(null);
+    message.error('等待 daemon 重启超时，请稍后手动刷新');
+  };
+
+  const handleQuickRestart = () => {
+    if (restartAction) return;
+    modal.confirm({
+      title: '立即重启 daemon？',
+      content:
+        (pendingCount > 0
+          ? `当前还有 ${pendingCount} 项修改未保存；重启后页面会重新读取已保存的配置，未保存的修改将丢弃。`
+          : '') +
+        '重启会短暂断开 WebUI，页面会自动等待重连，登录状态保持不变。仅在空闲时可重启；如果有运行中的回合，会提示你稍后再试，不会强制打断。',
+      okText: '立即重启',
+      cancelText: '稍后',
+      centered: true,
+      zIndex: 1200,
+      onOk: async () => {
+        setRestartAction('restart');
+        let started = false;
+        try {
+          const result = await backend.restartRuntime(false);
+          if (disposedRef.current) return;
+          if (!result.started) {
+            message.warning(result.message || '当前无法重启 daemon，请稍后再试');
+            return;
+          }
+          started = true;
+          message.info(result.message || '正在重启 daemon…');
+          void waitForRestartReconnect();
+        } catch (error) {
+          message.error(`重启失败：${describeError(error)}`);
+        } finally {
+          if (!started && !disposedRef.current) setRestartAction(null);
+        }
+      },
+    });
   };
 
   const handleResetDraft = () => {
@@ -845,12 +914,39 @@ export function SettingsConfigView({
           type="warning"
           showIcon
           title="配置已修改，重启 daemon 后生效"
-          description="重启会短暂断开 WebUI，页面会自动等待重连，登录状态保持不变。"
-          action={
-            <Button size="small" onClick={onOpenRuntime}>
-              前往运行与维护
-            </Button>
+          description={
+            restartAction === 'reconnect'
+              ? '正在重启 daemon，页面会自动等待重连，登录状态保持不变。'
+              : '重启会短暂断开 WebUI，页面会自动等待重连，登录状态保持不变；有运行中的回合时不会强制重启。'
           }
+          action={
+            <Space size={8} wrap>
+              <Button
+                size="small"
+                type="primary"
+                danger
+                icon={<PoweroffOutlined />}
+                loading={restartAction !== null}
+                disabled={restartAction !== null}
+                onClick={handleQuickRestart}
+              >
+                {restartAction === 'reconnect' ? '正在重启…' : '立即重启'}
+              </Button>
+              <Button size="small" disabled={restartAction !== null} onClick={onOpenRuntime}>
+                前往运行与维护
+              </Button>
+            </Space>
+          }
+        />
+      )}
+
+      {restartAction === 'reconnect' && (
+        <Alert
+          type="info"
+          showIcon
+          icon={<Spin size="small" />}
+          title="daemon 正在重启，等待重新连接…"
+          description="连接恢复后会自动刷新设置并解除重启提示，超时未恢复时请手动刷新页面。"
         />
       )}
 

@@ -972,6 +972,7 @@ export interface RuntimeStatus {
   telegramState: string;
   update: UpdateStatusInfo;
   usage: UsageInfo;
+  usageSummary: RuntimeUsageSummary;
   version: string;
   workspace: string;
 }
@@ -987,6 +988,56 @@ export interface UpdateStatusInfo {
   error?: string | null;
   latestVersion?: string | null;
   releaseUrl?: string | null;
+}
+/**
+ * Global usage ledger with per-source and per-model breakdowns plus
+ * pricing coverage metadata.
+ */
+export interface RuntimeUsageSummary {
+  /**
+   * Usage split by the model stored on each session.
+   */
+  byModel: UsageBreakdownInfo[];
+  /**
+   * Usage split by `sessions.kind`. Background review calls accrue onto
+   * their owning session, so they are included in that kind rather than
+   * reported as a separate source.
+   */
+  bySource: UsageBreakdownInfo[];
+  /**
+   * True when the daemon's current default model has configured pricing.
+   */
+  currentModelPriced: boolean;
+  /**
+   * True when at least one model has pricing configured.
+   */
+  pricingConfigured: boolean;
+  totals: UsageTotalsInfo;
+  /**
+   * Models with recorded usage that have no entry in `pricing`, sorted by
+   * name. Their estimated cost is zero because no price is known.
+   */
+  unpricedModels: string[];
+}
+export interface UsageBreakdownInfo {
+  /**
+   * Session kind (`user`, `cron`, `subagent`, `ephemeral`) or model name.
+   */
+  name: string;
+  usage: UsageTotalsInfo;
+}
+/**
+ * Aggregate token and estimated-cost ledger for one bucket. Token breakdowns
+ * follow the stored `sessions` columns; `estimated_cost_usd` stays the stored
+ * estimate and is zero for models without configured pricing.
+ */
+export interface UsageTotalsInfo {
+  cachedTokens: number;
+  completionTokens: number;
+  estimatedCostUsd: number;
+  promptTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
 }
 export interface RuntimeUpdateCheckResult {
   update: UpdateStatusInfo;

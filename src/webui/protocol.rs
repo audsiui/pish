@@ -27,6 +27,47 @@ pub struct UsageInfo {
     pub cost_usd: f64,
 }
 
+/// Aggregate token and estimated-cost ledger for one bucket. Token breakdowns
+/// follow the stored `sessions` columns; `estimated_cost_usd` stays the stored
+/// estimate and is zero for models without configured pricing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotalsInfo {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBreakdownInfo {
+    /// Session kind (`user`, `cron`, `subagent`, `ephemeral`) or model name.
+    pub name: String,
+    pub usage: UsageTotalsInfo,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeUsageSummary {
+    pub totals: UsageTotalsInfo,
+    /// Usage split by `sessions.kind`. Background review calls accrue onto
+    /// their owning session, so they are included in that kind rather than
+    /// reported as a separate source.
+    pub by_source: Vec<UsageBreakdownInfo>,
+    /// Usage split by the model stored on each session.
+    pub by_model: Vec<UsageBreakdownInfo>,
+    /// True when at least one model has pricing configured.
+    pub pricing_configured: bool,
+    /// True when the daemon's current default model has configured pricing.
+    pub current_model_priced: bool,
+    /// Models with recorded usage that have no entry in `pricing`, sorted by
+    /// name. Their estimated cost is zero because no price is known.
+    pub unpriced_models: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
@@ -1645,6 +1686,9 @@ pub struct RuntimeStatus {
     pub telegram_error: Option<String>,
     pub sessions: i64,
     pub usage: UsageInfo,
+    /// Global usage ledger with per-source and per-model breakdowns plus
+    /// pricing coverage metadata.
+    pub usage_summary: RuntimeUsageSummary,
     pub update: UpdateStatusInfo,
     pub service: ServiceStatusInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]

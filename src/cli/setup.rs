@@ -1,5 +1,129 @@
 use super::*;
+use crate::config::WebuiConfig;
 use dialoguer::Password;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebuiPrompt {
+    Skip,
+    Ask { default_enabled: bool },
+}
+
+/// Decide whether setup should ask about enabling WebUI. Existing Telegram or
+/// an already enabled WebUI never gets an extra prompt; an existing config
+/// keeps its current choice as the default answer.
+fn webui_prompt_for(telegram_enabled: bool, existing_webui_enabled: Option<bool>) -> WebuiPrompt {
+    if telegram_enabled || existing_webui_enabled == Some(true) {
+        WebuiPrompt::Skip
+    } else {
+        WebuiPrompt::Ask {
+            default_enabled: existing_webui_enabled.is_none(),
+        }
+    }
+}
+
+fn parse_yes_no(raw: &str, default: bool) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Some(default),
+        "y" | "yes" | "true" | "1" | "on" | "是" => Some(true),
+        "n" | "no" | "false" | "0" | "off" | "否" => Some(false),
+        _ => None,
+    }
+}
+
+/// Build the browser URL shown in setup summaries. Wildcard bind addresses
+/// are rewritten to a loopback address that the local browser can open.
+fn webui_access_url(host: &str, port: u16) -> String {
+    let raw = host.trim();
+    let resolved = match raw {
+        "" | "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "::1",
+        other => other,
+    };
+    let display_host =
+        if resolved.contains(':') && !(resolved.starts_with('[') && resolved.ends_with(']')) {
+            format!("[{resolved}]")
+        } else {
+            resolved.to_string()
+        };
+    format!("http://{display_host}:{port}")
+}
+
+struct NextSteps<'a> {
+    telegram_enabled: bool,
+    allowed_user_id: Option<u64>,
+    webui: &'a WebuiConfig,
+    token_file: &'a Path,
+    service_ready: bool,
+}
+
+fn next_steps_lines(input: &NextSteps<'_>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let telegram_enabled = input.telegram_enabled;
+    let webui_enabled = input.webui.enabled();
+    if !input.service_ready {
+        lines.push(
+            "  - 系统服务未就绪：请运行 `pish start`（或修复后重新运行 `pish setup`），也可以手动运行 `pish daemon`；daemon 运行后对话入口才可用。"
+                .to_string(),
+        );
+    }
+    if webui_enabled {
+        let url = webui_access_url(&input.webui.host, input.webui.port);
+        lines.push(format!("  - WebUI 访问地址: {url}"));
+        if !input.webui.is_loopback_bind() {
+            lines.push(format!(
+                "  - WebUI 正在监听 {}:{}（非仅本机地址）；局域网访问请改用本机 IP，并注意保护登录 token。",
+                input.webui.bind_host(),
+                input.webui.port
+            ));
+        }
+        if input.webui.token.trim().is_empty() {
+            lines.push(format!(
+                "  - WebUI 登录 token：未设置 webui.token；优先读取环境变量 PISH_WEBUI_TOKEN，否则使用首次启动时自动生成的 {}。",
+                input.token_file.display()
+            ));
+        } else {
+            lines.push(
+                "  - WebUI 登录 token：来自 config.json 的 webui.token（环境变量 PISH_WEBUI_TOKEN 可覆盖）。"
+                    .to_string(),
+            );
+        }
+    }
+    if telegram_enabled {
+        match input.allowed_user_id {
+            Some(id) => {
+                lines.push(format!(
+                    "  - Telegram 对话入口：已启用（allowed_user_id = {id}）；直接在 Telegram 私聊 bot 即可对话。如需更换用户，私聊 bot 发送 /id 获取自己的 ID，更新 allowed_user_id 后运行 `pish restart`。"
+                ));
+            }
+            None => {
+                lines.push(
+                    "  - Telegram 对话入口：已启用，但尚未设置 allowed_user_id：".to_string(),
+                );
+                lines.push(
+                    "    1. 在 Telegram 私聊 bot，发送 /id 获取你的数字用户 ID。".to_string(),
+                );
+                lines.push(
+                    "    2. 运行 `pish config set telegram.allowed_user_id <你的ID>`（或重新运行 `pish setup`）填入白名单。"
+                        .to_string(),
+                );
+                lines.push("    3. 运行 `pish restart` 使配置生效。".to_string());
+            }
+        }
+    }
+    if !telegram_enabled && !webui_enabled {
+        lines.push("  - 警告：Telegram 与 WebUI 均未启用，当前没有可用的对话入口！".to_string());
+        lines.push(
+            "    启用方式：重新运行 `pish setup` 并开启 WebUI，或运行 `pish config set webui.enabled true` 后执行 `pish restart`；也可以填写 Telegram bot token 启用 Telegram。"
+                .to_string(),
+        );
+    } else if webui_enabled && !telegram_enabled {
+        lines.push(
+            "  - 未启用 Telegram；打开上面的 WebUI 地址登录即可开始对话。如需 Telegram，重新运行 `pish setup` 填写 bot token 后执行 `pish restart`。"
+                .to_string(),
+        );
+    }
+    lines
+}
 
 pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     let mut existing = None;
@@ -128,6 +252,28 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
         telegram.allowed_user_id = allowed_user_id;
     }
 
+    let existing_webui_enabled = existing.as_ref().map(|config| config.webui.enabled);
+    let mut webui = existing
+        .as_ref()
+        .map(|config| config.webui.clone())
+        .unwrap_or_default();
+    if let WebuiPrompt::Ask { default_enabled } =
+        webui_prompt_for(telegram.enabled(), existing_webui_enabled)
+    {
+        let default_hint = if default_enabled { "y" } else { "n" };
+        let enabled = loop {
+            let raw = ask(
+                "未启用 Telegram；启用 WebUI 以便浏览器访问? (y/n)",
+                default_hint,
+            )?;
+            if let Some(value) = parse_yes_no(&raw, default_enabled) {
+                break value;
+            }
+            eprintln!("请输入 y 或 n。");
+        };
+        webui.enabled = enabled;
+    }
+
     let update_default = match &existing {
         Some(config) => config.update_repo.clone().unwrap_or_default(),
         None => "audsiui/pish".to_string(),
@@ -150,6 +296,7 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
     config.context_window = context_window;
     config.workspace = workspace;
     config.telegram = telegram;
+    config.webui = webui;
     config.update_repo = update_repo;
     config.reasoning_effort = (!reasoning_effort.is_auto()).then_some(reasoning_effort);
     config.save(paths)?;
@@ -170,30 +317,39 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
             paths.skills.join("pish-guide").join("SKILL.md").display()
         );
     }
-    if config.telegram.enabled() {
-        println!("Telegram 已启用；启动 daemon 后会开始 long-poll。");
-        if config.telegram.allowed_user_id.is_none() {
-            println!(
-                "Telegram 用户 ID 未设置；启动后在私聊里发送 /id 获取，再填到配置文件或重新运行 pish setup。"
-            );
-        }
-    }
     let was_running = crate::service::is_running(paths, rt);
-    match crate::service::install(paths).and_then(|()| {
+    let service_ready = match crate::service::install(paths).and_then(|()| {
         if was_running {
             crate::service::restart(paths, rt)
         } else {
             crate::service::start(paths, rt)
         }
     }) {
-        Ok(()) => println!(
-            "系统服务已安装并{}。",
-            if was_running { "重启" } else { "启动" }
-        ),
+        Ok(()) => {
+            println!(
+                "系统服务已安装并{}。",
+                if was_running { "重启" } else { "启动" }
+            );
+            true
+        }
         Err(err) => {
             eprintln!("系统服务安装或启动失败: {err:#}");
             println!("配置已保存；仍可手动运行 `pish daemon`。");
+            false
         }
+    };
+    let token_file = paths.webui_token();
+    let steps = next_steps_lines(&NextSteps {
+        telegram_enabled: config.telegram.enabled(),
+        allowed_user_id: config.telegram.allowed_user_id,
+        webui: &config.webui,
+        token_file: &token_file,
+        service_ready,
+    });
+    println!();
+    println!("下一步：");
+    for line in steps {
+        println!("{line}");
     }
     Ok(())
 }
@@ -379,4 +535,124 @@ pub(crate) fn parse_models(body: &str) -> Result<Vec<String>> {
         bail!("/models 返回空列表");
     }
     Ok(models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webui_prompt_skips_enabled_entries_and_preserves_existing_choice() {
+        assert_eq!(webui_prompt_for(true, None), WebuiPrompt::Skip);
+        assert_eq!(webui_prompt_for(true, Some(false)), WebuiPrompt::Skip);
+        assert_eq!(webui_prompt_for(false, Some(true)), WebuiPrompt::Skip);
+        assert_eq!(
+            webui_prompt_for(false, None),
+            WebuiPrompt::Ask {
+                default_enabled: true
+            }
+        );
+        assert_eq!(
+            webui_prompt_for(false, Some(false)),
+            WebuiPrompt::Ask {
+                default_enabled: false
+            }
+        );
+    }
+
+    #[test]
+    fn yes_no_parser_handles_defaults_and_invalid_input() {
+        assert_eq!(parse_yes_no("", true), Some(true));
+        assert_eq!(parse_yes_no("", false), Some(false));
+        assert_eq!(parse_yes_no(" Y ", true), Some(true));
+        assert_eq!(parse_yes_no("n", true), Some(false));
+        assert_eq!(parse_yes_no("1", false), Some(true));
+        assert_eq!(parse_yes_no("0", true), Some(false));
+        assert_eq!(parse_yes_no("maybe", true), None);
+    }
+
+    #[test]
+    fn access_url_rewrites_wildcard_bind_addresses() {
+        assert_eq!(webui_access_url("127.0.0.1", 8787), "http://127.0.0.1:8787");
+        assert_eq!(webui_access_url("", 9000), "http://127.0.0.1:9000");
+        assert_eq!(webui_access_url("0.0.0.0", 8787), "http://127.0.0.1:8787");
+        assert_eq!(webui_access_url("::", 8787), "http://[::1]:8787");
+        assert_eq!(webui_access_url("::1", 8787), "http://[::1]:8787");
+        assert_eq!(
+            webui_access_url("192.168.1.5", 8787),
+            "http://192.168.1.5:8787"
+        );
+    }
+
+    #[test]
+    fn next_steps_warn_when_no_conversation_entry_is_enabled() {
+        let webui = WebuiConfig::default();
+        let token_file = Path::new("/tmp/pish/webui.token");
+        let lines = next_steps_lines(&NextSteps {
+            telegram_enabled: false,
+            allowed_user_id: None,
+            webui: &webui,
+            token_file,
+            service_ready: true,
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("没有可用的对话入口"));
+        assert!(text.contains("pish setup"));
+        assert!(text.contains("pish config set webui.enabled true"));
+        assert!(text.contains("pish restart"));
+        assert!(!text.contains("WebUI 访问地址"));
+        assert!(!text.contains("未就绪"));
+    }
+
+    #[test]
+    fn next_steps_describe_webui_url_token_and_telegram_onboarding() {
+        let webui = WebuiConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let token_file = Path::new("/tmp/pish/webui.token");
+        let lines = next_steps_lines(&NextSteps {
+            telegram_enabled: true,
+            allowed_user_id: None,
+            webui: &webui,
+            token_file,
+            service_ready: false,
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("WebUI 访问地址: http://127.0.0.1:8787"));
+        assert!(text.contains("PISH_WEBUI_TOKEN"));
+        assert!(text.contains("webui.token"));
+        assert!(text.contains("首次启动时自动生成"));
+        assert!(text.contains("/id"));
+        assert!(text.contains("allowed_user_id"));
+        assert!(text.contains("私聊 bot"));
+        assert!(text.contains("pish restart"));
+        assert!(text.contains("系统服务未就绪"));
+        assert!(text.contains("pish start"));
+        assert!(text.contains("pish daemon"));
+    }
+
+    #[test]
+    fn next_steps_use_configured_token_and_allowed_user() {
+        let webui = WebuiConfig {
+            enabled: true,
+            token: "secret-token".to_string(),
+            ..Default::default()
+        };
+        let token_file = Path::new("/tmp/pish/webui.token");
+        let lines = next_steps_lines(&NextSteps {
+            telegram_enabled: true,
+            allowed_user_id: Some(42),
+            webui: &webui,
+            token_file,
+            service_ready: true,
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("来自 config.json 的 webui.token"));
+        assert!(text.contains("allowed_user_id = 42"));
+        assert!(text.contains("私聊 bot"));
+        assert!(text.contains("/id"));
+        assert!(text.contains("pish restart"));
+        assert!(!text.contains("系统服务未就绪"));
+    }
 }

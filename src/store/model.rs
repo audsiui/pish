@@ -378,7 +378,7 @@ pub struct RecoveryReport {
     pub queued: Vec<AdmissionRow>,
 }
 
-pub(crate) const RECOVERY_NOTICE: &str = "[pish 通知] 上一回合因 daemon 中断结束。未完成的工具调用在回放时会标记为结果未知；请检查当前状态再 /discard。";
+pub(crate) const RECOVERY_NOTICE: &str = "[pish 通知] 上一回合因程序重启或中断没有正常结束，结果可能不完整。未完成的工具调用会标记为结果未知。请检查当前状态后重新发送；也可重试上一轮（/retry 或 WebUI 横幅“重试上一轮”），或丢弃未知回合继续（/discard 或 WebUI 横幅“丢弃未知回合”）。";
 
 pub(crate) fn lease_expiry(ttl: Duration) -> String {
     let millis = ttl.as_millis().min(i64::MAX as u128) as i64;

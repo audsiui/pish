@@ -1954,20 +1954,24 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
         });
     }
     let target = session
-        .rewind_target(params.message_id.as_deref(), None)
+        .recovery_retry_target(params.message_id.as_deref())
         .map_err(rewind_error)?;
     let input = retry_input_from_row(state, &session, &target)
         .await
         .map_err(rewind_error)?;
+    let recovered = daemon::resolve_recovery_pause(state, &session)
+        .await
+        .map_err(internal_error)?;
     let archived = session
         .rewind_to_message(state.sessions.store(), &target)
         .await
         .map_err(internal_error)?;
     log::info!(
-        "WebUI 会话撤回并重发: 会话={} 原消息={} 归档消息数={}",
+        "WebUI 会话撤回并重发: 会话={} 原消息={} 归档消息数={} 恢复暂停={}",
         session.id,
         target.id,
         archived.len(),
+        recovered,
     );
     publish_conversation_snapshot(state, &session).await;
     session.set_clarify_available(true);

@@ -371,6 +371,21 @@ pub(crate) async fn refresh_system_prompt(state: &AppState, session: &Arc<Sessio
     Ok(())
 }
 
+/// Clear a recovery pause right before retrying the interrupted turn: the
+/// unknown admission becomes `interrupted` and the queue resumes. Callers
+/// validate the retry target first so invalid retries leave the pause intact.
+pub(crate) async fn resolve_recovery_pause(state: &AppState, session: &Session) -> Result<usize> {
+    if !session.is_queue_paused() {
+        return Ok(0);
+    }
+    let resolved = state.sessions.resolve_unknown(&session.id).await?;
+    log::info!(
+        "重试前解除恢复暂停: 会话={} 未知回合={resolved}",
+        session.id
+    );
+    Ok(resolved)
+}
+
 pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     let _lock = acquire_lock(&paths)?;
     #[cfg(unix)]
@@ -398,7 +413,7 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
     );
     if !recovery.paused_sessions.is_empty() {
         log::warn!(
-            "已将 {} 个会话标记为待 /discard（上一回合未完成）: sessions={}",
+            "已将 {} 个会话标记为待恢复（上一回合未完成，可重试上一轮或丢弃未知回合）: sessions={}",
             recovery.paused_sessions.len(),
             recovery.paused_sessions.join(","),
         );

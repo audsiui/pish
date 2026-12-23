@@ -12,7 +12,7 @@ pish 是单 daemon + 运维 CLI + Telegram/WebUI 的个人 AI agent。日常对�
 | 命令 | 作用 |
 |---|---|
 | `pish` | 打印命令帮助 |
-| `pish setup` | 交互式写配置，安装并启动系统服务 |
+| `pish setup` | 交互式写配置（未启用 Telegram 时引导启用 WebUI），安装并启动系统服务，结束时打印下一步指引 |
 | `pish start` | 后台启动 daemon |
 | `pish daemon` | 前台运行 daemon（调试用） |
 | `pish stop` | 停止 daemon |
@@ -79,7 +79,7 @@ API key 明文保存；环境变量优先于文件。
 
 ### WebUI
 
-WebUI 默认关闭。启用后默认监听 `127.0.0.1:8787`：
+WebUI 默认关闭。`pish setup` 在未启用 Telegram 时会询问是否启用 WebUI（新配置默认建议开启，已有配置保留当前选择为默认），结束时打印访问地址与登录 token 来源。启用后默认监听 `127.0.0.1:8787`，也可以手动开启：
 
 ```bash
 pish config set webui.enabled true

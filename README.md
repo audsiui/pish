@@ -46,7 +46,7 @@ Linux 的自动启动服务是系统级 `/etc/systemd/system/pish.service`，需
 ## 快速开始
 
 ```bash
-pish setup                 # 写配置并安装/启动服务
+pish setup                 # 写配置并引导启用对话入口（Telegram/WebUI），安装/启动服务
 pish                       # 打印命令帮助
 pish status                # 查看 daemon / 服务 / 更新
 pish doctor                # 检查配置、自动启动和 daemon
@@ -55,7 +55,7 @@ pish logs -f               # 跟随日志
 pish update                # 更新 pish（aic 用 aic update）
 ```
 
-日常对话、会话管理和定时任务都在 Telegram 里完成；CLI 只做安装、服务、排障和升级。
+日常对话、会话管理和定时任务都在 Telegram 或 WebUI 里完成；CLI 只做安装、服务、排障和升级。`pish setup` 结束时会打印下一步指引：WebUI 访问地址与登录 token 来源、Telegram `/id` 绑定方式；若 Telegram 和 WebUI 都未启用会明确警告。
 
 ## 配置
 
@@ -70,7 +70,7 @@ pish update                # 更新 pish（aic 用 aic update）
 
 ## WebUI
 
-WebUI 默认关闭。启用并启动 daemon：
+WebUI 默认关闭。`pish setup` 在未启用 Telegram 时会询问是否启用 WebUI（新配置默认建议开启，已有配置保留当前选择为默认）。也可以手动启用并重启 daemon：
 
 ```bash
 pish config set webui.enabled true

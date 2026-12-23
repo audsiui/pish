@@ -971,6 +971,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   } | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [discarding, setDiscarding] = useState(false);
+  const [retryingPaused, setRetryingPaused] = useState(false);
   const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1186,7 +1187,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         retrySubmissionIdsRef.current.delete(conversationId);
         if (activeIdRef.current !== conversationId) return;
         if (result.paused) {
-          message.warning('会话队列已暂停：请先点击上方“丢弃未知回合”恢复');
+          message.warning(
+            '上一回合被中断，队列已暂停：请在上方横幅选择“重试上一轮”或“丢弃未知回合”',
+          );
         } else if (result.queued) {
           message.info(`已撤回上一条提问并排队（第 ${result.position ?? 1} 位）`);
         } else {
@@ -2210,7 +2213,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         clearStagedAttachments(conversationId);
       }
       if (result.paused) {
-        message.warning('会话队列已暂停：请先点击上方“丢弃未知回合”恢复');
+        message.warning(
+          '上一回合被中断，消息已排队但队列已暂停：请点击上方横幅的“重试上一轮”或“丢弃未知回合”恢复',
+        );
       } else if (result.steered) {
         message.info('已插话，将在下一步生效');
       } else if (result.queued) {
@@ -2239,17 +2244,67 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleDiscard = async () => {
-    if (!activeId || discarding) return;
+    if (!activeId || discarding || retryingPaused) return;
+    const conversationId = activeId;
     setDiscarding(true);
     try {
-      const result = await backend.discardConversation(activeId);
-      const loaded = await backend.getConversation(activeId);
-      if (activeIdRef.current === activeId) setDetail(loaded);
-      message.success(`已丢弃 ${result.resolved} 个未知回合`);
+      const result = await backend.discardConversation(conversationId);
+      const loaded = await backend.getConversation(conversationId).catch(() => null);
+      if (loaded && activeIdRef.current === conversationId) setDetail(loaded);
+      if (activeIdRef.current === conversationId) {
+        message.success(
+          result.resolved > 0
+            ? `已丢弃 ${result.resolved} 个未知回合并恢复队列`
+            : '当前没有待丢弃的未知回合',
+        );
+      }
     } catch (error) {
-      message.error(errorText(error));
+      const loaded = await backend.getConversation(conversationId).catch(() => null);
+      if (loaded && activeIdRef.current === conversationId) setDetail(loaded);
+      if (activeIdRef.current === conversationId) message.error(errorText(error));
     } finally {
       setDiscarding(false);
+    }
+  };
+
+  const handleRecoveryRetry = async () => {
+    if (!activeId || retryingPaused || discarding) return;
+    const conversationId = activeId;
+    const submissionId =
+      retrySubmissionIdsRef.current.get(conversationId) ?? newSubmissionId();
+    retrySubmissionIdsRef.current.set(conversationId, submissionId);
+    setRetryingPaused(true);
+    try {
+      const result = await backend.retryConversation(
+        conversationId,
+        undefined,
+        submissionId,
+      );
+      retrySubmissionIdsRef.current.delete(conversationId);
+      const loaded = await backend.getConversation(conversationId).catch(() => null);
+      if (loaded && activeIdRef.current === conversationId) setDetail(loaded);
+      if (activeIdRef.current !== conversationId) return;
+      if (result.paused) {
+        message.warning(
+          '队列仍然暂停：请先清空排队消息，或改用“丢弃未知回合”恢复',
+        );
+      } else if (result.queued) {
+        message.info(`已重试上一轮并排队（第 ${result.position ?? 1} 位）`);
+      } else {
+        message.success('已解除中断标记并重试上一轮');
+      }
+    } catch (error) {
+      if (
+        error instanceof GatewayRequestError &&
+        error.code === 'submission_cancelled'
+      ) {
+        retrySubmissionIdsRef.current.delete(conversationId);
+      }
+      const loaded = await backend.getConversation(conversationId).catch(() => null);
+      if (loaded && activeIdRef.current === conversationId) setDetail(loaded);
+      if (activeIdRef.current === conversationId) message.error(errorText(error));
+    } finally {
+      setRetryingPaused(false);
     }
   };
 
@@ -3058,17 +3113,29 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                       className="paused-banner"
                       type="warning"
                       showIcon
-                      title="队列已暂停"
-                      description="上一回合未正常结束，请先丢弃未知回合后再继续。"
+                      title="上一回合被中断"
+                      description="上一回合因程序重启或中断没有正常结束，结果可能不完整。可重试上一轮，或丢弃未知回合后继续。"
                       action={
-                        <Button
-                          size="small"
-                          danger
-                          loading={discarding}
-                          onClick={() => void handleDiscard()}
-                        >
-                          丢弃未知回合
-                        </Button>
+                        <Space size={6} wrap>
+                          <Button
+                            size="small"
+                            type="primary"
+                            loading={retryingPaused}
+                            disabled={discarding}
+                            onClick={() => void handleRecoveryRetry()}
+                          >
+                            重试上一轮
+                          </Button>
+                          <Button
+                            size="small"
+                            danger
+                            loading={discarding}
+                            disabled={retryingPaused}
+                            onClick={() => void handleDiscard()}
+                          >
+                            丢弃未知回合
+                          </Button>
+                        </Space>
                       }
                     />
                   </motion.div>
@@ -3348,7 +3415,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     : activeUploading > 0
                       ? '附件上传中…'
                       : detail.paused
-                        ? '队列已暂停 · 请先丢弃未知回合'
+                        ? '上一回合被中断 · 请在横幅中重试上一轮或丢弃未知回合'
                         : detail.running
                           ? steerDefault
                             ? '回合运行中 · Enter 插话 · Ctrl/Cmd+Enter 排队'

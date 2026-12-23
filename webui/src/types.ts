@@ -67,6 +67,7 @@ export type {
   RuntimeStatus,
   RuntimeUpdateCheckResult,
   RuntimeUpdateResult,
+  RuntimeUsageSummary,
   SearchHit,
   SendDelivery,
   ServiceStatusInfo,
@@ -99,7 +100,9 @@ export type {
   TodoInfo,
   ToolStatus,
   UpdateStatusInfo,
+  UsageBreakdownInfo,
   UsageInfo,
+  UsageTotalsInfo,
   UserMessage,
 } from './protocol.generated';
 

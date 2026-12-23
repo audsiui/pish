@@ -20,7 +20,7 @@ pub(crate) async fn start_compaction(
     events: TurnEvents,
 ) -> Result<String> {
     if session.is_queue_paused() {
-        bail!("上一回合结果未知，请先 /discard");
+        bail!("上一回合被程序重启或中断打断，队列已暂停：请先丢弃未知回合，或重试上一轮");
     }
     if !session.begin_compaction() {
         bail!("会话正忙，请等当前回合结束");
