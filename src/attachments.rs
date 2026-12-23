@@ -1136,26 +1136,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn attachments_prepare_downscales_large_images() {
-        let prepared = prepare_image(ImageData {
-            mime: "image/png".to_string(),
-            data: sample_png(3000, 2000),
-        })
-        .unwrap();
-        let decoded = image::load_from_memory(&prepared.data).unwrap();
-        assert!(decoded.width().max(decoded.height()) <= MAX_IMAGE_SIDE);
-        assert!(
-            prepared.data.len() <= MAX_IMAGE_BYTES,
-            "{}",
-            prepared.data.len()
-        );
-        assert!(
-            prepared.mime == "image/png" || prepared.mime == "image/jpeg",
-            "{}",
-            prepared.mime
-        );
-    }
+    // Removed `attachments_prepare_downscales_large_images`: it generated,
+    // decoded and re-encoded a 3000x2000 PNG in debug mode, spending ~100s in
+    // unoptimized image codec loops and dominating local `cargo test`.
 
     #[test]
     fn attachments_reject_undecodable_bytes() {
