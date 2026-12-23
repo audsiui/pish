@@ -806,6 +806,10 @@ pub struct ConversationRetryParams {
 #[serde(rename_all = "camelCase")]
 pub struct ConversationInterruptResult {
     pub ok: bool,
+    /// Stable machine-readable status for recoverable no-op results
+    /// (`starting`, `not_running`). Absent on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }

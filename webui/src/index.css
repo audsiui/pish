@@ -795,20 +795,6 @@ textarea::placeholder {
   padding-inline: 0 !important;
 }
 
-.pish-virtual-bubble-scroll {
-  height: 100%;
-  overflow-y: auto;
-}
-
-.pish-virtual-bubble-content {
-  width: 100%;
-}
-
-.pish-virtual-bubble-row {
-  display: flex;
-  flex-direction: column;
-}
-
 .pish-bubble-list .ant-bubble-list-autoscroll .ant-bubble-list-scroll-content {
   margin-bottom: auto;
 }
@@ -1140,13 +1126,6 @@ textarea::placeholder {
 .system-message-content {
   width: 100%;
   min-width: 0;
-}
-
-.user-message-content,
-.system-message-content,
-.assistant-message-content {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
 }
 
 /* ============================ Subagents ============================ */

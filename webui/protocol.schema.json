@@ -1948,6 +1948,13 @@
     "ConversationInterruptResult": {
       "type": "object",
       "properties": {
+        "code": {
+          "description": "Stable machine-readable status for recoverable no-op results\n(`starting`, `not_running`). Absent on success.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "message": {
           "type": [
             "string",

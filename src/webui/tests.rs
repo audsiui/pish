@@ -1616,7 +1616,7 @@ fn history_renders_file_attachments_without_exposing_local_paths() {
         id: "u1".to_string(),
         session_id: "s".to_string(),
         role: "user".to_string(),
-        content: "请查看附件".to_string(),
+        content: String::new(),
         files_json: Some(files),
         seq: 1,
         created_at: "2026-01-01T00:00:00Z".to_string(),
@@ -1645,6 +1645,7 @@ fn history_renders_file_attachments_without_exposing_local_paths() {
     let ChatMessage::User(first) = &messages[0] else {
         panic!("expected user message");
     };
+    assert_eq!(first.text, crate::attachments::ATTACHMENT_ONLY_TEXT);
     assert_eq!(first.attachments.len(), 1);
     assert_eq!(first.attachments[0].kind, AttachmentKind::File);
     assert_eq!(
@@ -3378,15 +3379,59 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
+async fn fake_slow_webui_reply_stream() -> u16 {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = crate::turn_loop::test_support::read_request(&mut socket).await;
+            if socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let first = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+            let _ = socket.write_all(first.as_bytes()).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webui_gateway_cron_run_and_cancel_are_channel_isolated() {
     let dir = temp_webui_dir("gateway-cron-run");
-    let (state, mut trigger_rx) = test_webui_state(&dir).await;
+    let port = fake_slow_webui_reply_stream().await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{port}/v1");
+        config.cron.max_parallel_jobs = Some(1);
+    })
+    .await;
     let webui_job = jobs::create_job(
         &state.cron.jobs,
         NewJob {
             schedule: "every 5m".to_string(),
             prompt: Some("manual run".to_string()),
+            origin_channel: Some("webui".to_string()),
+            ..NewJob::default()
+        },
+        true,
+    )
+    .unwrap();
+    let second_job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("second manual run".to_string()),
             origin_channel: Some("webui".to_string()),
             ..NewJob::default()
         },
@@ -3425,25 +3470,34 @@ async fn webui_gateway_cron_run_and_cancel_are_channel_isolated() {
     .await
     .unwrap();
     assert_eq!(started["ok"], true);
-    let trigger = tokio::time::timeout(std::time::Duration::from_secs(1), trigger_rx.recv())
-        .await
-        .expect("trigger should be queued")
-        .expect("trigger channel open");
-    assert_eq!(trigger.job_id, webui_job.id);
-    assert_eq!(trigger.source, "webui");
-    assert!(trigger.prompt.is_none());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !state.cron.is_running(&webui_job.id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "manual run did not start"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 
-    let execution_id = state
-        .cron
-        .store
-        .create_execution(&webui_job.id, "webui", None)
-        .await
-        .unwrap();
-    let cancel = state.cron.begin(&webui_job.id, &execution_id).unwrap();
     let listed = gateway::handle_request(&state, &mut conn, "cron.list", serde_json::json!({}))
         .await
         .unwrap();
-    assert_eq!(listed["jobs"][0]["running"], true);
+    let listed_running = listed["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"] == webui_job.id)
+        .and_then(|job| job["running"].as_bool());
+    assert_eq!(listed_running, Some(true));
+    let parallel = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.run",
+        serde_json::json!({"id": second_job.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(parallel.code, "conflict");
     let busy = gateway::handle_request(
         &state,
         &mut conn,
@@ -3461,13 +3515,78 @@ async fn webui_gateway_cron_run_and_cancel_are_channel_isolated() {
     )
     .await
     .unwrap();
-    assert!(cancel.is_cancelled());
-    state.cron.finish(&webui_job.id, &execution_id);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.cron.is_running(&webui_job.id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancelled run did not stop"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let listed = gateway::handle_request(&state, &mut conn, "cron.list", serde_json::json!({}))
         .await
         .unwrap();
-    assert_eq!(listed["jobs"][0]["running"], false);
+    let listed_running = listed["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"] == webui_job.id)
+        .and_then(|job| job["running"].as_bool());
+    assert_eq!(listed_running, Some(false));
 
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_bridge_closed_without_terminal_marks_stream_failed() {
+    let dir = temp_webui_dir("bridge-closed");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let turn_id = "turn-closed".to_string();
+    let (events, rx) = crate::turn::turn_events();
+    gateway::spawn_turn_bridge(
+        state.clone(),
+        session.clone(),
+        "hello".to_string(),
+        Vec::new(),
+        false,
+        rx,
+    );
+    events
+        .send(crate::turn::TurnEvent::Started {
+            turn_id: turn_id.clone(),
+            admission_id: Some("admission-1".to_string()),
+        })
+        .unwrap();
+    drop(events);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (_, replay, _) =
+            state
+                .webui
+                .subscribe_cursor(&session.id, Some(0), Some(state.webui.epoch()));
+        if replay.iter().any(|entry| {
+            matches!(
+                entry.event,
+                ConversationEvent::Failed { ref message_id, .. } if message_id == "turn-turn-closed"
+            )
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bridge close must publish a terminal Failed event: {replay:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(state.webui.live(&session.id).is_none());
+
+    drop(session);
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }

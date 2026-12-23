@@ -9,6 +9,23 @@ use crate::turn::TurnEvent;
 use crate::usage::ModelPrice;
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn watchdog_interval_tracks_short_timeouts() {
+    use std::time::Duration;
+    assert_eq!(
+        super::watchdog_interval(Duration::from_secs(10)),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        super::watchdog_interval(Duration::from_secs(1)),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        super::watchdog_interval(Duration::from_secs(1800)),
+        Duration::from_secs(30)
+    );
+}
+
 fn events_have_retry(events: &[TurnEvent], wanted: &str) -> bool {
     events.iter().any(|event| {
         matches!(

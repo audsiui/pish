@@ -1304,13 +1304,14 @@ export class GatewayBackend {
     };
   }
 
-  async interrupt(id: string): Promise<{ ok: boolean; message?: string }> {
+  async interrupt(id: string): Promise<{ ok: boolean; code?: string; message?: string }> {
     const result = await this.request<ConversationInterruptResult>(
       'conversation.interrupt',
       { id } satisfies ConversationIdParams,
     );
     return {
       ok: result.ok,
+      code: result.code ?? undefined,
       message: result.message ?? undefined,
     };
   }

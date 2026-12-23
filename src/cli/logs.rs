@@ -1,5 +1,8 @@
 use super::*;
 
+const LOG_TAIL_BYTES: u64 = 256 * 1024;
+const CLI_TAIL_LINES: usize = 100;
+
 pub(crate) fn logs(paths: &PishPaths, follow: bool) -> Result<()> {
     let Some(path) = latest_log(paths)? else {
         if !follow {
@@ -9,8 +12,11 @@ pub(crate) fn logs(paths: &PishPaths, follow: bool) -> Result<()> {
         println!("等待日志...");
         return follow_log(paths, None);
     };
-    print_log_tail(&path)?;
+    let truncated = print_log_tail(&path, CLI_TAIL_LINES)?;
     println!("(日志: {})", path.display());
+    if truncated {
+        println!("(已截断，完整日志见上述路径)");
+    }
     if follow {
         println!("(跟随中，Ctrl-C 退出)");
         follow_log(paths, Some(path))?;
@@ -18,14 +24,34 @@ pub(crate) fn logs(paths: &PishPaths, follow: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn print_log_tail(path: &Path) -> Result<()> {
-    let content = std::fs::read_to_string(path)?;
-    let lines: Vec<&str> = content.lines().collect();
-    let start = lines.len().saturating_sub(100);
-    for line in &lines[start..] {
-        println!("{line}");
+/// Read at most the last 256 KiB and `limit` lines of a log file. Returns
+/// whether anything was cut off from the beginning.
+pub(crate) fn read_log_tail(path: &Path, limit: usize) -> Result<(String, bool)> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    let mut truncated = start > 0;
+    if truncated && let Some(index) = text.find('\n') {
+        text.drain(..=index);
     }
-    Ok(())
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() > limit {
+        text = lines[lines.len() - limit..].join("\n");
+        truncated = true;
+    }
+    Ok((text, truncated))
+}
+
+pub(crate) fn print_log_tail(path: &Path, limit: usize) -> Result<bool> {
+    let (content, truncated) = read_log_tail(path, limit)?;
+    if !content.is_empty() {
+        println!("{content}");
+    }
+    Ok(truncated)
 }
 
 pub(crate) fn follow_log(paths: &PishPaths, mut current: Option<PathBuf>) -> Result<()> {

@@ -27,8 +27,8 @@ use super::lease::TurnLeaseGuard;
 use super::overflow::{local_overflow_message, provider_overflow_message};
 use super::retry;
 use super::{
-    TurnContext, TurnExitReason, TurnOutcome, TurnState, TurnStatus, TurnStep, WATCHDOG_INTERVAL,
-    cancellation_reason, emit, interruption_reason,
+    TurnContext, TurnExitReason, TurnOutcome, TurnState, TurnStatus, TurnStep, cancellation_reason,
+    emit, interruption_reason, watchdog_interval,
 };
 
 /// Run one full turn: lease, prompt replay, model/tool rounds, compression,
@@ -231,14 +231,19 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     // A session may already carry synthetic preset turns; the title is still
     // derived from the first real user message because the title starts empty.
     if !session.is_subagent() && !ctx.input.background && session.info().title.trim().is_empty() {
-        let title = crate::title::derive_title(&stored_text);
+        let title_source = if stored_text.trim().is_empty() && !ctx.input.attachments.is_empty() {
+            crate::attachments::ATTACHMENT_ONLY_TEXT
+        } else {
+            stored_text.as_str()
+        };
+        let title = crate::title::derive_title(title_source);
         if let Err(err) = session.set_title(&store, &title).await {
             log::warn!("设置会话标题失败: {err:#}");
         } else {
             crate::title::spawn_generate(
                 state_handle.clone(),
                 session.clone(),
-                stored_text.clone(),
+                title_source.to_string(),
                 title,
             );
         }
@@ -312,9 +317,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             .filter(|seconds| *seconds > 0)
             .unwrap_or(config.turn_inactivity_timeout_seconds);
         let timeout = Duration::from_secs(timeout_seconds);
+        let check_interval = watchdog_interval(timeout);
         (timeout_seconds > 0).then(move || {
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(WATCHDOG_INTERVAL);
+                let mut ticker = tokio::time::interval(check_interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     ticker.tick().await;

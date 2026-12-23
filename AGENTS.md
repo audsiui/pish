@@ -11,17 +11,29 @@ hermes-agent 目录下的源码仅供参考，禁止做任何修改。
    grep -q '^  build-webui:' .github/workflows/release.yml
    grep -q 'webui-dist' .github/workflows/release.yml
    ```
-2. Rust 格式、编译、lint、测试：
+2. 协议 schema 与 TypeScript 生成物无漂移：
+   ```bash
+   cargo test --bin pish export_protocol_schema -- --ignored
+   git diff --exit-code webui/protocol.schema.json
+   cd webui
+   pnpm install --frozen-lockfile
+   pnpm gen:protocol
+   cd ..
+   git diff --exit-code webui/src/protocol.generated.ts
+   ```
+3. Rust 格式、编译、lint、测试：
    ```bash
    cargo fmt --check
    cargo check --all-targets
    cargo clippy --all-targets -- -D warnings
    cargo test
    ```
-3. WebUI 构建（包含 TypeScript 检查）：
+4. WebUI lint、测试与构建（包含 TypeScript 检查）：
    ```bash
    cd webui
    pnpm install --frozen-lockfile
+   pnpm lint
+   pnpm test
    pnpm build
    ```
 

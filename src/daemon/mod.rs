@@ -672,7 +672,10 @@ fn start_update_check(state: Arc<AppState>) {
         return;
     };
     tokio::spawn(async move {
+        const NORMAL_DELAY: std::time::Duration = std::time::Duration::from_secs(3600);
+        const FAILURE_DELAY: std::time::Duration = std::time::Duration::from_secs(300);
         loop {
+            let mut delay = NORMAL_DELAY;
             if !update::cache_fresh(&state.paths) {
                 let paths = state.paths.clone();
                 let repo = repo.clone();
@@ -690,11 +693,17 @@ fn start_update_check(state: Arc<AppState>) {
                         }
                         *state.update.lock().expect("lock poisoned") = info;
                     }
-                    Ok(Err(err)) => log::warn!("检查更新失败: {err:#}"),
-                    Err(err) => log::warn!("检查更新任务失败: {err}"),
+                    Ok(Err(err)) => {
+                        log::warn!("检查更新失败: {err:#}");
+                        delay = FAILURE_DELAY;
+                    }
+                    Err(err) => {
+                        log::warn!("检查更新任务失败: {err}");
+                        delay = FAILURE_DELAY;
+                    }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            tokio::time::sleep(delay).await;
         }
     });
 }

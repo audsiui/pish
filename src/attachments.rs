@@ -66,6 +66,10 @@ impl StoredImage {
 
 pub const MAX_IMAGE_SIDE: u32 = 2048;
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Display/model placeholder for an attachment-only user message. It is kept
+/// derived instead of persisted so editing or retrying never treats it as the
+/// user's own words.
+pub const ATTACHMENT_ONLY_TEXT: &str = "请查看附件";
 /// Reject absurd images before the decoder allocates their full pixel buffer.
 const MAX_DECODE_SIDE: u32 = 8192;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;

@@ -6,6 +6,7 @@ import {
   startTransition,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useOptimistic,
   useRef,
@@ -40,7 +41,7 @@ import {
   theme as antdTheme,
 } from 'antd';
 import type { ThemeConfig } from 'antd';
-import { Sender, XProvider } from '@ant-design/x';
+import { Bubble, Sender, XProvider } from '@ant-design/x';
 import type { BubbleItemType, BubbleListProps } from '@ant-design/x';
 import { AnimatePresence, MotionConfig, animate, motion, useReducedMotion } from 'motion/react';
 import {
@@ -93,7 +94,6 @@ import {
   PANE_TRANSITION,
 } from './motionUi';
 import { UiChatSkeleton, UiEmptyState, UiLoadingState } from './UiState';
-import VirtualBubbleList, { type VirtualBubbleListHandle } from './VirtualBubbleList';
 import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
 import { findFocusMessage, hasTemporaryMessages } from './conversationCache';
 import { applyConversationEvent } from './conversationState';
@@ -181,12 +181,6 @@ function samePendingSend(
   );
 }
 
-interface ChatScrollRequest {
-  messageId: string;
-  nonce: number;
-  highlight?: boolean;
-}
-
 interface ChatBubblesProps {
   messages: ChatMessage[];
   bubbleRole: NonNullable<BubbleListProps['role']>;
@@ -197,7 +191,6 @@ interface ChatBubblesProps {
   hasMore: boolean;
   loadingHistory: boolean;
   onLoadOlder: () => void;
-  scrollRequest: ChatScrollRequest | null;
 }
 
 const bubbleItemCache = new WeakMap<
@@ -244,14 +237,14 @@ const ChatBubbles = memo(function ChatBubbles({
   hasMore,
   loadingHistory,
   onLoadOlder,
-  scrollRequest,
 }: ChatBubblesProps) {
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const virtualListRef = useRef<VirtualBubbleListHandle | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const olderScrollAnchorRef = useRef<{
+    messageId: string;
+    top: number;
+    count: number;
+  } | null>(null);
   const scrollAnimationRef = useRef<{ stop: () => void } | null>(null);
-  const scrollRequestTimerRef = useRef<number | null>(null);
-  const flashTimerRef = useRef<number | null>(null);
-  const flashElementRef = useRef<HTMLElement | null>(null);
   const scrollingToBottomRef = useRef(false);
   const atBottomRef = useRef(true);
   const lastSignatureRef = useRef<string | null>(null);
@@ -285,66 +278,53 @@ const ChatBubbles = memo(function ChatBubbles({
     [],
   );
 
-  useEffect(() => {
-    if (!scrollRequest) return;
-    const list = virtualListRef.current;
-    if (!list) return;
-    const { messageId, highlight } = scrollRequest;
-    list.scrollToKey(messageId, { align: 'center', behavior: 'smooth' });
-    if (!highlight) return;
-    const clearHighlight = () => {
-      if (scrollRequestTimerRef.current !== null) {
-        window.clearTimeout(scrollRequestTimerRef.current);
-        scrollRequestTimerRef.current = null;
-      }
-      if (flashTimerRef.current !== null) {
-        window.clearTimeout(flashTimerRef.current);
-        flashTimerRef.current = null;
-      }
-      flashElementRef.current?.classList.remove('search-hit-flash');
-      flashElementRef.current = null;
-    };
-    clearHighlight();
-    let cancelled = false;
-    const highlightAttempt = (remaining: number) => {
-      if (cancelled) return;
-      const element = scrollRef.current?.querySelector<HTMLElement>(
-        `[data-message-id="${CSS.escape(messageId)}"]`,
-      );
-      if (!element) {
-        if (remaining > 0) {
-          scrollRequestTimerRef.current = window.setTimeout(
-            () => highlightAttempt(remaining - 1),
-            180,
-          );
-        }
-        return;
-      }
-      element.classList.add('search-hit-flash');
-      flashElementRef.current = element;
-      flashTimerRef.current = window.setTimeout(() => {
-        flashTimerRef.current = null;
-        if (flashElementRef.current === element) {
-          flashElementRef.current = null;
-        }
-        element.classList.remove('search-hit-flash');
-      }, 2200);
-    };
-    scrollRequestTimerRef.current = window.setTimeout(
-      () => highlightAttempt(4),
-      120,
+  const handleLoadOlderClick = useCallback(() => {
+    const box = shellRef.current?.querySelector<HTMLElement>(
+      '.ant-bubble-list-scroll-box',
     );
-    return () => {
-      cancelled = true;
-      clearHighlight();
-    };
-  }, [scrollRequest]);
+    if (box) {
+      const boxTop = box.getBoundingClientRect().top;
+      const firstVisible = Array.from(
+        box.querySelectorAll<HTMLElement>('[data-message-id]'),
+      ).find((element) => element.getBoundingClientRect().bottom > boxTop);
+      const messageId = firstVisible?.dataset.messageId;
+      if (firstVisible && messageId) {
+        olderScrollAnchorRef.current = {
+          messageId,
+          top: firstVisible.getBoundingClientRect().top,
+          count: messages.length,
+        };
+      }
+    }
+    onLoadOlder();
+  }, [messages.length, onLoadOlder]);
+
+  useLayoutEffect(() => {
+    const anchor = olderScrollAnchorRef.current;
+    if (!anchor || messages.length <= anchor.count) return;
+    olderScrollAnchorRef.current = null;
+    const box = shellRef.current?.querySelector<HTMLElement>(
+      '.ant-bubble-list-scroll-box',
+    );
+    const element = box?.querySelector<HTMLElement>(
+      `[data-message-id="${CSS.escape(anchor.messageId)}"]`,
+    );
+    if (!box || !element) return;
+    const delta = element.getBoundingClientRect().top - anchor.top;
+    box.scrollTop = Math.max(0, box.scrollTop + delta);
+  }, [messages]);
+
+  useEffect(() => {
+    const anchor = olderScrollAnchorRef.current;
+    if (!loadingHistory && anchor && messages.length === anchor.count) {
+      olderScrollAnchorRef.current = null;
+    }
+  }, [loadingHistory, messages.length]);
 
   const handleScroll = (event: UIEvent<HTMLDivElement>) => {
     const box = event.currentTarget;
     const bottom =
-      box.scrollHeight <= box.clientHeight + 4 ||
-      box.scrollHeight - box.scrollTop - box.clientHeight <= 24;
+      box.scrollHeight <= box.clientHeight + 4 || box.scrollTop > -24;
     if (scrollingToBottomRef.current) {
       if (!bottom) return;
       scrollingToBottomRef.current = false;
@@ -355,20 +335,21 @@ const ChatBubbles = memo(function ChatBubbles({
   };
 
   const scrollToBottom = () => {
-    const box = scrollRef.current;
+    const box = shellRef.current?.querySelector<HTMLElement>(
+      '.ant-bubble-list-scroll-box',
+    );
     if (!box) return;
     scrollAnimationRef.current?.stop();
     atBottomRef.current = true;
     setAtBottom(true);
     setHasNew(false);
-    const target = Math.max(0, box.scrollHeight - box.clientHeight);
     const from = box.scrollTop;
-    if (Math.abs(target - from) <= 0.5) {
-      box.scrollTop = target;
+    if (Math.abs(from) <= 0.5) {
+      box.scrollTop = 0;
       return;
     }
     scrollingToBottomRef.current = true;
-    scrollAnimationRef.current = animate(from, target, {
+    scrollAnimationRef.current = animate(from, 0, {
       duration: 0.3,
       ease: EASE_OUT,
       onUpdate: (value) => {
@@ -524,7 +505,7 @@ const ChatBubbles = memo(function ChatBubbles({
             className="history-more-btn chat-history-more-btn"
             icon={<HistoryOutlined />}
             loading={loadingHistory}
-            onClick={onLoadOlder}
+            onClick={handleLoadOlderClick}
           >
             加载更早消息
           </Button>
@@ -542,16 +523,15 @@ const ChatBubbles = memo(function ChatBubbles({
     retryAssistantId,
     hasMore,
     loadingHistory,
-    onLoadOlder,
+    handleLoadOlderClick,
   ]);
   return (
-    <div className="chat-bubbles-shell">
-      <VirtualBubbleList
-        ref={virtualListRef}
+    <div className="chat-bubbles-shell" ref={shellRef}>
+      <Bubble.List
+        className="pish-bubble-list"
+        autoScroll
         items={items}
         role={bubbleRole}
-        scrollRef={scrollRef}
-        stickToBottomRef={atBottomRef}
         onScroll={handleScroll}
       />
       <AnimatePresence initial={false}>
@@ -1026,10 +1006,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   >(notificationBase, applyNotificationRead);
   const activeIdRef = useRef<string | null>(null);
   const focusLoadingRef = useRef(false);
-  const scrollRequestNonceRef = useRef(0);
-  const [chatScrollRequest, setChatScrollRequest] = useState<ChatScrollRequest | null>(
-    null,
-  );
+  const focusScrollTimerRef = useRef<number | null>(null);
+  const focusFlashTimerRef = useRef<number | null>(null);
+  const focusFlashElementRef = useRef<HTMLElement | null>(null);
   const composerPrefillSeqRef = useRef(0);
   const messageActionBusyRef = useRef(false);
   const pendingSendsRef = useRef<Map<string, PendingSend>>(new Map());
@@ -1059,35 +1038,35 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const detailRunning = Boolean(detail?.running);
   const pendingClarify = detail?.pendingClarify ?? null;
   const pendingClarifyId = pendingClarify?.clarifyId ?? null;
-  const pendingClarifyMessageId = useMemo(() => {
-    if (!detail || !pendingClarifyId) return null;
-    for (const message of detail.messages) {
-      if (message.role !== 'assistant') continue;
-      if (
-        message.parts.some(
-          (part) => part.kind === 'clarify' && part.clarifyId === pendingClarifyId,
-        )
-      ) {
-        return message.id;
-      }
-    }
-    return null;
-  }, [detail, pendingClarifyId]);
 
-  const requestMessageScroll = useCallback((messageId: string, highlight = false) => {
-    scrollRequestNonceRef.current += 1;
-    setChatScrollRequest({
-      messageId,
-      nonce: scrollRequestNonceRef.current,
-      highlight,
-    });
+  const scrollToClarify = useCallback((clarifyId: string) => {
+    if (!clarifyId) return;
+    const element = document.querySelector<HTMLElement>(
+      `[data-clarify-id="${CSS.escape(clarifyId)}"]`,
+    );
+    element?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }, []);
 
   useEffect(() => {
-    if (!pendingClarifyId || !pendingClarifyMessageId) return;
-    if (authState !== 'ready' || view !== 'chat') return;
-    requestMessageScroll(pendingClarifyMessageId);
-  }, [pendingClarifyId, pendingClarifyMessageId, authState, view, requestMessageScroll]);
+    if (!pendingClarifyId || authState !== 'ready' || view !== 'chat') return;
+    const frame = window.requestAnimationFrame(() => {
+      scrollToClarify(pendingClarifyId);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pendingClarifyId, authState, view, scrollToClarify]);
+
+  useEffect(
+    () => () => {
+      if (focusScrollTimerRef.current !== null) {
+        window.clearTimeout(focusScrollTimerRef.current);
+      }
+      if (focusFlashTimerRef.current !== null) {
+        window.clearTimeout(focusFlashTimerRef.current);
+      }
+      focusFlashElementRef.current?.classList.remove('search-hit-flash');
+    },
+    [],
+  );
 
   const canAcceptFiles =
     authState === 'ready' &&
@@ -1545,6 +1524,25 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   useEffect(() => {
     if (authState !== 'ready') return;
     let disposed = false;
+    const refreshGlobalLists = () => {
+      void backend
+        .listConversations({ limit: CONVERSATION_PAGE_SIZE, offset: 0 })
+        .then((result) => {
+          if (disposed) return;
+          setConversations(result.conversations);
+          setConversationsHasMore(result.hasMore);
+        })
+        .catch(() => undefined);
+      void backend
+        .listNotifications({ limit: NOTIFICATION_PAGE_SIZE, offset: 0 })
+        .then((result) => {
+          if (disposed) return;
+          setNotifications(result.notifications);
+          setUnreadCount(result.unreadCount);
+          setNotificationsHasMore(result.notifications.length >= NOTIFICATION_PAGE_SIZE);
+        })
+        .catch(() => undefined);
+    };
     const unsubscribe = backend.subscribeGlobal((event) => {
       if (event.type === 'conversation_upsert') {
         setConversations((prev) => {
@@ -1566,26 +1564,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       }
       if (event.type === 'resync_required') {
         message.warning('实时事件同步落后，正在重新同步会话');
+        refreshGlobalLists();
         return;
       }
       if (event.type === 'reconnected') {
-        void backend
-          .listConversations({ limit: CONVERSATION_PAGE_SIZE, offset: 0 })
-          .then((result) => {
-            if (disposed) return;
-            setConversations(result.conversations);
-            setConversationsHasMore(result.hasMore);
-          })
-          .catch(() => undefined);
-        void backend
-          .listNotifications({ limit: NOTIFICATION_PAGE_SIZE, offset: 0 })
-          .then((result) => {
-            if (disposed) return;
-            setNotifications(result.notifications);
-            setUnreadCount(result.unreadCount);
-            setNotificationsHasMore(result.notifications.length >= NOTIFICATION_PAGE_SIZE);
-          })
-          .catch(() => undefined);
+        refreshGlobalLists();
         return;
       }
       if (event.type === 'notification_created') {
@@ -1754,7 +1737,32 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     if (targetMessage) {
       const targetId = targetMessage.id;
       queueMicrotask(() => setPendingFocus(null));
-      requestMessageScroll(targetId, true);
+      if (focusScrollTimerRef.current !== null) {
+        window.clearTimeout(focusScrollTimerRef.current);
+      }
+      if (focusFlashTimerRef.current !== null) {
+        window.clearTimeout(focusFlashTimerRef.current);
+        focusFlashTimerRef.current = null;
+      }
+      focusFlashElementRef.current?.classList.remove('search-hit-flash');
+      focusFlashElementRef.current = null;
+      focusScrollTimerRef.current = window.setTimeout(() => {
+        focusScrollTimerRef.current = null;
+        const element = document.querySelector(
+          `[data-message-id="${CSS.escape(targetId)}"]`,
+        ) as HTMLElement | null;
+        if (!element) return;
+        element.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        element.classList.add('search-hit-flash');
+        focusFlashElementRef.current = element;
+        focusFlashTimerRef.current = window.setTimeout(() => {
+          focusFlashTimerRef.current = null;
+          if (focusFlashElementRef.current === element) {
+            focusFlashElementRef.current = null;
+          }
+          element.classList.remove('search-hit-flash');
+        }, 2200);
+      }, 80);
       return;
     }
     if (!snapshotTried && hasTemporaryMessages(detail)) {
@@ -1820,7 +1828,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setPendingFocus(null);
       });
     }
-  }, [authState, detail, pendingFocus, message, syncedDetailId, requestMessageScroll]);
+  }, [authState, detail, pendingFocus, message, syncedDetailId]);
 
   const bubbleRole = useMemo<NonNullable<BubbleListProps['role']>>(
     () => ({
@@ -2956,12 +2964,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                         <Button
                           size="small"
                           type="primary"
-                          disabled={!pendingClarifyMessageId}
-                          onClick={() => {
-                            if (pendingClarifyMessageId) {
-                              requestMessageScroll(pendingClarifyMessageId);
-                            }
-                          }}
+                          onClick={() => scrollToClarify(pendingClarify.clarifyId)}
                         >
                           前往回答
                         </Button>
@@ -2970,7 +2973,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   )}
                   <TodoPanel key={detail.meta.id} todos={detail.todos} running={detail.running} />
                   <ChatBubbles
-                    key={detail.meta.id}
                     messages={detail.messages}
                     bubbleRole={bubbleRole}
                     onClarifyAnswer={handleClarifyAnswer}
@@ -2980,7 +2982,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     hasMore={detail.hasMore}
                     loadingHistory={loadingHistory}
                     onLoadOlder={onLoadOlder}
-                    scrollRequest={chatScrollRequest}
                   />
                 </MotionFlex>
               )}

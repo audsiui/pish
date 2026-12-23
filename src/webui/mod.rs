@@ -165,12 +165,20 @@ fn with_set_cookie(mut response: Response, cookie: &str) -> Response {
     response
 }
 
+fn json_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({ "error": code, "message": message }))).into_response()
+}
+
 async fn auth_me(State(state): State<ServerState>, headers: HeaderMap) -> Response {
     match session_cookie(&headers, &state.auth) {
         Some(_) => Json(json!({ "authenticated": true, "authRequired": true })).into_response(),
         None => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "authenticated": false, "error": "unauthorized" })),
+            Json(json!({
+                "authenticated": false,
+                "error": "unauthorized",
+                "message": "未登录或登录已过期"
+            })),
         )
             .into_response(),
     }
@@ -183,11 +191,7 @@ async fn auth_login(
 ) -> Response {
     if !state.auth.token_matches(&body.token) {
         log::warn!("WebUI 登录被拒绝: token 无效");
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalid_token", "message": "token 不正确" })),
-        )
-            .into_response();
+        return json_error(StatusCode::UNAUTHORIZED, "invalid_token", "token 不正确");
     }
     let session = state.auth.create_session();
     log::info!(
@@ -209,11 +213,11 @@ async fn auth_logout(State(state): State<ServerState>, headers: HeaderMap) -> Re
 
 async fn auth_ws_ticket(State(state): State<ServerState>, headers: HeaderMap) -> Response {
     let Some(_session) = session_cookie(&headers, &state.auth) else {
-        return (
+        return json_error(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response();
+            "unauthorized",
+            "未登录或登录已过期",
+        );
     };
     let (ticket, ttl_seconds) = state.auth.mint_ticket();
     log::debug!("WebUI 已签发 WebSocket ticket: 有效期秒数={ttl_seconds}");
@@ -227,19 +231,19 @@ async fn ws_upgrade(
 ) -> Response {
     let Some(ticket) = query.ticket.as_deref() else {
         log::warn!("WebUI WebSocket 升级被拒绝: 缺少 ticket");
-        return (
+        return json_error(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing_ticket" })),
-        )
-            .into_response();
+            "missing_ticket",
+            "缺少 WebSocket ticket",
+        );
     };
     if !state.auth.consume_ticket(ticket) {
         log::warn!("WebUI WebSocket 升级被拒绝: ticket 无效或已过期");
-        return (
+        return json_error(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalid_ticket" })),
-        )
-            .into_response();
+            "invalid_ticket",
+            "WebSocket ticket 无效或已过期",
+        );
     }
     log::debug!("WebUI WebSocket 升级已接受");
     let app = state.app.clone();
@@ -288,27 +292,24 @@ async fn upload_attachment(
     body: Body,
 ) -> Response {
     if session_cookie(&headers, &state.auth).is_none() {
-        return (
+        return json_error(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response();
+            "unauthorized",
+            "未登录或登录已过期",
+        );
     }
     if !session_is_webui_conversation(&state, &id).await {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response();
+        return json_error(StatusCode::NOT_FOUND, "not_found", "会话不存在");
     }
     let bytes = match to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
         Err(err) => {
             log::warn!("读取上传附件失败: {err}");
-            return (
+            return json_error(
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "invalid_attachment",
-                    "message": "读取上传内容失败"
-                })),
-            )
-                .into_response();
+                "invalid_attachment",
+                "读取上传内容失败",
+            );
         }
     };
     let name = query.name.unwrap_or_else(|| "attachment".to_string());
@@ -326,19 +327,19 @@ async fn upload_attachment(
         Ok(Ok(file)) => Json(view::attachment_info_from_file(&id, &file)).into_response(),
         Ok(Err(err)) => {
             log::warn!("上传附件失败: {err:#}");
-            (
+            json_error(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid_attachment", "message": "附件无效或保存失败" })),
+                "invalid_attachment",
+                "附件无效或保存失败",
             )
-                .into_response()
         }
         Err(err) => {
             log::warn!("上传附件任务失败: {err}");
-            (
+            json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "upload_failed", "message": "上传失败" })),
+                "upload_failed",
+                "上传失败",
             )
-                .into_response()
         }
     }
 }
@@ -477,14 +478,14 @@ async fn download_attachment(
     headers: HeaderMap,
 ) -> Response {
     if session_cookie(&headers, &state.auth).is_none() {
-        return (
+        return json_error(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response();
+            "unauthorized",
+            "未登录或登录已过期",
+        );
     }
     if !session_is_webui_surface(&state, &id).await {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response();
+        return json_error(StatusCode::NOT_FOUND, "not_found", "会话不存在");
     }
     let paths = state.app.paths.clone();
     let session_id = id.clone();
@@ -504,8 +505,11 @@ async fn download_attachment(
                 .unwrap_or(ByteRange::Full);
             let mut response = match byte_range {
                 ByteRange::Unsatisfiable => {
-                    let mut response = Response::new(Body::empty());
-                    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                    let mut response = json_error(
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "range_not_satisfiable",
+                        "请求的范围无法满足",
+                    );
                     if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
                         response.headers_mut().insert(header::CONTENT_RANGE, value);
                     }
@@ -537,15 +541,15 @@ async fn download_attachment(
         }
         Ok(Err(err)) => {
             log::warn!("下载附件失败: {err:#}");
-            (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+            json_error(StatusCode::NOT_FOUND, "not_found", "附件不存在")
         }
         Err(err) => {
             log::warn!("下载附件任务失败: {err}");
-            (
+            json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "download_failed", "message": "下载失败" })),
+                "download_failed",
+                "下载失败",
             )
-                .into_response()
         }
     }
 }
@@ -556,14 +560,14 @@ async fn download_image(
     headers: HeaderMap,
 ) -> Response {
     if session_cookie(&headers, &state.auth).is_none() {
-        return (
+        return json_error(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response();
+            "unauthorized",
+            "未登录或登录已过期",
+        );
     }
     if !session_is_webui_surface(&state, &id).await {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response();
+        return json_error(StatusCode::NOT_FOUND, "not_found", "会话不存在");
     }
     let attachments = state.app.paths.attachments.clone();
     let session_id = id.clone();
@@ -595,15 +599,15 @@ async fn download_image(
         }
         Ok(Err(err)) => {
             log::warn!("下载图片附件失败: {err:#}");
-            (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+            json_error(StatusCode::NOT_FOUND, "not_found", "图片不存在")
         }
         Err(err) => {
             log::warn!("下载图片附件任务失败: {err}");
-            (
+            json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "download_failed", "message": "下载失败" })),
+                "download_failed",
+                "下载失败",
             )
-                .into_response()
         }
     }
 }
@@ -611,7 +615,7 @@ async fn download_image(
 async fn serve_static(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path == "api" || path.starts_with("api/") {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response();
+        return json_error(StatusCode::NOT_FOUND, "not_found", "接口不存在");
     }
     let requested = if path.is_empty() { "index.html" } else { path };
     if let Some(file) = Assets::get(requested) {

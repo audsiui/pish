@@ -41,6 +41,12 @@ use finalize::TurnExit;
 pub(crate) const MAX_INVALID_TOOL_ROUNDS: u32 = 3;
 pub(crate) const WATCHDOG_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Check the inactivity deadline often enough that a configured timeout is not
+/// rounded up to the full 30 second steady-state interval.
+pub(crate) fn watchdog_interval(timeout: Duration) -> Duration {
+    (timeout / 2).clamp(Duration::from_millis(100), WATCHDOG_INTERVAL)
+}
+
 pub(crate) struct TurnContext {
     pub state: Arc<AppState>,
     pub session: Arc<Session>,

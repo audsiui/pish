@@ -37,14 +37,20 @@ pub fn load_info(paths: &PishPaths) -> UpdateInfo {
 }
 
 pub fn cache_fresh(paths: &PishPaths) -> bool {
-    let cache = load_cache(paths);
+    cache_fresh_at(&load_cache(paths), chrono::Utc::now())
+}
+
+fn cache_fresh_at(cache: &UpdateCache, now: chrono::DateTime<chrono::Utc>) -> bool {
+    if cache.error.is_some() {
+        return false;
+    }
     let Some(checked_at) = cache.checked_at.as_deref() else {
         return false;
     };
     let Ok(checked) = chrono::DateTime::parse_from_rfc3339(checked_at) else {
         return false;
     };
-    let elapsed = chrono::Utc::now().signed_duration_since(checked.with_timezone(&chrono::Utc));
+    let elapsed = now.signed_duration_since(checked.with_timezone(&chrono::Utc));
     elapsed >= chrono::Duration::zero() && elapsed < chrono::Duration::hours(24)
 }
 
@@ -325,5 +331,31 @@ mod tests {
         let info = info_from_cache(&cache);
         assert!(info.available);
         assert_eq!(info.latest_version.as_deref(), Some("999.0.0"));
+    }
+
+    #[test]
+    fn failed_cache_is_not_treated_as_fresh() {
+        let now = chrono::Utc::now();
+        let cache = UpdateCache {
+            checked_at: Some(now.to_rfc3339()),
+            latest_version: None,
+            release_url: None,
+            error: Some("network timeout".to_string()),
+        };
+        assert!(!cache_fresh_at(&cache, now));
+    }
+
+    #[test]
+    fn successful_cache_stays_fresh_for_a_day() {
+        let now = chrono::Utc::now();
+        let cache = UpdateCache {
+            checked_at: Some(now.to_rfc3339()),
+            latest_version: Some("1.2.3".to_string()),
+            release_url: None,
+            error: None,
+        };
+        assert!(cache_fresh_at(&cache, now));
+        assert!(cache_fresh_at(&cache, now + chrono::Duration::hours(23)));
+        assert!(!cache_fresh_at(&cache, now + chrono::Duration::hours(25)));
     }
 }

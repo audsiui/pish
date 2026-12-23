@@ -515,6 +515,59 @@ async fn due_scan_skips_inflight_and_respects_parallel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_trigger_respects_parallel_limit() {
+    let dir = temp_dir("cron-manual-parallel");
+    let port = fake_slow_reply_stream().await;
+    let cron = CronConfig {
+        max_parallel_jobs: Some(1),
+        ..CronConfig::default()
+    };
+    let (state, _trigger_rx) = test_state(&dir, port, cron, TelegramConfig::default()).await;
+    let first = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("first".to_string()),
+            ..NewJob::default()
+        },
+        false,
+    )
+    .unwrap();
+    let second = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("second".to_string()),
+            ..NewJob::default()
+        },
+        false,
+    )
+    .unwrap();
+    let trigger = |job_id: &str| CronTrigger {
+        job_id: job_id.to_string(),
+        prompt: None,
+        source: "webui".to_string(),
+    };
+    scheduler::dispatch_trigger(&state, trigger(&first.id))
+        .await
+        .expect("first manual run starts");
+    let rejected = scheduler::dispatch_trigger(&state, trigger(&second.id))
+        .await
+        .expect_err("manual run must respect max_parallel_jobs");
+    assert!(rejected.to_string().contains("并发"), "{rejected:#}");
+    assert_eq!(state.cron.running_ids(), vec![first.id.clone()]);
+    let rows = state.cron.store.list_executions(None, 50).await.unwrap();
+    assert!(
+        rows.iter().all(|row| row.job_id != second.id),
+        "rejected trigger must not create an execution: {rows:?}"
+    );
+    assert!(state.cron.cancel(&first.id));
+    wait_idle(&state, &first.id).await;
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cron_monitor_unchanged_suppresses_second_run() {
     let dir = temp_dir("cron-monitor");
     let (port, requests) = fake_reply_stream("report body").await;

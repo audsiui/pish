@@ -545,6 +545,11 @@ export interface ConversationIdParams {
   id: string;
 }
 export interface ConversationInterruptResult {
+  /**
+   * Stable machine-readable status for recoverable no-op results
+   * (`starting`, `not_running`). Absent on success.
+   */
+  code?: string | null;
   message?: string | null;
   ok: boolean;
 }

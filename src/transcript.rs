@@ -120,7 +120,13 @@ pub(crate) fn build_repaired_api_messages(
         match row.role.as_str() {
             "user" => {
                 let mut content = row.content.clone();
-                for file in crate::attachments::parse_stored_files(row.files_json.as_deref()) {
+                let files = crate::attachments::parse_stored_files(row.files_json.as_deref());
+                let stored =
+                    crate::attachments::parse_stored_images(row.attachments_json.as_deref());
+                if content.trim().is_empty() && (!files.is_empty() || !stored.is_empty()) {
+                    content.push_str(crate::attachments::ATTACHMENT_ONLY_TEXT);
+                }
+                for file in &files {
                     if file.is_image() {
                         continue;
                     }
@@ -131,8 +137,6 @@ pub(crate) fn build_repaired_api_messages(
                     ));
                 }
                 let mut attached: Vec<&str> = Vec::new();
-                let stored =
-                    crate::attachments::parse_stored_images(row.attachments_json.as_deref());
                 for (index, item) in stored.iter().enumerate() {
                     let replayable = replay.should_replay(slot);
                     slot += 1;

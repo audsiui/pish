@@ -8,7 +8,6 @@
 //! it the same way startup does, and only then writes `config.json`.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -1255,7 +1254,6 @@ fn overlay_known(target: &mut Value, source: Value) {
     }
 }
 
-const LOG_TAIL_BYTES: u64 = 256 * 1024;
 const LOG_MIN_LINES: u32 = 10;
 const LOG_MAX_LINES: u32 = 1_000;
 
@@ -1269,27 +1267,11 @@ pub(crate) fn logs(paths: &PishPaths, limit: Option<u32>) -> Result<RuntimeLogsR
             updated_at: None,
         });
     };
-    let mut file = std::fs::File::open(&path)
-        .with_context(|| format!("打开日志文件失败: {}", path.display()))?;
-    let metadata = file.metadata()?;
-    let len = metadata.len();
-    let start = len.saturating_sub(LOG_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
-    let mut truncated = start > 0;
-    if truncated && let Some(index) = text.find('\n') {
-        text.drain(..=index);
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() > limit {
-        text = lines[lines.len() - limit..].join("\n");
-        truncated = true;
-    }
-    let updated_at = metadata
-        .modified()
+    let (text, truncated) = crate::cli::logs::read_log_tail(&path, limit)
+        .with_context(|| format!("读取日志文件失败: {}", path.display()))?;
+    let updated_at = std::fs::metadata(&path)
         .ok()
+        .and_then(|metadata| metadata.modified().ok())
         .map(|time| chrono::DateTime::<chrono::Local>::from(time).to_rfc3339());
     Ok(RuntimeLogsResult {
         file: path

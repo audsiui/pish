@@ -442,6 +442,13 @@ pub async fn dispatch_trigger(state: &Arc<AppState>, trigger: CronTrigger) -> Re
     if cron.is_running(&job.id) {
         bail!("job is already running");
     }
+    let permit = match &cron.parallel {
+        Some(semaphore) => match semaphore.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => bail!("并发任务数已达上限，请稍后再试"),
+        },
+        None => None,
+    };
     let source = if trigger.source.trim().is_empty() {
         "manual".to_string()
     } else {
@@ -484,7 +491,7 @@ pub async fn dispatch_trigger(state: &Arc<AppState>, trigger: CronTrigger) -> Re
         false,
         prompt,
         cancel,
-        None,
+        permit,
     ));
     Ok(json!({"status": "started", "job_id": job.id}))
 }

@@ -394,6 +394,14 @@ pub(crate) fn user_attachments(row: &MessageRow) -> Vec<AttachmentInfo> {
     out
 }
 
+pub(crate) fn user_display_text(text: &str, has_attachments: bool) -> String {
+    if text.trim().is_empty() && has_attachments {
+        crate::attachments::ATTACHMENT_ONLY_TEXT.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 fn assistant_attachments(row: &MessageRow) -> Vec<AttachmentInfo> {
     crate::attachments::parse_stored_files(row.files_json.as_deref())
         .iter()
@@ -1033,12 +1041,14 @@ fn messages_from_rows(rows: &[Arc<MessageRow>]) -> Vec<ChatMessage> {
                         .content
                         .strip_prefix("[Steering instruction]\n")
                         .unwrap_or(row.content.as_str());
+                    let attachments = user_attachments(row);
+                    let text = user_display_text(text, !attachments.is_empty());
                     out.push(ChatMessage::User(UserMessage {
                         id: row.id.clone(),
                         role: UserRole::User,
-                        text: text.to_string(),
+                        text,
                         at: row.created_at.clone(),
-                        attachments: user_attachments(row),
+                        attachments,
                     }));
                 }
             }

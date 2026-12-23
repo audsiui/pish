@@ -1,58 +1,53 @@
-use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::ws::{Message, WebSocket};
-use flate2::Compression;
-use flate2::write::GzEncoder;
-use futures::stream::SplitSink;
-use futures::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::broadcast::Receiver;
-use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::attachments::StoredFile;
 use crate::channel::{ChannelKind, ChannelRoute};
-use crate::cron::service::CronTrigger;
 use crate::daemon::{self, AppState};
 use crate::session::{
     DeliveryMode, InterruptOutcome, PromptKind, QueuePlacement, Session, retryable_text,
 };
 use crate::store::{MessageRow, SearchOptions, SearchSort};
-use crate::turn::{ImageData, TurnEvent, TurnInput};
-use crate::webui::hub::HubBroadcast;
+use crate::turn::{ImageData, TurnInput};
 use crate::webui::protocol::{
-    AssistantActivity, BackgroundProcessInfo, CAP_WS_DELTA_SUBSCRIBE, CAP_WS_GZIP, ClarifyReason,
-    ConnectParams, ConversationClarifyAnswerParams, ConversationCompactResult,
-    ConversationDiscardResult, ConversationEvent, ConversationGetResult, ConversationHistoryParams,
-    ConversationHistoryResult, ConversationIdParams, ConversationInterruptResult,
-    ConversationModelSetParams, ConversationModelSetResult, ConversationReasoningSetParams,
-    ConversationReasoningSetResult, ConversationRetryParams, ConversationRewindParams,
-    ConversationRewindResult, ConversationSendParams, ConversationSendResult,
-    ConversationSubscribeParams, ConversationSubscribeResult, ConversationsCreateResult,
-    ConversationsListParams, ConversationsListResult, ConversationsRenameParams,
-    ConversationsRenameResult, ConversationsSearchParams, ConversationsSearchResult,
-    CronJobActionParams, CronListResult, CronRunDetailResult, CronRunGetParams, CronRunsListParams,
-    CronRunsListResult, EventFrame, EventFrameType, GatewayError, GatewayFeatures, GatewayPolicy,
-    HelloAuth, HelloOk, HelloOkType, HelloSnapshot, MemoryEntryDeleteParams, MemoryEntryGetParams,
-    MemoryEntrySaveParams, MemorySaveParams, ModelsListResult, NoticeTone,
+    BackgroundProcessInfo, ConnectParams, ConversationClarifyAnswerParams,
+    ConversationCompactResult, ConversationDiscardResult, ConversationEvent, ConversationGetResult,
+    ConversationHistoryParams, ConversationHistoryResult, ConversationIdParams,
+    ConversationInterruptResult, ConversationModelSetParams, ConversationModelSetResult,
+    ConversationReasoningSetParams, ConversationReasoningSetResult, ConversationRetryParams,
+    ConversationRewindParams, ConversationRewindResult, ConversationSendParams,
+    ConversationSendResult, ConversationSubscribeParams, ConversationSubscribeResult,
+    ConversationsCreateResult, ConversationsListParams, ConversationsListResult,
+    ConversationsRenameParams, ConversationsRenameResult, ConversationsSearchParams,
+    ConversationsSearchResult, CronJobActionParams, CronListResult, CronRunDetailResult,
+    CronRunGetParams, CronRunsListParams, CronRunsListResult, GatewayError, GatewayFeatures,
+    GatewayPolicy, HelloAuth, HelloOk, HelloOkType, HelloSnapshot, MemoryEntryDeleteParams,
+    MemoryEntryGetParams, MemoryEntrySaveParams, MemorySaveParams, ModelsListResult,
     NotificationMarkReadParams, NotificationsListParams, NotificationsListResult, OkResult,
-    PROTOCOL_VERSION, PendingClarify, PresetActivateParams, PresetDeleteParams, PresetGetParams,
-    PresetSaveParams, ProcessActionParams, ProcessEntryResult, ProcessLogParams, ProcessLogResult,
-    ProcessWriteParams, ProcessesListParams, ProcessesListResult, QueueRemoveParams, RequestFrame,
-    ResponseFrame, ResponseFrameType, RuntimeActionParams, RuntimeLogsParams, RuntimeRestartResult,
+    PROTOCOL_VERSION, PresetActivateParams, PresetDeleteParams, PresetGetParams, PresetSaveParams,
+    ProcessActionParams, ProcessEntryResult, ProcessLogParams, ProcessLogResult,
+    ProcessWriteParams, ProcessesListParams, ProcessesListResult, QueueRemoveParams, ResponseFrame,
+    ResponseFrameType, RuntimeActionParams, RuntimeLogsParams, RuntimeRestartResult,
     RuntimeUpdateCheckResult, RuntimeUpdateResult, SearchHit, SendDelivery, ServerInfo,
     SettingsUpdateParams, SkillCreateParams, SkillDeleteParams, SkillFileParams, SkillGetParams,
     SkillSaveParams, SkillsListResult, SteerRemoveParams, SubagentDetailResult, SubagentGetParams,
-    SubagentsListParams, SubagentsListResult, SystemMessage, ToolStatus, UsageInfo,
-    WS_BINARY_GZIP_TAG,
+    SubagentsListParams, SubagentsListResult,
 };
 use crate::webui::view;
+
+mod bridge;
+mod ws;
+pub(crate) use bridge::{spawn_compaction_bridge, spawn_turn_bridge};
+pub(crate) use ws::handle_socket;
+#[cfg(test)]
+use ws::{compressed_payload, outbound_message, resync_required_frame};
 
 pub(crate) const MAX_PAYLOAD_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_USER_MESSAGE_BYTES: usize = 512 * 1024;
@@ -90,6 +85,7 @@ const ASYNC_METHODS: &[&str] = &[
     "preset.delete",
     "preset.activate",
     "conversations.search",
+    "conversation.retry",
     "skills.catalog",
     "skills.get",
     "skills.file",
@@ -184,295 +180,6 @@ pub(crate) struct ConnState {
     delta_subscribe: bool,
 }
 
-pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
-    let (mut sink, mut incoming) = socket.split();
-    log::debug!("WebUI WebSocket 已连接");
-    let mut hub_rx = app.webui.subscribe_broadcast();
-    let mut connected = false;
-    let mut compress = false;
-    let mut conn = ConnState::default();
-    let mut inflight = tokio::task::JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(TICK_INTERVAL_MS));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            _ = app.shutdown.cancelled() => break,
-            frame = incoming.next() => {
-                let Some(Ok(message)) = frame else {
-                    break;
-                };
-                match message {
-                    Message::Text(text) => {
-                        let parsed = if text.len() as u64 > MAX_PAYLOAD_BYTES {
-                            Err(gateway_error(
-                                "payload_too_large",
-                                format!("请求超过 {MAX_PAYLOAD_BYTES} 字节上限"),
-                            ))
-                        } else {
-                            serde_json::from_str::<RequestFrame>(text.as_str()).map_err(|err| {
-                                gateway_error("invalid_frame", format!("无效的请求帧: {err}"))
-                            })
-                        };
-                        let response = match parsed {
-                            Ok(frame) => {
-                                let RequestFrame { id, method, params, .. } = frame;
-                                let params = params.unwrap_or(Value::Null);
-                                if method == "connect" {
-                                    let supports_gzip =
-                                        connect_supports_cap(&params, CAP_WS_GZIP);
-                                    let supports_delta =
-                                        connect_supports_cap(&params, CAP_WS_DELTA_SUBSCRIBE);
-                                    let result = if connected {
-                                        Err(gateway_error("already_connected", "连接已完成握手"))
-                                    } else {
-                                        match handle_connect(&app, params).await {
-                                            Ok(payload) => {
-                                                connected = true;
-                                                compress = supports_gzip;
-                                                conn.delta_subscribe = supports_delta;
-                                                log::info!("WebUI WebSocket 握手成功");
-                                                Ok(payload)
-                                            }
-                                            Err(error) => {
-                                                log::warn!(
-                                                    "WebUI WebSocket 握手失败: 代码={} 消息={}",
-                                                    error.code,
-                                                    error.message
-                                                );
-                                                Err(error)
-                                            }
-                                        }
-                                    };
-                                    response_frame(id, result)
-                                } else if !connected {
-                                    response_frame(
-                                        id,
-                                        Err(gateway_error("not_connected", "请先发送 connect 握手")),
-                                    )
-                                } else if ASYNC_METHODS.contains(&method.as_str()) {
-                                    if inflight.len() >= MAX_INFLIGHT_ASYNC {
-                                        let response = response_frame(
-                                            id,
-                                            Err(gateway_error(
-                                                "busy",
-                                                "请求过多，请稍后再试",
-                                            )),
-                                        );
-                                        if !send_frame(&mut sink, &response, compress).await {
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    let state = app.clone();
-                                    inflight.spawn(async move {
-                                        let mut scratch = ConnState::default();
-                                        let result =
-                                            handle_request(&state, &mut scratch, &method, params)
-                                                .await;
-                                        if let Err(err) = &result {
-                                            log::warn!(
-                                                "WebUI 请求失败: 方法={method} 代码={} 消息={}",
-                                                err.code,
-                                                err.message
-                                            );
-                                        }
-                                        response_frame(id, result)
-                                    });
-                                    continue;
-                                } else {
-                                    let result =
-                                        handle_request(&app, &mut conn, &method, params).await;
-                                    if let Err(err) = &result {
-                                        log::warn!(
-                                            "WebUI 请求失败: 方法={method} 代码={} 消息={}",
-                                            err.code,
-                                            err.message
-                                        );
-                                    }
-                                    response_frame(id, result)
-                                }
-                            }
-                            Err(error) => ResponseFrame {
-                                kind: ResponseFrameType::Res,
-                                id: String::new(),
-                                ok: false,
-                                payload: None,
-                                error: Some(error),
-                            },
-                        };
-                        if !send_frame(&mut sink, &response, compress).await {
-                            break;
-                        }
-                    }
-                    Message::Ping(data) => {
-                        if !send_outbound(&mut sink, Message::Pong(data)).await {
-                            break;
-                        }
-                    }
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-            event = hub_rx.recv() => {
-                if !connected {
-                    continue;
-                }
-                match event {
-                    Ok(HubBroadcast::Upsert { conversation }) => {
-                        let frame = EventFrame {
-                            kind: EventFrameType::Event,
-                            event: "conversation.upsert".to_string(),
-                            payload: Some(json!({ "conversation": conversation })),
-                            seq: None,
-                        };
-                        if !send_frame(&mut sink, &frame, compress).await {
-                            break;
-                        }
-                    }
-                    Ok(HubBroadcast::Notification {
-                        notification,
-                        unread_count,
-                    }) => {
-                        let frame = EventFrame {
-                            kind: EventFrameType::Event,
-                            event: "notification.created".to_string(),
-                            payload: Some(json!({
-                                "notification": notification,
-                                "unreadCount": unread_count
-                            })),
-                            seq: None,
-                        };
-                        if !send_frame(&mut sink, &frame, compress).await {
-                            break;
-                        }
-                    }
-                    Ok(HubBroadcast::Removed { id }) => {
-                        conn.subscriptions.remove(&id);
-                        let frame = EventFrame {
-                            kind: EventFrameType::Event,
-                            event: "conversation.removed".to_string(),
-                            payload: Some(json!({ "id": id })),
-                            seq: None,
-                        };
-                        if !send_frame(&mut sink, &frame, compress).await {
-                            break;
-                        }
-                    }
-                    Ok(HubBroadcast::Conversation {
-                        conversation_id,
-                        seq,
-                        frame_json,
-                    }) => {
-                        let Some(last_seq) = conn.subscriptions.get_mut(&conversation_id) else {
-                            continue;
-                        };
-                        if seq <= *last_seq {
-                            continue;
-                        }
-                        *last_seq = seq;
-                        if !send_text_frame(&mut sink, &frame_json, compress).await {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Lagged(missed)) => {
-                        log::warn!("WebUI 事件广播落后，丢弃 {missed} 条；通知客户端重新同步");
-                        let frame = resync_required_frame(&mut conn, missed);
-                        if !send_frame(&mut sink, &frame, compress).await {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Closed) => break,
-                }
-            }
-            Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
-                match joined {
-                    Ok(frame) => {
-                        if !send_frame(&mut sink, &frame, compress).await {
-                            break;
-                        }
-                    }
-                    Err(err) => log::warn!("WebUI 异步请求任务失败: {err}"),
-                }
-            }
-            _ = tick.tick() => {
-                if connected {
-                    let frame = EventFrame {
-                        kind: EventFrameType::Event,
-                        event: "tick".to_string(),
-                        payload: Some(json!({ "ts": now_millis() })),
-                        seq: None,
-                    };
-                    if !send_frame(&mut sink, &frame, compress).await {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn send_frame<T: Serialize>(
-    sink: &mut SplitSink<WebSocket, Message>,
-    frame: &T,
-    compress: bool,
-) -> bool {
-    let Ok(text) = serde_json::to_string(frame) else {
-        return true;
-    };
-    send_outbound(sink, outbound_message(text, compress)).await
-}
-
-async fn send_outbound(sink: &mut SplitSink<WebSocket, Message>, message: Message) -> bool {
-    match tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, sink.send(message)).await {
-        Ok(result) => result.is_ok(),
-        Err(_) => {
-            log::warn!("WebUI WebSocket 发送超时，断开慢消费者");
-            false
-        }
-    }
-}
-
-async fn send_text_frame(
-    sink: &mut SplitSink<WebSocket, Message>,
-    text: &str,
-    compress: bool,
-) -> bool {
-    match compressed_payload(text, compress) {
-        Some(payload) => send_outbound(sink, Message::Binary(payload.into())).await,
-        None => send_outbound(sink, Message::Text(text.to_owned().into())).await,
-    }
-}
-
-fn resync_required_frame(conn: &mut ConnState, missed: u64) -> EventFrame {
-    conn.subscriptions.clear();
-    EventFrame {
-        kind: EventFrameType::Event,
-        event: "resync_required".to_string(),
-        payload: Some(json!({ "missed": missed })),
-        seq: None,
-    }
-}
-
-fn outbound_message(text: String, compress: bool) -> Message {
-    match compressed_payload(&text, compress) {
-        Some(payload) => Message::Binary(payload.into()),
-        None => Message::Text(text.into()),
-    }
-}
-
-/// Returns `None` when the frame should stay plain text.
-fn compressed_payload(text: &str, compress: bool) -> Option<Vec<u8>> {
-    if !compress || text.len() < WS_GZIP_THRESHOLD_BYTES {
-        return None;
-    }
-    let payload = vec![WS_BINARY_GZIP_TAG];
-    let mut encoder = GzEncoder::new(payload, Compression::default());
-    encoder.write_all(text.as_bytes()).ok()?;
-    let payload = encoder.finish().ok()?;
-    (payload.len() < text.len()).then_some(payload)
-}
-
 fn connect_supports_cap(params: &Value, capability: &str) -> bool {
     params
         .get("caps")
@@ -546,11 +253,11 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-fn now_iso() -> String {
+pub(super) fn now_iso() -> String {
     chrono::Local::now().to_rfc3339()
 }
 
-fn now_unix_ms() -> u64 {
+pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
@@ -779,7 +486,7 @@ pub(crate) async fn handle_request(
     }
 }
 
-async fn publish_upsert(state: &AppState, session: &Arc<Session>) {
+pub(super) async fn publish_upsert(state: &AppState, session: &Arc<Session>) {
     let info = session.info();
     if !crate::channel::is_webui_conversation(&info.channel, &info.kind) {
         return;
@@ -1150,15 +857,16 @@ async fn cron_job_action(
             if state.cron.is_running(&job.id) {
                 return Err(gateway_error("conflict", "计划任务正在运行中"));
             }
-            state
-                .cron
-                .trigger_tx
-                .send(CronTrigger {
+            crate::cron::scheduler::dispatch_trigger(
+                state,
+                crate::cron::service::CronTrigger {
                     job_id: job.id.clone(),
                     prompt: None,
                     source: "webui".to_string(),
-                })
-                .map_err(|_| gateway_error("cron_failed", "计划任务调度器不可用"))?;
+                },
+            )
+            .await
+            .map_err(|err| gateway_error("conflict", format!("计划任务无法启动：{err:#}")))?;
         }
         CronAction::Cancel => {
             state.cron.cancel(&job.id);
@@ -2012,11 +1720,6 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
     if text.is_empty() && attachments.is_empty() {
         return Err(gateway_error("invalid_params", "消息不能为空"));
     }
-    let text = if text.is_empty() {
-        "请查看附件".to_string()
-    } else {
-        text
-    };
     session.set_clarify_available(true);
     let image_count = images.len();
     let input = TurnInput {
@@ -2089,7 +1792,7 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
     })
 }
 
-async fn publish_conversation_snapshot(state: &AppState, session: &Arc<Session>) {
+pub(super) async fn publish_conversation_snapshot(state: &AppState, session: &Arc<Session>) {
     if let Ok(detail) = view::conversation_detail(state, session).await {
         state
             .webui
@@ -2115,9 +1818,22 @@ fn rewind_error(message: impl Into<String>) -> GatewayError {
 /// Rebuild the model-facing input for a rewound user row. Uploaded attachments
 /// are refreshed from their sidecars; images come from the replay copy saved by
 /// the original turn, falling back to the upload bytes for legacy rows.
-fn retry_input_from_row(
-    state: &AppState,
+async fn retry_input_from_row(
+    state: &Arc<AppState>,
     session: &Session,
+    row: &MessageRow,
+) -> std::result::Result<TurnInput, String> {
+    let paths = state.paths.clone();
+    let session_id = session.id.clone();
+    let row = row.clone();
+    tokio::task::spawn_blocking(move || retry_input_from_row_sync(&paths, &session_id, &row))
+        .await
+        .map_err(|err| format!("读取原消息附件任务失败: {err}"))?
+}
+
+fn retry_input_from_row_sync(
+    paths: &crate::paths::PishPaths,
+    session_id: &str,
     row: &MessageRow,
 ) -> std::result::Result<TurnInput, String> {
     let files = crate::attachments::parse_stored_files(row.files_json.as_deref());
@@ -2127,23 +1843,19 @@ fn retry_input_from_row(
         .map(str::trim)
         .filter(|json| !json.is_empty() && *json != "[]");
     let mut images = match stored_images_json {
-        Some(json) => {
-            crate::attachments::load_images(&state.paths.attachments, &session.id, Some(json))
-                .map_err(|err| format!("原消息的图片附件无法读取: {err:#}"))?
-        }
+        Some(json) => crate::attachments::load_images(&paths.attachments, session_id, Some(json))
+            .map_err(|err| format!("原消息的图片附件无法读取: {err:#}"))?,
         None => Vec::new(),
     };
     let mut attachments = Vec::with_capacity(files.len());
     for file in files {
-        let stored = match crate::attachments::load_upload_meta(&state.paths, &session.id, &file.id)
-        {
+        let stored = match crate::attachments::load_upload_meta(paths, session_id, &file.id) {
             Ok(meta) => meta,
             Err(_) => file,
         };
         if stored_images_json.is_none() && stored.is_image() {
-            let (meta, data) =
-                crate::attachments::load_upload(&state.paths, &session.id, &stored.id)
-                    .map_err(|err| format!("原消息的图片附件无法读取: {err:#}"))?;
+            let (meta, data) = crate::attachments::load_upload(paths, session_id, &stored.id)
+                .map_err(|err| format!("原消息的图片附件无法读取: {err:#}"))?;
             images.push(ImageData {
                 mime: meta.mime.clone(),
                 data,
@@ -2163,7 +1875,7 @@ fn retry_input_from_row(
         attachments,
         background: false,
         origin: Some(ChannelRoute::WebUi {
-            session_id: session.id.clone(),
+            session_id: session_id.to_string(),
         }),
         origin_message_id: None,
         clarify: true,
@@ -2244,7 +1956,9 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
     let target = session
         .rewind_target(params.message_id.as_deref(), None)
         .map_err(rewind_error)?;
-    let input = retry_input_from_row(state, &session, &target).map_err(rewind_error)?;
+    let input = retry_input_from_row(state, &session, &target)
+        .await
+        .map_err(rewind_error)?;
     let archived = session
         .rewind_to_message(state.sessions.store(), &target)
         .await
@@ -2328,7 +2042,7 @@ async fn interrupt_conversation(
     let params: ConversationIdParams = parse_params(params)?;
     let session = require_conversation(state, &params.id).await?;
     let outcome = session.interrupt(None);
-    let (ok, message) = match outcome {
+    let (ok, code, message) = match outcome {
         InterruptOutcome::Interrupted { .. } => {
             let killed = state.processes.kill_session(&session.id).await;
             let subagents = state.subagents.cancel_session(&session.id).await;
@@ -2339,19 +2053,27 @@ async fn interrupt_conversation(
             } else {
                 None
             };
-            (true, message)
+            (true, None, message)
         }
-        InterruptOutcome::ReviewCancelled { .. } => (true, Some("已取消后台自审".to_string())),
-        InterruptOutcome::Starting => (false, Some("回合正在启动，请稍后重试".to_string())),
-        InterruptOutcome::Stale { .. } | InterruptOutcome::NotRunning => {
-            (false, Some("当前没有运行中的回合".to_string()))
+        InterruptOutcome::ReviewCancelled { .. } => {
+            (true, None, Some("已取消后台自审".to_string()))
         }
+        InterruptOutcome::Starting => (
+            false,
+            Some("starting".to_string()),
+            Some("回合正在启动，请稍后重试".to_string()),
+        ),
+        InterruptOutcome::Stale { .. } | InterruptOutcome::NotRunning => (
+            false,
+            Some("not_running".to_string()),
+            Some("当前没有运行中的回合".to_string()),
+        ),
     };
     if ok {
         log::info!("WebUI 会话中断请求: 会话={} 结果={:?}", session.id, outcome);
         publish_upsert(state, &session).await;
     }
-    to_json(ConversationInterruptResult { ok, message })
+    to_json(ConversationInterruptResult { ok, code, message })
 }
 
 async fn clarify_answer(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
@@ -2534,844 +2256,15 @@ async fn clear_queue(state: &Arc<AppState>, params: Value) -> Result<Value, Gate
     to_json(OkResult { ok: true })
 }
 
-pub(crate) fn spawn_turn_bridge(
-    state: Arc<AppState>,
-    session: Arc<Session>,
-    user_text: String,
-    attachments: Vec<StoredFile>,
-    notice: bool,
-    rx: Receiver<TurnEvent>,
-) {
-    let info = session.info();
-    if !crate::channel::is_webui_conversation(&info.channel, &info.kind) {
-        // Dropping the receiver is safe: turn events are best-effort broadcast
-        // emissions and a cron/other-channel session has no WebUI live surface.
-        drop(rx);
-        return;
-    }
-    tokio::spawn(async move {
-        run_turn_bridge(state, session, user_text, attachments, notice, rx).await;
-    });
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PendingDeltaKind {
-    Text,
-    Reasoning,
-}
-
-const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
-
-async fn flush_bridge_delta(
-    state: &AppState,
-    session_id: &str,
-    message_id: Option<&str>,
-    kind: Option<PendingDeltaKind>,
-    buffer: &mut String,
-) {
-    let Some(kind) = kind else {
-        buffer.clear();
-        return;
-    };
-    if buffer.is_empty() {
-        return;
-    }
-    let delta = std::mem::take(buffer);
-    let Some(message_id) = message_id else {
-        return;
-    };
-    let event = match kind {
-        PendingDeltaKind::Text => ConversationEvent::TextDelta {
-            message_id: message_id.to_string(),
-            delta,
-        },
-        PendingDeltaKind::Reasoning => ConversationEvent::ReasoningDelta {
-            message_id: message_id.to_string(),
-            delta,
-        },
-    };
-    state.webui.publish_event(session_id, event).await;
-}
-
-async fn publish_activity(
-    state: &AppState,
-    session_id: &str,
-    message_id: &str,
-    activity: Option<AssistantActivity>,
-) {
-    state
-        .webui
-        .publish_event(
-            session_id,
-            ConversationEvent::Activity {
-                message_id: message_id.to_string(),
-                activity,
-            },
-        )
-        .await;
-}
-
-async fn publish_context_usage(state: &AppState, session: &Arc<Session>) {
-    let context_usage = view::context_usage_info(state, session);
-    state
-        .webui
-        .publish_event(
-            &session.id,
-            ConversationEvent::ContextUsage { context_usage },
-        )
-        .await;
-}
-
-async fn run_turn_bridge(
-    state: Arc<AppState>,
-    session: Arc<Session>,
-    user_text: String,
-    attachments: Vec<StoredFile>,
-    notice: bool,
-    mut rx: Receiver<TurnEvent>,
-) {
-    let mut assistant_message_id: Option<String> = None;
-    let mut started = false;
-    let mut current_turn_id: Option<String> = None;
-    let mut assistant_seq: u32 = 0;
-    let mut assistant_boundary = false;
-    let mut pending_kind: Option<PendingDeltaKind> = None;
-    let mut pending_buffer = String::new();
-    let mut flush_at: Option<tokio::time::Instant> = None;
-    let mut running_tools: HashSet<String> = HashSet::new();
-    let mut compaction_issue_notified = false;
-
-    loop {
-        let received = if let Some(deadline) = flush_at {
-            tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(deadline) => {
-                    let kind = pending_kind.take();
-                    flush_bridge_delta(
-                        &state,
-                        &session.id,
-                        assistant_message_id.as_deref(),
-                        kind,
-                        &mut pending_buffer,
-                    )
-                    .await;
-                    flush_at = None;
-                    continue;
-                }
-                received = rx.recv() => received,
-            }
-        } else {
-            rx.recv().await
-        };
-        let event = match received {
-            Ok(event) => event,
-            Err(RecvError::Lagged(missed)) => {
-                log::warn!(
-                    "WebUI 回合事件流落后 {}（会话 {}），丢失 {missed} 条事件",
-                    "turn",
-                    session.id
-                );
-                continue;
-            }
-            Err(RecvError::Closed) => {
-                let kind = pending_kind.take();
-                flush_bridge_delta(
-                    &state,
-                    &session.id,
-                    assistant_message_id.as_deref(),
-                    kind,
-                    &mut pending_buffer,
-                )
-                .await;
-                break;
-            }
-        };
-
-        if started
-            && assistant_boundary
-            && matches!(
-                &event,
-                TurnEvent::Step { .. }
-                    | TurnEvent::ModelWaiting { .. }
-                    | TurnEvent::Text { .. }
-                    | TurnEvent::Reasoning { .. }
-                    | TurnEvent::ToolStarted { .. }
-                    | TurnEvent::ToolCompleted { .. }
-                    | TurnEvent::ClarifyRequested { .. }
-                    | TurnEvent::FileSent { .. }
-                    | TurnEvent::Usage { .. }
-            )
-            && let Some(turn_id) = current_turn_id.clone()
-        {
-            assistant_seq += 1;
-            let message_id = format!("turn-{turn_id}-{assistant_seq}");
-            assistant_message_id = Some(message_id.clone());
-            assistant_boundary = false;
-            state
-                .webui
-                .publish_event(
-                    &session.id,
-                    ConversationEvent::AssistantStarted {
-                        message_id,
-                        turn_id,
-                    },
-                )
-                .await;
-        }
-        if started {
-            let kind = match &event {
-                TurnEvent::Text { .. } => Some(PendingDeltaKind::Text),
-                TurnEvent::Reasoning { .. } => Some(PendingDeltaKind::Reasoning),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                let delta = match &event {
-                    TurnEvent::Text { text, .. } | TurnEvent::Reasoning { text, .. } => text,
-                    _ => unreachable!(),
-                };
-                if pending_kind.is_some() && pending_kind != Some(kind) {
-                    let old = pending_kind.take();
-                    flush_bridge_delta(
-                        &state,
-                        &session.id,
-                        assistant_message_id.as_deref(),
-                        old,
-                        &mut pending_buffer,
-                    )
-                    .await;
-                    flush_at = None;
-                }
-                if pending_kind.is_none() {
-                    pending_kind = Some(kind);
-                }
-                pending_buffer.push_str(delta);
-                if flush_at.is_none() {
-                    flush_at = Some(tokio::time::Instant::now() + DELTA_FLUSH_INTERVAL);
-                }
-                continue;
-            }
-        }
-        if let Some(kind) = pending_kind.take() {
-            flush_bridge_delta(
-                &state,
-                &session.id,
-                assistant_message_id.as_deref(),
-                Some(kind),
-                &mut pending_buffer,
-            )
-            .await;
-            flush_at = None;
-        }
-
-        match event {
-            TurnEvent::Started {
-                turn_id,
-                admission_id,
-            } => {
-                let message_id = format!("turn-{turn_id}");
-                assistant_message_id = Some(message_id.clone());
-                current_turn_id = Some(turn_id.clone());
-                started = true;
-                running_tools.clear();
-                compaction_issue_notified = false;
-                state
-                    .webui
-                    .publish_event(
-                        &session.id,
-                        ConversationEvent::QueueUpdated {
-                            queue: view::queue_items(&session),
-                        },
-                    )
-                    .await;
-                if notice {
-                    let message = view::system_message(
-                        format!("后台任务通知\n\n{user_text}"),
-                        NoticeTone::Info,
-                    );
-                    state
-                        .webui
-                        .publish_event(&session.id, ConversationEvent::SystemMessage { message })
-                        .await;
-                } else {
-                    let user_message_id = format!(
-                        "user-{}",
-                        admission_id.clone().unwrap_or_else(|| turn_id.clone())
-                    );
-                    let attachments = attachments
-                        .iter()
-                        .map(|file| view::attachment_info_from_file(&session.id, file))
-                        .collect();
-                    state
-                        .webui
-                        .publish_event(
-                            &session.id,
-                            ConversationEvent::UserMessage {
-                                message: crate::webui::protocol::UserMessage {
-                                    id: user_message_id,
-                                    role: crate::webui::protocol::UserRole::User,
-                                    text: user_text.clone(),
-                                    at: now_iso(),
-                                    attachments,
-                                },
-                            },
-                        )
-                        .await;
-                }
-                state
-                    .webui
-                    .publish_event(
-                        &session.id,
-                        ConversationEvent::AssistantStarted {
-                            message_id: message_id.clone(),
-                            turn_id: turn_id.clone(),
-                        },
-                    )
-                    .await;
-                publish_upsert(&state, &session).await;
-            }
-            TurnEvent::ModelWaiting { turn_id } if started => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                publish_activity(
-                    &state,
-                    &session.id,
-                    &message_id,
-                    Some(AssistantActivity::Waiting {
-                        started_at_ms: now_unix_ms(),
-                    }),
-                )
-                .await;
-                publish_context_usage(&state, &session).await;
-            }
-            TurnEvent::Retrying {
-                turn_id,
-                attempt,
-                max_attempts,
-                delay_ms,
-                reason,
-            } if started => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                publish_activity(
-                    &state,
-                    &session.id,
-                    &message_id,
-                    Some(AssistantActivity::Retrying {
-                        attempt,
-                        max_attempts,
-                        delay_ms,
-                        reason,
-                        started_at_ms: now_unix_ms(),
-                    }),
-                )
-                .await;
-            }
-            TurnEvent::Compaction {
-                turn_id,
-                phase,
-                status,
-                before_tokens,
-                after_tokens,
-                attempt,
-                max_attempts,
-                error,
-            } if started => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                if status == "started" {
-                    publish_activity(
-                        &state,
-                        &session.id,
-                        &message_id,
-                        Some(AssistantActivity::Compacting {
-                            phase,
-                            before_tokens,
-                            attempt,
-                            max_attempts,
-                            started_at_ms: now_unix_ms(),
-                        }),
-                    )
-                    .await;
-                } else {
-                    publish_activity(&state, &session.id, &message_id, None).await;
-                    publish_context_usage(&state, &session).await;
-                    let notice = match status.as_str() {
-                        "completed" => Some((
-                            NoticeTone::Info,
-                            format!(
-                                "上下文已压缩：{} → {} tokens",
-                                format_thousands(before_tokens),
-                                format_thousands(after_tokens)
-                            ),
-                            true,
-                        )),
-                        "pruned" => Some((
-                            NoticeTone::Info,
-                            format!(
-                                "已归档较早的工具输出：{} → {} tokens",
-                                format_thousands(before_tokens),
-                                format_thousands(after_tokens)
-                            ),
-                            true,
-                        )),
-                        "timeout" => Some((
-                            NoticeTone::Error,
-                            format!(
-                                "上下文压缩超时：{}",
-                                error.unwrap_or_else(|| "请稍后重试".to_string())
-                            ),
-                            false,
-                        )),
-                        "failed" => Some((
-                            NoticeTone::Error,
-                            format!(
-                                "上下文压缩失败：{}",
-                                error.unwrap_or_else(|| "未知错误".to_string())
-                            ),
-                            false,
-                        )),
-                        "floor" => Some((
-                            NoticeTone::Warn,
-                            "系统提示与工具定义本身已超过阈值，压缩无法解决；建议新建会话"
-                                .to_string(),
-                            false,
-                        )),
-                        "blocked" | "limit" | "cooldown" => Some((
-                            NoticeTone::Warn,
-                            "上下文接近上限，但当前无法继续压缩；建议新建会话".to_string(),
-                            false,
-                        )),
-                        _ => None,
-                    };
-                    if let Some((tone, text, always)) = notice
-                        && (always || !compaction_issue_notified)
-                    {
-                        if !always {
-                            compaction_issue_notified = true;
-                        }
-                        state
-                            .webui
-                            .publish_event(
-                                &session.id,
-                                ConversationEvent::Notice {
-                                    message_id: message_id.clone(),
-                                    tone,
-                                    text,
-                                },
-                            )
-                            .await;
-                    }
-                }
-            }
-            TurnEvent::Steered {
-                messages: steered, ..
-            } if started => {
-                let rows = session.messages_snapshot();
-                for item in steered {
-                    let row = rows.iter().find(|row| row.id == item.id);
-                    if item.notice {
-                        let text = row
-                            .map(|row| row.content.clone())
-                            .unwrap_or(item.text.clone());
-                        let message = view::system_message(
-                            format!("后台任务通知\n\n{text}"),
-                            NoticeTone::Info,
-                        );
-                        state
-                            .webui
-                            .publish_event(
-                                &session.id,
-                                ConversationEvent::SystemMessage { message },
-                            )
-                            .await;
-                    } else {
-                        let text = item
-                            .text
-                            .strip_prefix("[Steering instruction]\n")
-                            .unwrap_or(item.text.as_str())
-                            .to_string();
-                        let attachments = row
-                            .map(|row| view::user_attachments(row))
-                            .unwrap_or_default();
-                        let at = row
-                            .map(|row| row.created_at.clone())
-                            .unwrap_or_else(now_iso);
-                        state
-                            .webui
-                            .publish_event(
-                                &session.id,
-                                ConversationEvent::UserMessage {
-                                    message: crate::webui::protocol::UserMessage {
-                                        id: item.id.clone(),
-                                        role: crate::webui::protocol::UserRole::User,
-                                        text,
-                                        at,
-                                        attachments,
-                                    },
-                                },
-                            )
-                            .await;
-                    }
-                }
-                state
-                    .webui
-                    .publish_event(
-                        &session.id,
-                        ConversationEvent::SteerUpdated {
-                            steers: view::steer_items(&session),
-                        },
-                    )
-                    .await;
-                assistant_boundary = true;
-            }
-            TurnEvent::MemoryRecalled { entries, .. } if started && !entries.is_empty() => {
-                let message = view::system_message(
-                    format!(
-                        "自动召回记忆\n\n{}",
-                        crate::memory_bank::format_recall_entries(&entries)
-                    ),
-                    NoticeTone::Info,
-                );
-                state
-                    .webui
-                    .publish_event(&session.id, ConversationEvent::SystemMessage { message })
-                    .await;
-            }
-            TurnEvent::ToolStarted {
-                turn_id,
-                call_id,
-                name,
-                arguments,
-                index,
-                total,
-            } if started && name != "clarify" => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                running_tools.insert(call_id.clone());
-                state
-                    .webui
-                    .publish_event(
-                        &session.id,
-                        ConversationEvent::ToolStarted {
-                            message_id,
-                            call_id,
-                            name,
-                            arguments,
-                            index: index as u32,
-                            total: total as u32,
-                        },
-                    )
-                    .await;
-            }
-            TurnEvent::ToolCompleted {
-                turn_id,
-                call_id,
-                name,
-                status,
-                duration_ms,
-                preview: _,
-                output,
-                image,
-            } if started && name != "clarify" => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                running_tools.remove(&call_id);
-                let ok = status == "ok";
-                let status = if ok {
-                    ToolStatus::Ok
-                } else {
-                    ToolStatus::Error
-                };
-                let attachments = if name == "view_image" {
-                    image
-                        .into_iter()
-                        .map(|image| view::attachment_info_from_image(&session.id, &image))
-                        .filter(|attachment| !attachment.url.is_empty())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let todo_changed = ok && name == "todo_list";
-                state
-                    .webui
-                    .publish_event(
-                        &session.id,
-                        ConversationEvent::ToolCompleted {
-                            message_id: message_id.clone(),
-                            call_id,
-                            name,
-                            status,
-                            duration_ms,
-                            attachments,
-                            output,
-                        },
-                    )
-                    .await;
-                if running_tools.is_empty() {
-                    publish_activity(
-                        &state,
-                        &session.id,
-                        &message_id,
-                        Some(AssistantActivity::Waiting {
-                            started_at_ms: now_unix_ms(),
-                        }),
-                    )
-                    .await;
-                }
-                publish_context_usage(&state, &session).await;
-                if todo_changed {
-                    publish_todos(&state, &session.id).await;
-                }
-            }
-            TurnEvent::ClarifyRequested {
-                clarify_id,
-                question,
-                choices,
-                multi_select,
-                index,
-                total,
-                ..
-            } if started => {
-                if let Some(message_id) = &assistant_message_id {
-                    publish_activity(&state, &session.id, message_id, None).await;
-                    state
-                        .webui
-                        .publish_event(
-                            &session.id,
-                            ConversationEvent::ClarifyRequested {
-                                message_id: message_id.clone(),
-                                clarify: PendingClarify {
-                                    clarify_id,
-                                    question,
-                                    choices: view::clarify_choices_info(&choices),
-                                    multi_select,
-                                    index: index as u32 + 1,
-                                    total: total as u32,
-                                },
-                            },
-                        )
-                        .await;
-                }
-            }
-            TurnEvent::ClarifySettled {
-                clarify_id,
-                reason,
-                detail,
-            } if started => {
-                state
-                    .webui
-                    .publish_event(
-                        &session.id,
-                        ConversationEvent::ClarifySettled {
-                            clarify_id,
-                            reason: ClarifyReason::parse(&reason),
-                            detail,
-                        },
-                    )
-                    .await;
-            }
-            TurnEvent::FileSent { turn_id, file } if started => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                state
-                    .webui
-                    .publish_event(
-                        &session.id,
-                        ConversationEvent::AttachmentAdded {
-                            message_id,
-                            attachment: view::attachment_info_from_file(&session.id, &file),
-                        },
-                    )
-                    .await;
-            }
-            TurnEvent::Usage {
-                turn_id,
-                usage,
-                estimated_cost_usd,
-            } if started => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                state
-                    .webui
-                    .publish_event(
-                        &session.id,
-                        ConversationEvent::Usage {
-                            message_id,
-                            usage: UsageInfo {
-                                prompt_tokens: usage.prompt_tokens,
-                                completion_tokens: usage.completion_tokens,
-                                total_tokens: usage.total_tokens,
-                                cached_tokens: usage.cached_tokens,
-                                cost_usd: estimated_cost_usd,
-                            },
-                        },
-                    )
-                    .await;
-                publish_context_usage(&state, &session).await;
-            }
-            TurnEvent::Completed { turn_id, .. } if started => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                publish_context_usage(&state, &session).await;
-                state
-                    .webui
-                    .publish_event(&session.id, ConversationEvent::Completed { message_id })
-                    .await;
-                publish_upsert(&state, &session).await;
-                break;
-            }
-            TurnEvent::Interrupted { turn_id, reason } if started => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                let reason = match reason.as_str() {
-                    "user_stop" => "用户停止".to_string(),
-                    "inactivity_timeout" => "长时间无响应".to_string(),
-                    "lease_lost" => "回合租约丢失".to_string(),
-                    other => other.to_string(),
-                };
-                publish_context_usage(&state, &session).await;
-                state
-                    .webui
-                    .publish_event(
-                        &session.id,
-                        ConversationEvent::Interrupted { message_id, reason },
-                    )
-                    .await;
-                publish_upsert(&state, &session).await;
-                break;
-            }
-            TurnEvent::Failed { turn_id, error, .. } if started => {
-                let message_id = assistant_message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("turn-{turn_id}"));
-                publish_context_usage(&state, &session).await;
-                state
-                    .webui
-                    .publish_event(&session.id, ConversationEvent::Failed { message_id, error })
-                    .await;
-                publish_upsert(&state, &session).await;
-                break;
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(crate) fn spawn_compaction_bridge(
-    state: Arc<AppState>,
-    session: Arc<Session>,
-    rx: Receiver<TurnEvent>,
-) {
-    tokio::spawn(async move {
-        let mut rx = rx;
-        let mut notice: Option<SystemMessage> = None;
-        loop {
-            match rx.recv().await {
-                Ok(TurnEvent::Compaction {
-                    status,
-                    before_tokens,
-                    after_tokens,
-                    error,
-                    ..
-                }) => {
-                    let (tone, text) = match status.as_str() {
-                        "completed" => (
-                            NoticeTone::Info,
-                            format!(
-                                "上下文已压缩：{} → {} tokens",
-                                format_thousands(before_tokens),
-                                format_thousands(after_tokens)
-                            ),
-                        ),
-                        "noop" => (NoticeTone::Info, "上下文无需压缩".to_string()),
-                        "timeout" => (
-                            NoticeTone::Error,
-                            format!(
-                                "上下文压缩超时：{}",
-                                error.unwrap_or_else(|| "请稍后重试".to_string())
-                            ),
-                        ),
-                        "failed" => (
-                            NoticeTone::Error,
-                            format!(
-                                "上下文压缩失败：{}",
-                                error.unwrap_or_else(|| "未知错误".to_string())
-                            ),
-                        ),
-                        "blocked" | "limit" | "cooldown" | "floor" | "cancelled" => (
-                            NoticeTone::Warn,
-                            error.unwrap_or_else(|| "当前无法压缩上下文".to_string()),
-                        ),
-                        _ => continue,
-                    };
-                    notice = Some(view::system_message(text, tone));
-                }
-                Ok(TurnEvent::Completed { .. }) => break,
-                Ok(_) => {}
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => break,
-            }
-        }
-        if let Ok(detail) = view::conversation_detail(&state, &session).await {
-            state
-                .webui
-                .publish_event(
-                    &session.id,
-                    ConversationEvent::Snapshot {
-                        conversation: Box::new(detail),
-                    },
-                )
-                .await;
-        }
-        if let Some(message) = notice {
-            state
-                .webui
-                .publish_event(&session.id, ConversationEvent::SystemMessage { message })
-                .await;
-        }
-        publish_upsert(&state, &session).await;
-    });
-}
-
-async fn publish_todos(state: &AppState, session_id: &str) {
-    match state.sessions.store().list_todos(session_id).await {
-        Ok(rows) => {
-            let todos = rows.iter().map(view::todo_info).collect();
-            state
-                .webui
-                .publish_event(session_id, ConversationEvent::TodoUpdated { todos })
-                .await;
-        }
-        Err(err) => log::warn!("读取 todo 快照失败（{session_id}）: {err:#}"),
-    }
-}
-
-fn format_thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::ws::Message;
     use flate2::read::GzDecoder;
     use std::io::Read;
+    use tokio::sync::broadcast::error::RecvError;
+
+    use crate::webui::protocol::{CAP_WS_DELTA_SUBSCRIBE, CAP_WS_GZIP, WS_BINARY_GZIP_TAG};
 
     fn sample_frame(repeats: usize) -> String {
         let mut frame = String::from("{\"type\":\"res\",\"id\":\"1\",\"ok\":true,\"payload\":[");
@@ -3387,8 +2280,8 @@ mod tests {
         frame
     }
 
-    #[test]
-    fn large_frames_are_gzipped_when_client_negotiates_ws_gzip() {
+    #[tokio::test]
+    async fn large_frames_are_gzipped_when_client_negotiates_ws_gzip() {
         let frame = sample_frame(400);
         assert!(frame.len() >= WS_GZIP_THRESHOLD_BYTES, "{}", frame.len());
         let payload = compressed_payload(&frame, true).expect("large frame should compress");
@@ -3400,22 +2293,31 @@ mod tests {
             .expect("gzip payload must decode");
         assert_eq!(decoded, frame);
 
-        let Message::Binary(bytes) = outbound_message(frame, true) else {
+        let Message::Binary(bytes) = outbound_message(Arc::from(frame), true)
+            .await
+            .expect("outbound frame")
+        else {
             panic!("negotiated large frame must be sent as a binary message");
         };
         assert_eq!(&bytes[..], payload.as_slice());
     }
 
-    #[test]
-    fn frames_stay_text_without_negotiated_capability_or_below_threshold() {
+    #[tokio::test]
+    async fn frames_stay_text_without_negotiated_capability_or_below_threshold() {
         let large = sample_frame(400);
         assert!(compressed_payload(&large, false).is_none());
-        assert!(matches!(outbound_message(large, false), Message::Text(_)));
+        assert!(matches!(
+            outbound_message(Arc::from(large), false).await,
+            Some(Message::Text(_))
+        ));
 
         let small = "{\"type\":\"res\",\"id\":\"1\",\"ok\":true}".to_string();
         assert!(small.len() < WS_GZIP_THRESHOLD_BYTES);
         assert!(compressed_payload(&small, true).is_none());
-        assert!(matches!(outbound_message(small, true), Message::Text(_)));
+        assert!(matches!(
+            outbound_message(Arc::from(small), true).await,
+            Some(Message::Text(_))
+        ));
     }
 
     #[test]
@@ -3472,5 +2374,39 @@ mod tests {
         assert_eq!(frame.event, "resync_required");
         assert_eq!(frame.payload.expect("resync payload")["missed"], missed);
         assert!(EVENTS.contains(&"resync_required"));
+    }
+
+    #[test]
+    fn methods_list_matches_dispatch_arms() {
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("pub(crate) async fn handle_request")
+            .expect("handle_request present");
+        let rest = &source[start..];
+        let end = rest
+            .find("\npub(super) async fn publish_upsert")
+            .expect("handle_request end marker");
+        let mut routed = std::collections::BTreeSet::new();
+        for line in rest[..end].lines() {
+            let Some(rest) = line.strip_prefix("        \"") else {
+                continue;
+            };
+            let Some((method, after)) = rest.split_once('"') else {
+                continue;
+            };
+            if after.trim_start().starts_with("=>") {
+                routed.insert(method.to_string());
+            }
+        }
+        let listed: std::collections::BTreeSet<String> =
+            METHODS.iter().map(|method| (*method).to_string()).collect();
+        assert_eq!(routed, listed, "METHODS and handler arms drifted");
+        for method in ASYNC_METHODS {
+            assert!(
+                METHODS.contains(method),
+                "async method {method} is missing from METHODS"
+            );
+        }
+        assert!(ASYNC_METHODS.contains(&"conversation.retry"));
     }
 }
