@@ -8,7 +8,7 @@ use crate::session::Session;
 
 pub(crate) fn is_telegram_conversation(session: &Session) -> bool {
     let info = session.info();
-    info.channel == "telegram" && info.kind != "cron"
+    info.channel == "telegram" && !matches!(info.kind.as_str(), "cron" | "subagent")
 }
 
 pub(crate) async fn current_route_session(
@@ -98,6 +98,33 @@ mod tests {
                 .as_deref(),
             Some(session.id.as_str())
         );
+        let _ = std::fs::remove_dir_all(&harness.dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn subagent_session_is_not_a_telegram_conversation() {
+        let server = spawn(Vec::new()).await;
+        let harness = harness(server.port, |_| {}).await;
+        let state = &harness.state;
+        let child = state
+            .sessions
+            .create_with_kind_channel(
+                "m",
+                "system".to_string(),
+                state.config.workspace.clone(),
+                None,
+                "subagent: child",
+                "subagent",
+                "telegram",
+            )
+            .await
+            .unwrap();
+        assert!(
+            !is_telegram_conversation(&child),
+            "a subagent inherits the telegram channel but is not resumable"
+        );
+        let route_session = ensure_route_session(state, "telegram:42").await.unwrap();
+        assert_eq!(route_session.info().kind, "user");
         let _ = std::fs::remove_dir_all(&harness.dir);
     }
 }

@@ -280,7 +280,7 @@ async fn session_is_webui_conversation(state: &ServerState, id: &str) -> bool {
     let store = state.app.sessions.store();
     matches!(
         store.session_surface(id).await,
-        Ok(Some((channel, kind))) if channel == "webui" && kind != "cron"
+        Ok(Some((channel, kind))) if crate::channel::is_webui_conversation(&channel, &kind)
     )
 }
 

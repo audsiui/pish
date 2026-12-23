@@ -204,6 +204,7 @@ impl SessionManager {
             .await
     }
 
+    #[cfg(test)]
     pub async fn create_with_kind(
         &self,
         model: &str,

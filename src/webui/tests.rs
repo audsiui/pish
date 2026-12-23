@@ -4580,37 +4580,40 @@ async fn webui_subagents_list_and_get_are_channel_scoped() {
         .unwrap();
     let child_done = state
         .sessions
-        .create_with_kind(
+        .create_with_kind_channel(
             "m",
             "subagent system".to_string(),
             state.config.workspace.clone(),
             None,
             "subagent: done",
             "subagent",
+            "webui",
         )
         .await
         .unwrap();
     let child_live = state
         .sessions
-        .create_with_kind(
+        .create_with_kind_channel(
             "m",
             "subagent system".to_string(),
             state.config.workspace.clone(),
             None,
             "subagent: live",
             "subagent",
+            "webui",
         )
         .await
         .unwrap();
     let telegram_child = state
         .sessions
-        .create_with_kind(
+        .create_with_kind_channel(
             "m",
             "subagent system".to_string(),
             state.config.workspace.clone(),
             None,
             "subagent: telegram",
             "subagent",
+            "telegram",
         )
         .await
         .unwrap();
@@ -4878,6 +4881,39 @@ async fn webui_subagents_list_and_get_are_channel_scoped() {
     .await
     .unwrap_err();
     assert_eq!(error.code, "not_found");
+
+    // A subagent inherits its parent's channel for search scoping, but it is
+    // not an interactive WebUI conversation.
+    assert!(
+        !view::webui_conversation_exists(&state, &child_done.id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        view::conversation_detail_by_id(&state, &child_done.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for (method, params) in [
+        (
+            "conversation.history",
+            serde_json::json!({"id": child_done.id}),
+        ),
+        (
+            "conversation.send",
+            serde_json::json!({"id": child_done.id, "text": "hi"}),
+        ),
+        (
+            "conversations.delete",
+            serde_json::json!({"id": child_done.id}),
+        ),
+    ] {
+        let error = gateway::handle_request(&state, &mut conn, method, params)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "not_found", "{method}");
+    }
 
     let child_file = crate::attachments::store_upload(
         &state.paths,

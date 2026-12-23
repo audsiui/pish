@@ -729,13 +729,19 @@ pub async fn conversation_detail(
 pub async fn webui_conversation_exists(state: &AppState, id: &str) -> Result<bool> {
     if let Some(session) = state.sessions.peek_cached(id) {
         let info = session.info();
-        return Ok(info.channel == "webui" && info.kind != "cron");
+        return Ok(crate::channel::is_webui_conversation(
+            &info.channel,
+            &info.kind,
+        ));
     }
     let store = state.sessions.store();
     let Some(row) = store.get_session(id).await? else {
         return Ok(false);
     };
-    Ok(row.channel == "webui" && row.kind != "cron")
+    Ok(crate::channel::is_webui_conversation(
+        &row.channel,
+        &row.kind,
+    ))
 }
 
 /// Load a single conversation detail without resuming the full session when
@@ -747,7 +753,7 @@ pub async fn conversation_detail_by_id(
 ) -> Result<Option<ConversationDetail>> {
     if let Some(session) = state.sessions.peek_cached(id) {
         let info = session.info();
-        if info.channel != "webui" || info.kind == "cron" {
+        if !crate::channel::is_webui_conversation(&info.channel, &info.kind) {
             return Ok(None);
         }
         return conversation_detail(state, &session).await.map(Some);
@@ -756,7 +762,7 @@ pub async fn conversation_detail_by_id(
     let Some(row) = store.get_session(id).await? else {
         return Ok(None);
     };
-    if row.channel != "webui" || row.kind == "cron" {
+    if !crate::channel::is_webui_conversation(&row.channel, &row.kind) {
         return Ok(None);
     }
     let page = history_page_from_store(store, id, None, HISTORY_PAGE_GROUPS).await?;

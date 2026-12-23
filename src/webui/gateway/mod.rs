@@ -267,7 +267,7 @@ pub(super) fn now_unix_ms() -> u64 {
 async fn require_conversation(state: &AppState, id: &str) -> Result<Arc<Session>, GatewayError> {
     let session = state.sessions.resume(id).await.map_err(|_| not_found(id))?;
     let info = session.info();
-    if info.channel != "webui" || info.kind == "cron" {
+    if !crate::channel::is_webui_conversation(&info.channel, &info.kind) {
         return Err(not_found(id));
     }
     Ok(session)
@@ -752,7 +752,7 @@ async fn history_conversation(state: &Arc<AppState>, params: Value) -> Result<Va
     let params: ConversationHistoryParams = parse_params(params)?;
     let allowed = if let Some(session) = state.sessions.peek_cached(&params.id) {
         let info = session.info();
-        info.channel == "webui" && info.kind != "cron"
+        crate::channel::is_webui_conversation(&info.channel, &info.kind)
     } else {
         state
             .sessions
@@ -760,7 +760,7 @@ async fn history_conversation(state: &Arc<AppState>, params: Value) -> Result<Va
             .get_session(&params.id)
             .await
             .map_err(internal_error)?
-            .is_some_and(|row| row.channel == "webui" && row.kind != "cron")
+            .is_some_and(|row| crate::channel::is_webui_conversation(&row.channel, &row.kind))
     };
     if !allowed {
         return Err(not_found(&params.id));

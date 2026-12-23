@@ -185,6 +185,9 @@ pub(crate) struct SubmitOutcome {
     pub attached: bool,
     pub already_attached: bool,
     pub status: String,
+    /// False when this submission hit an existing admission with the same
+    /// submission id; the caller does not own a fresh event stream then.
+    pub created: bool,
 }
 
 /// Persist the admission before it enters the in-memory queue, so a crash keeps
@@ -312,6 +315,7 @@ pub(crate) async fn submit_turn_with_delivery(
             attached: false,
             already_attached,
             status: row.status.clone(),
+            created: false,
         });
     }
 
@@ -338,6 +342,7 @@ pub(crate) async fn submit_turn_with_delivery(
                     attached: false,
                     already_attached: false,
                     status: "steered".to_string(),
+                    created: true,
                 });
             }
             Ok(Some(returned)) => {
@@ -430,6 +435,7 @@ pub(crate) async fn submit_turn_with_delivery(
                 attached: true,
                 already_attached: false,
                 status: "started".to_string(),
+                created: true,
             })
         }
         Ok(StartOutcome::Queued) => {
@@ -454,6 +460,7 @@ pub(crate) async fn submit_turn_with_delivery(
                 attached: true,
                 already_attached: false,
                 status: "queued".to_string(),
+                created: true,
             })
         }
         Err(err) => {

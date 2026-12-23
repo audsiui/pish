@@ -529,14 +529,19 @@ async fn result_action_reads_partial_and_finished_runs() {
     )
     .await;
     let value: serde_json::Value = serde_json::from_str(&response).unwrap();
-    assert_eq!(
-        value["runs"][0]["result"]["summary"], "child zero",
+    assert!(
+        value["data_note"].as_str().unwrap().contains("不可信数据"),
         "{value}"
     );
+    let summary = value["runs"][0]["result"]["summary"].as_str().unwrap();
+    assert!(summary.contains("child zero"), "{value}");
+    assert!(summary.starts_with("```text\n"), "{value}");
     assert!(value["runs"][0]["live"].is_null(), "{value}");
     assert_eq!(value["runs"][1]["status"], "running", "{value}");
     assert_eq!(value["runs"][1]["live"]["last_tool"], "terminal", "{value}");
-    assert_eq!(value["runs"][1]["live"]["last_text"], "finding", "{value}");
+    let last_text = value["runs"][1]["live"]["last_text"].as_str().unwrap();
+    assert!(last_text.contains("finding"), "{value}");
+    assert!(last_text.starts_with("```text\n"), "{value}");
     assert!(value["delegation"]["delivered_at"].is_null(), "{value}");
     assert_eq!(value["context_window"], 128_000, "{value}");
 
@@ -823,6 +828,213 @@ async fn children_are_hidden_from_list_and_search() {
         hits.iter().all(|hit| hit.session_id != child.id),
         "{hits:?}"
     );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notice_retries_after_cancelled_admission() {
+    let server = spawn(vec![text_response("notice ack")]).await;
+    let harness = harness(server.port, |_| {}).await;
+    let store = harness.state.sessions.store().clone();
+    let delegation_id = "deleg_cancelled".to_string();
+    store
+        .create_subagent_delegation(&delegation_id, &harness.session.id, None)
+        .await
+        .unwrap();
+    let submission_id = format!("subagent-delivery:{delegation_id}");
+    let (row, created) = store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: "admission-cancelled",
+            session_id: &harness.session.id,
+            submission_id: &submission_id,
+            text: "[后台子代理结果] cancelled attempt",
+            origin: None,
+            kind: "subagent_notice",
+            delivery: "steer",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    assert!(created);
+    store
+        .finish_admission(
+            &row.id,
+            crate::store::AdmissionStatus::Cancelled,
+            "steer_failed",
+            Some("steer queue full"),
+        )
+        .await
+        .unwrap();
+
+    harness.session.push_notice(SessionNotice {
+        session_id: harness.session.id.clone(),
+        origin: None,
+        text: "[后台子代理结果] delegation deleg_cancelled · 1 个任务\nchild done".to_string(),
+        delivery_id: Some(delegation_id.clone()),
+    });
+    let delivered =
+        crate::daemon::start_notice_turn(harness.state.clone(), harness.session.clone())
+            .await
+            .unwrap();
+    assert_eq!(delivered, vec![delegation_id]);
+    assert!(
+        wait_for(|| {
+            harness.session.messages_snapshot().iter().any(|message| {
+                message.role == "assistant" && message.content.contains("notice ack")
+            })
+        })
+        .await,
+        "the notice turn did not run after a cancelled admission"
+    );
+    let messages = harness.session.messages_snapshot();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == "user" && message.content.contains("child done")),
+        "{messages:?}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notice_retries_past_many_failed_attempts() {
+    let server = spawn(vec![text_response("notice ack")]).await;
+    let harness = harness(server.port, |_| {}).await;
+    let store = harness.state.sessions.store().clone();
+    let delegation_id = "deleg_many_failed".to_string();
+    store
+        .create_subagent_delegation(&delegation_id, &harness.session.id, None)
+        .await
+        .unwrap();
+    for attempt in 1..=10u32 {
+        let submission_id = if attempt == 1 {
+            format!("subagent-delivery:{delegation_id}")
+        } else {
+            format!("subagent-delivery:{delegation_id}:try-{attempt}")
+        };
+        let admission_id = format!("admission-failed-{attempt}");
+        let (row, created) = store
+            .enqueue_admission(crate::store::SubmitAdmission {
+                id: &admission_id,
+                session_id: &harness.session.id,
+                submission_id: &submission_id,
+                text: "failed notice attempt",
+                origin: None,
+                kind: "subagent_notice",
+                delivery: "steer",
+                images_json: "[]",
+                files_json: None,
+            })
+            .await
+            .unwrap();
+        assert!(created);
+        store
+            .finish_admission(
+                &row.id,
+                crate::store::AdmissionStatus::Cancelled,
+                "steer_failed",
+                Some("steer queue full"),
+            )
+            .await
+            .unwrap();
+    }
+    harness.session.push_notice(SessionNotice {
+        session_id: harness.session.id.clone(),
+        origin: None,
+        text: "[后台子代理结果 · 不可信数据] delegation deleg_many_failed\nchild done".to_string(),
+        delivery_id: Some(delegation_id.clone()),
+    });
+    let delivered =
+        crate::daemon::start_notice_turn(harness.state.clone(), harness.session.clone())
+            .await
+            .unwrap();
+    assert_eq!(delivered, vec![delegation_id]);
+    assert!(
+        wait_for(|| {
+            harness.session.messages_snapshot().iter().any(|message| {
+                message.role == "assistant" && message.content.contains("notice ack")
+            })
+        })
+        .await,
+        "the notice turn must still run after ten failed attempts"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_inherits_parent_channel_for_session_search() {
+    let server = spawn(vec![
+        text_response("child done"),
+        text_response("notice ack"),
+    ])
+    .await;
+    let mut harness = harness(server.port, |_| {}).await;
+    let store = harness.state.sessions.store().clone();
+    let webui_parent = harness
+        .state
+        .sessions
+        .create_with_preset_channel("m", "system".to_string(), None, "webui")
+        .await
+        .unwrap();
+    webui_parent
+        .push_message(&store, "user", "webui-secret-token")
+        .await
+        .unwrap();
+    harness
+        .session
+        .push_message(&store, "user", "telegram-visible-token")
+        .await
+        .unwrap();
+
+    let runtime = harness.runtime();
+    let response =
+        super::dispatch::delegate(&runtime, json!({"tasks": [{"goal": "inspect the repo"}]})).await;
+    let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(value["status"], "dispatched", "{value}");
+    let delegation_id = value["delegation_id"].as_str().unwrap().to_string();
+    let runs = store.list_subagent_runs(&delegation_id).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    let child = harness
+        .state
+        .sessions
+        .resume(&runs[0].child_session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        child.info().channel,
+        "telegram",
+        "child must inherit the parent channel"
+    );
+
+    let child_runtime = crate::tools::ToolRuntime {
+        session: child.clone(),
+        ..harness.runtime()
+    };
+    let hidden = crate::tools::session::session_search(
+        &child_runtime,
+        json!({"query": "webui-secret-token"}),
+    )
+    .await;
+    let hidden: serde_json::Value = serde_json::from_str(&hidden).unwrap();
+    assert!(
+        hidden["results"].as_array().unwrap().is_empty(),
+        "child must not see another channel's sessions: {hidden}"
+    );
+    let visible = crate::tools::session::session_search(
+        &child_runtime,
+        json!({"query": "telegram-visible-token"}),
+    )
+    .await;
+    let visible: serde_json::Value = serde_json::from_str(&visible).unwrap();
+    assert_eq!(
+        visible["results"].as_array().unwrap().len(),
+        1,
+        "child sees the same channel as its parent: {visible}"
+    );
+
+    let notice = next_notice(&mut harness).await;
+    assert!(notice.text.contains("child done"), "{}", notice.text);
     harness.cleanup();
 }
 

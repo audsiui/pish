@@ -1,5 +1,6 @@
 use super::*;
 use crate::channel::ChannelRoute;
+use crate::daemon::queue::SubmitOutcome;
 
 pub(crate) async fn notice_consumer(
     state: Arc<AppState>,
@@ -85,10 +86,6 @@ pub(crate) async fn start_notice_turn(
         .collect::<Vec<_>>();
     delivery_ids.sort();
     delivery_ids.dedup();
-    // A stable submission id makes a second delivery of the same batch a
-    // duplicate admission instead of a second notice turn.
-    let submission_id =
-        (!delivery_ids.is_empty()).then(|| format!("subagent-delivery:{}", delivery_ids.join(",")));
     let origin = notices.iter().find_map(|notice| notice.origin.clone());
     let text = format_notice_batch(&notices);
     // Only a delegation result is mirrored to the notice stream; a background
@@ -110,64 +107,18 @@ pub(crate) async fn start_notice_turn(
     };
     // A paused session has an unresolved turn: queue the notice durably and
     // skip delivery, because no live frontend is waiting for it.
-    if session.is_queue_paused() {
-        let (events, rx) = turn_events();
-        if let Err(err) = submit_turn(
-            state.clone(),
-            session.clone(),
-            input,
-            CancellationToken::new(),
-            events,
-            kind,
-            QueuePlacement::FrontNotice,
-            submission_id,
-        )
-        .await
-        {
-            for notice in notices {
-                session.push_notice(notice);
-            }
-            return Err(err);
-        }
-        let info = session.info();
-        if matches!(origin.as_ref(), Some(ChannelRoute::WebUi { .. }))
-            && state.config.webui.enabled()
-            && crate::channel::is_webui_conversation(&info.channel, &info.kind)
-        {
-            crate::webui::spawn_turn_bridge(
-                state.clone(),
-                session.clone(),
-                text,
-                Vec::new(),
-                true,
-                rx,
-            );
-        } else {
-            tokio::spawn(deliver_notice_events(
-                state.clone(),
-                session,
-                origin,
-                text,
-                rx,
-            ));
-        }
-        return Ok(delivery_ids);
-    }
-    let (events, rx) = turn_events();
-    let outcome = match submit_turn_with_delivery(
+    let paused = session.is_queue_paused();
+    let (outcome, rx) = match submit_notice_attempt(
         state.clone(),
         session.clone(),
-        input,
-        CancellationToken::new(),
-        events,
+        &input,
         kind,
-        QueuePlacement::FrontNotice,
-        submission_id,
-        DeliveryMode::Steer,
+        &delivery_ids,
+        !paused,
     )
     .await
     {
-        Ok(outcome) => outcome,
+        Ok(value) => value,
         Err(err) => {
             for notice in notices {
                 session.push_notice(notice);
@@ -181,6 +132,18 @@ pub(crate) async fn start_notice_turn(
             session.id,
             kind.as_str(),
             notices.len(),
+        );
+        return Ok(delivery_ids);
+    }
+    if !outcome.created {
+        // The admission already exists in a live or finished state. Its
+        // original submitter (or startup restore) owns the event stream;
+        // opening another consumer here would only observe a closed receiver.
+        log::info!(
+            "后台通知命中已存在的回合: 会话={} admission={} 状态={}",
+            session.id,
+            outcome.admission_id,
+            outcome.status,
         );
         return Ok(delivery_ids);
     }
@@ -202,6 +165,81 @@ pub(crate) async fn start_notice_turn(
         ));
     }
     Ok(delivery_ids)
+}
+
+fn notice_submission_id(delivery_ids: &[String], attempt: u32) -> Option<String> {
+    if delivery_ids.is_empty() {
+        return None;
+    }
+    let base = format!("subagent-delivery:{}", delivery_ids.join(","));
+    (attempt > 1)
+        .then(|| format!("{base}:try-{attempt}"))
+        .or(Some(base))
+}
+
+/// Submit a notice batch, skipping durable admissions that already ended in a
+/// failed terminal state. A cancelled/failed/interrupted/unknown admission
+/// never delivered anything, so retrying with a fresh submission id must not
+/// count as an idempotent hit. Each pass either returns on a live/finished
+/// admission or reaches an unused attempt that creates a fresh row (which
+/// either succeeds or fails immediately), so walking existing rows always
+/// terminates without a fixed retry cap poisoning the batch.
+async fn submit_notice_attempt(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    input: &TurnInput,
+    kind: PromptKind,
+    delivery_ids: &[String],
+    steer: bool,
+) -> Result<(SubmitOutcome, tokio::sync::broadcast::Receiver<TurnEvent>), String> {
+    let mut attempt = 1u32;
+    loop {
+        let (events, rx) = turn_events();
+        let submission_id = notice_submission_id(delivery_ids, attempt);
+        let submitted = if steer {
+            submit_turn_with_delivery(
+                state.clone(),
+                session.clone(),
+                input.clone(),
+                CancellationToken::new(),
+                events,
+                kind,
+                QueuePlacement::FrontNotice,
+                submission_id,
+                DeliveryMode::Steer,
+            )
+            .await
+        } else {
+            submit_turn(
+                state.clone(),
+                session.clone(),
+                input.clone(),
+                CancellationToken::new(),
+                events,
+                kind,
+                QueuePlacement::FrontNotice,
+                submission_id,
+            )
+            .await
+        };
+        match submitted {
+            Ok(outcome) => {
+                if matches!(
+                    outcome.status.as_str(),
+                    "queued" | "started" | "completed" | "steered"
+                ) {
+                    return Ok((outcome, rx));
+                }
+                log::warn!(
+                    "后台通知命中失败终态，换提交号重试: 会话={} 尝试={attempt} 状态={}",
+                    session.id,
+                    outcome.status,
+                );
+                attempt = attempt.saturating_add(1);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 pub(crate) fn format_notice_batch(notices: &[SessionNotice]) -> String {

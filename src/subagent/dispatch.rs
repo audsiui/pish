@@ -10,6 +10,7 @@ use crate::session::Session;
 use crate::tools::{ToolRuntime, tool_error};
 use crate::turn_loop::TurnOptions;
 
+use super::delivery::{UNTRUSTED_RESULT_NOTE, untrusted_block};
 use super::registry::RunningSubagent;
 use super::result::{apply_summary_budget, cap_text};
 use super::run::{RunSeed, supervise};
@@ -192,7 +193,37 @@ async fn read_result(runtime: &ToolRuntime, args: DelegationArgs) -> String {
             };
             if let Some(live) = snapshot.as_mut() {
                 live.goal.clone_from(&goal);
+                if !live.last_text.trim().is_empty() {
+                    live.last_text = untrusted_block(&live.last_text);
+                }
+                if !live.last_tool_preview.trim().is_empty() {
+                    live.last_tool_preview = untrusted_block(&live.last_tool_preview);
+                }
             }
+            let result = result.map(|mut result| {
+                if let Some(text) = result
+                    .summary
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    result.summary = Some(untrusted_block(text));
+                }
+                if let Some(text) = result
+                    .error
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    result.error = Some(untrusted_block(text));
+                }
+                if let Some(text) = result
+                    .missed_steer
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    result.missed_steer = Some(untrusted_block(text));
+                }
+                result
+            });
             json!({
                 "subagent_id": run.subagent_id,
                 "task_index": run.task_index,
@@ -205,6 +236,7 @@ async fn read_result(runtime: &ToolRuntime, args: DelegationArgs) -> String {
         })
         .collect::<Vec<_>>();
     json!({
+        "data_note": UNTRUSTED_RESULT_NOTE,
         "delegation": {
             "delegation_id": delegation.delegation_id,
             "status": delegation.status,
@@ -409,15 +441,19 @@ async fn create_child(
         "subagent: {}",
         task.goal.chars().take(40).collect::<String>()
     );
+    // Inherit the parent's channel so session-scoped tools (for example
+    // session_search) see exactly the same scope as the parent has.
+    let channel = parent.info().channel;
     let child = state
         .sessions
-        .create_with_kind(
+        .create_with_kind_channel(
             &parent.model(),
             system_prompt,
             parent.workspace(),
             parent.toolsets(),
             &title,
             "subagent",
+            &channel,
         )
         .await?;
     child.seed_shell(shell_cwd, shell_env).await;
