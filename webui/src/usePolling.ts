@@ -2,6 +2,10 @@ import { useEffect, useEffectEvent } from 'react';
 
 type PollTask = (signal: AbortSignal, attempt: number) => Promise<number | null>;
 
+export function pollingRetryDelay(attempt: number): number {
+  return Math.min(30_000, 2_000 * 2 ** Math.min(Math.max(attempt - 1, 0), 4));
+}
+
 /**
  * Runs `task` immediately, then repeats after the delay it resolves to.
  * Resolving `null` stops polling until `enabled` or `restartKey` changes.
@@ -40,6 +44,9 @@ export function usePolling(task: PollTask, enabled: boolean, restartKey: string)
       try {
         const delay = await runTask(controller.signal, attempt);
         if (!disposed && delay !== null) schedule(delay);
+      } catch {
+        // A task that throws should back off instead of becoming an unhandled rejection.
+        if (!disposed) schedule(pollingRetryDelay(attempt));
       } finally {
         loading = false;
       }

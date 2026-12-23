@@ -26,6 +26,7 @@ import { FADE_IN_TRANSITION, MotionFlex, SKELETON_PULSE } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiState';
 import { motion } from 'motion/react';
 import { usePolling } from './usePolling';
+import { describeError } from './utils/errors';
 import type { RuntimeLogsResult, RuntimeStatus, UpdateStatusInfo } from './types';
 
 const TELEGRAM_STATE_LABELS: Record<string, string> = {
@@ -35,10 +36,6 @@ const TELEGRAM_STATE_LABELS: Record<string, string> = {
   stopped: '已停止',
   error: '异常',
 };
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function sleep(ms: number): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();

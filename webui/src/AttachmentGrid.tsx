@@ -12,6 +12,7 @@ import {
   VideoCameraOutlined,
 } from '@ant-design/icons';
 import { Avatar, Card, Flex, Image, Typography, theme } from 'antd';
+import { formatBytes } from './format';
 import type { AttachmentInfo, AttachmentPreviewKind } from './types';
 
 const AttachmentPreviewModal = lazy(() =>
@@ -19,13 +20,6 @@ const AttachmentPreviewModal = lazy(() =>
     default: module.AttachmentPreviewModal,
   })),
 );
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
 
 function previewKindOf(attachment: AttachmentInfo): AttachmentPreviewKind | undefined {
   return attachment.previewKind ?? (attachment.kind === 'image' ? 'image' : undefined);

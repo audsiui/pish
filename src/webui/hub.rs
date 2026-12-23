@@ -150,6 +150,20 @@ impl WebuiHub {
             .or_default();
     }
 
+    /// Drop a gate created by a failed subscribe when no stream was ever
+    /// established for the conversation, so bogus ids cannot leak locks.
+    pub fn release_gate_if_unused(&self, conversation_id: &str) {
+        let mut inner = self.inner.lock().expect("lock poisoned");
+        if !inner.streams.contains_key(conversation_id) {
+            inner.gates.remove(conversation_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_count_for_tests(&self) -> usize {
+        self.inner.lock().expect("lock poisoned").gates.len()
+    }
+
     pub fn publish_removed(&self, id: String) {
         self.remove_stream(&id);
         let _ = self.sender.send(HubBroadcast::Removed { id });

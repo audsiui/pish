@@ -30,11 +30,13 @@ import {
 } from '@ant-design/icons';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import type { GatewayBackend } from './gatewayBackend';
-import { formatDateTime, formatRelativeTime } from './format';
+import { formatBytes, formatDateTime, formatRelativeTime } from './format';
 import { Markdown } from './Markdown';
 import { EASE_OUT, FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import { useUnsavedChangesGuard } from './unsavedGuard';
+import { describeError } from './utils/errors';
+import { validateSkillName } from './utils/validation';
 import type { MemoryEntryDetail, MemoryFileInfo, MemorySnapshot } from './types';
 
 type MemoryTargetKey = 'memory' | 'user';
@@ -53,10 +55,6 @@ type EntryDrawerState =
   | { mode: 'view'; name: string }
   | { mode: 'edit'; name: string; fromView: boolean };
 
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function normalizeEntries(entries: string[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
@@ -72,11 +70,6 @@ function normalizeEntries(entries: string[]): string[] {
 
 function draftChars(entries: string[]): number {
   return Array.from(normalizeEntries(entries).join('\n§\n')).length;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
 function FileViewEditSwitch({
@@ -494,8 +487,13 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
     const name = entryDraft.name.trim();
     const description = entryDraft.description.trim();
     const content = entryDraft.content;
-    if (!name || !description || !content.trim()) {
-      setEntryError('名称、描述和正文都不能为空');
+    const nameError = validateSkillName(name);
+    if (nameError) {
+      setEntryError(nameError);
+      return;
+    }
+    if (!description || !content.trim()) {
+      setEntryError('描述和正文都不能为空');
       return;
     }
     if (Array.from(content).length > 20_000) {
@@ -884,12 +882,17 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           <Typography.Text strong>名称</Typography.Text>
           <Input
             value={entryDraft.name}
+            aria-label="记忆条目名称"
             disabled={isEdit}
             maxLength={64}
             placeholder="例如 deploy-prod"
             onChange={(event) =>
               setEntryDraft((prev) => ({ ...prev, name: event.target.value }))
             }
+            onBlur={() => {
+              if (isEdit || !entryDraft.name.trim()) return;
+              setEntryError(validateSkillName(entryDraft.name));
+            }}
           />
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             小写字母或数字开头，只含小写字母、数字、. _ -，最长 64 字符。
@@ -899,6 +902,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           <Typography.Text strong>描述</Typography.Text>
           <Input
             value={entryDraft.description}
+            aria-label="记忆条目描述"
             placeholder="一句话说明这个条目里有什么"
             maxLength={200}
             showCount
@@ -936,6 +940,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
                 <Flex vertical gap={4}>
                   <Input.TextArea
                     value={entryDraft.content}
+                    aria-label="记忆条目正文"
                     disabled={entryDetailLoading}
                     autoSize={{ minRows: 14, maxRows: 28 }}
                     placeholder="条目正文（Markdown）"

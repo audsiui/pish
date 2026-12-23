@@ -107,3 +107,15 @@ export function removeDraft(conversationId: string): void {
   notifyIfChanged();
   scheduleSave();
 }
+
+/** Clear every draft when the user logs out or switches sessions. */
+export function clearAllDrafts(): void {
+  ensureLoaded();
+  drafts.clear();
+  if (saveTimer !== null) {
+    window.clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  notifyIfChanged();
+  writeNow();
+}

@@ -5386,3 +5386,22 @@ fn conversation_meta_serializes_camel_case() {
     assert_eq!(value["createdAt"], "2026-01-01T00:00:00Z");
     assert_eq!(value["updatedAt"], "2026-01-01T00:00:00Z");
 }
+
+#[tokio::test]
+async fn webui_subscribe_missing_conversation_does_not_leak_snapshot_gate() {
+    let dir = temp_webui_dir("subscribe-missing-gate");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let mut conn = gateway::ConnState::default();
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.subscribe",
+        serde_json::json!({"id": "missing", "sinceSeq": null}),
+    )
+    .await
+    .expect_err("subscribing to a missing conversation must fail");
+    assert_eq!(error.code, "not_found");
+    assert_eq!(state.webui.gate_count_for_tests(), 0);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}

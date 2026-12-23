@@ -46,6 +46,7 @@ import { Markdown } from './Markdown';
 import { EASE_OUT, FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import { formatRelativeTime } from './format';
+import { describeError as errorText, isNotFoundError } from './utils/errors';
 import type {
   ChatMessage,
   CronJobInfo,
@@ -76,14 +77,6 @@ interface CronViewProps {
   onRunUnavailable?: () => void;
   onOpenChat?: () => void;
   onError: (message: string) => void;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isNotFoundError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'not_found';
 }
 
 function jobStatusColor(state: string): string {

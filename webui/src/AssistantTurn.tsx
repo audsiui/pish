@@ -558,7 +558,7 @@ const ClarifyCard = memo(function ClarifyCard({
   });
 
   return (
-    <Card size="small" className="clarify-card">
+    <Card size="small" className="clarify-card" data-clarify-id={part.clarifyId}>
       <Flex vertical gap={10}>
         <Flex align="center" gap={6}>
           <Avatar

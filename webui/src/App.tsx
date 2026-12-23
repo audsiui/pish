@@ -1,5 +1,7 @@
 import {
+  Suspense,
   forwardRef,
+  lazy,
   memo,
   startTransition,
   useCallback,
@@ -28,6 +30,7 @@ import {
   Input,
   Layout,
   Modal,
+  Popconfirm,
   Segmented,
   Space,
   Spin,
@@ -37,7 +40,7 @@ import {
   theme as antdTheme,
 } from 'antd';
 import type { ThemeConfig } from 'antd';
-import { Bubble, Sender, XProvider } from '@ant-design/x';
+import { Sender, XProvider } from '@ant-design/x';
 import type { BubbleItemType, BubbleListProps } from '@ant-design/x';
 import { AnimatePresence, MotionConfig, animate, motion, useReducedMotion } from 'motion/react';
 import {
@@ -69,19 +72,19 @@ import { AttachmentGrid } from './AttachmentGrid';
 import { BrandMark } from './BrandMark';
 import { ContextUsageMeter } from './ContextUsageMeter';
 import { ConversationSidebar } from './ConversationSidebar';
-import { CronView } from './CronView';
 import { EmptyState, NoConversation } from './EmptyState';
 import { NotificationsDrawer } from './NotificationsDrawer';
 import { ProcessStrip } from './ProcessStrip';
 import { ProcessesDrawer } from './ProcessesDrawer';
 import { SettingsDrawer } from './SettingsDrawer';
-import { SettingsPage } from './SettingsPage';
 import { SubagentStrip } from './SubagentStrip';
 import { SubagentView } from './SubagentView';
 import { SubagentsDrawer } from './SubagentsDrawer';
 import { SystemNoticeCard } from './SystemNoticeCard';
 import { TodoPanel } from './TodoPanel';
-import { usePolling } from './usePolling';
+import { useComposerAttachments } from './hooks/useComposerAttachments';
+import { useConversationPolling } from './hooks/useConversationPolling';
+import { describeError as errorText, isNotFoundError } from './utils/errors';
 import {
   EASE_OUT,
   FADE_IN_TRANSITION,
@@ -90,22 +93,28 @@ import {
   PANE_TRANSITION,
 } from './motionUi';
 import { UiChatSkeleton, UiEmptyState, UiLoadingState } from './UiState';
+import VirtualBubbleList, { type VirtualBubbleListHandle } from './VirtualBubbleList';
 import { isSubagentActive, subagentStatusLabel } from './subagentFormat';
 import { findFocusMessage, hasTemporaryMessages } from './conversationCache';
 import { applyConversationEvent } from './conversationState';
 import {
+  clearAllDrafts,
   getDraft,
   getDraftIdsSnapshot,
   removeDraft,
   setDraft,
   subscribeDrafts,
 } from './draftStore';
-import { GatewayBackend, type GatewayConnectionStatus } from './gatewayBackend';
+import {
+  AuthRequiredError,
+  GatewayBackend,
+  GatewayRequestError,
+  type GatewayConnectionStatus,
+} from './gatewayBackend';
 import { LoginView } from './LoginView';
 import { hasUnsavedChanges } from './unsavedGuard';
 import type { SettingsSection } from './SettingsPage';
 import type {
-  AttachmentInfo,
   ChatMessage,
   ConversationDetail,
   ConversationMeta,
@@ -116,6 +125,13 @@ import type {
   SubagentDetailResult,
   SubagentInfo,
 } from './types';
+
+const CronView = lazy(() =>
+  import('./CronView').then((module) => ({ default: module.CronView })),
+);
+const SettingsPage = lazy(() =>
+  import('./SettingsPage').then((module) => ({ default: module.SettingsPage })),
+);
 
 const backend = new GatewayBackend();
 const CONVERSATION_PAGE_SIZE = 30;
@@ -136,12 +152,39 @@ function readInitialDark(): boolean {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function newSubmissionId(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function isNotFoundError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'not_found';
+interface PendingSend {
+  submissionId: string;
+  text: string;
+  attachmentIds: string[];
+  delivery?: 'steer' | 'queue';
+}
+
+function samePendingSend(
+  pending: PendingSend | undefined,
+  text: string,
+  attachmentIds: string[],
+  delivery?: 'steer' | 'queue',
+): pending is PendingSend {
+  return (
+    pending !== undefined &&
+    pending.text === text &&
+    pending.delivery === delivery &&
+    pending.attachmentIds.length === attachmentIds.length &&
+    pending.attachmentIds.every((id, index) => id === attachmentIds[index])
+  );
+}
+
+interface ChatScrollRequest {
+  messageId: string;
+  nonce: number;
+  highlight?: boolean;
 }
 
 interface ChatBubblesProps {
@@ -154,6 +197,7 @@ interface ChatBubblesProps {
   hasMore: boolean;
   loadingHistory: boolean;
   onLoadOlder: () => void;
+  scrollRequest: ChatScrollRequest | null;
 }
 
 const bubbleItemCache = new WeakMap<
@@ -163,8 +207,8 @@ const bubbleItemCache = new WeakMap<
     onRewind: ChatBubblesProps['onRewind'];
     onRetry: ChatBubblesProps['onRetry'];
     canMutate: boolean;
-    userOffsetSignature: string;
-    retryAssistantId: string | null;
+    userOffset: number | undefined;
+    retryable: boolean;
     item: BubbleItemType;
   }
 >();
@@ -200,9 +244,14 @@ const ChatBubbles = memo(function ChatBubbles({
   hasMore,
   loadingHistory,
   onLoadOlder,
+  scrollRequest,
 }: ChatBubblesProps) {
-  const shellRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const virtualListRef = useRef<VirtualBubbleListHandle | null>(null);
   const scrollAnimationRef = useRef<{ stop: () => void } | null>(null);
+  const scrollRequestTimerRef = useRef<number | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const flashElementRef = useRef<HTMLElement | null>(null);
   const scrollingToBottomRef = useRef(false);
   const atBottomRef = useRef(true);
   const lastSignatureRef = useRef<string | null>(null);
@@ -236,10 +285,66 @@ const ChatBubbles = memo(function ChatBubbles({
     [],
   );
 
+  useEffect(() => {
+    if (!scrollRequest) return;
+    const list = virtualListRef.current;
+    if (!list) return;
+    const { messageId, highlight } = scrollRequest;
+    list.scrollToKey(messageId, { align: 'center', behavior: 'smooth' });
+    if (!highlight) return;
+    const clearHighlight = () => {
+      if (scrollRequestTimerRef.current !== null) {
+        window.clearTimeout(scrollRequestTimerRef.current);
+        scrollRequestTimerRef.current = null;
+      }
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = null;
+      }
+      flashElementRef.current?.classList.remove('search-hit-flash');
+      flashElementRef.current = null;
+    };
+    clearHighlight();
+    let cancelled = false;
+    const highlightAttempt = (remaining: number) => {
+      if (cancelled) return;
+      const element = scrollRef.current?.querySelector<HTMLElement>(
+        `[data-message-id="${CSS.escape(messageId)}"]`,
+      );
+      if (!element) {
+        if (remaining > 0) {
+          scrollRequestTimerRef.current = window.setTimeout(
+            () => highlightAttempt(remaining - 1),
+            180,
+          );
+        }
+        return;
+      }
+      element.classList.add('search-hit-flash');
+      flashElementRef.current = element;
+      flashTimerRef.current = window.setTimeout(() => {
+        flashTimerRef.current = null;
+        if (flashElementRef.current === element) {
+          flashElementRef.current = null;
+        }
+        element.classList.remove('search-hit-flash');
+      }, 2200);
+    };
+    scrollRequestTimerRef.current = window.setTimeout(
+      () => highlightAttempt(4),
+      120,
+    );
+    return () => {
+      cancelled = true;
+      clearHighlight();
+    };
+  }, [scrollRequest]);
+
   const handleScroll = (event: UIEvent<HTMLDivElement>) => {
     const box = event.currentTarget;
     const bottom =
-      box.scrollHeight <= box.clientHeight + 4 || box.scrollTop > -24;
+      box.scrollHeight <= box.clientHeight + 4 ||
+      box.scrollHeight - box.scrollTop - box.clientHeight <= 24;
     if (scrollingToBottomRef.current) {
       if (!bottom) return;
       scrollingToBottomRef.current = false;
@@ -250,21 +355,20 @@ const ChatBubbles = memo(function ChatBubbles({
   };
 
   const scrollToBottom = () => {
-    const box = shellRef.current?.querySelector<HTMLElement>(
-      '.ant-bubble-list-scroll-box',
-    );
+    const box = scrollRef.current;
     if (!box) return;
     scrollAnimationRef.current?.stop();
     atBottomRef.current = true;
     setAtBottom(true);
     setHasNew(false);
+    const target = Math.max(0, box.scrollHeight - box.clientHeight);
     const from = box.scrollTop;
-    if (Math.abs(from) <= 0.5) {
-      box.scrollTop = 0;
+    if (Math.abs(target - from) <= 0.5) {
+      box.scrollTop = target;
       return;
     }
     scrollingToBottomRef.current = true;
-    scrollAnimationRef.current = animate(from, 0, {
+    scrollAnimationRef.current = animate(from, target, {
       duration: 0.3,
       ease: EASE_OUT,
       onUpdate: (value) => {
@@ -290,14 +394,6 @@ const ChatBubbles = memo(function ChatBubbles({
     }
     return offsets;
   }, [messages]);
-  const userOffsetSignature = useMemo(
-    () =>
-      messages
-        .filter((message) => message.role === 'user')
-        .map((message) => `${message.id}:${userOffsetById.get(message.id) ?? 0}`)
-        .join('|'),
-    [messages, userOffsetById],
-  );
   let retryAssistantId: string | null = null;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
@@ -319,6 +415,9 @@ const ChatBubbles = memo(function ChatBubbles({
 
   const items = useMemo<BubbleItemType[]>(() => {
     const messageItems = messages.map((item) => {
+      const userOffset =
+        item.role === 'user' ? (userOffsetById.get(item.id) ?? 0) : undefined;
+      const retryable = item.role === 'assistant' && item.id === retryAssistantId;
       const cached = bubbleItemCache.get(item);
       if (
         cached &&
@@ -326,15 +425,15 @@ const ChatBubbles = memo(function ChatBubbles({
         cached.onRewind === onRewind &&
         cached.onRetry === onRetry &&
         cached.canMutate === canMutate &&
-        cached.userOffsetSignature === userOffsetSignature &&
-        cached.retryAssistantId === retryAssistantId
+        cached.userOffset === userOffset &&
+        cached.retryable === retryable
       ) {
         return cached.item;
       }
       let bubble: BubbleItemType;
       if (item.role === 'user') {
-        const isLatestUser = (userOffsetById.get(item.id) ?? 0) === 0;
-        const userOffset = userOffsetById.get(item.id) ?? 0;
+        const offset = userOffset ?? 0;
+        const isLatestUser = offset === 0;
         bubble = {
           key: item.id,
           role: 'user',
@@ -358,7 +457,7 @@ const ChatBubbles = memo(function ChatBubbles({
                     type="text"
                     size="small"
                     icon={<UndoOutlined />}
-                    onClick={() => onRewind(userOffset)}
+                    onClick={() => onRewind(offset)}
                   >
                     撤回
                   </Button>
@@ -396,7 +495,7 @@ const ChatBubbles = memo(function ChatBubbles({
               <AssistantTurn
                 message={item}
                 onClarifyAnswer={onClarifyAnswer}
-                onRetry={canMutate && item.id === retryAssistantId ? onRetry : undefined}
+                onRetry={canMutate && retryable ? onRetry : undefined}
               />
             </div>
           ),
@@ -407,8 +506,8 @@ const ChatBubbles = memo(function ChatBubbles({
         onRewind,
         onRetry,
         canMutate,
-        userOffsetSignature,
-        retryAssistantId,
+        userOffset,
+        retryable,
         item: bubble,
       });
       return bubble;
@@ -440,19 +539,19 @@ const ChatBubbles = memo(function ChatBubbles({
     onRewind,
     onRetry,
     userOffsetById,
-    userOffsetSignature,
     retryAssistantId,
     hasMore,
     loadingHistory,
     onLoadOlder,
   ]);
   return (
-    <div className="chat-bubbles-shell" ref={shellRef}>
-      <Bubble.List
-        className="pish-bubble-list"
-        autoScroll
+    <div className="chat-bubbles-shell">
+      <VirtualBubbleList
+        ref={virtualListRef}
         items={items}
         role={bubbleRole}
+        scrollRef={scrollRef}
+        stickToBottomRef={atBottomRef}
         onScroll={handleScroll}
       />
       <AnimatePresence initial={false}>
@@ -485,22 +584,6 @@ const ChatBubbles = memo(function ChatBubbles({
     </div>
   );
 });
-
-function mergeSubagentDetail(
-  prev: SubagentDetailResult | null,
-  next: SubagentDetailResult,
-): SubagentDetailResult {
-  if (!prev || prev.subagent.subagentId !== next.subagent.subagentId) return next;
-  const latestIds = new Set(next.messages.map((item) => item.id));
-  const older = prev.messages.filter((item) => !latestIds.has(item.id));
-  if (older.length === 0) return next;
-  return {
-    ...next,
-    messages: [...older, ...next.messages],
-    hasMore: prev.hasMore,
-    nextBeforeSeq: prev.nextBeforeSeq,
-  };
-}
 
 export default function App() {
   const [dark, setDark] = useState(readInitialDark);
@@ -858,7 +941,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       window.matchMedia('(hover: none), (pointer: coarse)').matches,
     [],
   );
-  const [authState, setAuthState] = useState<'checking' | 'login' | 'ready'>('checking');
+  const [authState, setAuthState] = useState<
+    'checking' | 'login' | 'unavailable' | 'ready'
+  >('checking');
   const [booted, setBooted] = useState(false);
   const [conversations, setConversations] = useState<ConversationMeta[]>([]);
   const [conversationsHasMore, setConversationsHasMore] = useState(false);
@@ -899,13 +984,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const [processesLoading, setProcessesLoading] = useState(false);
   const [processesOpen, setProcessesOpen] = useState(false);
   const [selectedProcessId, setSelectedProcessId] = useState<string | null>(null);
-  const [stagedAttachments, setStagedAttachments] = useState<AttachmentInfo[]>([]);
   const [composerPrefill, setComposerPrefill] = useState<{
     conversationId: string;
     text: string;
     seq: number;
   } | null>(null);
-  const [uploading, setUploading] = useState(0);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [discarding, setDiscarding] = useState(false);
   const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null);
@@ -943,9 +1026,69 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   >(notificationBase, applyNotificationRead);
   const activeIdRef = useRef<string | null>(null);
   const focusLoadingRef = useRef(false);
+  const scrollRequestNonceRef = useRef(0);
+  const [chatScrollRequest, setChatScrollRequest] = useState<ChatScrollRequest | null>(
+    null,
+  );
   const composerPrefillSeqRef = useRef(0);
   const messageActionBusyRef = useRef(false);
+  const pendingSendsRef = useRef<Map<string, PendingSend>>(new Map());
+  const retrySubmissionIdsRef = useRef<Map<string, string>>(new Map());
+  const {
+    activeStagedAttachments,
+    activeUploadTasks,
+    activeUploading,
+    getStagedAttachments,
+    hasActiveUploads,
+    handleFiles,
+    retryUploadTask,
+    cancelUploadTask,
+    replaceStagedAttachments,
+    clearStagedAttachments,
+    clearConversationAttachments: clearConversationFiles,
+    resetAttachments,
+  } = useComposerAttachments({ backend, activeId, message });
+  const clearConversationAttachments = useCallback(
+    (conversationId: string) => {
+      clearConversationFiles(conversationId);
+      pendingSendsRef.current.delete(conversationId);
+      retrySubmissionIdsRef.current.delete(conversationId);
+    },
+    [clearConversationFiles],
+  );
   const detailRunning = Boolean(detail?.running);
+  const pendingClarify = detail?.pendingClarify ?? null;
+  const pendingClarifyId = pendingClarify?.clarifyId ?? null;
+  const pendingClarifyMessageId = useMemo(() => {
+    if (!detail || !pendingClarifyId) return null;
+    for (const message of detail.messages) {
+      if (message.role !== 'assistant') continue;
+      if (
+        message.parts.some(
+          (part) => part.kind === 'clarify' && part.clarifyId === pendingClarifyId,
+        )
+      ) {
+        return message.id;
+      }
+    }
+    return null;
+  }, [detail, pendingClarifyId]);
+
+  const requestMessageScroll = useCallback((messageId: string, highlight = false) => {
+    scrollRequestNonceRef.current += 1;
+    setChatScrollRequest({
+      messageId,
+      nonce: scrollRequestNonceRef.current,
+      highlight,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!pendingClarifyId || !pendingClarifyMessageId) return;
+    if (authState !== 'ready' || view !== 'chat') return;
+    requestMessageScroll(pendingClarifyMessageId);
+  }, [pendingClarifyId, pendingClarifyMessageId, authState, view, requestMessageScroll]);
+
   const canAcceptFiles =
     authState === 'ready' &&
     view === 'chat' &&
@@ -1020,8 +1163,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               userOffset,
             });
             setDraft(conversationId, result.editorText);
+            pendingSendsRef.current.delete(conversationId);
+            replaceStagedAttachments(conversationId, result.editorAttachments ?? []);
             if (activeIdRef.current !== conversationId) return;
-            setStagedAttachments(result.editorAttachments ?? []);
             composerPrefillSeqRef.current += 1;
             setComposerPrefill({
               conversationId,
@@ -1043,16 +1187,24 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         },
       });
     },
-    [message, modal],
+    [message, modal, replaceStagedAttachments],
   );
   const handleRetryMessage = useCallback(() => {
     if (messageActionBusyRef.current) return;
     const conversationId = activeIdRef.current;
     if (!conversationId) return;
     messageActionBusyRef.current = true;
+    const submissionId =
+      retrySubmissionIdsRef.current.get(conversationId) ?? newSubmissionId();
+    retrySubmissionIdsRef.current.set(conversationId, submissionId);
     void (async () => {
       try {
-        const result = await backend.retryConversation(conversationId);
+        const result = await backend.retryConversation(
+          conversationId,
+          undefined,
+          submissionId,
+        );
+        retrySubmissionIdsRef.current.delete(conversationId);
         if (activeIdRef.current !== conversationId) return;
         if (result.paused) {
           message.warning('会话队列已暂停：请先点击上方“丢弃未知回合”恢复');
@@ -1062,6 +1214,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           message.success('已撤回上一条提问并重新发送');
         }
       } catch (error) {
+        if (error instanceof GatewayRequestError && error.code === 'submission_cancelled') {
+          retrySubmissionIdsRef.current.delete(conversationId);
+        }
         if (activeIdRef.current === conversationId) message.error(errorText(error));
       } finally {
         messageActionBusyRef.current = false;
@@ -1296,6 +1451,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setView('cron');
       setPendingCronRunId(runId);
       setSidebarOpen(false);
+      setSettingsOpen(false);
       return;
     }
     if (item.sourceSessionId) {
@@ -1310,8 +1466,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setSettingsOpen(false);
       if (activeIdRef.current !== sessionId) {
         setProcesses([]);
-        setStagedAttachments([]);
-        setUploading(0);
         setPendingFocus(null);
         setDetail(backend.peekConversation(sessionId));
         setActiveId(sessionId);
@@ -1351,7 +1505,14 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setAuthState('login');
       }
     });
+    const unsubscribeStatus = backend.onConnectionStatusChange((status) => {
+      if (disposed || status !== 'connected') return;
+      setAuthState((previous) =>
+        previous === 'checking' || previous === 'unavailable' ? 'ready' : previous,
+      );
+    });
     void (async () => {
+      let connectionAttempted = false;
       try {
         const authenticated = await backend.isAuthenticated();
         if (disposed) return;
@@ -1359,14 +1520,24 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           setAuthState('login');
           return;
         }
+        connectionAttempted = true;
         await backend.connect();
         if (!disposed) setAuthState('ready');
-      } catch {
-        if (!disposed) setAuthState('login');
+      } catch (error) {
+        if (disposed) return;
+        if (error instanceof AuthRequiredError) {
+          setAuthState('login');
+          return;
+        }
+        setAuthState('unavailable');
+        if (!connectionAttempted) {
+          void backend.connect().catch(() => undefined);
+        }
       }
     })();
     return () => {
       disposed = true;
+      unsubscribeStatus();
       backend.setAuthLostHandler(null);
     };
   }, []);
@@ -1388,8 +1559,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         return;
       }
       if (event.type === 'conversation_removed') {
+        clearConversationAttachments(event.id);
         setConversations((prev) => prev.filter((item) => item.id !== event.id));
         setDetail((prev) => (prev && prev.meta.id === event.id ? null : prev));
+        return;
+      }
+      if (event.type === 'resync_required') {
+        message.warning('实时事件同步落后，正在重新同步会话');
         return;
       }
       if (event.type === 'reconnected') {
@@ -1489,7 +1665,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       disposed = true;
       unsubscribe();
     };
-  }, [authState, message, toast]);
+  }, [authState, message, toast, clearConversationAttachments]);
 
   useEffect(() => {
     if (authState === 'ready') {
@@ -1548,106 +1724,20 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     };
   }, [authState, activeId, detailRetryToken]);
 
-  usePolling(
-    async (signal) => {
-      if (!activeId) return null;
-      try {
-        const result = await backend.listSubagents(activeId);
-        if (signal.aborted) return null;
-        setSubagents((prev) =>
-          JSON.stringify(prev) === JSON.stringify(result.subagents)
-            ? prev
-            : result.subagents,
-        );
-        setSubagentsLoading(false);
-        const active =
-          result.runningCount > 0 ||
-          result.subagents.some((item) => isSubagentActive(item.status) || Boolean(item.live));
-        if (active) return 1000;
-        return detailRunning ? 2000 : null;
-      } catch (error) {
-        if (signal.aborted) return null;
-        setSubagentsLoading(false);
-        if (isNotFoundError(error)) {
-          setSubagents([]);
-          return null;
-        }
-        return 5000;
-      }
-    },
-    authState === 'ready' && view === 'chat' && Boolean(activeId),
-    `${activeId ?? ''}:${detailRunning}`,
-  );
-
-  usePolling(
-    async (signal) => {
-      if (!activeId) return null;
-      try {
-        const result = await backend.listProcesses(activeId);
-        if (signal.aborted) return null;
-        setProcesses((prev) =>
-          JSON.stringify(prev) === JSON.stringify(result.processes)
-            ? prev
-            : result.processes,
-        );
-        const active =
-          result.runningCount > 0 ||
-          result.processes.some((item) => item.status === 'running');
-        if (active) return 1000;
-        return detailRunning ? 2000 : null;
-      } catch (error) {
-        if (signal.aborted) return null;
-        if (isNotFoundError(error)) {
-          setProcesses([]);
-          return null;
-        }
-        return 5000;
-      }
-    },
-    authState === 'ready' && view === 'chat' && Boolean(activeId),
-    `${activeId ?? ''}:${detailRunning}`,
-  );
-
-  usePolling(
-    async (signal, attempt) => {
-      if (!activeId || !selectedSubagentId) return null;
-      try {
-        const result = await backend.getSubagent(
-          activeId,
-          selectedSubagentId,
-          null,
-          SUBAGENT_PAGE_SIZE,
-        );
-        if (signal.aborted) return null;
-        setSubagentDetail((prev) => mergeSubagentDetail(prev, result));
-        setSubagentError(null);
-        setSubagentLoading(false);
-        const live =
-          Boolean(result.subagent.live) ||
-          result.subagent.status === 'running' ||
-          result.subagent.status === 'stopping';
-        return live ? 1000 : null;
-      } catch (error) {
-        if (signal.aborted) return null;
-        setSubagentLoading(false);
-        if (attempt === 1) {
-          setSubagentDetail(null);
-          setSubagentError(errorText(error));
-          return null;
-        }
-        if (isNotFoundError(error)) {
-          setSubagentError(errorText(error));
-          return null;
-        }
-        return 2500;
-      }
-    },
-    authState === 'ready' &&
-      view === 'chat' &&
-      Boolean(activeId) &&
-      Boolean(selectedSubagentId),
-    `${activeId ?? ''}:${selectedSubagentId ?? ''}`,
-  );
+  useConversationPolling({
+    backend,
+    authState,
+    view,
+    activeId,
+    detailRunning,
+    selectedSubagentId,
+    setSubagents,
+    setSubagentsLoading,
+    setProcesses,
+    setSubagentDetail,
+    setSubagentError,
+    setSubagentLoading,
+  });
 
   useEffect(() => {
     if (
@@ -1664,15 +1754,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     if (targetMessage) {
       const targetId = targetMessage.id;
       queueMicrotask(() => setPendingFocus(null));
-      window.setTimeout(() => {
-        const element = document.querySelector(
-          `[data-message-id="${CSS.escape(targetId)}"]`,
-        ) as HTMLElement | null;
-        if (!element) return;
-        element.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        element.classList.add('search-hit-flash');
-        window.setTimeout(() => element.classList.remove('search-hit-flash'), 2200);
-      }, 80);
+      requestMessageScroll(targetId, true);
       return;
     }
     if (!snapshotTried && hasTemporaryMessages(detail)) {
@@ -1738,7 +1820,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setPendingFocus(null);
       });
     }
-  }, [authState, detail, pendingFocus, message, syncedDetailId]);
+  }, [authState, detail, pendingFocus, message, syncedDetailId, requestMessageScroll]);
 
   const bubbleRole = useMemo<NonNullable<BubbleListProps['role']>>(
     () => ({
@@ -1777,6 +1859,10 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   const handleLogin = async (token: string) => {
     await backend.login(token);
     await backend.connect();
+    resetAttachments();
+    clearAllDrafts();
+    pendingSendsRef.current.clear();
+    retrySubmissionIdsRef.current.clear();
     setBooted(false);
     setActiveId(null);
     setView('chat');
@@ -1789,6 +1875,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     setUnreadCount(0);
     setNotificationsHasMore(false);
     setLoadingMoreNotifications(false);
+    setNotificationsOpen(false);
     setSubagents([]);
     setSubagentsOpen(false);
     setSelectedSubagentId(null);
@@ -1797,7 +1884,44 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     setProcesses([]);
     setProcessesOpen(false);
     setSelectedProcessId(null);
+    setPendingFocus(null);
+    setSidebarOpen(false);
+    setSettingsOpen(false);
     setAuthState('ready');
+  };
+
+  const handleLogout = () => {
+    resetAttachments();
+    void (async () => {
+      await backend.logout().catch(() => undefined);
+      clearAllDrafts();
+      pendingSendsRef.current.clear();
+      retrySubmissionIdsRef.current.clear();
+      setBooted(false);
+      setActiveId(null);
+      setView('chat');
+      setDetail(null);
+      setDetailError(null);
+      setSyncedDetailId(null);
+      setConversations([]);
+      setConversationsHasMore(false);
+      setNotifications([]);
+      setUnreadCount(0);
+      setNotificationsHasMore(false);
+      setNotificationsOpen(false);
+      setSubagents([]);
+      setSubagentsOpen(false);
+      setSelectedSubagentId(null);
+      setSubagentDetail(null);
+      setSubagentError(null);
+      setProcesses([]);
+      setProcessesOpen(false);
+      setSelectedProcessId(null);
+      setPendingFocus(null);
+      setSidebarOpen(false);
+      setSettingsOpen(false);
+      setAuthState('login');
+    })();
   };
 
   if (authState === 'checking') {
@@ -1805,6 +1929,35 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       <div className="login-screen">
         <div className="center-state">
           <UiLoadingState title="正在连接…" />
+        </div>
+      </div>
+    );
+  }
+  if (authState === 'unavailable') {
+    return (
+      <div className="login-screen">
+        <div className="center-state">
+          <UiEmptyState
+            tone="danger"
+            icon={<CloseCircleOutlined />}
+            title="无法连接服务器"
+            description="网络异常或服务暂不可用，正在自动重试连接。"
+            actions={
+              <Button
+                type="primary"
+                icon={<ReloadOutlined />}
+                onClick={() => {
+                  setAuthState('checking');
+                  void backend
+                    .connect()
+                    .then(() => setAuthState('ready'))
+                    .catch(() => setAuthState('unavailable'));
+                }}
+              >
+                重试
+              </Button>
+            }
+          />
         </div>
       </div>
     );
@@ -1841,16 +1994,18 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       }
       setDetailError(null);
       setProcesses([]);
-      setStagedAttachments([]);
-      setUploading(0);
       setPendingFocus(null);
       setSettingsOpen(false);
       setDetail(backend.peekConversation(id));
       setActiveId(id);
     };
-    confirmDiscard(() =>
-      runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, apply),
-    );
+    const run = () =>
+      runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, apply);
+    if (id === activeId && view === 'chat') {
+      run();
+      return;
+    }
+    confirmDiscard(run);
   };
 
   const handleNewConversation = () => {
@@ -1866,8 +2021,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         setProcesses([]);
         setProcessesOpen(false);
         setSelectedProcessId(null);
-        setStagedAttachments([]);
-        setUploading(0);
         setPendingFocus(null);
         setSettingsOpen(false);
         setSidebarOpen(false);
@@ -1905,8 +2058,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       setSelectedProcessId(null);
       if (activeId !== hit.sessionId) {
         setProcesses([]);
-        setStagedAttachments([]);
-        setUploading(0);
         setSettingsOpen(false);
         setDetail(backend.peekConversation(hit.sessionId));
         setDetailError(null);
@@ -1932,6 +2083,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         try {
           await backend.deleteConversation(conversation.id);
           removeDraft(conversation.id);
+          clearConversationAttachments(conversation.id);
           if (activeId === conversation.id) {
             setSettingsOpen(false);
             setSubagentsOpen(false);
@@ -1942,8 +2094,6 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
             setProcessesOpen(false);
             setProcesses([]);
             setSelectedProcessId(null);
-            setStagedAttachments([]);
-            setUploading(0);
             setPendingFocus(null);
             setDetail(next ? backend.peekConversation(next.id) : null);
             setActiveId(next?.id ?? null);
@@ -2012,50 +2162,44 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     void handleFiles(files);
   };
 
-  const handleFiles = async (files: FileList | File[]) => {
-    const conversationId = activeId;
-    if (!conversationId) {
-      message.warning('请先选择或新建会话');
-      return;
-    }
-    const list = Array.from(files);
-    for (const file of list) {
-      setUploading((value) => value + 1);
-      try {
-        const attachment = await backend.uploadAttachment(conversationId, file);
-        if (activeIdRef.current === conversationId) {
-          setStagedAttachments((prev) => [...prev, attachment]);
-        }
-      } catch (error) {
-        message.error(`${file.name || '附件'}: ${errorText(error)}`);
-      } finally {
-        setUploading((value) => Math.max(0, value - 1));
-      }
-    }
-  };
-
   const sendText = async (
     raw: string,
     clearAfter = false,
     delivery?: 'steer' | 'queue',
   ): Promise<boolean> => {
-    if (!activeId) return false;
+    const conversationId = activeIdRef.current;
+    if (!conversationId) return false;
     const text = raw.trim();
-    const pending = stagedAttachments;
-    if (!text && pending.length === 0) return false;
-    if (uploading > 0) {
+    const pending = getStagedAttachments(conversationId);
+    const attachmentIds = pending.map((item) => item.id);
+    if (!text && attachmentIds.length === 0) return false;
+    if (hasActiveUploads(conversationId)) {
       message.info('附件仍在上传，请稍候');
       return false;
     }
+    const previous = pendingSendsRef.current.get(conversationId);
+    const submissionId = samePendingSend(previous, text, attachmentIds, delivery)
+      ? previous.submissionId
+      : newSubmissionId();
+    pendingSendsRef.current.set(conversationId, {
+      submissionId,
+      text,
+      attachmentIds,
+      delivery,
+    });
     try {
       const result = await backend.sendMessage(
-        activeId,
+        conversationId,
         text,
-        pending.map((item) => item.id),
+        attachmentIds,
         delivery,
+        submissionId,
       );
+      if (pendingSendsRef.current.get(conversationId)?.submissionId === submissionId) {
+        pendingSendsRef.current.delete(conversationId);
+      }
       if (clearAfter) {
-        setStagedAttachments([]);
+        clearStagedAttachments(conversationId);
       }
       if (result.paused) {
         message.warning('会话队列已暂停：请先点击上方“丢弃未知回合”恢复');
@@ -2066,6 +2210,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       }
       return true;
     } catch (error) {
+      if (error instanceof GatewayRequestError && error.code === 'submission_cancelled') {
+        if (pendingSendsRef.current.get(conversationId)?.submissionId === submissionId) {
+          pendingSendsRef.current.delete(conversationId);
+        }
+      }
       message.error(errorText(error));
       return false;
     }
@@ -2177,9 +2326,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleClearQueue = async () => {
-    if (!activeId) return;
+    const conversationId = activeIdRef.current;
+    if (!conversationId) return;
     try {
-      await backend.clearQueue(activeId);
+      await backend.clearQueue(conversationId);
+      message.success('已清空排队消息');
     } catch (error) {
       message.error(errorText(error));
     }
@@ -2205,7 +2356,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   };
 
   const handleSelectView = (nextView: 'chat' | 'cron' | 'settings') => {
-    confirmDiscard(() =>
+    const run = () =>
       runAfterDrawerCloses(sidebarOpen, setSidebarOpen, pendingSidebarActionRef, () => {
         if (nextView !== view) setView(nextView);
         setSidebarOpen(false);
@@ -2218,8 +2369,12 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           setSubagentError(null);
           setSelectedProcessId(null);
         }
-      }),
-    );
+      });
+    if (nextView === view) {
+      run();
+      return;
+    }
+    confirmDiscard(run);
   };
 
   const handleOpenSubagents = () => {
@@ -2341,6 +2496,24 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
   ).length;
   const subagentBadgeCount = runningSubagentCount > 0 ? runningSubagentCount : subagents.length;
   const runningProcessCount = processes.filter((item) => item.status === 'running').length;
+  const sidebarProps = {
+    conversations,
+    activeId,
+    view,
+    onSelectView: handleSelectView,
+    onSelect: selectConversation,
+    onNew: () => void handleNewConversation(),
+    onMenu: handleMenu,
+    dark,
+    onToggleDark,
+    onLogout: handleLogout,
+    onSearch: (query: string) => backend.search(query),
+    onSelectSearchHit: handleSearchHit,
+    draftConversationIds,
+    hasMore: conversationsHasMore,
+    loadingMore: loadingMoreConversations,
+    onLoadMore: loadMoreConversations,
+  };
 
   return (
     <Layout className="pish-app" hasSider>
@@ -2359,23 +2532,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         theme={dark ? 'dark' : 'light'}
         style={{ background: 'var(--sidebar-bg)' }}
       >
-        <ConversationSidebar
-          conversations={conversations}
-          activeId={activeId}
-          view={view}
-          onSelectView={handleSelectView}
-          onSelect={selectConversation}
-          onNew={() => void handleNewConversation()}
-          onMenu={handleMenu}
-          dark={dark}
-          onToggleDark={onToggleDark}
-          onSearch={(query) => backend.search(query)}
-          onSelectSearchHit={handleSearchHit}
-          draftConversationIds={draftConversationIds}
-          hasMore={conversationsHasMore}
-          loadingMore={loadingMoreConversations}
-          onLoadMore={loadMoreConversations}
-        />
+        <ConversationSidebar {...sidebarProps} />
       </Layout.Sider>
 
       <Drawer
@@ -2396,22 +2553,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         }}
       >
         <ConversationSidebar
-          conversations={conversations}
-          activeId={activeId}
-          view={view}
-          onSelectView={handleSelectView}
-          onSelect={selectConversation}
-          onNew={() => void handleNewConversation()}
-          onMenu={handleMenu}
-          dark={dark}
-          onToggleDark={onToggleDark}
+          {...sidebarProps}
           onClose={() => setSidebarOpen(false)}
-          onSearch={(query) => backend.search(query)}
-          onSelectSearchHit={handleSearchHit}
-          draftConversationIds={draftConversationIds}
-          hasMore={conversationsHasMore}
-          loadingMore={loadingMoreConversations}
-          onLoadMore={loadMoreConversations}
         />
       </Drawer>
 
@@ -2700,6 +2843,13 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
               exit={{ opacity: 0, transition: FADE_OUT_TRANSITION }}
               transition={FADE_IN_TRANSITION}
             >
+              <Suspense
+                fallback={
+                  <div className="center-state">
+                    <UiLoadingState title="正在加载…" />
+                  </div>
+                }
+              >
               {view === 'settings' ? (
                 <SettingsPage
                   backend={backend}
@@ -2784,7 +2934,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   animate={{ opacity: 1 }}
                   transition={FADE_IN_TRANSITION}
                 >
-                  <EmptyState onPrompt={(prompt) => void sendText(prompt)} />
+                  <EmptyState onPrompt={(prompt) => void sendText(prompt, true)} />
                 </MotionFlex>
               ) : (
                 <MotionFlex
@@ -2795,8 +2945,32 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                   animate={{ opacity: 1 }}
                   transition={FADE_IN_TRANSITION}
                 >
+                  {pendingClarify && (
+                    <Alert
+                      className="clarify-jump-banner"
+                      type="info"
+                      showIcon
+                      title="有待回答的问题"
+                      description={pendingClarify.question}
+                      action={
+                        <Button
+                          size="small"
+                          type="primary"
+                          disabled={!pendingClarifyMessageId}
+                          onClick={() => {
+                            if (pendingClarifyMessageId) {
+                              requestMessageScroll(pendingClarifyMessageId);
+                            }
+                          }}
+                        >
+                          前往回答
+                        </Button>
+                      }
+                    />
+                  )}
                   <TodoPanel key={detail.meta.id} todos={detail.todos} running={detail.running} />
                   <ChatBubbles
+                    key={detail.meta.id}
                     messages={detail.messages}
                     bubbleRole={bubbleRole}
                     onClarifyAnswer={handleClarifyAnswer}
@@ -2806,9 +2980,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     hasMore={detail.hasMore}
                     loadingHistory={loadingHistory}
                     onLoadOlder={onLoadOlder}
+                    scrollRequest={chatScrollRequest}
                   />
                 </MotionFlex>
               )}
+              </Suspense>
             </motion.div>
           </AnimatePresence>
         </Layout.Content>
@@ -2985,13 +3161,18 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                         </Space>
                       }
                       extra={
-                        <Button
-                          type="link"
-                          size="small"
-                          onClick={() => void handleClearQueue()}
+                        <Popconfirm
+                          title="清空排队消息？"
+                          description="队列中的消息会被全部移除。"
+                          okText="清空"
+                          cancelText="取消"
+                          okButtonProps={{ danger: true }}
+                          onConfirm={() => void handleClearQueue()}
                         >
-                          清空
-                        </Button>
+                          <Button type="link" size="small">
+                            清空
+                          </Button>
+                        </Popconfirm>
                       }
                       styles={{ body: { padding: '6px 12px' } }}
                     >
@@ -3028,7 +3209,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 )}
               </AnimatePresence>
               <AnimatePresence initial={false}>
-                {(stagedAttachments.length > 0 || uploading > 0) && (
+                {(activeStagedAttachments.length > 0 || activeUploadTasks.length > 0) && (
                   <motion.div
                     key="composer-attachments"
                     className="composer-dock-item"
@@ -3043,16 +3224,20 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                     transition={PANE_TRANSITION}
                   >
                     <Flex wrap="wrap" gap={6} className="composer-attachments">
-                      {stagedAttachments.map((attachment) => (
+                      {activeStagedAttachments.map((attachment) => (
                         <Tag
                           key={attachment.id}
                           closable
                           icon={attachment.kind === 'image' ? undefined : <FileOutlined />}
-                          onClose={() =>
-                            setStagedAttachments((prev) =>
-                              prev.filter((item) => item.id !== attachment.id),
-                            )
-                          }
+                          onClose={() => {
+                            if (!activeId) return;
+                            replaceStagedAttachments(
+                              activeId,
+                              activeStagedAttachments.filter(
+                                (item) => item.id !== attachment.id,
+                              ),
+                            );
+                          }}
                           style={{
                             display: 'inline-flex',
                             alignItems: 'center',
@@ -3077,11 +3262,59 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                           </Typography.Text>
                         </Tag>
                       ))}
-                      {uploading > 0 && (
-                        <Tag icon={<Spin size="small" />} style={{ margin: 0 }}>
-                          上传中（{uploading}）
+                      {activeUploadTasks.map((task) => (
+                        <Tag
+                          key={task.id}
+                          closable
+                          color={task.status === 'error' ? 'error' : undefined}
+                          icon={
+                            task.status === 'uploading' ? (
+                              <Spin size="small" />
+                            ) : (
+                              <CloseCircleOutlined />
+                            )
+                          }
+                          onClose={() => cancelUploadTask(task)}
+                          title={task.error ?? task.name}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            margin: 0,
+                            maxWidth: 320,
+                            paddingBlock: 4,
+                          }}
+                        >
+                          <Typography.Text
+                            ellipsis
+                            style={{ maxWidth: 170, fontSize: 12 }}
+                          >
+                            {task.name}
+                          </Typography.Text>
+                          {task.status === 'uploading' ? (
+                            <Typography.Text
+                              type="secondary"
+                              style={{ fontSize: 12 }}
+                            >
+                              {task.progress}%
+                            </Typography.Text>
+                          ) : (
+                            <>
+                              <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                                失败
+                              </Typography.Text>
+                              <Button
+                                type="link"
+                                size="small"
+                                style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                                onClick={() => retryUploadTask(task)}
+                              >
+                                重试
+                              </Button>
+                            </>
+                          )}
                         </Tag>
-                      )}
+                      ))}
                     </Flex>
                   </motion.div>
                 )}
@@ -3094,8 +3327,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 pendingClarify={Boolean(detail.pendingClarify)}
                 running={detail.running}
                 touchInput={touchInput}
-                hasStagedAttachments={stagedAttachments.length > 0}
-                uploading={uploading}
+                hasStagedAttachments={activeStagedAttachments.length > 0}
+                uploading={activeUploading}
                 steerDefault={steerDefault}
                 prefill={
                   composerPrefill && composerPrefill.conversationId === activeId
@@ -3111,7 +3344,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                 <Typography.Text type="secondary" className="composer-hint">
                   {detail.pendingClarify
                     ? '请先在上方卡片中回答或跳过'
-                    : uploading > 0
+                    : activeUploading > 0
                       ? '附件上传中…'
                       : detail.paused
                         ? '队列已暂停 · 请先丢弃未知回合'
@@ -3120,7 +3353,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                             ? '回合运行中 · Enter 插话 · Ctrl/Cmd+Enter 排队'
                             : '回合运行中 · Enter 排队 · Ctrl/Cmd+Enter 插话'
                           : touchInput
-                            ? '点 + 添加图片/文件，支持粘贴'
+                            ? '点回形针添加图片/文件，支持粘贴'
                             : 'Enter 发送 · Shift+Enter 换行 · Ctrl+/ 聚焦输入框 · 支持拖拽/粘贴图片和文件'}
                 </Typography.Text>
                 <ContextUsageMeter usage={detail.contextUsage} onClick={handleOpenSettings} />
@@ -3211,6 +3444,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       >
         <Input
           value={renameValue}
+          aria-label="会话标题"
           onChange={(event) => setRenameValue(event.target.value)}
           maxLength={60}
           placeholder="输入会话标题"

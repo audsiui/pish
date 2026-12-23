@@ -18,6 +18,8 @@ import { JsonView, darkStyles, defaultStyles } from 'react-json-view-lite';
 import 'react-json-view-lite/dist/index.css';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { Markdown } from './Markdown';
+import { formatBytes } from './format';
+import { describeError } from './utils/errors';
 import type { AttachmentInfo, AttachmentPreviewKind } from './types';
 
 const TEXT_PREVIEW_BYTES = 256 * 1024;
@@ -26,17 +28,6 @@ type LoadState<T> =
   | { status: 'loading' }
   | ({ status: 'ready' } & T)
   | { status: 'error'; message: string };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '读取文件失败';
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
 
 function isDarkTheme(): boolean {
   return document.documentElement.dataset.theme === 'dark';
@@ -79,7 +70,7 @@ function useAttachmentBinary(attachment: AttachmentInfo) {
         if (active) setState({ status: 'ready', buffer });
       } catch (error) {
         if (active && !controller.signal.aborted) {
-          setState({ status: 'error', message: errorMessage(error) });
+          setState({ status: 'error', message: describeError(error, '读取文件失败') });
         }
       }
     })();
@@ -115,7 +106,7 @@ function useAttachmentText(attachment: AttachmentInfo) {
         if (active) setState({ status: 'ready', text, truncated });
       } catch (error) {
         if (active && !controller.signal.aborted) {
-          setState({ status: 'error', message: errorMessage(error) });
+          setState({ status: 'error', message: describeError(error, '读取文件失败') });
         }
       }
     })();
@@ -157,7 +148,68 @@ function PdfPreview({ attachment }: { attachment: AttachmentInfo }) {
     let active = true;
     let pdf: PDFDocumentProxy | null = null;
     let destroyPdf: (() => void) | null = null;
+    let observer: IntersectionObserver | null = null;
+    const activeRenderTasks = new Set<{ cancel: () => void }>();
+    const pending: Array<{ pageNumber: number; shell: HTMLElement }> = [];
+    const scheduled = new Set<number>();
+    let renderingCount = 0;
     const host = containerRef.current;
+    const scrollRoot = host?.closest<HTMLElement>('.attachment-pdf-viewer') ?? null;
+
+    const pageWidth = () => Math.min(Math.max(host?.clientWidth || 760, 320), 960);
+
+    const renderPage = async (pageNumber: number, shell: HTMLElement) => {
+      try {
+        if (!active || !pdf) return;
+        const page = await pdf.getPage(pageNumber);
+        if (!active) return;
+        const base = page.getViewport({ scale: 1 });
+        const scale = pageWidth() / base.width;
+        const ratio = Math.min(window.devicePixelRatio || 1, 2);
+        const viewport = page.getViewport({ scale: scale * ratio });
+        const canvas = document.createElement('canvas');
+        canvas.className = 'attachment-pdf-page';
+        canvas.width = Math.max(1, Math.floor(viewport.width));
+        canvas.height = Math.max(1, Math.floor(viewport.height));
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('无法创建 PDF 画布');
+        const renderTask = page.render({ canvasContext: context, canvas, viewport });
+        activeRenderTasks.add(renderTask);
+        try {
+          await renderTask.promise;
+        } finally {
+          activeRenderTasks.delete(renderTask);
+        }
+        if (!active) return;
+        shell.replaceChildren(canvas);
+        shell.style.minHeight = '0';
+      } catch (error) {
+        if (!active || (error as { name?: string } | null)?.name === 'RenderingCancelledException') {
+          return;
+        }
+        shell.textContent = '页面渲染失败';
+      }
+    };
+
+    const pumpQueue = () => {
+      while (active && renderingCount < 2 && pending.length > 0) {
+        const next = pending.shift();
+        if (!next) break;
+        renderingCount += 1;
+        void renderPage(next.pageNumber, next.shell).finally(() => {
+          renderingCount -= 1;
+          pumpQueue();
+        });
+      }
+    };
+
+    const schedulePage = (pageNumber: number, shell: HTMLElement) => {
+      if (scheduled.has(pageNumber)) return;
+      scheduled.add(pageNumber);
+      pending.push({ pageNumber, shell });
+      pumpQueue();
+    };
+
     void (async () => {
       try {
         const response = await fetch(attachment.url, {
@@ -188,33 +240,47 @@ function PdfPreview({ attachment }: { attachment: AttachmentInfo }) {
         if (!active) return;
         if (!host) throw new Error('预览容器不可用');
         host.replaceChildren();
-        const maxWidth = Math.min(Math.max(host.clientWidth || 760, 320), 960);
-        const ratio = window.devicePixelRatio || 1;
+        const shells: HTMLElement[] = [];
         for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
-          if (!active) break;
-          const page = await pdf.getPage(pageNumber);
-          const base = page.getViewport({ scale: 1 });
-          const scale = maxWidth / base.width;
-          const viewport = page.getViewport({ scale: scale * ratio });
-          const canvas = document.createElement('canvas');
-          canvas.className = 'attachment-pdf-page';
-          canvas.width = Math.max(1, Math.floor(viewport.width));
-          canvas.height = Math.max(1, Math.floor(viewport.height));
-          const context = canvas.getContext('2d');
-          if (!context) throw new Error('无法创建 PDF 画布');
-          host.appendChild(canvas);
-          await page.render({ canvasContext: context, canvas, viewport }).promise;
+          const shell = document.createElement('div');
+          shell.className = 'attachment-pdf-page-shell';
+          shell.dataset.pageNumber = String(pageNumber);
+          shell.textContent = `第 ${pageNumber} 页`;
+          host.appendChild(shell);
+          shells.push(shell);
+        }
+        if (typeof IntersectionObserver === 'undefined') {
+          for (const shell of shells) {
+            schedulePage(Number(shell.dataset.pageNumber), shell);
+          }
+        } else {
+          observer = new IntersectionObserver(
+            (entries) => {
+              for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                const shell = entry.target as HTMLElement;
+                observer?.unobserve(shell);
+                const pageNumber = Number(shell.dataset.pageNumber);
+                if (Number.isFinite(pageNumber)) schedulePage(pageNumber, shell);
+              }
+            },
+            { root: scrollRoot, rootMargin: '800px 0px' },
+          );
+          for (const shell of shells) observer.observe(shell);
         }
         if (active) setState({ status: 'ready' });
       } catch (error) {
         if (active && !controller.signal.aborted) {
           host?.replaceChildren();
-          setState({ status: 'error', message: errorMessage(error) });
+          setState({ status: 'error', message: describeError(error, '读取文件失败') });
         }
       }
     })();
     return () => {
       active = false;
+      observer?.disconnect();
+      for (const task of activeRenderTasks) task.cancel();
+      activeRenderTasks.clear();
       controller.abort();
       host?.replaceChildren();
       destroyPdf?.();
@@ -265,7 +331,7 @@ function DocxPreview({ attachment }: { attachment: AttachmentInfo }) {
       } catch (error) {
         if (active && !controller.signal.aborted) {
           host?.replaceChildren();
-          setState({ status: 'error', message: errorMessage(error) });
+          setState({ status: 'error', message: describeError(error, '读取文件失败') });
         }
       }
     })();
@@ -306,7 +372,7 @@ function SpreadsheetPreview({ attachment }: { attachment: AttachmentInfo }) {
         }));
         if (active) setWorkbook({ status: 'ready', sheets });
       } catch (error) {
-        if (active) setWorkbook({ status: 'error', message: errorMessage(error) });
+        if (active) setWorkbook({ status: 'error', message: describeError(error, '读取文件失败') });
       }
     })();
     return () => {

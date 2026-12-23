@@ -114,11 +114,55 @@ import { WS_GZIP_CAP, decodeBinaryFrame, supportsCompressedFrames } from './wsFr
 const PROTOCOL_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 60_000;
 const CONNECT_TIMEOUT_MS = 15_000;
+const AUTH_TIMEOUT_MS = 15_000;
+const UPLOAD_TIMEOUT_MS = 300_000;
 const WS_DELTA_SUBSCRIBE_CAP = 'ws.delta-subscribe';
 const CONVERSATION_CACHE_LIMIT = 5;
 /** Server ticks every 15s; three missed ticks mean the socket is half-open. */
 const LIVENESS_TIMEOUT_MS = 45_000;
 const LIVENESS_CHECK_INTERVAL_MS = 5_000;
+/** Exhausted resubscribes wait briefly before rebuilding from a full snapshot. */
+const RESYNC_RETRY_DELAYS_MS = [400, 1_000, 2_000];
+const RESYNC_SETTLE_RETRY_MS = 5_000;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+function abortReason(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  return reason instanceof Error ? reason : new Error('请求已取消');
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const external = init.signal ?? undefined;
+  if (external?.aborted) throw abortReason(external);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const forwardAbort = () => controller.abort();
+  external?.addEventListener('abort', forwardAbort, { once: true });
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (external?.aborted) {
+      throw error instanceof Error ? error : abortReason(external);
+    }
+    throw new GatewayUnavailableError(
+      controller.signal.aborted
+        ? '请求超时，请检查服务状态'
+        : '无法连接服务器，请检查网络或服务状态',
+    );
+  } finally {
+    window.clearTimeout(timer);
+    external?.removeEventListener('abort', forwardAbort);
+  }
+}
 
 export type GatewayConnectionStatus =
   | 'idle'
@@ -146,10 +190,18 @@ export class GatewayRequestError extends Error {
   }
 }
 
+export class GatewayUnavailableError extends Error {
+  constructor(message = '无法连接服务器') {
+    super(message);
+    this.name = 'GatewayUnavailableError';
+  }
+}
+
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: number;
+  cleanup: () => void;
 }
 
 function randomId(): string {
@@ -207,6 +259,8 @@ export class GatewayBackend {
   /** In-memory LRU of conversations the user opened; cleared on page reload. */
   private readonly conversationCache = new Map<string, CachedConversation>();
   private readonly resyncing = new Set<string>();
+  private readonly conversationLocks = new Map<string, Promise<void>>();
+  private readonly resyncRetryTimers = new Map<string, number>();
   private reconnectAttempts = 0;
   private reconnectTimer: number | null = null;
   private livenessTimer: number | null = null;
@@ -220,7 +274,7 @@ export class GatewayBackend {
   constructor() {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
-        if (this.manualClose || !this.hasConnected) return;
+        if (this.manualClose) return;
         if (this.ws && this.ready && this.ws.readyState === WebSocket.OPEN) return;
         this.reconnectAttempts = 0;
         this.clearReconnectTimer();
@@ -256,10 +310,29 @@ export class GatewayBackend {
     }
   }
 
+  private clearResyncRetryTimer(conversationId: string): void {
+    const timer = this.resyncRetryTimers.get(conversationId);
+    if (timer === undefined) return;
+    window.clearTimeout(timer);
+    this.resyncRetryTimers.delete(conversationId);
+  }
+
+  private clearSessionScopedState(): void {
+    this.subscriptions.clear();
+    this.bufferedEvents.clear();
+    this.conversationListeners.clear();
+    this.resyncing.clear();
+    this.conversationLocks.clear();
+    for (const timer of this.resyncRetryTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    this.resyncRetryTimers.clear();
+    this.conversationCache.clear();
+  }
+
   private notifyAuthLost(): void {
     this.hasConnected = false;
     this.ready = false;
-    this.conversationCache.clear();
     this.clearReconnectTimer();
     this.stopLivenessWatch();
     this.setConnectionStatus('disconnected');
@@ -273,6 +346,7 @@ export class GatewayBackend {
       }
     }
     this.rejectPending(new AuthRequiredError('登录已过期，请重新登录'));
+    this.clearSessionScopedState();
     this.authLostHandler?.();
   }
 
@@ -355,6 +429,15 @@ export class GatewayBackend {
     conversationId: string,
     options?: { forceSnapshot?: boolean },
   ): Promise<CachedConversation> {
+    return this.withConversationLock(conversationId, () =>
+      this.syncConversationSubscriptionNow(conversationId, options),
+    );
+  }
+
+  private async syncConversationSubscriptionNow(
+    conversationId: string,
+    options?: { forceSnapshot?: boolean },
+  ): Promise<CachedConversation> {
     const base = this.conversationCache.get(conversationId) ?? null;
     const params = subscribeParamsForCache(
       conversationId,
@@ -380,22 +463,107 @@ export class GatewayBackend {
     return synced;
   }
 
-  async isAuthenticated(): Promise<boolean> {
+  private withConversationLock<T>(conversationId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.conversationLocks.get(conversationId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(task);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.conversationLocks.set(conversationId, tail);
+    void tail.finally(() => {
+      if (this.conversationLocks.get(conversationId) === tail) {
+        this.conversationLocks.delete(conversationId);
+      }
+    });
+    return next;
+  }
+
+  private dropConversation(conversationId: string): void {
+    this.clearResyncRetryTimer(conversationId);
+    this.subscriptions.delete(conversationId);
+    this.bufferedEvents.delete(conversationId);
+    this.conversationCache.delete(conversationId);
+    this.emitGlobal({ type: 'conversation_removed', id: conversationId });
+  }
+
+  private scheduleResyncRetry(conversationId: string): void {
+    if (this.manualClose || this.resyncRetryTimers.has(conversationId)) return;
+    if ((this.conversationListeners.get(conversationId)?.size ?? 0) === 0) return;
+    const timer = window.setTimeout(() => {
+      this.resyncRetryTimers.delete(conversationId);
+      if (!this.ready) return;
+      void this.resyncConversation(conversationId);
+    }, RESYNC_SETTLE_RETRY_MS);
+    this.resyncRetryTimers.set(conversationId, timer);
+  }
+
+  /** Must be called while holding the conversation lock. */
+  private async recoverConversationSubscription(
+    conversationId: string,
+  ): Promise<CachedConversation | null> {
+    for (let attempt = 0; attempt <= RESYNC_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (!this.ready || this.manualClose) return null;
+      try {
+        const synced = await this.syncConversationSubscriptionNow(conversationId);
+        this.clearResyncRetryTimer(conversationId);
+        return synced;
+      } catch (error) {
+        if (parseErrorCode(error) === 'not_found') {
+          this.dropConversation(conversationId);
+          return null;
+        }
+        const retryDelay = RESYNC_RETRY_DELAYS_MS[attempt];
+        if (retryDelay === undefined) break;
+        await delay(retryDelay);
+      }
+    }
+    // Retry budget exhausted: drop the cursor and rebuild from a full snapshot.
+    this.subscriptions.delete(conversationId);
+    this.conversationCache.delete(conversationId);
+    if (!this.ready || this.manualClose) return null;
     try {
-      const response = await fetch('/api/auth/me', { credentials: 'same-origin' });
-      return response.ok;
-    } catch {
-      return false;
+      const synced = await this.syncConversationSubscriptionNow(conversationId, {
+        forceSnapshot: true,
+      });
+      this.clearResyncRetryTimer(conversationId);
+      return synced;
+    } catch (error) {
+      if (parseErrorCode(error) === 'not_found') {
+        this.dropConversation(conversationId);
+        return null;
+      }
+      if (this.conversationListeners.get(conversationId)?.size) {
+        this.scheduleResyncRetry(conversationId);
+      }
+      return null;
     }
   }
 
+  async isAuthenticated(): Promise<boolean> {
+    const response = await fetchWithTimeout(
+      '/api/auth/me',
+      { credentials: 'same-origin' },
+      AUTH_TIMEOUT_MS,
+    );
+    if (response.status === 401) return false;
+    if (!response.ok) {
+      throw new GatewayUnavailableError(`认证检查失败 (${response.status})`);
+    }
+    return true;
+  }
+
   async login(token: string): Promise<void> {
-    const response = await fetch('/api/auth/login', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
-    });
+    const response = await fetchWithTimeout(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      },
+      AUTH_TIMEOUT_MS,
+    );
     if (response.status === 401) {
       throw new AuthRequiredError('token 不正确');
     }
@@ -406,9 +574,11 @@ export class GatewayBackend {
   }
 
   async logout(): Promise<void> {
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(
-      () => undefined,
-    );
+    await fetchWithTimeout(
+      '/api/auth/logout',
+      { method: 'POST', credentials: 'same-origin' },
+      AUTH_TIMEOUT_MS,
+    ).catch(() => undefined);
     this.manualClose = true;
     this.ready = false;
     this.hasConnected = false;
@@ -424,8 +594,8 @@ export class GatewayBackend {
         // The socket may already be closed.
       }
     }
-    this.conversationCache.clear();
     this.rejectPending(new AuthRequiredError('已退出登录'));
+    this.clearSessionScopedState();
   }
 
   async connect(): Promise<void> {
@@ -436,8 +606,8 @@ export class GatewayBackend {
         // Any failed attempt must keep the reconnect chain alive, no matter
         // whether it was started by the backoff timer or by an ordinary
         // request that raced with it.
-        if (!(error instanceof AuthRequiredError) && this.hasConnected && !this.manualClose) {
-          this.setConnectionStatus('reconnecting');
+        if (!(error instanceof AuthRequiredError) && !this.manualClose) {
+          this.setConnectionStatus(this.hasConnected ? 'reconnecting' : 'disconnected');
           this.scheduleReconnect();
         }
         throw error;
@@ -625,16 +795,17 @@ export class GatewayBackend {
   }
 
   private async fetchTicket(): Promise<string> {
-    const response = await fetch('/api/auth/ws-ticket', {
-      method: 'POST',
-      credentials: 'same-origin',
-    });
+    const response = await fetchWithTimeout(
+      '/api/auth/ws-ticket',
+      { method: 'POST', credentials: 'same-origin' },
+      CONNECT_TIMEOUT_MS,
+    );
     if (response.status === 401) {
       this.notifyAuthLost();
       throw new AuthRequiredError('登录已过期，请重新登录');
     }
     if (!response.ok) {
-      throw new Error(`获取 WebSocket ticket 失败 (${response.status})`);
+      throw new GatewayUnavailableError(`获取 WebSocket ticket 失败 (${response.status})`);
     }
     const payload = (await response.json()) as { ticket?: string };
     if (!payload.ticket) throw new Error('ticket 响应缺少 ticket');
@@ -658,12 +829,19 @@ export class GatewayBackend {
   private rejectPending(error: Error): void {
     for (const [id, pending] of this.pending) {
       window.clearTimeout(pending.timer);
+      pending.cleanup();
       pending.reject(error);
       this.pending.delete(id);
     }
   }
 
-  private sendFrame<T>(method: string, params?: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+  private sendFrame<T>(
+    method: string,
+    params?: unknown,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted) return Promise.reject(abortReason(signal));
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('WebSocket 未连接'));
@@ -676,28 +854,47 @@ export class GatewayBackend {
       ...(params === undefined ? {} : { params }),
     };
     return new Promise<T>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        this.pending.delete(id);
+      let timer = 0;
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        if (onAbort) signal?.removeEventListener('abort', onAbort);
+      };
+      onAbort = () => {
+        if (!this.pending.delete(id)) return;
+        cleanup();
+        reject(abortReason(signal as AbortSignal));
+      };
+      timer = window.setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        cleanup();
         reject(new GatewayRequestError('timeout', `请求超时: ${method}`, true));
       }, timeoutMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
       this.pending.set(id, {
         resolve: resolve as (value: unknown) => void,
         reject,
         timer,
+        cleanup,
       });
       try {
         ws.send(JSON.stringify(frame));
       } catch (error) {
-        window.clearTimeout(timer);
         this.pending.delete(id);
+        cleanup();
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
   }
 
-  private async request<T>(method: string, params?: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+  private async request<T>(
+    method: string,
+    params?: unknown,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    signal?: AbortSignal,
+  ): Promise<T> {
     await this.connect();
-    return this.sendFrame<T>(method, params, timeoutMs);
+    return this.sendFrame<T>(method, params, timeoutMs, signal);
   }
 
   private handleMessage(raw: string): void {
@@ -712,6 +909,7 @@ export class GatewayBackend {
       if (!pending) return;
       this.pending.delete(frame.id);
       window.clearTimeout(pending.timer);
+      pending.cleanup();
       if (frame.ok) {
         pending.resolve(frame.payload);
       } else {
@@ -731,6 +929,19 @@ export class GatewayBackend {
   }
 
   private handleEvent(frame: EventFrame): void {
+    if (frame.event === 'resync_required') {
+      const payload = frame.payload as { missed?: number } | undefined;
+      const conversationIds = new Set<string>([
+        ...this.subscriptions.keys(),
+        ...this.conversationListeners.keys(),
+      ]);
+      this.subscriptions.clear();
+      for (const conversationId of conversationIds) {
+        void this.resyncConversation(conversationId);
+      }
+      this.emitGlobal({ type: 'resync_required', missed: payload?.missed });
+      return;
+    }
     if (frame.event === 'conversation.upsert') {
       const payload = frame.payload as { conversation?: ConversationMeta } | undefined;
       if (payload?.conversation) {
@@ -742,6 +953,7 @@ export class GatewayBackend {
     if (frame.event === 'conversation.removed') {
       const payload = frame.payload as { id?: string } | undefined;
       if (payload?.id) {
+        this.clearResyncRetryTimer(payload.id);
         this.subscriptions.delete(payload.id);
         this.bufferedEvents.delete(payload.id);
         this.conversationCache.delete(payload.id);
@@ -815,39 +1027,44 @@ export class GatewayBackend {
     if (this.resyncing.has(conversationId) || !this.ready) return;
     this.resyncing.add(conversationId);
     try {
-      const synced = await this.syncConversationSubscription(conversationId);
-      this.deliverConversationEvent(conversationId, {
-        type: 'snapshot',
-        conversation: synced.detail,
+      await this.withConversationLock(conversationId, async () => {
+        if (!this.ready) return;
+        const synced = await this.recoverConversationSubscription(conversationId);
+        if (!synced) return;
+        this.deliverConversationEvent(conversationId, {
+          type: 'snapshot',
+          conversation: synced.detail,
+        });
       });
-    } catch (error) {
-      if (parseErrorCode(error) === 'not_found') {
-        this.subscriptions.delete(conversationId);
-        this.bufferedEvents.delete(conversationId);
-        this.conversationCache.delete(conversationId);
-        this.emitGlobal({ type: 'conversation_removed', id: conversationId });
-      }
     } finally {
       this.resyncing.delete(conversationId);
     }
   }
 
   private async resubscribeAll(): Promise<void> {
-    for (const conversationId of [...this.subscriptions.keys()]) {
-      try {
-        const synced = await this.syncConversationSubscription(conversationId);
+    const conversationIds = new Set<string>([
+      ...this.subscriptions.keys(),
+      ...this.conversationListeners.keys(),
+    ]);
+    for (const conversationId of conversationIds) {
+      if (!this.ready || this.manualClose) return;
+      await this.withConversationLock(conversationId, async () => {
+        if (!this.ready) return;
+        if (
+          !this.subscriptions.has(conversationId) &&
+          !this.conversationListeners.has(conversationId)
+        ) {
+          return;
+        }
+        const synced = await this.recoverConversationSubscription(conversationId);
+        if (!synced) return;
         this.deliverConversationEvent(conversationId, {
           type: 'snapshot',
           conversation: synced.detail,
         });
-      } catch (error) {
-        if (parseErrorCode(error) === 'not_found') {
-          this.subscriptions.delete(conversationId);
-          this.bufferedEvents.delete(conversationId);
-          this.conversationCache.delete(conversationId);
-          this.emitGlobal({ type: 'conversation_removed', id: conversationId });
-        }
-      }
+      }).catch((error: unknown) => {
+        console.error('重新订阅会话失败', conversationId, error);
+      });
     }
   }
 
@@ -884,6 +1101,7 @@ export class GatewayBackend {
       this.conversationListeners.delete(conversationId);
       this.subscriptions.delete(conversationId);
       this.bufferedEvents.delete(conversationId);
+      this.clearResyncRetryTimer(conversationId);
       if (this.ready) {
         void this.sendFrame<OkResult>('conversation.unsubscribe', {
           id: conversationId,
@@ -898,6 +1116,7 @@ export class GatewayBackend {
     if ((this.conversationListeners.get(conversationId)?.size ?? 0) > 0) return;
     this.subscriptions.delete(conversationId);
     this.bufferedEvents.delete(conversationId);
+    this.clearResyncRetryTimer(conversationId);
     if (this.ready) {
       void this.sendFrame<OkResult>('conversation.unsubscribe', {
         id: conversationId,
@@ -1033,6 +1252,7 @@ export class GatewayBackend {
     text: string,
     attachmentIds: string[] = [],
     delivery?: SendDelivery,
+    submissionId?: string,
   ): Promise<{
     queued: boolean;
     steered: boolean;
@@ -1042,7 +1262,7 @@ export class GatewayBackend {
     const result = await this.request<ConversationSendResult>('conversation.send', {
       id,
       text,
-      submissionId: randomId(),
+      submissionId: submissionId ?? randomId(),
       ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
       ...(delivery ? { delivery } : {}),
     } satisfies ConversationSendParams);
@@ -1065,7 +1285,7 @@ export class GatewayBackend {
     } satisfies ConversationRewindParams);
   }
 
-  async retryConversation(id: string, messageId?: string): Promise<{
+  async retryConversation(id: string, messageId?: string, submissionId?: string): Promise<{
     queued: boolean;
     steered: boolean;
     position?: number;
@@ -1073,7 +1293,7 @@ export class GatewayBackend {
   }> {
     const result = await this.request<ConversationSendResult>('conversation.retry', {
       id,
-      submissionId: randomId(),
+      submissionId: submissionId ?? randomId(),
       ...(messageId ? { messageId } : {}),
     } satisfies ConversationRetryParams);
     return {
@@ -1159,10 +1379,15 @@ export class GatewayBackend {
     return result.hits;
   }
 
-  async listSubagents(conversationId: string): Promise<SubagentsListResult> {
+  async listSubagents(
+    conversationId: string,
+    signal?: AbortSignal,
+  ): Promise<SubagentsListResult> {
     return this.request<SubagentsListResult>(
       'subagents.list',
       { conversationId } satisfies SubagentsListParams,
+      REQUEST_TIMEOUT_MS,
+      signal,
     );
   }
 
@@ -1171,16 +1396,27 @@ export class GatewayBackend {
     subagentId: string,
     beforeSeq?: number | null,
     limit = 50,
+    signal?: AbortSignal,
   ): Promise<SubagentDetailResult> {
     const params: SubagentGetParams = { conversationId, subagentId, limit };
     if (beforeSeq != null) params.beforeSeq = beforeSeq;
-    return this.request<SubagentDetailResult>('subagent.get', params);
+    return this.request<SubagentDetailResult>(
+      'subagent.get',
+      params,
+      REQUEST_TIMEOUT_MS,
+      signal,
+    );
   }
 
-  async listProcesses(conversationId: string): Promise<ProcessesListResult> {
+  async listProcesses(
+    conversationId: string,
+    signal?: AbortSignal,
+  ): Promise<ProcessesListResult> {
     return this.request<ProcessesListResult>(
       'processes.list',
       { conversationId } satisfies ProcessesListParams,
+      REQUEST_TIMEOUT_MS,
+      signal,
     );
   }
 
@@ -1399,25 +1635,96 @@ export class GatewayBackend {
     } satisfies RuntimeActionParams, 300_000);
   }
 
-  async uploadAttachment(conversationId: string, file: File): Promise<AttachmentInfo> {
+  uploadAttachment(
+    conversationId: string,
+    file: File,
+    signal?: AbortSignal,
+    onProgress?: (fraction: number) => void,
+  ): Promise<AttachmentInfo> {
     const url = `/api/conversations/${encodeURIComponent(conversationId)}/attachments?name=${encodeURIComponent(file.name || 'attachment')}`;
-    const response = await fetch(url, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': file.type || 'application/octet-stream' },
-      body: file,
+    return new Promise<AttachmentInfo>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortReason(signal));
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+      let settled = false;
+      let timedOut = false;
+      let timer = 0;
+      let handleAbort: (() => void) | undefined;
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        if (handleAbort) signal?.removeEventListener('abort', handleAbort);
+      };
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      const succeed = (attachment: AttachmentInfo) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(attachment);
+      };
+      handleAbort = () => {
+        xhr.abort();
+        fail(abortReason(signal as AbortSignal));
+      };
+      signal?.addEventListener('abort', handleAbort, { once: true });
+      timer = window.setTimeout(() => {
+        timedOut = true;
+        xhr.abort();
+        fail(new GatewayUnavailableError('附件上传超时，请稍后重试'));
+      }, UPLOAD_TIMEOUT_MS);
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable || event.total <= 0) return;
+        onProgress?.(Math.min(1, Math.max(0, event.loaded / event.total)));
+      };
+      xhr.onerror = () => fail(new GatewayUnavailableError('附件上传失败：网络错误'));
+      xhr.onabort = () => {
+        if (settled) return;
+        fail(
+          timedOut
+            ? new GatewayUnavailableError('附件上传超时，请稍后重试')
+            : signal?.aborted
+              ? abortReason(signal)
+              : new Error('附件上传已取消'),
+        );
+      };
+      xhr.onload = () => {
+        if (settled) return;
+        if (xhr.status === 401) {
+          this.notifyAuthLost();
+          fail(new AuthRequiredError('登录已过期，请重新登录'));
+          return;
+        }
+        let payload: (AttachmentInfo & { message?: string; error?: string }) | null = null;
+        try {
+          payload = JSON.parse(xhr.responseText) as
+            | (AttachmentInfo & { message?: string; error?: string })
+            | null;
+        } catch {
+          payload = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          if (!payload?.id) {
+            fail(new Error('附件上传响应无效'));
+            return;
+          }
+          onProgress?.(1);
+          succeed(payload);
+          return;
+        }
+        fail(
+          new Error(payload?.message || payload?.error || `附件上传失败 (${xhr.status})`),
+        );
+      };
+      xhr.send(file);
     });
-    if (response.status === 401) {
-      this.notifyAuthLost();
-      throw new AuthRequiredError('登录已过期，请重新登录');
-    }
-    const payload = (await response.json().catch(() => null)) as
-      | (AttachmentInfo & { message?: string; error?: string })
-      | null;
-    if (!response.ok) {
-      throw new Error(payload?.message || payload?.error || `附件上传失败 (${response.status})`);
-    }
-    if (!payload?.id) throw new Error('附件上传响应无效');
-    return payload;
   }
 }

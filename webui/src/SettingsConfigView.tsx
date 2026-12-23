@@ -27,6 +27,7 @@ import type { GatewayBackend } from './gatewayBackend';
 import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiEmptyState, UiSettingsSkeleton } from './UiState';
 import { useUnsavedChangesGuard } from './unsavedGuard';
+import { describeError } from './utils/errors';
 import type {
   SettingsField,
   SettingsGroup,
@@ -56,10 +57,6 @@ const BASIC_FIELD_KEYS = new Set([
 
 function isAdvancedField(field: SettingsField): boolean {
   return !BASIC_FIELD_KEYS.has(field.key);
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function convertScalar(
@@ -199,6 +196,7 @@ function PricingEditor({
             </Typography.Text>
             <Input
               value={entry.model}
+              aria-label="模型名"
               onChange={(event) => updateEntry(index, { model: event.target.value })}
             />
           </Flex>

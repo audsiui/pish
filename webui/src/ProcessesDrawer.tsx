@@ -31,6 +31,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { FADE_OUT_TRANSITION, PANE_TRANSITION } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import { usePolling } from './usePolling';
+import { describeError as errorText } from './utils/errors';
 import { GatewayBackend } from './gatewayBackend';
 import {
   formatProcessRunningTime,
@@ -53,10 +54,6 @@ interface ProcessesDrawerProps {
   onRefresh: () => void | Promise<void>;
   onError: (message: string) => void;
   backend: GatewayBackend;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function sameProcessLog(prev: ProcessLogResult | null, next: ProcessLogResult): boolean {
@@ -422,6 +419,7 @@ export function ProcessesDrawer({
                             ) : (
                               <Input.TextArea
                                 value={stdin}
+                                aria-label="发送到进程标准输入"
                                 onChange={(event) => setStdin(event.target.value)}
                                 autoSize={{ minRows: 1, maxRows: 3 }}
                                 maxLength={16384}

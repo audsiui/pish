@@ -20,6 +20,7 @@ import {
   DeleteOutlined,
   EditOutlined,
   EllipsisOutlined,
+  LogoutOutlined,
   MessageOutlined,
   MoonOutlined,
   PlusOutlined,
@@ -45,6 +46,7 @@ interface ConversationSidebarProps {
   dark: boolean;
   onToggleDark: () => void;
   onClose?: () => void;
+  onLogout: () => void;
   onSearch: (query: string) => Promise<SearchHit[]>;
   onSelectSearchHit: (hit: SearchHit) => void;
   draftConversationIds: ReadonlySet<string>;
@@ -64,6 +66,7 @@ export function ConversationSidebar({
   dark,
   onToggleDark,
   onClose,
+  onLogout,
   onSearch,
   onSelectSearchHit,
   draftConversationIds,
@@ -428,6 +431,7 @@ export function ConversationSidebar({
 
       <Flex
         vertical
+        gap={8}
         className="sidebar-foot"
         style={{ padding: '10px 12px 12px', borderTop: `1px solid ${token.colorBorderSecondary}` }}
       >
@@ -442,6 +446,17 @@ export function ConversationSidebar({
           }}
         >
           设置
+        </Button>
+        <Button
+          block
+          size="middle"
+          icon={<LogoutOutlined aria-hidden="true" />}
+          onClick={() => {
+            onLogout();
+            onClose?.();
+          }}
+        >
+          退出登录
         </Button>
       </Flex>
     </Flex>

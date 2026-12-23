@@ -33,11 +33,13 @@ import {
 } from '@ant-design/icons';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import type { GatewayBackend } from './gatewayBackend';
-import { formatDateTime, formatRelativeTime } from './format';
+import { formatBytes, formatDateTime, formatRelativeTime } from './format';
 import { Markdown } from './Markdown';
 import { EASE_OUT, FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiState';
 import { useUnsavedChangesGuard } from './unsavedGuard';
+import { describeError } from './utils/errors';
+import { validateSkillName } from './utils/validation';
 import type {
   SkillCatalogEntry,
   SkillDetail,
@@ -49,18 +51,8 @@ const SKILL_MD_CHAR_LIMIT = 100_000;
 const MAX_SKILL_BYTES = 1_048_576;
 const DEFAULT_MD_PREVIEW = '';
 
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function charCount(text: string): number {
   return Array.from(text).length;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function categoryLabel(category: string): string {
@@ -586,8 +578,9 @@ export function SkillsSettingsView({
     const name = creating.name.trim();
     const category = creating.category.trim();
     const description = creating.description.trim();
-    if (!name) {
-      setCreateError('请填写技能名称');
+    const nameError = validateSkillName(name);
+    if (nameError) {
+      setCreateError(nameError);
       return;
     }
     if (!description) {
@@ -1229,6 +1222,7 @@ export function SkillsSettingsView({
               <Typography.Text strong>名称</Typography.Text>
               <Input
                 value={creating.name}
+                aria-label="技能名称"
                 placeholder="例如 code-review"
                 maxLength={64}
                 autoFocus
@@ -1237,6 +1231,10 @@ export function SkillsSettingsView({
                     prev ? { ...prev, name: event.target.value } : prev,
                   )
                 }
+                onBlur={() => {
+                  if (!creating.name.trim()) return;
+                  setCreateError(validateSkillName(creating.name));
+                }}
               />
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 小写字母或数字开头，只含小写字母、数字、. _ -，最长 64 字符。
@@ -1246,6 +1244,7 @@ export function SkillsSettingsView({
               <Typography.Text strong>分类（可选）</Typography.Text>
               <Input
                 value={creating.category}
+                aria-label="技能分类"
                 placeholder="例如 devops 或 devops/ci"
                 onChange={(event) =>
                   setCreating((prev) =>
@@ -1262,6 +1261,7 @@ export function SkillsSettingsView({
             <Typography.Text strong>描述</Typography.Text>
             <Input
               value={creating.description}
+              aria-label="技能描述"
               placeholder="一句话说明何时使用这个技能"
               maxLength={1024}
               showCount

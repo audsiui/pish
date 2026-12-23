@@ -689,6 +689,11 @@ textarea::placeholder {
   width: 100%;
 }
 
+.clarify-jump-banner {
+  flex: none;
+  margin: 8px 12px 0;
+}
+
 .chat-bubbles-shell > .pish-bubble-list.ant-bubble-list {
   flex: 1;
   min-height: 0;
@@ -788,6 +793,20 @@ textarea::placeholder {
 
 .pish-bubble-list .ant-bubble-list-scroll-content {
   padding-inline: 0 !important;
+}
+
+.pish-virtual-bubble-scroll {
+  height: 100%;
+  overflow-y: auto;
+}
+
+.pish-virtual-bubble-content {
+  width: 100%;
+}
+
+.pish-virtual-bubble-row {
+  display: flex;
+  flex-direction: column;
 }
 
 .pish-bubble-list .ant-bubble-list-autoscroll .ant-bubble-list-scroll-content {
@@ -929,6 +948,17 @@ textarea::placeholder {
   flex-direction: column;
   align-items: center;
   gap: 12px;
+}
+
+.attachment-pdf-page-shell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 900px;
+  min-height: 420px;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 .attachment-pdf-page {

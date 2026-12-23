@@ -175,9 +175,17 @@ export function NotificationsDrawer({
                   <Card
                     size="small"
                     hoverable
+                    role="button"
+                    tabIndex={0}
                     style={{ width: '100%' }}
                     styles={{ body: { padding: 12 } }}
                     onClick={() => void onOpenNotification(notification)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        void onOpenNotification(notification);
+                      }
+                    }}
                   >
                     <Flex align="flex-start" gap={12}>
                       <Avatar

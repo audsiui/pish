@@ -1,10 +1,38 @@
 import type {
   AssistantMessage,
   AssistantPart,
+  ChatMessage,
   ConversationDetail,
   ConversationEvent,
   ReasoningPart,
 } from './types';
+
+/**
+ * Merge a fresh server snapshot with locally loaded older pages.
+ *
+ * The snapshot only carries the latest page. When its messages overlap with
+ * the current view, keep everything strictly before the first overlapping
+ * message (the older, locally paged history) and let the snapshot replace the
+ * latest page so removed/archived tail messages disappear.
+ */
+function mergeSnapshotMessages(
+  previous: ChatMessage[],
+  incoming: ChatMessage[],
+): { messages: ChatMessage[]; keptOlder: boolean } {
+  if (incoming.length === 0) return { messages: [], keptOlder: false };
+  const previousIndex = new Map(previous.map((message, index) => [message.id, index]));
+  let firstOverlap = -1;
+  for (const message of incoming) {
+    const index = previousIndex.get(message.id);
+    if (index === undefined) continue;
+    if (firstOverlap < 0 || index < firstOverlap) firstOverlap = index;
+  }
+  if (firstOverlap <= 0) return { messages: incoming, keptOlder: false };
+  return {
+    messages: [...previous.slice(0, firstOverlap), ...incoming],
+    keptOlder: true,
+  };
+}
 
 function updateAssistant(
   detail: ConversationDetail,
@@ -325,8 +353,16 @@ export function applyConversationEvent(
     case 'conversation_updated':
       return { ...detail, meta: event.meta };
 
-    case 'snapshot':
-      return event.conversation;
+    case 'snapshot': {
+      const merged = mergeSnapshotMessages(detail.messages, event.conversation.messages);
+      if (!merged.keptOlder) return event.conversation;
+      return {
+        ...event.conversation,
+        messages: merged.messages,
+        hasMore: detail.hasMore,
+        nextBeforeSeq: detail.nextBeforeSeq,
+      };
+    }
 
     default:
       return detail;

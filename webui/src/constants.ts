@@ -1,12 +1,5 @@
 import type { ReasoningLevel } from './types';
 
-export const AVAILABLE_MODELS = [
-  'deepseek-chat',
-  'deepseek-reasoner',
-  'claude-sonnet-4',
-  'gpt-5',
-];
-
 export const REASONING_OPTIONS: { value: ReasoningLevel; label: string }[] = [
   { value: 'low', label: '低 · low' },
   { value: 'medium', label: '中 · medium' },

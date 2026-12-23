@@ -24,16 +24,14 @@ import type { GatewayBackend } from './gatewayBackend';
 import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState } from './UiState';
 import { useUnsavedChangesGuard } from './unsavedGuard';
+import { describeError } from './utils/errors';
+import { validatePresetName } from './utils/validation';
 import type { PresetMessageInfo, PresetsListResult } from './types';
 
 interface PairDraft {
   user: string;
   assistant: string;
   reasoning: string;
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function pairsFromMessages(messages: PresetMessageInfo[]): PairDraft[] {
@@ -154,8 +152,9 @@ export function PresetsSettingsView({
   const handleSaveEditor = async () => {
     if (!editor || editorSaving) return;
     const name = nameDraft.trim();
-    if (!name) {
-      setEditorError('预设名不能为空');
+    const nameError = validatePresetName(name);
+    if (nameError) {
+      setEditorError(nameError);
       return;
     }
     if (pairs.length === 0) {
@@ -469,9 +468,14 @@ export function PresetsSettingsView({
             <Typography.Text strong>预设名</Typography.Text>
             <Input
               value={nameDraft}
+              aria-label="预设名"
               disabled={editor?.mode === 'edit'}
               placeholder="例如 default 或 concise"
               onChange={(event) => setNameDraft(event.target.value)}
+              onBlur={() => {
+                if (!nameDraft.trim()) return;
+                setEditorError(validatePresetName(nameDraft));
+              }}
             />
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               只能包含 ASCII 字母、数字、- 和 _，最长 64 字符；对应 presets/&lt;name&gt;.json。
@@ -510,6 +514,7 @@ export function PresetsSettingsView({
                       </Typography.Text>
                       <Input.TextArea
                         value={pair.user}
+                        aria-label={`第 ${index + 1} 轮用户消息`}
                         autoSize={{ minRows: 2, maxRows: 6 }}
                         placeholder="示例用户会说什么？"
                         onChange={(event) => updatePair(index, { user: event.target.value })}
@@ -521,6 +526,7 @@ export function PresetsSettingsView({
                       </Typography.Text>
                       <Input.TextArea
                         value={pair.assistant}
+                        aria-label={`第 ${index + 1} 轮助手回复`}
                         autoSize={{ minRows: 2, maxRows: 6 }}
                         placeholder="助手应该如何回应？"
                         onChange={(event) => updatePair(index, { assistant: event.target.value })}
@@ -532,6 +538,7 @@ export function PresetsSettingsView({
                       </Typography.Text>
                       <Input.TextArea
                         value={pair.reasoning}
+                        aria-label={`第 ${index + 1} 轮思考过程`}
                         autoSize={{ minRows: 1, maxRows: 6 }}
                         placeholder="可留空；写入示例回复的 reasoning"
                         onChange={(event) => updatePair(index, { reasoning: event.target.value })}

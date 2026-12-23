@@ -59,6 +59,10 @@ const MAX_USER_MESSAGE_BYTES: usize = 512 * 1024;
 const MAX_CLARIFY_VALUES: usize = 32;
 const MAX_CLARIFY_VALUE_BYTES: usize = 16 * 1024;
 const TICK_INTERVAL_MS: u64 = 15_000;
+/// A slow or half-open consumer must not block the connection loop forever.
+const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound the number of async requests one connection may run at once.
+const MAX_INFLIGHT_ASYNC: usize = 16;
 /// Outbound frames below this serialized JSON size stay plain text.
 const WS_GZIP_THRESHOLD_BYTES: usize = 16 * 1024;
 /// Methods that may touch the network or blocking work. Running them on the
@@ -165,6 +169,7 @@ const METHODS: &[&str] = &[
 
 const EVENTS: &[&str] = &[
     "tick",
+    "resync_required",
     "conversation.event",
     "conversation.upsert",
     "conversation.removed",
@@ -246,6 +251,19 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                                         Err(gateway_error("not_connected", "请先发送 connect 握手")),
                                     )
                                 } else if ASYNC_METHODS.contains(&method.as_str()) {
+                                    if inflight.len() >= MAX_INFLIGHT_ASYNC {
+                                        let response = response_frame(
+                                            id,
+                                            Err(gateway_error(
+                                                "busy",
+                                                "请求过多，请稍后再试",
+                                            )),
+                                        );
+                                        if !send_frame(&mut sink, &response, compress).await {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     let state = app.clone();
                                     inflight.spawn(async move {
                                         let mut scratch = ConnState::default();
@@ -288,7 +306,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                         }
                     }
                     Message::Ping(data) => {
-                        if sink.send(Message::Pong(data)).await.is_err() {
+                        if !send_outbound(&mut sink, Message::Pong(data)).await {
                             break;
                         }
                     }
@@ -330,6 +348,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                         }
                     }
                     Ok(HubBroadcast::Removed { id }) => {
+                        conn.subscriptions.remove(&id);
                         let frame = EventFrame {
                             kind: EventFrameType::Event,
                             event: "conversation.removed".to_string(),
@@ -357,7 +376,11 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                         }
                     }
                     Err(RecvError::Lagged(missed)) => {
-                        log::warn!("WebUI 事件广播落后，丢弃 {missed} 条；客户端将按序号缺口重新同步");
+                        log::warn!("WebUI 事件广播落后，丢弃 {missed} 条；通知客户端重新同步");
+                        let frame = resync_required_frame(&mut conn, missed);
+                        if !send_frame(&mut sink, &frame, compress).await {
+                            break;
+                        }
                     }
                     Err(RecvError::Closed) => break,
                 }
@@ -397,7 +420,17 @@ async fn send_frame<T: Serialize>(
     let Ok(text) = serde_json::to_string(frame) else {
         return true;
     };
-    sink.send(outbound_message(text, compress)).await.is_ok()
+    send_outbound(sink, outbound_message(text, compress)).await
+}
+
+async fn send_outbound(sink: &mut SplitSink<WebSocket, Message>, message: Message) -> bool {
+    match tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, sink.send(message)).await {
+        Ok(result) => result.is_ok(),
+        Err(_) => {
+            log::warn!("WebUI WebSocket 发送超时，断开慢消费者");
+            false
+        }
+    }
 }
 
 async fn send_text_frame(
@@ -406,11 +439,18 @@ async fn send_text_frame(
     compress: bool,
 ) -> bool {
     match compressed_payload(text, compress) {
-        Some(payload) => sink.send(Message::Binary(payload.into())).await.is_ok(),
-        None => sink
-            .send(Message::Text(text.to_owned().into()))
-            .await
-            .is_ok(),
+        Some(payload) => send_outbound(sink, Message::Binary(payload.into())).await,
+        None => send_outbound(sink, Message::Text(text.to_owned().into())).await,
+    }
+}
+
+fn resync_required_frame(conn: &mut ConnState, missed: u64) -> EventFrame {
+    conn.subscriptions.clear();
+    EventFrame {
+        kind: EventFrameType::Event,
+        event: "resync_required".to_string(),
+        payload: Some(json!({ "missed": missed })),
+        seq: None,
     }
 }
 
@@ -809,6 +849,12 @@ async fn subscribe_conversation(
     params: Value,
 ) -> Result<Value, GatewayError> {
     let params: ConversationSubscribeParams = parse_params(params)?;
+    if !view::webui_conversation_exists(state, &params.id)
+        .await
+        .map_err(internal_error)?
+    {
+        return Err(not_found(&params.id));
+    }
     // Block event publication while reading the snapshot and its cursor:
     // every event after this cursor is queued and delivered after the reply.
     let _snapshot = state.webui.begin_snapshot(&params.id).await;
@@ -818,17 +864,22 @@ async fn subscribe_conversation(
             .subscribe_cursor(&params.id, params.since_seq, params.epoch.as_deref());
     let need_snapshot = !conn.delta_subscribe || params.since_seq.is_none() || replay_gap;
     let snapshot = if need_snapshot {
-        Some(
-            view::conversation_detail_by_id(state, &params.id)
-                .await
-                .map_err(internal_error)?
-                .ok_or_else(|| not_found(&params.id))?,
-        )
+        match view::conversation_detail_by_id(state, &params.id)
+            .await
+            .map_err(internal_error)?
+        {
+            Some(detail) => Some(detail),
+            None => {
+                state.webui.release_gate_if_unused(&params.id);
+                return Err(not_found(&params.id));
+            }
+        }
     } else {
         if !view::webui_conversation_exists(state, &params.id)
             .await
             .map_err(internal_error)?
         {
+            state.webui.release_gate_if_unused(&params.id);
             return Err(not_found(&params.id));
         }
         None
@@ -3401,5 +3452,25 @@ mod tests {
             CAP_WS_GZIP
         ));
         assert!(!connect_supports_cap(&json!({}), CAP_WS_DELTA_SUBSCRIBE));
+    }
+
+    #[tokio::test]
+    async fn lagged_broadcast_clears_subscriptions_and_builds_resync_frame() {
+        let (sender, mut receiver) = tokio::sync::broadcast::channel::<u8>(2);
+        for value in 0..3 {
+            let _ = sender.send(value);
+        }
+        let missed = match receiver.recv().await {
+            Err(RecvError::Lagged(missed)) => missed,
+            other => panic!("expected a lagged receiver, got {other:?}"),
+        };
+        assert!(missed >= 1);
+        let mut conn = ConnState::default();
+        conn.subscriptions.insert("conversation-1".to_string(), 7);
+        let frame = resync_required_frame(&mut conn, missed);
+        assert!(conn.subscriptions.is_empty());
+        assert_eq!(frame.event, "resync_required");
+        assert_eq!(frame.payload.expect("resync payload")["missed"], missed);
+        assert!(EVENTS.contains(&"resync_required"));
     }
 }
