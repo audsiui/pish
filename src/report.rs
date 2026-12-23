@@ -53,20 +53,39 @@ pub(crate) struct RuntimeReport {
     pub pricing_configured: bool,
     #[serde(default)]
     pub current_model_priced: bool,
+    /// Models whose recorded historical usage includes tokens booked while no
+    /// price was configured, sorted by name. Their cost stays $0; adding a
+    /// price later only affects future usage.
     #[serde(default)]
     pub unpriced_models: Vec<String>,
+    /// Models with recorded usage that have no price entry in the current
+    /// configuration, sorted by name. Future usage on them is billed at $0.
+    #[serde(default)]
+    pub currently_unpriced_models: Vec<String>,
+    /// Ledger breakdowns reused by `runtime.status` so one request does not
+    /// aggregate the usage table twice. Omitted from the CLI IPC JSON shape.
+    #[serde(skip)]
+    pub usage_by_source: Vec<(String, UsageTotals)>,
+    #[serde(skip)]
+    pub usage_by_model: Vec<(String, UsageTotals)>,
     pub update: UpdateInfo,
 }
 
 impl RuntimeReport {
     pub(crate) async fn collect(state: &AppState) -> Result<Self> {
         let store = state.sessions.store();
-        let usage_by_model = store.usage_by_model().await?;
-        let unpriced_models = usage_by_model
-            .into_iter()
+        let crate::store::UsageLedgerSummary {
+            totals,
+            by_kind,
+            by_model,
+            unpriced_models,
+        } = store.usage_summary().await?;
+        let mut currently_unpriced_models: Vec<String> = by_model
+            .iter()
             .filter(|(model, _)| !state.config.pricing.contains_key(model))
-            .map(|(model, _)| model)
+            .map(|(model, _)| model.clone())
             .collect();
+        currently_unpriced_models.sort();
         Ok(Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             home: state.paths.home.clone(),
@@ -81,10 +100,13 @@ impl RuntimeReport {
             telegram_health: state.telegram_health(),
             pid: std::process::id(),
             sessions: store.session_count().await?,
-            usage: store.usage_totals().await?,
+            usage: totals,
             pricing_configured: !state.config.pricing.is_empty(),
             current_model_priced: state.config.pricing.contains_key(&state.config.model),
             unpriced_models,
+            currently_unpriced_models,
+            usage_by_source: by_kind,
+            usage_by_model: by_model,
             update: state.update.lock().expect("lock poisoned").clone(),
         })
     }
@@ -269,7 +291,7 @@ fn usage_rows(report: &SessionReport) -> Rows {
     if !report.model_priced {
         rows.push((
             "注意".to_string(),
-            "当前模型未配置价格，估算费用按 0 计（不代表真实花费）".to_string(),
+            "当前模型未配置价格，之后新产生的用量按 $0 计（历史估算按记账时价格保留）".to_string(),
         ));
     }
     rows.push((
@@ -297,34 +319,67 @@ fn usage_rows(report: &SessionReport) -> Rows {
     }
 }
 
-/// Explain when estimated cost cannot be trusted: no pricing configured at
-/// all, or specific models with recorded usage lacking a price entry.
-fn pricing_warning(runtime: &RuntimeReport) -> Option<String> {
+/// Explain billing coverage using historical facts (`unpriced_models` from the
+/// ledger) separately from current pricing (which only affects new usage). The
+/// caller supplies the session report so its current model can be mentioned
+/// without repeating the global default model.
+fn pricing_warning(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let historical = &runtime.unpriced_models;
+    let current_used = &runtime.currently_unpriced_models;
     if !runtime.pricing_configured {
-        let mut text = "未配置任何模型价格，估算费用按 0 计，不代表真实花费".to_string();
-        if !runtime.unpriced_models.is_empty() {
-            text.push_str(&format!(
-                "；已使用模型缺价格：{}",
-                runtime.unpriced_models.join("、")
+        parts.push(
+            "当前未配置任何模型价格，之后新产生的用量按 $0 计；历史估算费用按记账时价格保留"
+                .to_string(),
+        );
+        if !historical.is_empty() {
+            parts.push(format!(
+                "以下模型的历史用量在记账时未配置价格，已按 $0 记录（实际花费更高）：{}",
+                historical.join("、")
             ));
         }
-        return Some(text);
+        return Some(parts.join("；"));
     }
-    if !runtime.unpriced_models.is_empty() {
-        return Some(format!(
-            "以下已使用模型未配置价格，其费用按 0 计：{}",
-            runtime.unpriced_models.join("、")
+    if !historical.is_empty() {
+        parts.push(format!(
+            "以下模型的部分历史用量在记账时未配置价格，已按 $0 记录（实际花费更高；补充价格只影响之后新产生的用量）：{}",
+            historical.join("、")
         ));
     }
-    None
+    if !current_used.is_empty() {
+        parts.push(format!(
+            "以下模型当前未配置价格，之后新产生的用量按 $0 计：{}",
+            current_used.join("、")
+        ));
+    }
+    let mut extra_current: Vec<String> = Vec::new();
+    if !runtime.current_model_priced && !current_used.iter().any(|m| m == &runtime.model) {
+        extra_current.push(runtime.model.clone());
+    }
+    if let Some(report) = session {
+        let model = &report.session.model;
+        if !report.model_priced
+            && !current_used.iter().any(|m| m == model)
+            && !extra_current.iter().any(|m| m == model)
+        {
+            extra_current.push(model.clone());
+        }
+    }
+    if !extra_current.is_empty() {
+        parts.push(format!(
+            "当前模型 {} 未配置价格，之后新产生的用量按 $0 计",
+            extra_current.join("、")
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("；"))
+    }
 }
 
 fn global_cost_text(runtime: &RuntimeReport) -> String {
-    if runtime.pricing_configured {
-        money(runtime.usage.estimated_cost_usd)
-    } else {
-        "未配置价格，估算按 0 计".to_string()
-    }
+    money(runtime.usage.estimated_cost_usd)
 }
 
 fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows {
@@ -357,7 +412,7 @@ fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows
             ),
             ("估算费用".to_string(), global_cost_text(runtime)),
         ];
-        if let Some(warning) = pricing_warning(runtime) {
+        if let Some(warning) = pricing_warning(runtime, None) {
             rows.push(("计费提示".to_string(), warning));
         }
         rows.push(("Telegram".to_string(), telegram_text(runtime)));
@@ -448,22 +503,19 @@ fn status_rows(runtime: &RuntimeReport, session: Option<&SessionReport>) -> Rows
     if info.queue_paused {
         rows.push((
             "恢复".to_string(),
-            "发送 /retry 重试上一轮，或发送 /discard 丢弃未知回合继续".to_string(),
+            "发送 /retry 重试上一轮，或发送 /discard 丢弃未知回合继续；已有排队消息或待生效插话时，先用 /queue clear（并取消插话）清空再 /retry".to_string(),
         ));
     }
     if let Some(summary) = report.review_last_summary.as_deref() {
         rows.push(("最近自审".to_string(), summary.to_string()));
     }
-    let mut cost = format!(
+    let cost = format!(
         "{}（全局 {}）",
         money(session_cost),
         global_cost_text(runtime)
     );
-    if !report.model_priced {
-        cost.push_str(" · 当前模型未配置价格，按 0 计");
-    }
     rows.push(("费用".to_string(), cost));
-    if let Some(warning) = pricing_warning(runtime) {
+    if let Some(warning) = pricing_warning(runtime, Some(report)) {
         rows.push(("计费提示".to_string(), warning));
     }
     rows.push((
@@ -581,6 +633,9 @@ mod tests {
             pricing_configured: true,
             current_model_priced: true,
             unpriced_models: Vec::new(),
+            currently_unpriced_models: Vec::new(),
+            usage_by_source: Vec::new(),
+            usage_by_model: Vec::new(),
             update: UpdateInfo::default(),
         }
     }
@@ -627,7 +682,9 @@ mod tests {
         report.model_priced = false;
         let text = usage_markdown(&report);
         assert!(
-            text.contains("- **注意**：当前模型未配置价格，估算费用按 0 计（不代表真实花费）"),
+            text.contains(
+                "- **注意**：当前模型未配置价格，之后新产生的用量按 $0 计（历史估算按记账时价格保留）"
+            ),
             "{text}"
         );
     }
@@ -642,30 +699,121 @@ mod tests {
 
         let text = status_markdown(&runtime, Some(&report));
         assert!(
-            text.contains("- **费用**：$0.012345（全局 未配置价格，估算按 0 计）"),
+            text.contains("- **费用**：$0.012345（全局 $1.234567）"),
             "{text}"
         );
         assert!(
             text.contains(
-                "- **计费提示**：未配置任何模型价格，估算费用按 0 计，不代表真实花费；已使用模型缺价格：alpha-model、beta-model"
+                "- **计费提示**：当前未配置任何模型价格，之后新产生的用量按 $0 计；历史估算费用按记账时价格保留；以下模型的历史用量在记账时未配置价格，已按 $0 记录（实际花费更高）：alpha-model、beta-model"
             ),
             "{text}"
+        );
+        assert!(
+            !text.contains("当前模型 deepseek-v4.1-flash 未配置价格"),
+            "global missing pricing must not repeat the current model: {text}"
         );
 
         let runtime_only = status_markdown(&runtime, None);
         assert!(
-            runtime_only.contains("- **估算费用**：未配置价格，估算按 0 计"),
+            runtime_only.contains("- **估算费用**：$1.234567"),
             "{runtime_only}"
         );
-        assert!(runtime_only.contains("已使用模型缺价格：alpha-model、beta-model"));
+        assert!(runtime_only.contains("以下模型的历史用量在记账时未配置价格"));
 
         runtime.pricing_configured = true;
         runtime.unpriced_models = vec!["beta-model".to_string()];
         let partial = status_markdown(&runtime, Some(&report));
         assert!(
-            partial.contains("- **计费提示**：以下已使用模型未配置价格，其费用按 0 计：beta-model"),
+            partial.contains("以下模型的部分历史用量在记账时未配置价格，已按 $0 记录（实际花费更高；补充价格只影响之后新产生的用量）：beta-model"),
             "{partial}"
         );
+    }
+
+    #[test]
+    fn status_keeps_stored_cost_and_separates_history_from_current_pricing() {
+        let report = sample_session_report();
+        let mut runtime = sample_runtime_report();
+
+        // Usage booked while a price was missing stays flagged after a later
+        // price is added; stored cost is not hidden.
+        runtime.unpriced_models = vec!["historical-model".to_string()];
+        runtime.currently_unpriced_models = Vec::new();
+        runtime.pricing_configured = true;
+        runtime.current_model_priced = true;
+        let text = status_markdown(&runtime, Some(&report));
+        assert!(
+            text.contains("- **费用**：$0.012345（全局 $1.234567）"),
+            "{text}"
+        );
+        assert!(
+            text.contains("以下模型的部分历史用量在记账时未配置价格"),
+            "{text}"
+        );
+        assert!(text.contains("historical-model"), "{text}");
+        assert!(!text.contains("之后新产生的用量按 $0 计"), "{text}");
+
+        // Pricing removed after priced usage: historical cost stays, warning
+        // only promises future usage will be $0.
+        runtime.unpriced_models = Vec::new();
+        runtime.currently_unpriced_models = vec!["deepseek-v4.1-flash".to_string()];
+        runtime.pricing_configured = true;
+        runtime.current_model_priced = false;
+        let text = status_markdown(&runtime, Some(&report));
+        assert!(
+            text.contains("- **费用**：$0.012345（全局 $1.234567）"),
+            "{text}"
+        );
+        assert!(
+            text.contains("以下模型当前未配置价格，之后新产生的用量按 $0 计：deepseek-v4.1-flash"),
+            "{text}"
+        );
+        assert!(!text.contains("历史用量在记账时未配置价格"), "{text}");
+        assert!(!text.contains("不可信"), "{text}");
+
+        // No pricing at all but no historical unpriced usage: stored cost is
+        // still shown and only future usage is described as $0.
+        runtime.unpriced_models = Vec::new();
+        runtime.currently_unpriced_models = Vec::new();
+        runtime.pricing_configured = false;
+        runtime.current_model_priced = false;
+        let text = status_markdown(&runtime, None);
+        assert!(text.contains("- **估算费用**：$1.234567"), "{text}");
+        assert!(
+            text.contains(
+                "当前未配置任何模型价格，之后新产生的用量按 $0 计；历史估算费用按记账时价格保留"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("未配置价格，估算按 0 计"), "{text}");
+    }
+
+    #[test]
+    fn status_mentions_unpriced_current_models_without_duplicates() {
+        let mut report = sample_session_report();
+        report.session.model = "session-model".to_string();
+        report.model_priced = false;
+        let mut runtime = sample_runtime_report();
+        runtime.pricing_configured = true;
+        runtime.current_model_priced = false;
+        runtime.currently_unpriced_models = Vec::new();
+
+        let text = status_markdown(&runtime, Some(&report));
+        assert!(
+            text.contains(
+                "当前模型 deepseek-v4.1-flash、session-model 未配置价格，之后新产生的用量按 $0 计"
+            ),
+            "{text}"
+        );
+
+        // The session model already used and listed is not repeated.
+        runtime.currently_unpriced_models = vec!["session-model".to_string()];
+        let text = status_markdown(&runtime, Some(&report));
+        assert!(text.contains("以下模型当前未配置价格"), "{text}");
+        assert!(
+            text.contains("当前模型 deepseek-v4.1-flash 未配置价格"),
+            "{text}"
+        );
+        assert!(!text.contains("、session-model 未配置价格"), "{text}");
     }
 
     #[test]
@@ -730,6 +878,7 @@ mod tests {
         );
         assert!(text.contains("/retry"), "{text}");
         assert!(text.contains("/discard"), "{text}");
+        assert!(text.contains("/queue clear"), "{text}");
     }
 
     #[test]

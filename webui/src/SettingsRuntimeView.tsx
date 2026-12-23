@@ -102,16 +102,24 @@ function UsageBreakdownList({
 }
 
 function UsagePricingAlert({ summary, model }: { summary: RuntimeUsageSummary; model: string }) {
-  const hasUnpricedUsedModels = summary.unpricedModels.length > 0;
+  const historicalUnpriced = summary.unpricedModels;
+  const currentlyUnpriced = summary.currentlyUnpricedModels;
+  const defaultModelMissing =
+    summary.pricingConfigured &&
+    !summary.currentModelPriced &&
+    !currentlyUnpriced.includes(model);
   const needsWarning =
-    !summary.pricingConfigured || hasUnpricedUsedModels || !summary.currentModelPriced;
+    !summary.pricingConfigured ||
+    historicalUnpriced.length > 0 ||
+    currentlyUnpriced.length > 0 ||
+    defaultModelMissing;
   if (!needsWarning) return null;
 
   const title = !summary.pricingConfigured
-    ? '未配置模型价格，估算费用不可见（按 0 计）'
-    : !summary.currentModelPriced
-      ? `当前默认模型 ${model} 未配置价格，估算费用不可信`
-      : '部分已使用模型缺少价格，估算费用偏低';
+    ? '未配置模型价格，之后新产生的用量按 $0 计'
+    : historicalUnpriced.length > 0
+      ? '部分历史用量缺价格，已按 $0 记录'
+      : '部分模型缺少价格，之后新产生的用量按 $0 计';
 
   return (
     <Alert
@@ -120,28 +128,53 @@ function UsagePricingAlert({ summary, model }: { summary: RuntimeUsageSummary; m
       title={title}
       description={
         <Flex vertical gap={6}>
-          <span>
-            {!summary.pricingConfigured
-              ? '未配置任何模型价格，下方估算费用按 0 计，不代表真实花费；请在“模型计费”中填写输入、输出与缓存单价。'
-              : '缺少价格的模型其费用按 0 计，估算费用不代表真实花费；请在“模型计费”中补充这些模型。'}
-          </span>
-          {!summary.currentModelPriced && (
-            <span>当前默认模型 {model} 未配置价格，之后新产生的用量费用会按 0 计。</span>
+          {!summary.pricingConfigured && (
+            <span>
+              当前未配置任何模型价格，之后新产生的用量按 $0 计；下方估算费用为历史已记录值（按记账时价格计算）。在“模型计费”中填写单价只对之后新产生的用量生效。
+            </span>
           )}
-          {hasUnpricedUsedModels && (
+          {historicalUnpriced.length > 0 && (
             <Space size={4} wrap>
-              <span>已使用但缺少价格的模型：</span>
-              {summary.unpricedModels.map((name) => (
+              <span>以下模型的部分历史用量在记账时未配置价格，已按 $0 记录（实际花费更高）：</span>
+              {historicalUnpriced.map((name) => (
                 <Tag key={name} style={{ margin: 0 }}>
                   {name}
                 </Tag>
               ))}
             </Space>
           )}
+          {summary.pricingConfigured && currentlyUnpriced.length > 0 && (
+            <Space size={4} wrap>
+              <span>以下模型当前未配置价格，之后新产生的用量按 $0 计：</span>
+              {currentlyUnpriced.map((name) => (
+                <Tag key={name} style={{ margin: 0 }}>
+                  {name}
+                </Tag>
+              ))}
+            </Space>
+          )}
+          {defaultModelMissing && (
+            <span>当前默认模型 {model} 未配置价格，之后新产生的用量按 $0 计。</span>
+          )}
         </Flex>
       }
     />
   );
+}
+
+function usageCostQualifier(summary: RuntimeUsageSummary | null): string {
+  if (!summary) return '';
+  if (summary.unpricedModels.length > 0) {
+    return '（含按 $0 记录的历史缺价用量）';
+  }
+  if (
+    !summary.pricingConfigured ||
+    summary.currentlyUnpricedModels.length > 0 ||
+    !summary.currentModelPriced
+  ) {
+    return '（之后新产生的用量按 $0 计）';
+  }
+  return '';
 }
 
 function sleep(ms: number): Promise<void> {
@@ -371,9 +404,12 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
   };
 
   const usageSummary = status?.usageSummary ?? null;
-  const pricingIncomplete =
+  const hasHistoricalUnpriced = (usageSummary?.unpricedModels.length ?? 0) > 0;
+  const hasCurrentPricingGap =
     usageSummary !== null &&
-    (!usageSummary.pricingConfigured || usageSummary.unpricedModels.length > 0);
+    (!usageSummary.pricingConfigured ||
+      usageSummary.currentlyUnpricedModels.length > 0 ||
+      !usageSummary.currentModelPriced);
 
   const restartAlert = status?.restartRequired ? (
     <Alert
@@ -555,13 +591,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
               {
                 key: 'sessions',
                 label: '会话与用量',
-                children: `${status.sessions} 个会话 · ${formatTokens(status.usage.totalTokens)} tokens · ${
-                  pricingIncomplete
-                    ? !usageSummary?.pricingConfigured
-                      ? '估算费用不可见（未配置价格）'
-                      : `估算 ${formatCost(status.usage.costUsd)}（部分模型缺价格）`
-                    : `估算 ${formatCost(status.usage.costUsd)}`
-                }`,
+                children: `${status.sessions} 个会话 · ${formatTokens(status.usage.totalTokens)} tokens · 估算 ${formatCost(status.usage.costUsd)}${usageCostQualifier(usageSummary)}`,
               },
               {
                 key: 'update',
@@ -597,7 +627,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
           title="用量统计"
           extra={
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              全部会话累计
+              持续累计（含已删除会话）
             </Typography.Text>
           }
         >
@@ -636,19 +666,20 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
                 {
                   key: 'cost',
                   label: '估算费用',
-                  children: !usageSummary.pricingConfigured ? (
-                    <Typography.Text type="warning">
-                      不可见（未配置模型价格，按 0 计）
-                    </Typography.Text>
-                  ) : pricingIncomplete ? (
+                  children: (
                     <Space size={6} wrap>
                       <span>{formatCost(usageSummary.totals.estimatedCostUsd)}</span>
-                      <Tag color="warning" style={{ margin: 0 }}>
-                        缺价模型按 0 计，实际更高
-                      </Tag>
+                      {hasHistoricalUnpriced && (
+                        <Tag color="warning" style={{ margin: 0 }}>
+                          含历史缺价用量（已按 $0 记录）
+                        </Tag>
+                      )}
+                      {hasCurrentPricingGap && (
+                        <Tag color="warning" style={{ margin: 0 }}>
+                          当前缺价，之后新用量按 $0 计
+                        </Tag>
+                      )}
                     </Space>
-                  ) : (
-                    formatCost(usageSummary.totals.estimatedCostUsd)
                   ),
                 },
               ]}
@@ -658,12 +689,15 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
               <UsageBreakdownList rows={usageSummary.bySource} labelFor={sourceKindLabel} />
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 按会话类型拆分。后台自审、压缩摘要等调用会直接累加到所属会话，无法单独拆分；
-                子代理使用独立会话，因此单独列出。用量会持续累计，刷新运行状态即可更新。
+                子代理使用独立会话，因此单独列出。用量持续累计，删除会话或清理定时任务会话不会减少。
               </Typography.Text>
             </Flex>
             <Flex vertical gap={8}>
               <Typography.Text strong>按模型</Typography.Text>
               <UsageBreakdownList rows={usageSummary.byModel} labelFor={modelLabel} />
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                按记账时的模型归因，中途切换会话模型不会改动历史用量；估算费用按记账时价格固化，之后修改价格只影响新用量。
+              </Typography.Text>
             </Flex>
           </Flex>
         </Card>

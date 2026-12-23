@@ -260,6 +260,18 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
         std::fs::create_dir_all(dir.join("shell").join(id)).unwrap();
         std::fs::create_dir_all(dir.join("attachments").join(id)).unwrap();
     }
+    store
+        .add_usage(&old.id, &crate::usage::TokenUsage::new(10, 5), 0.1)
+        .await
+        .unwrap();
+    store
+        .add_usage(&child.id, &crate::usage::TokenUsage::new(4, 2), 0.04)
+        .await
+        .unwrap();
+    store
+        .add_usage(&newest.id, &crate::usage::TokenUsage::new(2, 1), 0.02)
+        .await
+        .unwrap();
 
     let removed = state.prune_cron_sessions(1).await.unwrap();
     assert_eq!(removed, 1, "only the oldest cron session is trimmed");
@@ -277,6 +289,11 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
     assert!(!dir.join("attachments").join(&old.id).exists());
     assert!(!dir.join("shell").join(&child.id).exists());
     assert!(!dir.join("attachments").join(&child.id).exists());
+    let totals = store.usage_totals().await.unwrap();
+    assert_eq!(totals.prompt_tokens, 16);
+    assert_eq!(totals.completion_tokens, 8);
+    assert_eq!(totals.total_tokens, 24);
+    assert!((totals.estimated_cost_usd - 0.16).abs() < 1e-9);
     let _ = std::fs::remove_dir_all(dir);
 }
 

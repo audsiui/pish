@@ -1188,7 +1188,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
         if (activeIdRef.current !== conversationId) return;
         if (result.paused) {
           message.warning(
-            '上一回合被中断，队列已暂停：请在上方横幅选择“重试上一轮”或“丢弃未知回合”',
+            '队列仍在恢复暂停中：请先清空排队消息和待生效插话，或点击“丢弃未知回合”继续',
           );
         } else if (result.queued) {
           message.info(`已撤回上一条提问并排队（第 ${result.position ?? 1} 位）`);
@@ -1196,7 +1196,11 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
           message.success('已撤回上一条提问并重新发送');
         }
       } catch (error) {
-        if (error instanceof GatewayRequestError && error.code === 'submission_cancelled') {
+        if (
+          error instanceof GatewayRequestError &&
+          (error.code === 'submission_cancelled' ||
+            error.code === 'submission_incomplete')
+        ) {
           retrySubmissionIdsRef.current.delete(conversationId);
         }
         if (activeIdRef.current === conversationId) message.error(errorText(error));
@@ -2214,7 +2218,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       }
       if (result.paused) {
         message.warning(
-          '上一回合被中断，消息已排队但队列已暂停：请点击上方横幅的“重试上一轮”或“丢弃未知回合”恢复',
+          '上一回合被中断，消息已排队但队列已暂停：请点击横幅的“重试上一轮”或“丢弃未知回合”恢复；重试前请先在“排队中”卡片点“清空”并逐条取消“待生效插话”',
         );
       } else if (result.steered) {
         message.info('已插话，将在下一步生效');
@@ -2285,8 +2289,9 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
       if (loaded && activeIdRef.current === conversationId) setDetail(loaded);
       if (activeIdRef.current !== conversationId) return;
       if (result.paused) {
+        retrySubmissionIdsRef.current.delete(conversationId);
         message.warning(
-          '队列仍然暂停：请先清空排队消息，或改用“丢弃未知回合”恢复',
+          '队列仍在恢复暂停中：请先在“排队中”卡片点“清空”并逐条取消“待生效插话”，或改用“丢弃未知回合”恢复',
         );
       } else if (result.queued) {
         message.info(`已重试上一轮并排队（第 ${result.position ?? 1} 位）`);
@@ -2296,7 +2301,8 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
     } catch (error) {
       if (
         error instanceof GatewayRequestError &&
-        error.code === 'submission_cancelled'
+        (error.code === 'submission_cancelled' ||
+          error.code === 'submission_incomplete')
       ) {
         retrySubmissionIdsRef.current.delete(conversationId);
       }
@@ -3114,7 +3120,7 @@ function PishApp({ dark, onToggleDark }: { dark: boolean; onToggleDark: () => vo
                       type="warning"
                       showIcon
                       title="上一回合被中断"
-                      description="上一回合因程序重启或中断没有正常结束，结果可能不完整。可重试上一轮，或丢弃未知回合后继续。"
+                      description="上一回合因程序重启或中断没有正常结束，结果可能不完整。可直接重试上一轮（若有排队消息或待生效插话，请先在“排队中”卡片点“清空”并逐条取消“待生效插话”），或丢弃未知回合后继续。"
                       action={
                         <Space size={6} wrap>
                           <Button

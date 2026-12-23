@@ -578,10 +578,6 @@ async fn retry_command_recovers_paused_session_without_duplicate_execution() {
         .push_message(&store, "assistant", "first answer")
         .await
         .unwrap();
-    let second = session
-        .push_message(&store, "user", "second")
-        .await
-        .unwrap();
     let crash_id = uuid::Uuid::new_v4().to_string();
     store
         .enqueue_admission(crate::store::SubmitAdmission {
@@ -599,6 +595,10 @@ async fn retry_command_recovers_paused_session_without_duplicate_execution() {
         .unwrap();
     store
         .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    let second = session
+        .push_message(&store, "user", "second")
         .await
         .unwrap();
     let report = store.recover_turn_runtime().await.unwrap();
@@ -733,4 +733,195 @@ fn image_document_detection_uses_mime_and_extension() {
         mime_type: None,
     };
     assert_eq!(image_document_mime(&text), None);
+}
+
+#[tokio::test]
+async fn paused_no_user_message_retry_error_names_discard() {
+    use crate::turn_loop::test_support::harness;
+    let harness = harness(1, |config| {
+        config.review.enabled = false;
+    })
+    .await;
+    let state = harness.state.clone();
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "telegram")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "crashed-empty",
+            text: "background only",
+            origin: Some("telegram:42"),
+            kind: "notice",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    store.recover_turn_runtime().await.unwrap();
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+    let err = session.recovery_retry_target(None).unwrap_err();
+    assert!(err.contains("/discard"), "{err}");
+    assert!(err.contains("丢弃未知回合"), "{err}");
+    drop(state);
+    let _ = std::fs::remove_dir_all(harness.dir);
+}
+
+#[tokio::test]
+async fn paused_notice_admission_retry_validation_names_discard() {
+    use crate::turn_loop::test_support::harness;
+    let harness = harness(1, |config| {
+        config.review.enabled = false;
+    })
+    .await;
+    let state = harness.state.clone();
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "telegram")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "crashed-notice-telegram",
+            text: "background notice",
+            origin: Some("telegram:42"),
+            kind: "notice",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    store.recover_turn_runtime().await.unwrap();
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+    let target = session.recovery_retry_target(None).unwrap();
+    let err = session
+        .validate_recovery_retry(&store, &target)
+        .await
+        .unwrap_err();
+    assert!(err.contains("后台通知"), "{err}");
+    assert!(err.contains("/discard"), "{err}");
+    assert!(err.contains("丢弃未知回合"), "{err}");
+    assert!(session.is_queue_paused());
+    assert_eq!(
+        store
+            .get_admission(&crash_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::store::AdmissionStatus::Unknown.as_str()
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(harness.dir);
+}
+
+#[tokio::test]
+async fn switch_session_recovery_hint_requires_queue_paused() {
+    use crate::turn_loop::test_support::harness;
+    let harness = harness(1, |config| {
+        config.review.enabled = false;
+    })
+    .await;
+    let state = harness.state.clone();
+    let store = state.sessions.store().clone();
+    let make_crashed = |state: &std::sync::Arc<crate::daemon::AppState>| {
+        let state = state.clone();
+        async move {
+            let session = state
+                .sessions
+                .create_with_preset_channel("m", "sys".to_string(), None, "telegram")
+                .await
+                .unwrap();
+            let id = session.id.clone();
+            let store = state.sessions.store().clone();
+            session.push_message(&store, "user", "hello").await.unwrap();
+            let crash_id = uuid::Uuid::new_v4().to_string();
+            store
+                .enqueue_admission(crate::store::SubmitAdmission {
+                    id: &crash_id,
+                    session_id: &id,
+                    submission_id: "crashed-switch",
+                    text: "hello",
+                    origin: Some("telegram:42"),
+                    kind: "user",
+                    delivery: "queue",
+                    images_json: "[]",
+                    files_json: None,
+                })
+                .await
+                .unwrap();
+            store
+                .mark_admission_started(&crash_id, "turn-crashed")
+                .await
+                .unwrap();
+            store.recover_turn_runtime().await.unwrap();
+            drop(session);
+            assert!(state.sessions.forget(&id));
+            state.sessions.resume(&id).await.unwrap()
+        }
+    };
+
+    let paused = make_crashed(&state).await;
+    assert!(paused.is_queue_paused());
+    let text = crate::telegram::interaction::switch_session(
+        &state,
+        &format!("telegram:{}", paused.id),
+        paused.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(text.contains("提示"), "{text}");
+    assert!(text.contains("/retry"), "{text}");
+    assert!(text.contains("/queue clear"), "{text}");
+    assert!(text.contains("/discard"), "{text}");
+    assert!(paused.info().interrupted_at.is_none());
+
+    let resumed = make_crashed(&state).await;
+    // Simulate a stale interrupted marker without an actual queue pause:
+    // only queue_paused may trigger the session-switch recovery hint.
+    resumed.resume_queue();
+    assert!(!resumed.is_queue_paused());
+    assert!(resumed.info().interrupted_at.is_some());
+    let text = crate::telegram::interaction::switch_session(
+        &state,
+        &format!("telegram:{}", resumed.id),
+        resumed.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(!text.contains("提示"), "{text}");
+    assert!(resumed.info().interrupted_at.is_some());
+    drop(store);
+    drop(state);
+    let _ = std::fs::remove_dir_all(harness.dir);
 }

@@ -41,14 +41,26 @@ pub(crate) async fn cmd_retry(
         .await?;
         return Ok(());
     };
+    let _lock = state.sessions.lock_session_ops(&session.id).await;
     let submission_id = format!("telegram:retry:{}:{}", chat_id.0, trigger.0);
-    if state
+    if let Some(existing) = state
         .sessions
         .store()
         .admission_by_submission(&session.id, &submission_id)
         .await?
-        .is_some()
     {
+        if matches!(existing.status.as_str(), "unknown" | "interrupted")
+            && session.is_queue_paused()
+        {
+            reply(
+                bot,
+                chat_id,
+                "上次重试提交尚未完成（上一回合仍处于恢复暂停）；请在恢复指引中选择 /discard 丢弃未知回合，或重新发送 /retry。",
+                Some(trigger),
+            )
+            .await?;
+            return Ok(());
+        }
         // Telegram redelivered the same /retry update: the first one already
         // rewound and submitted, so the transcript must not be cut again.
         log::info!(
@@ -64,6 +76,13 @@ pub(crate) async fn cmd_retry(
             return Ok(());
         }
     };
+    if let Err(err) = session
+        .validate_recovery_retry(state.sessions.store(), &target)
+        .await
+    {
+        reply(bot, chat_id, &format!("无法重试：{err}"), Some(trigger)).await?;
+        return Ok(());
+    }
     let images = match crate::attachments::load_images(
         &state.paths.attachments,
         &session.id,
@@ -90,19 +109,6 @@ pub(crate) async fn cmd_retry(
         origin_message_id: Some(trigger.0),
         clarify: true,
     };
-    let recovered = match daemon::resolve_recovery_pause(&state, &session).await {
-        Ok(recovered) => recovered,
-        Err(err) => {
-            reply(
-                bot,
-                chat_id,
-                &format!("无法解除恢复暂停：{err:#}"),
-                Some(trigger),
-            )
-            .await?;
-            return Ok(());
-        }
-    };
     let archived = match session
         .rewind_to_message(state.sessions.store(), &target)
         .await
@@ -110,6 +116,25 @@ pub(crate) async fn cmd_retry(
         Ok(archived) => archived,
         Err(err) => {
             reply(bot, chat_id, &format!("撤回失败：{err:#}"), Some(trigger)).await?;
+            return Ok(());
+        }
+    };
+    let recovered = match daemon::resolve_recovery_pause(&state, &session).await {
+        Ok(recovered) => recovered,
+        Err(err) => {
+            if let Err(restore_err) = session
+                .restore_rewind(state.sessions.store(), &archived)
+                .await
+            {
+                log::error!("解除恢复暂停失败后恢复撤回消息失败: {restore_err:#}");
+            }
+            reply(
+                bot,
+                chat_id,
+                &format!("无法解除恢复暂停：{err:#}"),
+                Some(trigger),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -143,7 +168,7 @@ pub(crate) async fn cmd_retry(
                 archived.len(),
                 outcome.started,
                 outcome.queued,
-                recovered,
+                recovered.resolved,
             );
             if outcome.queued {
                 reply(
@@ -166,10 +191,15 @@ pub(crate) async fn cmd_retry(
             {
                 log::error!("恢复已撤回的 Telegram 消息失败: {restore_err:#}");
             }
+            if let Err(rollback_err) =
+                daemon::rollback_recovery_pause(&state, &session, &recovered).await
+            {
+                log::error!("重试提交失败后回滚恢复暂停失败: {rollback_err:#}");
+            }
             reply(
                 bot,
                 chat_id,
-                &format!("重试提交失败，已恢复原消息：{err}"),
+                &format!("重试提交失败，已恢复原消息与恢复暂停状态：{err}"),
                 Some(trigger),
             )
             .await?;
@@ -495,6 +525,7 @@ pub(crate) async fn cmd_discard(
     trigger: MessageId,
 ) -> Result<()> {
     if let Some(session) = current_route_session(&state, route).await? {
+        let _lock = state.sessions.lock_session_ops(&session.id).await;
         let resolved = state.sessions.resolve_unknown(&session.id).await?;
         if let Ok(session) = state.sessions.resume(&session.id).await {
             daemon::start_next_queued(&state, &session);

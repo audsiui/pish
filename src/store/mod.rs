@@ -28,5 +28,6 @@ pub use model::{
     SessionRuntimeRow, Store, SubmitAdmission, TelegramOutboxRow, TodoRow, UsageTotals,
 };
 pub use subagent::{SubagentDelegationRow, SubagentRunRow};
+pub use usage::UsageLedgerSummary;
 
 pub(crate) use model::{RECOVERY_NOTICE, is_synthetic_image_row, lease_expiry, now};

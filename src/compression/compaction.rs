@@ -88,16 +88,20 @@ pub(crate) async fn start_compaction(
         .await;
         match result {
             Ok(Ok(outcome)) => {
-                if outcome.compressed
-                    && let Err(err) = session2
-                        .add_usage(
+                if outcome.compressed {
+                    let priced = state2.config.pricing.contains_key(&outcome.billing_model);
+                    if let Err(err) = session2
+                        .add_usage_attributed(
                             state2.sessions.store(),
                             &outcome.usage,
                             outcome.estimated_cost_usd,
+                            &outcome.billing_model,
+                            priced,
                         )
                         .await
-                {
-                    log::warn!("累计手动压缩 usage 失败: {err:#}");
+                    {
+                        log::warn!("累计手动压缩 usage 失败: {err:#}");
+                    }
                 }
             }
             Ok(Err(err)) => log::warn!("手动压缩失败: session={} error={err:#}", session2.id),

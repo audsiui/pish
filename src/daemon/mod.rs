@@ -371,19 +371,71 @@ pub(crate) async fn refresh_system_prompt(state: &AppState, session: &Arc<Sessio
     Ok(())
 }
 
+/// State needed to undo a recovery resolution if the resend fails.
+#[derive(Debug, Default)]
+pub(crate) struct RecoveryResume {
+    pub resolved: usize,
+    pub was_paused: bool,
+    pub unknown_ids: Vec<String>,
+    pub interrupted_at: Option<String>,
+}
+
 /// Clear a recovery pause right before retrying the interrupted turn: the
-/// unknown admission becomes `interrupted` and the queue resumes. Callers
-/// validate the retry target first so invalid retries leave the pause intact.
-pub(crate) async fn resolve_recovery_pause(state: &AppState, session: &Session) -> Result<usize> {
+/// unknown admission becomes `interrupted`, `interrupted_at` is cleared and
+/// the queue resumes. Callers validate the target and rewind first so invalid
+/// retries leave the pause intact.
+pub(crate) async fn resolve_recovery_pause(
+    state: &AppState,
+    session: &Session,
+) -> Result<RecoveryResume> {
     if !session.is_queue_paused() {
-        return Ok(0);
+        return Ok(RecoveryResume::default());
     }
+    let unknown_ids = state
+        .sessions
+        .store()
+        .unknown_admission_ids(&session.id)
+        .await?;
+    let interrupted_at = session.info().interrupted_at.clone();
     let resolved = state.sessions.resolve_unknown(&session.id).await?;
     log::info!(
         "重试前解除恢复暂停: 会话={} 未知回合={resolved}",
         session.id
     );
-    Ok(resolved)
+    Ok(RecoveryResume {
+        resolved,
+        was_paused: true,
+        unknown_ids,
+        interrupted_at,
+    })
+}
+
+/// Put the pause/unknown state back when the retried prompt could not be
+/// submitted, after the caller restored the archived messages.
+pub(crate) async fn rollback_recovery_pause(
+    state: &AppState,
+    session: &Session,
+    resume: &RecoveryResume,
+) -> Result<()> {
+    if !resume.was_paused {
+        return Ok(());
+    }
+    state
+        .sessions
+        .store()
+        .restore_recovery_pause(
+            &session.id,
+            &resume.unknown_ids,
+            resume.interrupted_at.as_deref(),
+        )
+        .await?;
+    session.restore_recovery_paused(resume.interrupted_at.clone());
+    log::warn!(
+        "重试提交失败，已恢复恢复暂停: 会话={} 重新打开未知回合={}",
+        session.id,
+        resume.unknown_ids.len()
+    );
+    Ok(())
 }
 
 pub async fn run(paths: PishPaths, config: Config) -> Result<()> {

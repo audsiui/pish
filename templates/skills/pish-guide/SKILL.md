@@ -12,7 +12,7 @@ pish 是单 daemon + 运维 CLI + Telegram/WebUI 的个人 AI agent。日常对�
 | 命令 | 作用 |
 |---|---|
 | `pish` | 打印命令帮助 |
-| `pish setup` | 交互式写配置（未启用 Telegram 时引导启用 WebUI），安装并启动系统服务，结束时打印下一步指引 |
+| `pish setup` | 交互式写配置（Telegram 未完成 token+allowed_user_id 绑定时引导启用 WebUI），安装并启动系统服务，结束时按生效环境变量打印下一步指引 |
 | `pish start` | 后台启动 daemon |
 | `pish daemon` | 前台运行 daemon（调试用） |
 | `pish stop` | 停止 daemon |
@@ -75,11 +75,11 @@ API key 明文保存；环境变量优先于文件。
 | `telegram.reactions` | 用 reaction 做轻确认：收到 👀、完成 👍、失败 👎、中断清空，默认 true |
 | `telegram.album_debounce_ms` | 相册去抖毫秒数，整组相册（照片、视频等）合成一轮，默认 800，上限 10000；0 = 逐张成轮 |
 
-`allowed_user_id` 留空时，私聊 bot 发送 `/id` 获取自己的 ID，再填入配置或重新运行 `pish setup`。
+`allowed_user_id` 留空时，私聊 bot 发送 `/id` 获取自己的 ID，再填入配置或重新运行 `pish setup`；只有 token 而缺少 `allowed_user_id` 时只能接收 `/id`，不能作为可用对话入口。
 
 ### WebUI
 
-WebUI 默认关闭。`pish setup` 在未启用 Telegram 时会询问是否启用 WebUI（新配置默认建议开启，已有配置保留当前选择为默认），结束时打印访问地址与登录 token 来源。启用后默认监听 `127.0.0.1:8787`，也可以手动开启：
+WebUI 默认关闭。`pish setup` 在 Telegram 尚未完成 token+allowed_user_id 绑定时会询问是否启用 WebUI（新配置默认建议开启，已有配置保留当前选择为默认），结束时按生效环境变量打印访问地址与登录 token 来源。启用后默认监听 `127.0.0.1:8787`，也可以手动开启：
 
 ```bash
 pish config set webui.enabled true
@@ -92,6 +92,8 @@ pish restart
 | `webui.host` | 监听地址，默认 `127.0.0.1` |
 | `webui.port` | 监听端口，默认 8787 |
 | `webui.token` | 登录 token；空值使用 `PISH_WEBUI_TOKEN` 或 `$PISH_HOME/webui.token` |
+
+WebUI 设置页的“立即重启”在未修改 `webui.enabled` / `webui.host` / `webui.port` / `webui.token` 时会自动等待重连；修改了这些 WebUI 自身配置后重启，页面不会自动重连，需手动按新地址/端口访问并使用新 token 重新登录。
 
 ### 回合、压缩与队列
 

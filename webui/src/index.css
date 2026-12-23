@@ -3163,6 +3163,12 @@ button.context-meter:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  transition: opacity 0.16s ease;
+}
+
+.settings-sections.is-locked {
+  opacity: 0.62;
+  pointer-events: none;
 }
 
 .settings-section {

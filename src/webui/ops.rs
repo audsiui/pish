@@ -1318,9 +1318,8 @@ fn usage_breakdown(groups: Vec<(String, crate::store::UsageTotals)>) -> Vec<Usag
 
 pub(crate) async fn runtime_status(state: &AppState) -> Result<RuntimeStatus> {
     let report = crate::report::RuntimeReport::collect(state).await?;
-    let store = state.sessions.store();
-    let by_source = usage_breakdown(store.usage_by_kind().await?);
-    let by_model = usage_breakdown(store.usage_by_model().await?);
+    let by_source = usage_breakdown(report.usage_by_source.clone());
+    let by_model = usage_breakdown(report.usage_by_model.clone());
     let service = crate::service::status(&state.paths);
     let log_file = crate::cli::logs::latest_log(&state.paths)
         .ok()
@@ -1336,6 +1335,7 @@ pub(crate) async fn runtime_status(state: &AppState) -> Result<RuntimeStatus> {
         pricing_configured: report.pricing_configured,
         current_model_priced: report.current_model_priced,
         unpriced_models: report.unpriced_models.clone(),
+        currently_unpriced_models: report.currently_unpriced_models.clone(),
     };
     Ok(RuntimeStatus {
         version: report.version,

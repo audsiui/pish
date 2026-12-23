@@ -296,14 +296,22 @@ async fn record_review_usage(
     total_cost: &mut f64,
 ) {
     let price = usage::price_for(&input.state.config, &input.model);
+    let priced = input.state.config.pricing.contains_key(&input.model);
     let cost = call_usage.estimated_cost_usd(&price);
     total.add(call_usage);
     *total_cost += cost;
     // Review calls have no admission row; the session total is the billing
-    // surface that `/usage` and the global totals read.
+    // surface that `/usage` and the global totals read. Record the model the
+    // review actually called, which may differ from the session's model.
     if let Err(err) = input
         .session
-        .add_usage(input.state.sessions.store(), &call_usage, cost)
+        .add_usage_attributed(
+            input.state.sessions.store(),
+            &call_usage,
+            cost,
+            &input.model,
+            priced,
+        )
         .await
     {
         log::warn!("后台自审用量记账失败: {err:#}");

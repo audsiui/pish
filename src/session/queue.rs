@@ -29,6 +29,18 @@ impl Session {
         self.info.lock().expect("lock poisoned").queue_paused = false;
     }
 
+    /// Put a session back into the recovery-paused state after a failed retry
+    /// submit, matching the database rollback done by `restore_recovery_pause`.
+    pub fn restore_recovery_paused(&self, interrupted_at: Option<String>) {
+        let mut state = self.state.lock().expect("lock poisoned");
+        state.paused = true;
+        let mut info = self.info.lock().expect("lock poisoned");
+        info.queue_paused = true;
+        if interrupted_at.is_some() {
+            info.interrupted_at = interrupted_at;
+        }
+    }
+
     pub fn is_queue_paused(&self) -> bool {
         self.state.lock().expect("lock poisoned").paused
     }

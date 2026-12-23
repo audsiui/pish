@@ -145,7 +145,9 @@ pub(crate) async fn record_response_usage(
     usage: TokenUsage,
     provider_reported: bool,
 ) -> f64 {
-    let price = usage::price_for(&ctx.state.config, &session.model());
+    let model = session.model();
+    let price = usage::price_for(&ctx.state.config, &model);
+    let priced = ctx.state.config.pricing.contains_key(&model);
     let cost = usage.estimated_cost_usd(&price);
     state.usage.add(usage);
     state.estimated_cost_usd += cost;
@@ -180,6 +182,8 @@ pub(crate) async fn record_response_usage(
             &usage,
             cost,
             ctx.admission_id.as_deref(),
+            &model,
+            priced,
         )
         .await
     {
@@ -224,7 +228,9 @@ pub(crate) async fn record_error_usage(
     if usage == TokenUsage::default() {
         return;
     }
-    let price = usage::price_for(&ctx.state.config, &ctx.session.model());
+    let model = ctx.session.model();
+    let price = usage::price_for(&ctx.state.config, &model);
+    let priced = ctx.state.config.pricing.contains_key(&model);
     let cost = usage.estimated_cost_usd(&price);
     state.usage.add(usage);
     state.estimated_cost_usd += cost;
@@ -235,6 +241,8 @@ pub(crate) async fn record_error_usage(
             &usage,
             cost,
             ctx.admission_id.as_deref(),
+            &model,
+            priced,
         )
         .await
     {
@@ -274,6 +282,11 @@ pub(crate) async fn record_compaction_usage(
     {
         log::warn!("清除 usage anchor 失败: {err:#}");
     }
+    let priced = ctx
+        .state
+        .config
+        .pricing
+        .contains_key(&outcome.billing_model);
     if let Err(err) = ctx
         .session
         .add_usage_with_admission(
@@ -281,6 +294,8 @@ pub(crate) async fn record_compaction_usage(
             &outcome.usage,
             outcome.estimated_cost_usd,
             ctx.admission_id.as_deref(),
+            &outcome.billing_model,
+            priced,
         )
         .await
     {

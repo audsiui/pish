@@ -601,9 +601,11 @@ async fn clear_interrupted_clears_the_marker() {
     assert!(row.interrupted_at.is_some());
     assert_eq!(row.queue_paused, 1);
     assert_eq!(store.resolve_unknown("s1").await.unwrap(), 1);
-    assert_eq!(
-        store.get_session("s1").await.unwrap().unwrap().queue_paused,
-        0
+    let resolved = store.get_session("s1").await.unwrap().unwrap();
+    assert_eq!(resolved.queue_paused, 0);
+    assert!(
+        resolved.interrupted_at.is_none(),
+        "resolving the pause must clear interrupted_at"
     );
     store.clear_interrupted("s1").await.unwrap();
     assert!(
@@ -691,8 +693,9 @@ async fn fts_usage_and_recovery() {
             message.role == "user"
                 && message.content == crate::store::RECOVERY_NOTICE
                 && message.content.contains("结果可能不完整")
+                && message.finish_reason.as_deref() == Some("recovery_notice")
         }),
-        "recovery notice should be a visible user message: {messages:?}"
+        "recovery notice should be a visible user message marked recovery_notice: {messages:?}"
     );
 
     drop(store);
@@ -760,10 +763,9 @@ async fn admission_queue_is_idempotent_and_survives_recovery() {
         store.get_admission("a1").await.unwrap().unwrap().status,
         AdmissionStatus::Interrupted.as_str()
     );
-    assert_eq!(
-        store.get_session("s1").await.unwrap().unwrap().queue_paused,
-        0
-    );
+    let resolved = store.get_session("s1").await.unwrap().unwrap();
+    assert_eq!(resolved.queue_paused, 0);
+    assert!(resolved.interrupted_at.is_none());
     assert_eq!(
         store
             .cancel_queued_admissions("s1", "session deleted")

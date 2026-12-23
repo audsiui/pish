@@ -26,6 +26,10 @@ pub struct SessionManager {
     pub(super) resume_lock: tokio::sync::Mutex<()>,
     /// Serializes cron retention passes run by parallel cron jobs.
     pub(super) cron_prune: tokio::sync::Mutex<()>,
+    /// Per-session recovery/retry/discard lock. Entries hold weak references so
+    /// idle sessions do not accumulate mutexes in long-lived daemons.
+    pub(super) recovery_locks:
+        Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl SessionManager {
@@ -66,7 +70,26 @@ impl SessionManager {
             sessions: Mutex::new(SessionCache::default()),
             resume_lock: tokio::sync::Mutex::new(()),
             cron_prune: tokio::sync::Mutex::new(()),
+            recovery_locks: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Acquire the per-session recovery lock. Different sessions use different
+    /// mutexes and never block each other; callers must not acquire two session
+    /// locks at once, so the lock order stays a single lock per operation.
+    pub async fn lock_session_ops(&self, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.recovery_locks.lock().expect("lock poisoned");
+            match locks.get(session_id).and_then(std::sync::Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(session_id.to_string(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        lock.lock_owned().await
     }
 
     pub fn store(&self) -> &Store {
@@ -524,6 +547,7 @@ impl SessionManager {
         let resolved = self.store.resolve_unknown(session_id).await?;
         let session = self.resume(session_id).await?;
         session.resume_queue();
+        session.clear_interrupted(&self.store).await?;
         Ok(resolved)
     }
 

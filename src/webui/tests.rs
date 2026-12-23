@@ -1273,10 +1273,6 @@ async fn webui_conversation_retry_after_interruption_resolves_unknown_and_resend
         .push_message(&store, "assistant", "first answer")
         .await
         .unwrap();
-    let second = session
-        .push_message(&store, "user", "second")
-        .await
-        .unwrap();
     let crash_id = uuid::Uuid::new_v4().to_string();
     store
         .enqueue_admission(crate::store::SubmitAdmission {
@@ -1294,6 +1290,10 @@ async fn webui_conversation_retry_after_interruption_resolves_unknown_and_resend
         .unwrap();
     store
         .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    let second = session
+        .push_message(&store, "user", "second")
         .await
         .unwrap();
     let report = store.recover_turn_runtime().await.unwrap();
@@ -1574,11 +1574,11 @@ async fn webui_conversation_discard_after_interruption_resolves_unknown_and_resu
             .status,
         crate::store::AdmissionStatus::Interrupted.as_str()
     );
-    assert_eq!(
-        store.get_session(&id).await.unwrap().unwrap().queue_paused,
-        0
-    );
+    let persisted = store.get_session(&id).await.unwrap().unwrap();
+    assert_eq!(persisted.queue_paused, 0);
+    assert!(persisted.interrupted_at.is_none());
     assert!(!session.is_queue_paused());
+    assert!(session.info().interrupted_at.is_none());
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
@@ -3183,19 +3183,19 @@ async fn webui_runtime_status_reports_usage_breakdown_and_pricing_gaps() {
             reasoning_tokens: reasoning,
         };
     store
-        .add_usage("user-1", &usage(60, 40, 10, 5), 0.1)
+        .add_usage_priced("user-1", &usage(60, 40, 10, 5), 0.1, true)
         .await
         .unwrap();
     store
-        .add_usage("cron-1", &usage(30, 20, 5, 0), 0.05)
+        .add_usage_priced("cron-1", &usage(30, 20, 5, 0), 0.0, false)
         .await
         .unwrap();
     store
-        .add_usage("subagent-1", &usage(100, 50, 20, 10), 0.2)
+        .add_usage_priced("subagent-1", &usage(100, 50, 20, 10), 0.2, true)
         .await
         .unwrap();
     store
-        .add_usage("ephemeral-1", &usage(10, 10, 0, 2), 0.01)
+        .add_usage_priced("ephemeral-1", &usage(10, 10, 0, 2), 0.0, false)
         .await
         .unwrap();
 
@@ -3210,7 +3210,7 @@ async fn webui_runtime_status_reports_usage_breakdown_and_pricing_gaps() {
     assert_eq!(summary["totals"]["cachedTokens"], 35);
     assert_eq!(summary["totals"]["reasoningTokens"], 17);
     assert!(
-        (summary["totals"]["estimatedCostUsd"].as_f64().unwrap() - 0.36).abs() < 1e-9,
+        (summary["totals"]["estimatedCostUsd"].as_f64().unwrap() - 0.3).abs() < 1e-9,
         "{summary}"
     );
 
@@ -3244,7 +3244,101 @@ async fn webui_runtime_status_reports_usage_breakdown_and_pricing_gaps() {
     assert_eq!(summary["currentModelPriced"], false);
     assert_eq!(
         summary["unpricedModels"],
-        serde_json::json!(["unpriced-model", "other-model"])
+        serde_json::json!(["other-model", "unpriced-model"])
+    );
+    assert_eq!(
+        summary["currentlyUnpricedModels"],
+        serde_json::json!(["other-model", "unpriced-model"])
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_runtime_status_attributes_switched_models_and_keeps_deleted_usage() {
+    let dir = temp_webui_dir("runtime-usage-ledger");
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.pricing.insert(
+            "alpha".to_string(),
+            crate::usage::ModelPrice {
+                input_per_million: 1.0,
+                output_per_million: 2.0,
+                cached_input_per_million: 0.5,
+            },
+        );
+    })
+    .await;
+    state.config.save(&state.paths).unwrap();
+    let mut conn = gateway::ConnState::default();
+    let store = state.sessions.store();
+    store
+        .create_session_with_kind_channel("switched", "Switch", "alpha", "system", "user", "webui")
+        .await
+        .unwrap();
+    store
+        .create_session_with_kind_channel("zeta", "Zeta", "zeta", "system", "user", "webui")
+        .await
+        .unwrap();
+    store
+        .add_usage_model(
+            "switched",
+            "alpha",
+            &crate::usage::TokenUsage::new(100, 50),
+            0.1,
+            true,
+        )
+        .await
+        .unwrap();
+    store.update_model("switched", "beta").await.unwrap();
+    store
+        .add_usage_model(
+            "switched",
+            "beta",
+            &crate::usage::TokenUsage::new(10, 5),
+            0.0,
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .add_usage_model(
+            "zeta",
+            "zeta",
+            &crate::usage::TokenUsage::new(1, 1),
+            0.0,
+            false,
+        )
+        .await
+        .unwrap();
+    // Deleting the session must not shrink historical global totals.
+    store.delete_session_tree("switched", &[]).await.unwrap();
+
+    let status =
+        gateway::handle_request(&state, &mut conn, "runtime.status", serde_json::json!({}))
+            .await
+            .unwrap();
+    let summary = &status["usageSummary"];
+    assert_eq!(summary["totals"]["totalTokens"], 167);
+    assert!(
+        (summary["totals"]["estimatedCostUsd"].as_f64().unwrap() - 0.1).abs() < 1e-9,
+        "{summary}"
+    );
+    let models = summary["byModel"].as_array().unwrap();
+    let names: Vec<&str> = models
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["alpha", "beta", "zeta"]);
+    assert_eq!(models[0]["usage"]["totalTokens"], 150);
+    assert_eq!(models[1]["usage"]["totalTokens"], 15);
+    assert_eq!(
+        summary["unpricedModels"],
+        serde_json::json!(["beta", "zeta"])
+    );
+    assert_eq!(
+        summary["currentlyUnpricedModels"],
+        serde_json::json!(["beta", "zeta"])
     );
 
     drop(state);
@@ -5993,6 +6087,843 @@ async fn webui_subscribe_missing_conversation_does_not_leak_snapshot_gate() {
     .expect_err("subscribing to a missing conversation must fail");
     assert_eq!(error.code, "not_found");
     assert_eq!(state.webui.gate_count_for_tests(), 0);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_rewind_skips_recovery_notices_but_keeps_similar_user_text() {
+    let dir = temp_webui_dir("rewind-notice-exact");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let store = state.sessions.store();
+    session.push_message(store, "user", "first").await.unwrap();
+    session
+        .push_message(store, "assistant", "first answer")
+        .await
+        .unwrap();
+    session.push_message(store, "user", "second").await.unwrap();
+    session
+        .push_message(
+            store,
+            "user",
+            "[pish 通知] 上一回合因 daemon 中断结束。未完成的工具调用在回放时会标记为结果未知；请检查当前状态再 /discard。",
+        )
+        .await
+        .unwrap();
+    session
+        .push_message(store, "user", crate::store::RECOVERY_NOTICE)
+        .await
+        .unwrap();
+    let mut conn = gateway::ConnState::default();
+    let rewound = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.rewind",
+        serde_json::json!({"id": session.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rewound["editorText"], "second");
+    assert_eq!(rewound["archivedMessages"], 3);
+
+    // A user message with the same loose prefix is a real prompt, not a notice.
+    let similar = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    similar.push_message(store, "user", "first").await.unwrap();
+    similar
+        .push_message(store, "assistant", "answer")
+        .await
+        .unwrap();
+    similar
+        .push_message(store, "user", "[pish 通知] 上一回合我还没写完，请继续")
+        .await
+        .unwrap();
+    let rewound = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.rewind",
+        serde_json::json!({"id": similar.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rewound["editorText"],
+        "[pish 通知] 上一回合我还没写完，请继续"
+    );
+    assert_eq!(rewound["archivedMessages"], 1);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_recovery_retry_refuses_when_prompt_row_is_missing() {
+    let dir = temp_webui_dir("retry-missing-row");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "crashed-missing",
+            text: "lost second prompt",
+            origin: Some("webui:test"),
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    store.recover_turn_runtime().await.unwrap();
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+    assert!(session.is_queue_paused());
+    let before: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    let mut conn = gateway::ConnState::default();
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.retry",
+        serde_json::json!({"id": id, "submissionId": "retry-missing-1"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_state", "{}", error.message);
+    assert!(error.message.contains("尚未写入会话"), "{}", error.message);
+    assert!(error.message.contains("丢弃未知回合"), "{}", error.message);
+    let after: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    assert_eq!(after, before, "refused retry must keep the transcript");
+    assert_eq!(
+        store
+            .get_admission(&crash_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::store::AdmissionStatus::Unknown.as_str()
+    );
+    assert!(session.is_queue_paused());
+    assert_eq!(
+        store.get_session(&id).await.unwrap().unwrap().queue_paused,
+        1
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_recovery_retry_refuses_stale_identical_prompt_row() {
+    let dir = temp_webui_dir("retry-stale-identical");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    // Same text as the crashed admission, but written before that admission
+    // started: it is an older completed prompt, not the crashed turn's row.
+    session
+        .push_message(&store, "user", "second")
+        .await
+        .unwrap();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "crashed-stale-identical",
+            text: "second",
+            origin: Some("webui:test"),
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    // Ensure the stale row is strictly older than the admission start time.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    store.recover_turn_runtime().await.unwrap();
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+    let before: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    let mut conn = gateway::ConnState::default();
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.retry",
+        serde_json::json!({"id": id, "submissionId": "retry-stale-1"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_state", "{}", error.message);
+    assert!(error.message.contains("尚未写入会话"), "{}", error.message);
+    let after: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    assert_eq!(after, before);
+    assert!(session.is_queue_paused());
+    assert_eq!(
+        store
+            .get_admission(&crash_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::store::AdmissionStatus::Unknown.as_str()
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_recovery_retry_refuses_non_user_admission() {
+    let dir = temp_webui_dir("retry-notice-admission");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "crashed-notice",
+            text: "background notice",
+            origin: Some("webui:test"),
+            kind: "notice",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    store.recover_turn_runtime().await.unwrap();
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+    let before: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    let mut conn = gateway::ConnState::default();
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.retry",
+        serde_json::json!({"id": id, "submissionId": "retry-notice-1"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_state", "{}", error.message);
+    assert!(error.message.contains("后台通知"), "{}", error.message);
+    assert!(error.message.contains("丢弃未知回合"), "{}", error.message);
+    let after: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    assert_eq!(after, before);
+    assert_eq!(
+        store
+            .get_admission(&crash_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::store::AdmissionStatus::Unknown.as_str()
+    );
+    assert!(session.is_queue_paused());
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_retry_replayed_incomplete_submission_returns_clear_error_and_clears_interrupted() {
+    use crate::turn_loop::test_support::{spawn, stop_stream, text_stream};
+    let dir = temp_webui_dir("retry-incomplete");
+    let server = spawn(vec![stop_stream(&text_stream("fresh reply"))]).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{}/v1", server.port);
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "retry-incomplete-1",
+            text: "second",
+            origin: Some("webui:test"),
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    session
+        .push_message(&store, "user", "second")
+        .await
+        .unwrap();
+    store.recover_turn_runtime().await.unwrap();
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+    let before: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+
+    let mut conn = gateway::ConnState::default();
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.retry",
+        serde_json::json!({"id": id, "submissionId": "retry-incomplete-1"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "submission_incomplete", "{}", error.message);
+    assert!(error.retryable.unwrap_or(false));
+    assert!(error.message.contains("丢弃未知回合"), "{}", error.message);
+    assert!(session.is_queue_paused());
+    assert_eq!(
+        store
+            .get_admission(&crash_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::store::AdmissionStatus::Unknown.as_str()
+    );
+    let after: Vec<String> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| row.id.clone())
+        .collect();
+    assert_eq!(after, before);
+
+    // A fresh submission id still works and clears interrupted_at.
+    let started = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.retry",
+        serde_json::json!({"id": id, "submissionId": "retry-fresh-2"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["paused"], false, "{started}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let rows = store.load_messages(&id).await.unwrap();
+        let done = rows
+            .iter()
+            .any(|row| row.role == "assistant" && row.content.contains("fresh reply"));
+        if done && !session.is_busy() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("recovery retry turn did not finish: {rows:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let persisted = store.get_session(&id).await.unwrap().unwrap();
+    assert!(persisted.interrupted_at.is_none());
+    assert!(persisted.queue_paused == 0);
+    assert!(session.info().interrupted_at.is_none());
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn spawn_slow_model(delay_ms: u64, body: String) -> u16 {
+    use crate::turn_loop::test_support::read_request;
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let _ = read_request(&mut socket).await;
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    port
+}
+
+async fn wait_for_reply(store: &Store, id: &str, session: &crate::session::Session) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let rows = store.load_messages(id).await.unwrap();
+        let done = rows
+            .iter()
+            .any(|row| row.role == "assistant" && row.content.contains("fresh reply"));
+        if done && !session.is_busy() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("retried turn did not finish: {rows:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_concurrent_recovery_retries_execute_once() {
+    use crate::turn_loop::test_support::text_stream;
+    let dir = temp_webui_dir("retry-concurrent");
+    let port = spawn_slow_model(600, text_stream("fresh reply")).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{port}/v1");
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "crashed-concurrent",
+            text: "second",
+            origin: Some("webui:test"),
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    session
+        .push_message(&store, "user", "second")
+        .await
+        .unwrap();
+    store.recover_turn_runtime().await.unwrap();
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+
+    let mut conn_a = gateway::ConnState::default();
+    let mut conn_b = gateway::ConnState::default();
+    let state_a = state.clone();
+    let state_b = state.clone();
+    let id_a = id.clone();
+    let id_b = id.clone();
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            gateway::handle_request(
+                &state_a,
+                &mut conn_a,
+                "conversation.retry",
+                serde_json::json!({"id": id_a, "submissionId": "retry-a"}),
+            ),
+            gateway::handle_request(
+                &state_b,
+                &mut conn_b,
+                "conversation.retry",
+                serde_json::json!({"id": id_b, "submissionId": "retry-b"}),
+            ),
+        )
+    })
+    .await
+    .expect("concurrent retries must not deadlock");
+    let outcomes = [first, second];
+    let ok_count = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+    let errors: Vec<_> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().err())
+        .collect();
+    assert_eq!(
+        ok_count, 1,
+        "only one concurrent retry may submit: {outcomes:?}"
+    );
+    assert_eq!(errors.len(), 1, "{outcomes:?}");
+    assert_eq!(errors[0].code, "invalid_state", "{}", errors[0].message);
+    assert!(
+        errors[0].message.contains("正在运行"),
+        "{}",
+        errors[0].message
+    );
+
+    wait_for_reply(&store, &id, &session).await;
+    let rows = store.load_messages(&id).await.unwrap();
+    let contents: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.role.as_str(), row.content.as_str()))
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            ("user", "first"),
+            ("assistant", "first answer"),
+            ("user", "second"),
+            ("assistant", "fresh reply"),
+        ],
+        "concurrent retries must not execute the prompt twice"
+    );
+    assert_eq!(
+        store
+            .get_admission(&crash_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::store::AdmissionStatus::Interrupted.as_str()
+    );
+    let retry_admissions = [
+        store.admission_by_submission(&id, "retry-a").await.unwrap(),
+        store.admission_by_submission(&id, "retry-b").await.unwrap(),
+    ];
+    assert_eq!(
+        retry_admissions.iter().filter(|row| row.is_some()).count(),
+        1
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_concurrent_retry_and_discard_stay_consistent() {
+    use crate::turn_loop::test_support::text_stream;
+    let dir = temp_webui_dir("retry-discard-concurrent");
+    let port = spawn_slow_model(200, text_stream("fresh reply")).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{port}/v1");
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "crashed-retry-discard",
+            text: "second",
+            origin: Some("webui:test"),
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    session
+        .push_message(&store, "user", "second")
+        .await
+        .unwrap();
+    store.recover_turn_runtime().await.unwrap();
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+
+    let mut conn_retry = gateway::ConnState::default();
+    let mut conn_discard = gateway::ConnState::default();
+    let state_retry = state.clone();
+    let state_discard = state.clone();
+    let id_retry = id.clone();
+    let id_discard = id.clone();
+    let (retried, discarded) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            gateway::handle_request(
+                &state_retry,
+                &mut conn_retry,
+                "conversation.retry",
+                serde_json::json!({"id": id_retry, "submissionId": "retry-with-discard"}),
+            ),
+            gateway::handle_request(
+                &state_discard,
+                &mut conn_discard,
+                "conversation.discard",
+                serde_json::json!({"id": id_discard}),
+            ),
+        )
+    })
+    .await
+    .expect("retry and discard must not deadlock");
+    retried.expect("retry should succeed either before or after discard");
+    discarded.expect("discard should succeed");
+    wait_for_reply(&store, &id, &session).await;
+    let rows = store.load_messages(&id).await.unwrap();
+    let contents: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.role.as_str(), row.content.as_str()))
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            ("user", "first"),
+            ("assistant", "first answer"),
+            ("user", "second"),
+            ("assistant", "fresh reply"),
+        ]
+    );
+    assert_eq!(
+        store
+            .get_admission(&crash_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::store::AdmissionStatus::Interrupted.as_str()
+    );
+    assert!(!session.is_queue_paused());
+    assert!(store.get_session(&id).await.unwrap().unwrap().queue_paused == 0);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_retry_submit_failure_rolls_back_pause_and_unknown_state() {
+    let dir = temp_webui_dir("retry-rollback");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let stored = crate::attachments::store_image(
+        &state.paths,
+        &id,
+        &crate::turn::ImageData {
+            mime: "image/png".to_string(),
+            data: b"not-a-real-png".to_vec(),
+        },
+    )
+    .unwrap();
+    let attachments_json = serde_json::to_string(&vec![stored]).unwrap();
+    let crash_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &crash_id,
+            session_id: &id,
+            submission_id: "crashed-rollback",
+            text: "second",
+            origin: Some("webui:test"),
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&crash_id, "turn-crashed")
+        .await
+        .unwrap();
+    session
+        .push_message_meta(
+            &store,
+            "user",
+            "second",
+            None,
+            None,
+            None,
+            MessageMeta {
+                attachments_json: Some(attachments_json),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    store.recover_turn_runtime().await.unwrap();
+    drop(session);
+    assert!(state.sessions.forget(&id));
+    let session = state.sessions.resume(&id).await.unwrap();
+    let before: Vec<(String, String)> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| (row.role.clone(), row.content.clone()))
+        .collect();
+    let interrupted_before = session.info().interrupted_at.clone();
+    assert!(interrupted_before.is_some());
+
+    // Make queue image persistence fail after rewind + resolve: the retry
+    // input loads from the stored image directory, while submit writes to the
+    // per-session "queue" directory, which is sabotaged with a file here.
+    let queue_path = state.paths.attachments.join(&id).join("queue");
+    std::fs::write(&queue_path, b"blocks directory creation").unwrap();
+    let mut conn = gateway::ConnState::default();
+    let error = gateway::handle_request(
+        &state,
+        &mut conn,
+        "conversation.retry",
+        serde_json::json!({"id": id, "submissionId": "retry-rollback-1"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "submit_failed", "{}", error.message);
+
+    let after: Vec<(String, String)> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| (row.role.clone(), row.content.clone()))
+        .collect();
+    assert_eq!(after, before, "failed retry must restore the transcript");
+    assert_eq!(
+        store.load_messages(&id).await.unwrap().len(),
+        before.len(),
+        "persisted transcript must be restored too"
+    );
+    assert_eq!(
+        store
+            .get_admission(&crash_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::store::AdmissionStatus::Unknown.as_str(),
+        "resolved admission must reopen as unknown"
+    );
+    assert!(
+        store
+            .admission_by_submission(&id, "retry-rollback-1")
+            .await
+            .unwrap()
+            .is_none(),
+        "failed submit must not leave a retry admission behind"
+    );
+    assert!(session.is_queue_paused());
+    assert!(session.info().queue_paused);
+    assert_eq!(
+        session.info().interrupted_at.as_deref(),
+        interrupted_before.as_deref()
+    );
+    let persisted = store.get_session(&id).await.unwrap().unwrap();
+    assert_eq!(persisted.queue_paused, 1);
+    assert_eq!(
+        persisted.interrupted_at.as_deref(),
+        interrupted_before.as_deref()
+    );
+    std::fs::remove_file(&queue_path).unwrap();
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }

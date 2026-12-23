@@ -3809,8 +3809,24 @@
           "$ref": "#/$defs/UsageInfo"
         },
         "usageSummary": {
-          "description": "Global usage ledger with per-source and per-model breakdowns plus\npricing coverage metadata.",
-          "$ref": "#/$defs/RuntimeUsageSummary"
+          "description": "Global usage ledger with per-source and per-model breakdowns plus\npricing coverage metadata. Totals persist across session deletion and\ncron retention pruning. Missing for older daemon payloads.",
+          "$ref": "#/$defs/RuntimeUsageSummary",
+          "default": {
+            "byModel": [],
+            "bySource": [],
+            "currentModelPriced": false,
+            "currentlyUnpricedModels": [],
+            "pricingConfigured": false,
+            "totals": {
+              "cachedTokens": 0,
+              "completionTokens": 0,
+              "estimatedCostUsd": 0.0,
+              "promptTokens": 0,
+              "reasoningTokens": 0,
+              "totalTokens": 0
+            },
+            "unpricedModels": []
+          }
         },
         "version": {
           "type": "string"
@@ -3830,7 +3846,6 @@
         "telegramState",
         "sessions",
         "usage",
-        "usageSummary",
         "update",
         "service",
         "restartRequired"
@@ -3870,14 +3885,14 @@
       "type": "object",
       "properties": {
         "byModel": {
-          "description": "Usage split by the model stored on each session.",
+          "description": "Usage split by the model billed with each ledger entry (snapshotted at\nbooking time). Switching a session's model later does not reattribute\nearlier usage. Sorted by total tokens descending, then model name.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/UsageBreakdownInfo"
           }
         },
         "bySource": {
-          "description": "Usage split by `sessions.kind`. Background review calls accrue onto\ntheir owning session, so they are included in that kind rather than\nreported as a separate source.",
+          "description": "Usage split by the session kind snapshotted with each ledger entry.\nBackground review and compression calls accrue onto their owning\nsession, so they are included in that kind rather than reported as a\nseparate source.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/UsageBreakdownInfo"
@@ -3887,15 +3902,22 @@
           "description": "True when the daemon's current default model has configured pricing.",
           "type": "boolean"
         },
+        "currentlyUnpricedModels": {
+          "description": "Models with recorded usage that have no price entry in the current\n`pricing` configuration, sorted by name. New usage on them is estimated\nat zero; historical stored cost is unaffected.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "pricingConfigured": {
-          "description": "True when at least one model has pricing configured.",
+          "description": "True when at least one model currently has pricing configured. This\nonly affects usage booked from now on, not historical estimates.",
           "type": "boolean"
         },
         "totals": {
           "$ref": "#/$defs/UsageTotalsInfo"
         },
         "unpricedModels": {
-          "description": "Models with recorded usage that have no entry in `pricing`, sorted by\nname. Their estimated cost is zero because no price is known.",
+          "description": "Models whose recorded historical usage includes tokens booked while no\nprice was configured, sorted by name. Their estimated cost was recorded\nas zero and adding pricing later does not reprice it.",
           "type": "array",
           "items": {
             "type": "string"
@@ -3908,7 +3930,8 @@
         "byModel",
         "pricingConfigured",
         "currentModelPriced",
-        "unpricedModels"
+        "unpricedModels",
+        "currentlyUnpricedModels"
       ]
     },
     "SearchHit": {
@@ -5199,7 +5222,7 @@
       ]
     },
     "UsageTotalsInfo": {
-      "description": "Aggregate token and estimated-cost ledger for one bucket. Token breakdowns\nfollow the stored `sessions` columns; `estimated_cost_usd` stays the stored\nestimate and is zero for models without configured pricing.",
+      "description": "Aggregate token and estimated-cost ledger for one bucket. Token breakdowns\nfollow the append-only usage ledger; `estimated_cost_usd` is the historical\nestimate computed at booking time with the pricing configured then. Later\npricing edits never rewrite this value and it is always reported as stored.",
       "type": "object",
       "properties": {
         "cachedTokens": {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::WebuiConfig;
+use crate::config::{TelegramConfig, WebuiConfig};
 use dialoguer::Password;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8,16 +8,86 @@ enum WebuiPrompt {
     Ask { default_enabled: bool },
 }
 
-/// Decide whether setup should ask about enabling WebUI. Existing Telegram or
-/// an already enabled WebUI never gets an extra prompt; an existing config
-/// keeps its current choice as the default answer.
-fn webui_prompt_for(telegram_enabled: bool, existing_webui_enabled: Option<bool>) -> WebuiPrompt {
-    if telegram_enabled || existing_webui_enabled == Some(true) {
+/// Telegram can hold a conversation only once both the bot token and the
+/// allowed user whitelist are configured. A token alone can only answer /id.
+fn telegram_can_chat(telegram: &TelegramConfig) -> bool {
+    telegram.enabled() && telegram.allowed_user_id.is_some()
+}
+
+/// Decide whether setup should ask about enabling WebUI. A Telegram entry that
+/// can actually chat or an already enabled WebUI never gets an extra prompt; an
+/// existing config keeps its current choice as the default answer.
+fn webui_prompt_for(telegram_can_chat: bool, existing_webui_enabled: Option<bool>) -> WebuiPrompt {
+    if telegram_can_chat || existing_webui_enabled == Some(true) {
         WebuiPrompt::Skip
     } else {
         WebuiPrompt::Ask {
             default_enabled: existing_webui_enabled.is_none(),
         }
+    }
+}
+
+/// Environment overrides that affect the setup summary (and the WebUI prompt).
+/// Kept separate from the written config: daemon startup applies these on top
+/// of config.json, so setup must display the same effective values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SetupEnvOverrides {
+    telegram_token: Option<String>,
+    telegram_user_id: Option<u64>,
+    webui_token: Option<String>,
+    webui_host: Option<String>,
+    webui_port: Option<u16>,
+}
+
+impl SetupEnvOverrides {
+    fn from_process() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let non_empty = |name: &str| get(name).filter(|value| !value.trim().is_empty());
+        Self {
+            telegram_token: non_empty("PISH_TELEGRAM_TOKEN"),
+            telegram_user_id: get("PISH_TELEGRAM_USER_ID")
+                .and_then(|value| value.trim().parse::<u64>().ok()),
+            webui_token: non_empty("PISH_WEBUI_TOKEN").map(|value| value.trim().to_string()),
+            webui_host: non_empty("PISH_WEBUI_HOST").map(|value| value.trim().to_string()),
+            webui_port: get("PISH_WEBUI_PORT")
+                .and_then(|value| value.trim().parse::<u16>().ok())
+                .filter(|port| *port > 0),
+        }
+    }
+
+    fn apply_telegram(&self, telegram: &TelegramConfig) -> TelegramConfig {
+        let mut telegram = telegram.clone();
+        if let Some(token) = &self.telegram_token {
+            telegram.bot_token = token.clone();
+        }
+        if let Some(id) = self.telegram_user_id {
+            telegram.allowed_user_id = Some(id);
+        }
+        telegram
+    }
+
+    fn apply_webui(&self, webui: &WebuiConfig) -> WebuiConfig {
+        let mut webui = webui.clone();
+        if let Some(token) = &self.webui_token {
+            webui.token = token.clone();
+        }
+        if let Some(host) = &self.webui_host {
+            webui.host = host.clone();
+        }
+        if let Some(port) = self.webui_port {
+            webui.port = port;
+        }
+        webui
+    }
+
+    fn apply_config(&self, config: &Config) -> Config {
+        let mut config = config.clone();
+        config.telegram = self.apply_telegram(&config.telegram);
+        config.webui = self.apply_webui(&config.webui);
+        config
     }
 }
 
@@ -49,7 +119,7 @@ fn webui_access_url(host: &str, port: u16) -> String {
 }
 
 struct NextSteps<'a> {
-    telegram_enabled: bool,
+    telegram_token_configured: bool,
     allowed_user_id: Option<u64>,
     webui: &'a WebuiConfig,
     token_file: &'a Path,
@@ -58,7 +128,8 @@ struct NextSteps<'a> {
 
 fn next_steps_lines(input: &NextSteps<'_>) -> Vec<String> {
     let mut lines = Vec::new();
-    let telegram_enabled = input.telegram_enabled;
+    let telegram_token = input.telegram_token_configured;
+    let telegram_ready = telegram_token && input.allowed_user_id.is_some();
     let webui_enabled = input.webui.enabled();
     if !input.service_ready {
         lines.push(
@@ -78,26 +149,27 @@ fn next_steps_lines(input: &NextSteps<'_>) -> Vec<String> {
         }
         if input.webui.token.trim().is_empty() {
             lines.push(format!(
-                "  - WebUI 登录 token：未设置 webui.token；优先读取环境变量 PISH_WEBUI_TOKEN，否则使用首次启动时自动生成的 {}。",
+                "  - WebUI 登录 token：未设置 webui.token / PISH_WEBUI_TOKEN；首次启动时自动生成 {}。",
                 input.token_file.display()
             ));
         } else {
             lines.push(
-                "  - WebUI 登录 token：来自 config.json 的 webui.token（环境变量 PISH_WEBUI_TOKEN 可覆盖）。"
+                "  - WebUI 登录 token：已通过 config.json 的 webui.token 或环境变量 PISH_WEBUI_TOKEN 配置（环境变量优先，不在此显示明文）。"
                     .to_string(),
             );
         }
     }
-    if telegram_enabled {
+    if telegram_token {
         match input.allowed_user_id {
             Some(id) => {
                 lines.push(format!(
-                    "  - Telegram 对话入口：已启用（allowed_user_id = {id}）；直接在 Telegram 私聊 bot 即可对话。如需更换用户，私聊 bot 发送 /id 获取自己的 ID，更新 allowed_user_id 后运行 `pish restart`。"
+                    "  - Telegram 对话入口：可用（token 与 allowed_user_id = {id} 均已配置）；直接在 Telegram 私聊 bot 即可对话。如需更换用户，私聊 bot 发送 /id 获取自己的 ID，更新 allowed_user_id 后运行 `pish restart`。"
                 ));
             }
             None => {
                 lines.push(
-                    "  - Telegram 对话入口：已启用，但尚未设置 allowed_user_id：".to_string(),
+                    "  - Telegram 尚未完成绑定：已配置 bot token，但缺少 allowed_user_id，当前只能发送 /id，不能正常对话："
+                        .to_string(),
                 );
                 lines.push(
                     "    1. 在 Telegram 私聊 bot，发送 /id 获取你的数字用户 ID。".to_string(),
@@ -110,17 +182,32 @@ fn next_steps_lines(input: &NextSteps<'_>) -> Vec<String> {
             }
         }
     }
-    if !telegram_enabled && !webui_enabled {
-        lines.push("  - 警告：Telegram 与 WebUI 均未启用，当前没有可用的对话入口！".to_string());
+    if !telegram_ready && !webui_enabled {
+        if telegram_token {
+            lines.push(
+                "  - 警告：Telegram 尚未完成绑定（缺少 allowed_user_id），且 WebUI 未启用，当前没有可用的对话入口！"
+                    .to_string(),
+            );
+        } else {
+            lines
+                .push("  - 警告：Telegram 与 WebUI 均未启用，当前没有可用的对话入口！".to_string());
+        }
         lines.push(
-            "    启用方式：重新运行 `pish setup` 并开启 WebUI，或运行 `pish config set webui.enabled true` 后执行 `pish restart`；也可以填写 Telegram bot token 启用 Telegram。"
+            "    启用方式：完成上面的 Telegram /id 绑定并运行 `pish restart`，或重新运行 `pish setup` 并开启 WebUI，或运行 `pish config set webui.enabled true` 后执行 `pish restart`；也可以填写 Telegram bot token 启用 Telegram。"
                 .to_string(),
         );
-    } else if webui_enabled && !telegram_enabled {
-        lines.push(
-            "  - 未启用 Telegram；打开上面的 WebUI 地址登录即可开始对话。如需 Telegram，重新运行 `pish setup` 填写 bot token 后执行 `pish restart`。"
-                .to_string(),
-        );
+    } else if webui_enabled && !telegram_ready {
+        if telegram_token {
+            lines.push(
+                "  - Telegram 尚未完成绑定（缺少 allowed_user_id）；可按上面的 /id 指引补齐后运行 `pish restart`，或直接打开上面的 WebUI 地址登录开始对话。"
+                    .to_string(),
+            );
+        } else {
+            lines.push(
+                "  - 未启用 Telegram；打开上面的 WebUI 地址登录即可开始对话。如需 Telegram，重新运行 `pish setup` 填写 bot token 后执行 `pish restart`。"
+                    .to_string(),
+            );
+        }
     }
     lines
 }
@@ -252,14 +339,17 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
         telegram.allowed_user_id = allowed_user_id;
     }
 
+    let env_overrides = SetupEnvOverrides::from_process();
+    let effective_telegram = env_overrides.apply_telegram(&telegram);
     let existing_webui_enabled = existing.as_ref().map(|config| config.webui.enabled);
     let mut webui = existing
         .as_ref()
         .map(|config| config.webui.clone())
         .unwrap_or_default();
-    if let WebuiPrompt::Ask { default_enabled } =
-        webui_prompt_for(telegram.enabled(), existing_webui_enabled)
-    {
+    if let WebuiPrompt::Ask { default_enabled } = webui_prompt_for(
+        telegram_can_chat(&effective_telegram),
+        existing_webui_enabled,
+    ) {
         let default_hint = if default_enabled { "y" } else { "n" };
         let enabled = loop {
             let raw = ask(
@@ -339,10 +429,11 @@ pub(crate) fn setup(paths: &PishPaths, rt: &Runtime) -> Result<()> {
         }
     };
     let token_file = paths.webui_token();
+    let display_config = env_overrides.apply_config(&config);
     let steps = next_steps_lines(&NextSteps {
-        telegram_enabled: config.telegram.enabled(),
-        allowed_user_id: config.telegram.allowed_user_id,
-        webui: &config.webui,
+        telegram_token_configured: display_config.telegram.enabled(),
+        allowed_user_id: display_config.telegram.allowed_user_id,
+        webui: &display_config.webui,
         token_file: &token_file,
         service_ready,
     });
@@ -558,6 +649,20 @@ mod tests {
                 default_enabled: false
             }
         );
+        // Token-only Telegram (no allowed_user_id) is not a chat entry, so
+        // setup still asks about WebUI.
+        let token_only = TelegramConfig {
+            bot_token: "token".to_string(),
+            allowed_user_id: None,
+            ..Default::default()
+        };
+        assert!(!telegram_can_chat(&token_only));
+        assert_eq!(
+            webui_prompt_for(telegram_can_chat(&token_only), Some(false)),
+            WebuiPrompt::Ask {
+                default_enabled: false
+            }
+        );
     }
 
     #[test]
@@ -585,11 +690,25 @@ mod tests {
     }
 
     #[test]
+    fn telegram_can_chat_requires_token_and_allowed_user() {
+        let mut telegram = TelegramConfig {
+            bot_token: "token".to_string(),
+            allowed_user_id: None,
+            ..Default::default()
+        };
+        assert!(!telegram_can_chat(&telegram));
+        telegram.allowed_user_id = Some(42);
+        assert!(telegram_can_chat(&telegram));
+        telegram.bot_token.clear();
+        assert!(!telegram_can_chat(&telegram));
+    }
+
+    #[test]
     fn next_steps_warn_when_no_conversation_entry_is_enabled() {
         let webui = WebuiConfig::default();
         let token_file = Path::new("/tmp/pish/webui.token");
         let lines = next_steps_lines(&NextSteps {
-            telegram_enabled: false,
+            telegram_token_configured: false,
             allowed_user_id: None,
             webui: &webui,
             token_file,
@@ -605,6 +724,28 @@ mod tests {
     }
 
     #[test]
+    fn next_steps_token_only_telegram_is_not_a_usable_entry() {
+        let webui = WebuiConfig::default();
+        let token_file = Path::new("/tmp/pish/webui.token");
+        let lines = next_steps_lines(&NextSteps {
+            telegram_token_configured: true,
+            allowed_user_id: None,
+            webui: &webui,
+            token_file,
+            service_ready: true,
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("缺少 allowed_user_id"));
+        assert!(text.contains("只能发送 /id"));
+        assert!(text.contains("尚未完成绑定"));
+        assert!(text.contains("/id"));
+        assert!(text.contains("allowed_user_id"));
+        assert!(text.contains("没有可用的对话入口"));
+        assert!(text.contains("pish config set webui.enabled true"));
+        assert!(!text.contains("Telegram 对话入口：可用"));
+    }
+
+    #[test]
     fn next_steps_describe_webui_url_token_and_telegram_onboarding() {
         let webui = WebuiConfig {
             enabled: true,
@@ -612,7 +753,7 @@ mod tests {
         };
         let token_file = Path::new("/tmp/pish/webui.token");
         let lines = next_steps_lines(&NextSteps {
-            telegram_enabled: true,
+            telegram_token_configured: true,
             allowed_user_id: None,
             webui: &webui,
             token_file,
@@ -630,6 +771,30 @@ mod tests {
         assert!(text.contains("系统服务未就绪"));
         assert!(text.contains("pish start"));
         assert!(text.contains("pish daemon"));
+        assert!(text.contains("Telegram 尚未完成绑定"));
+        assert!(!text.contains("Telegram 对话入口：可用"));
+        assert!(text.contains("打开上面的 WebUI 地址登录开始对话"));
+    }
+
+    #[test]
+    fn next_steps_token_only_telegram_keeps_webui_guidance() {
+        let webui = WebuiConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let token_file = Path::new("/tmp/pish/webui.token");
+        let lines = next_steps_lines(&NextSteps {
+            telegram_token_configured: true,
+            allowed_user_id: None,
+            webui: &webui,
+            token_file,
+            service_ready: true,
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("Telegram 尚未完成绑定"));
+        assert!(text.contains("打开上面的 WebUI 地址登录开始对话"));
+        assert!(text.contains("/id"));
+        assert!(!text.contains("没有可用的对话入口"));
     }
 
     #[test]
@@ -641,18 +806,107 @@ mod tests {
         };
         let token_file = Path::new("/tmp/pish/webui.token");
         let lines = next_steps_lines(&NextSteps {
-            telegram_enabled: true,
+            telegram_token_configured: true,
             allowed_user_id: Some(42),
             webui: &webui,
             token_file,
             service_ready: true,
         });
         let text = lines.join("\n");
-        assert!(text.contains("来自 config.json 的 webui.token"));
+        assert!(text.contains("config.json 的 webui.token"));
+        assert!(text.contains("环境变量 PISH_WEBUI_TOKEN"));
+        assert!(text.contains("Telegram 对话入口：可用"));
         assert!(text.contains("allowed_user_id = 42"));
         assert!(text.contains("私聊 bot"));
         assert!(text.contains("/id"));
         assert!(text.contains("pish restart"));
         assert!(!text.contains("系统服务未就绪"));
+    }
+
+    #[test]
+    fn env_overrides_feed_displayed_next_steps_without_mutating_config() {
+        let base = Config {
+            telegram: TelegramConfig {
+                bot_token: "file-token".to_string(),
+                allowed_user_id: None,
+                ..Default::default()
+            },
+            webui: WebuiConfig {
+                enabled: true,
+                host: "127.0.0.1".to_string(),
+                port: 8787,
+                token: "file-webui-token".to_string(),
+            },
+            ..Config::default()
+        };
+        let overrides = SetupEnvOverrides::from_lookup(|name| match name {
+            "PISH_WEBUI_HOST" => Some("0.0.0.0".to_string()),
+            "PISH_WEBUI_PORT" => Some("9000".to_string()),
+            "PISH_WEBUI_TOKEN" => Some(" env-token ".to_string()),
+            "PISH_TELEGRAM_TOKEN" => Some("env-bot-token".to_string()),
+            "PISH_TELEGRAM_USER_ID" => Some("42".to_string()),
+            _ => None,
+        });
+        let effective = overrides.apply_config(&base);
+        assert_eq!(effective.webui.host, "0.0.0.0");
+        assert_eq!(effective.webui.port, 9000);
+        assert_eq!(effective.webui.token, "env-token");
+        assert_eq!(effective.telegram.bot_token, "env-bot-token");
+        assert_eq!(effective.telegram.allowed_user_id, Some(42));
+        // The persisted config keeps the file values.
+        assert_eq!(base.webui.host, "127.0.0.1");
+        assert_eq!(base.webui.port, 8787);
+        assert_eq!(base.telegram.bot_token, "file-token");
+
+        let token_file = Path::new("/tmp/pish/webui.token");
+        let lines = next_steps_lines(&NextSteps {
+            telegram_token_configured: effective.telegram.enabled(),
+            allowed_user_id: effective.telegram.allowed_user_id,
+            webui: &effective.webui,
+            token_file,
+            service_ready: true,
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("WebUI 访问地址: http://127.0.0.1:9000"));
+        assert!(text.contains("非仅本机地址"));
+        assert!(text.contains("环境变量 PISH_WEBUI_TOKEN"));
+        assert!(text.contains("Telegram 对话入口：可用"));
+        assert!(text.contains("allowed_user_id = 42"));
+        assert!(!text.contains("没有可用的对话入口"));
+    }
+
+    #[test]
+    fn env_overrides_ignore_empty_or_invalid_values() {
+        let overrides = SetupEnvOverrides::from_lookup(|name| match name {
+            "PISH_WEBUI_HOST" => Some("   ".to_string()),
+            "PISH_WEBUI_PORT" => Some("0".to_string()),
+            "PISH_WEBUI_TOKEN" => Some("".to_string()),
+            "PISH_TELEGRAM_USER_ID" => Some("not-a-number".to_string()),
+            _ => None,
+        });
+        assert_eq!(overrides, SetupEnvOverrides::default());
+    }
+
+    #[test]
+    fn env_token_only_telegram_warns_without_usable_entry() {
+        let base = Config::default();
+        let overrides = SetupEnvOverrides::from_lookup(|name| match name {
+            "PISH_TELEGRAM_TOKEN" => Some("env-bot-token".to_string()),
+            _ => None,
+        });
+        let effective = overrides.apply_config(&base);
+        let token_file = Path::new("/tmp/pish/webui.token");
+        let lines = next_steps_lines(&NextSteps {
+            telegram_token_configured: effective.telegram.enabled(),
+            allowed_user_id: effective.telegram.allowed_user_id,
+            webui: &effective.webui,
+            token_file,
+            service_ready: true,
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("尚未完成绑定"));
+        assert!(text.contains("/id"));
+        assert!(text.contains("没有可用的对话入口"));
+        assert!(!text.contains("Telegram 对话入口：可用"));
     }
 }

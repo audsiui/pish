@@ -70,14 +70,16 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
             sqlx::query(
-                "INSERT INTO messages (id, session_id, role, content, seq, created_at)
-                 VALUES (?, ?, 'user', ?, ?, ?)",
+                "INSERT INTO messages
+                 (id, session_id, role, content, seq, created_at, finish_reason)
+                 VALUES (?, ?, 'user', ?, ?, ?, ?)",
             )
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(session_id)
             .bind(RECOVERY_NOTICE)
             .bind(seq)
             .bind(&timestamp)
+            .bind("recovery_notice")
             .execute(&mut *tx)
             .await?;
             sqlx::query(
@@ -137,19 +139,92 @@ impl Store {
 
     pub async fn resolve_unknown(&self, session_id: &str) -> Result<usize> {
         let timestamp = now();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE turn_admissions SET status = 'interrupted', finished_at = ?
              WHERE session_id = ? AND status = 'unknown'",
         )
         .bind(&timestamp)
         .bind(session_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE sessions SET queue_paused = 0, updated_at = ? WHERE id = ?")
-            .bind(&timestamp)
-            .bind(session_id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sessions SET queue_paused = 0, interrupted_at = NULL, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&timestamp)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() as usize)
+    }
+
+    /// Unknown admissions that a successful recovery is about to resolve, so a
+    /// failed resend can put the session back into the paused state.
+    pub async fn unknown_admission_ids(&self, session_id: &str) -> Result<Vec<String>> {
+        let ids = sqlx::query_scalar(
+            "SELECT id FROM turn_admissions
+             WHERE session_id = ? AND status = 'unknown' ORDER BY seq",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+
+    /// The newest interrupted/unknown admission of a session. Recovery retry
+    /// uses it to make sure the target prompt belongs to the crashed turn.
+    pub async fn latest_recovery_admission(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<AdmissionRow>> {
+        let row = sqlx::query_as::<_, AdmissionRow>(
+            "SELECT id, session_id, submission_id, seq, status, text, origin, kind, delivery,
+                    images_json, files_json, turn_id, created_at, started_at, finished_at, error,
+                    exit_reason, prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
+                    estimated_cost_usd
+             FROM turn_admissions
+             WHERE session_id = ? AND status IN ('unknown', 'interrupted')
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Roll back a recovery resolution after the resend failed: reopen the
+    /// resolved unknown admissions and restore the pause marker.
+    pub async fn restore_recovery_pause(
+        &self,
+        session_id: &str,
+        admission_ids: &[String],
+        interrupted_at: Option<&str>,
+    ) -> Result<()> {
+        let timestamp = now();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for id in admission_ids {
+            sqlx::query(
+                "UPDATE turn_admissions SET status = 'unknown', finished_at = NULL
+                 WHERE session_id = ? AND id = ? AND status = 'interrupted'",
+            )
+            .bind(session_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE sessions
+             SET queue_paused = 1, interrupted_at = COALESCE(?, interrupted_at), updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(interrupted_at)
+        .bind(&timestamp)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 }

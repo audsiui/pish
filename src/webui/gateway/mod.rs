@@ -721,6 +721,7 @@ async fn list_models(state: &Arc<AppState>, params: Value) -> Result<Value, Gate
 async fn discard_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: ConversationIdParams = parse_params(params)?;
     let session = require_conversation(state, &params.id).await?;
+    let _lock = state.sessions.lock_session_ops(&session.id).await;
     let resolved = state
         .sessions
         .resolve_unknown(&session.id)
@@ -1747,6 +1748,9 @@ async fn send_message(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         image_count,
         delivery.as_str(),
     );
+    // Serialize with retry/discard so a message cannot slip into the paused
+    // queue between target validation and the retry rewind.
+    let _lock = state.sessions.lock_session_ops(&session.id).await;
     let outcome = daemon::submit_turn_with_delivery(
         state.clone(),
         session.clone(),
@@ -1885,6 +1889,7 @@ fn retry_input_from_row_sync(
 async fn rewind_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: ConversationRewindParams = parse_params(params)?;
     let session = require_conversation(state, &params.id).await?;
+    let _lock = state.sessions.lock_session_ops(&session.id).await;
     let target = session
         .rewind_target(params.message_id.as_deref(), params.user_offset)
         .map_err(rewind_error)?;
@@ -1914,6 +1919,7 @@ async fn rewind_conversation(state: &Arc<AppState>, params: Value) -> Result<Val
 async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
     let params: ConversationRetryParams = parse_params(params)?;
     let session = require_conversation(state, &params.id).await?;
+    let _lock = state.sessions.lock_session_ops(&session.id).await;
     if session.pending_clarify_info().is_some() {
         return Err(gateway_error(
             "clarify_pending",
@@ -1938,6 +1944,21 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
                 retryable: Some(true),
             });
         }
+        if matches!(existing.status.as_str(), "unknown" | "interrupted")
+            && session.is_queue_paused()
+        {
+            // The previous retry reached the backend but never finished (or
+            // the daemon restarted before the response arrived). Replaying the
+            // same submission id cannot resolve the pause, so tell the client
+            // to issue a fresh retry (or discard) instead of returning a
+            // misleading paused success.
+            return Err(GatewayError {
+                code: "submission_incomplete".to_string(),
+                message: "上次重试提交尚未完成（上一回合处于恢复暂停状态）；请重新点击重试，或改用“丢弃未知回合”继续".to_string(),
+                details: None,
+                retryable: Some(true),
+            });
+        }
         log::info!(
             "WebUI 重复重发请求命中已有 admission: 会话={} admission={} 状态={}",
             session.id,
@@ -1956,22 +1977,39 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
     let target = session
         .recovery_retry_target(params.message_id.as_deref())
         .map_err(rewind_error)?;
+    session
+        .validate_recovery_retry(state.sessions.store(), &target)
+        .await
+        .map_err(rewind_error)?;
     let input = retry_input_from_row(state, &session, &target)
         .await
         .map_err(rewind_error)?;
-    let recovered = daemon::resolve_recovery_pause(state, &session)
-        .await
-        .map_err(internal_error)?;
     let archived = session
         .rewind_to_message(state.sessions.store(), &target)
         .await
         .map_err(internal_error)?;
+    let recovered = match daemon::resolve_recovery_pause(state, &session).await {
+        Ok(recovered) => recovered,
+        Err(error) => {
+            // Rewind already archived the rows; restore them before reporting
+            // so a failed resolution leaves the transcript and pause intact.
+            if let Err(restore_err) = session
+                .restore_rewind(state.sessions.store(), &archived)
+                .await
+            {
+                log::error!("解除恢复暂停失败后恢复撤回消息失败: {restore_err:#}");
+            }
+            publish_conversation_snapshot(state, &session).await;
+            publish_upsert(state, &session).await;
+            return Err(internal_error(error));
+        }
+    };
     log::info!(
         "WebUI 会话撤回并重发: 会话={} 原消息={} 归档消息数={} 恢复暂停={}",
         session.id,
         target.id,
         archived.len(),
-        recovered,
+        recovered.resolved,
     );
     publish_conversation_snapshot(state, &session).await;
     session.set_clarify_available(true);
@@ -1994,13 +2032,19 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
     {
         Ok(outcome) => outcome,
         Err(error) => {
-            // The resend never reached the queue: put the archived rows back so
-            // a failed retry leaves the transcript exactly as it was.
+            // The resend never reached the queue: put the archived rows and the
+            // recovery pause/unknown admission back so a failed retry leaves
+            // the transcript and session state exactly as they were.
             if let Err(restore_err) = session
                 .restore_rewind(state.sessions.store(), &archived)
                 .await
             {
                 log::error!("重发提交失败后恢复撤回消息失败: {restore_err:#}");
+            }
+            if let Err(rollback_err) =
+                daemon::rollback_recovery_pause(state, &session, &recovered).await
+            {
+                log::error!("重发提交失败后回滚恢复暂停失败: {rollback_err:#}");
             }
             publish_conversation_snapshot(state, &session).await;
             publish_upsert(state, &session).await;

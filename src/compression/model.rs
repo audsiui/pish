@@ -96,6 +96,8 @@ pub(crate) struct CompressionOutcome {
     pub attempts: u32,
     pub usage: TokenUsage,
     pub estimated_cost_usd: f64,
+    /// Model used for the summary call; empty when no call was made.
+    pub billing_model: String,
     /// A cancelled summary must never count as a provider failure.
     pub cancelled: bool,
     /// The automatic pass hit its deadline before committing anything. The turn
@@ -114,6 +116,7 @@ impl CompressionOutcome {
             attempts: 0,
             usage: TokenUsage::default(),
             estimated_cost_usd: 0.0,
+            billing_model: String::new(),
             cancelled: false,
             timed_out: false,
             restated_user: false,

@@ -13,8 +13,26 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn add_usage(&self, store: &Store, usage: &TokenUsage, cost: f64) -> Result<()> {
-        self.add_usage_with_admission(store, usage, cost, None)
+        let model = self.model();
+        self.add_usage_attributed(store, usage, cost, &model, true)
+            .await
+    }
+
+    /// Accrue usage onto the session while recording the model actually billed
+    /// and whether its price was known at booking time. These snapshots keep
+    /// historical attribution and pricing facts stable after model or pricing
+    /// changes.
+    pub async fn add_usage_attributed(
+        &self,
+        store: &Store,
+        usage: &TokenUsage,
+        cost: f64,
+        model: &str,
+        priced: bool,
+    ) -> Result<()> {
+        self.add_usage_with_admission(store, usage, cost, None, model, priced)
             .await
     }
 
@@ -24,9 +42,11 @@ impl Session {
         usage: &TokenUsage,
         cost: f64,
         admission_id: Option<&str>,
+        model: &str,
+        priced: bool,
     ) -> Result<()> {
         store
-            .add_usage_with_admission(&self.id, usage, cost, admission_id)
+            .add_usage_with_admission(&self.id, usage, cost, admission_id, model, priced)
             .await?;
         let mut info = self.info.lock().expect("lock poisoned");
         info.prompt_tokens = info.prompt_tokens.saturating_add(usage.prompt_tokens);

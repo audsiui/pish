@@ -24,10 +24,23 @@ import {
   SaveOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
-import type { GatewayBackend } from './gatewayBackend';
+import { AuthRequiredError, type GatewayBackend } from './gatewayBackend';
 import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
 import { UiEmptyState, UiSettingsSkeleton } from './UiState';
 import { useUnsavedChangesGuard } from './unsavedGuard';
+import {
+  RESTART_TIMEOUT_MESSAGE,
+  WEBUI_RESTART_MANUAL_MESSAGE,
+  hasWebuiRestartKeys,
+  nextPendingWebuiRestart,
+  reconnectProgressDescription,
+  reconnectResult,
+  restartBannerDescription,
+  restartBusyMessage,
+  restartConfirmContent,
+  snapshotChangedWebuiRestartKeys,
+  type RestartAction,
+} from './settingsRestart';
 import { describeError } from './utils/errors';
 import type {
   SettingsField,
@@ -166,14 +179,18 @@ function pricingPayload(entries: SettingsPricingEntry[]): {
 function PricingEditor({
   entries,
   onChange,
+  disabled = false,
 }: {
   entries: SettingsPricingEntry[];
   onChange: (entries: SettingsPricingEntry[]) => void;
+  disabled?: boolean;
 }) {
   const updateEntry = (index: number, patch: Partial<SettingsPricingEntry>) => {
+    if (disabled) return;
     onChange(entries.map((entry, current) => (current === index ? { ...entry, ...patch } : entry)));
   };
   const removeEntry = (index: number) => {
+    if (disabled) return;
     onChange(entries.filter((_, current) => current !== index));
   };
   return (
@@ -191,6 +208,7 @@ function PricingEditor({
               type="link"
               size="small"
               danger
+              disabled={disabled}
               style={{ padding: 0 }}
               onClick={() => removeEntry(index)}
             >
@@ -204,6 +222,7 @@ function PricingEditor({
             <Input
               value={entry.model}
               aria-label="模型名"
+              disabled={disabled}
               onChange={(event) => updateEntry(index, { model: event.target.value })}
             />
           </Flex>
@@ -214,6 +233,7 @@ function PricingEditor({
               </Typography.Text>
               <Input
                 value={entry.inputPerMillion}
+                disabled={disabled}
                 onChange={(event) => updateEntry(index, { inputPerMillion: event.target.value })}
               />
             </label>
@@ -223,6 +243,7 @@ function PricingEditor({
               </Typography.Text>
               <Input
                 value={entry.outputPerMillion}
+                disabled={disabled}
                 onChange={(event) => updateEntry(index, { outputPerMillion: event.target.value })}
               />
             </label>
@@ -232,6 +253,7 @@ function PricingEditor({
               </Typography.Text>
               <Input
                 value={entry.cachedInputPerMillion}
+                disabled={disabled}
                 onChange={(event) =>
                   updateEntry(index, { cachedInputPerMillion: event.target.value })
                 }
@@ -243,6 +265,7 @@ function PricingEditor({
       <Flex>
         <Button
           size="small"
+          disabled={disabled}
           onClick={() =>
             onChange([
               ...entries,
@@ -286,13 +309,16 @@ export function SettingsConfigView({
   const [saving, setSaving] = useState(false);
   const [pruning, setPruning] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [restartAction, setRestartAction] = useState<'restart' | 'reconnect' | null>(null);
+  const [restartAction, setRestartAction] = useState<RestartAction>(null);
+  const [pendingWebuiRestart, setPendingWebuiRestart] = useState(false);
   const [externalStale, setExternalStale] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const disposedRef = useRef(false);
+  const settingsRef = useRef<SettingsSnapshot | null>(null);
   const lastSyncVersionRef = useRef(syncVersion ?? 0);
+  const restartLocked = restartAction !== null;
 
   const fetchModels = async (refresh = false, useDraftProvider = true) => {
     const apiBase = useDraftProvider ? draft.api_base?.trim() : undefined;
@@ -320,10 +346,12 @@ export function SettingsConfigView({
     await fetchModels(refresh, useDraftProvider);
   };
 
-  const fetchSettings = async (): Promise<boolean> => {
+  const fetchSettings = async (): Promise<SettingsSnapshot | null> => {
     try {
       const next = await backend.getSettings();
-      if (disposedRef.current) return false;
+      if (disposedRef.current) return null;
+      const previous = settingsRef.current;
+      settingsRef.current = next;
       setSettings(next);
       setSettingsError(null);
       setSaveError(null);
@@ -332,24 +360,42 @@ export function SettingsConfigView({
       setClearSecrets([]);
       const pricingField = next.fields.find((field) => field.kind === 'pricing');
       setPricingDraft(pricingField ? pricingEntriesForSettings(next) : null);
-      return true;
+      setPendingWebuiRestart((pending) => {
+        if (!next.restartRequired) return false;
+        return pending || snapshotChangedWebuiRestartKeys(previous, next);
+      });
+      return next;
     } catch (error) {
+      if (error instanceof AuthRequiredError) throw error;
       if (!disposedRef.current) setSettingsError(describeError(error));
-      return false;
+      return null;
     } finally {
       if (!disposedRef.current) setSettingsLoading(false);
     }
   };
 
   const loadSettings = async () => {
+    if (restartAction !== null) return;
     setSettingsLoading(true);
-    await fetchSettings();
+    try {
+      await fetchSettings();
+    } catch (error) {
+      if (!(error instanceof AuthRequiredError) && !disposedRef.current) {
+        setSettingsError(describeError(error));
+      }
+    }
   };
 
   useEffect(() => {
     disposedRef.current = false;
     void (async () => {
-      await Promise.all([fetchSettings(), fetchModels()]);
+      try {
+        await Promise.all([fetchSettings(), fetchModels()]);
+      } catch (error) {
+        if (!(error instanceof AuthRequiredError) && !disposedRef.current) {
+          setSettingsError(describeError(error));
+        }
+      }
     })();
     return () => {
       disposedRef.current = true;
@@ -359,6 +405,7 @@ export function SettingsConfigView({
   }, [backend]);
 
   const setFieldValue = (field: SettingsField, value: string) => {
+    if (restartAction !== null) return;
     if (field.secret) {
       setClearSecrets((prev) => prev.filter((key) => key !== field.key));
       setDraft((prev) => {
@@ -378,7 +425,7 @@ export function SettingsConfigView({
   };
 
   const resetToDefault = (field: SettingsField) => {
-    if (field.defaultValue == null) return;
+    if (restartAction !== null || field.defaultValue == null) return;
     setDraft((prev) => {
       const next = { ...prev };
       if (field.defaultValue === field.value) delete next[field.key];
@@ -400,6 +447,7 @@ export function SettingsConfigView({
     if (syncVersion === undefined) return;
     if (lastSyncVersionRef.current === syncVersion) return;
     lastSyncVersionRef.current = syncVersion;
+    if (restartAction !== null) return;
     const dirty =
       Object.keys(draft).length + clearSecrets.length + (pricingDirty ? 1 : 0) > 0;
     if (!dirty) {
@@ -519,6 +567,7 @@ export function SettingsConfigView({
   };
 
   const requestReloadAll = () => {
+    if (restartAction !== null) return;
     if (pendingCount > 0) {
       modal.confirm({
         title: '重新读取配置？',
@@ -528,6 +577,7 @@ export function SettingsConfigView({
         centered: true,
         zIndex: 1200,
         onOk: () => {
+          if (restartAction !== null) return;
           void loadSettings();
           void loadModels(true);
         },
@@ -539,7 +589,7 @@ export function SettingsConfigView({
   };
 
   const handleSave = async () => {
-    if (!settings || saving || pendingCount === 0) return;
+    if (!settings || saving || pendingCount === 0 || restartAction !== null) return;
     const changes: Record<string, unknown> = {};
     const errors: string[] = [];
     const fieldByKey = new Map(settings.fields.map((field) => [field.key, field]));
@@ -571,17 +621,29 @@ export function SettingsConfigView({
     setSaving(true);
     setSaveError(null);
     const providerChanged = 'api_base' in changes || 'api_key' in changes;
+    const webuiChanged = hasWebuiRestartKeys(changes);
     try {
       const next = await backend.updateSettings(changes);
       if (disposedRef.current) return;
+      settingsRef.current = next;
       setSettings(next);
       setExternalStale(false);
       setDraft({});
       setClearSecrets([]);
       const nextPricing = next.fields.find((field) => field.kind === 'pricing');
       setPricingDraft(nextPricing ? pricingEntriesForSettings(next) : null);
+      const webuiPending = nextPendingWebuiRestart(
+        pendingWebuiRestart,
+        next.restartRequired,
+        changes,
+      );
+      setPendingWebuiRestart(webuiPending);
       if (next.restartRequired) {
-        message.success('配置已保存；需重启 daemon 后生效');
+        message.success(
+          webuiChanged && webuiPending
+            ? '配置已保存；需重启 daemon 后生效（WebUI 配置变更，重启后需按新地址/新 token 重新登录）'
+            : '配置已保存；需重启 daemon 后生效',
+        );
       } else {
         message.success('配置已保存');
       }
@@ -606,28 +668,40 @@ export function SettingsConfigView({
         const refreshed = await fetchSettings();
         if (disposedRef.current) return;
         if (!refreshed) continue;
+        const result = reconnectResult(refreshed);
         setRestartAction(null);
-        message.success('daemon 已重新连接，配置已生效');
+        if (result.kind === 'pending') {
+          message.warning(result.message);
+          return;
+        }
+        setPendingWebuiRestart(false);
+        message.success(result.message);
         void loadModels(true);
         return;
-      } catch {
+      } catch (error) {
+        if (disposedRef.current) return;
+        if (error instanceof AuthRequiredError) {
+          setRestartAction(null);
+          message.warning('登录状态已失效，请重新登录');
+          return;
+        }
         // daemon still restarting; keep polling until it answers again
       }
     }
     if (disposedRef.current) return;
     setRestartAction(null);
-    message.error('等待 daemon 重启超时，请稍后手动刷新');
+    message.error(RESTART_TIMEOUT_MESSAGE);
   };
 
   const handleQuickRestart = () => {
     if (restartAction) return;
+    const webuiPending = pendingWebuiRestart;
     modal.confirm({
       title: '立即重启 daemon？',
-      content:
-        (pendingCount > 0
-          ? `当前还有 ${pendingCount} 项修改未保存；重启后页面会重新读取已保存的配置，未保存的修改将丢弃。`
-          : '') +
-        '重启会短暂断开 WebUI，页面会自动等待重连，登录状态保持不变。仅在空闲时可重启；如果有运行中的回合，会提示你稍后再试，不会强制打断。',
+      content: restartConfirmContent({
+        unsavedCount: pendingCount,
+        webuiRestartPending: webuiPending,
+      }),
       okText: '立即重启',
       cancelText: '稍后',
       centered: true,
@@ -639,11 +713,16 @@ export function SettingsConfigView({
           const result = await backend.restartRuntime(false);
           if (disposedRef.current) return;
           if (!result.started) {
-            message.warning(result.message || '当前无法重启 daemon，请稍后再试');
+            message.warning(restartBusyMessage(result.message));
             return;
           }
           started = true;
           message.info(result.message || '正在重启 daemon…');
+          if (webuiPending) {
+            setRestartAction('manual');
+            message.warning(WEBUI_RESTART_MANUAL_MESSAGE);
+            return;
+          }
           void waitForRestartReconnect();
         } catch (error) {
           message.error(`重启失败：${describeError(error)}`);
@@ -655,6 +734,7 @@ export function SettingsConfigView({
   };
 
   const handleResetDraft = () => {
+    if (restartAction !== null) return;
     setDraft({});
     setClearSecrets([]);
     const pricing = settings?.fields.find((field) => field.kind === 'pricing');
@@ -667,7 +747,7 @@ export function SettingsConfigView({
   };
 
   const handlePruneUnused = () => {
-    if (!settings || pruning) return;
+    if (!settings || pruning || restartAction !== null) return;
     const keys = settings.unusedKeys;
     if (keys.length === 0) return;
     modal.confirm({
@@ -691,11 +771,14 @@ export function SettingsConfigView({
       okButtonProps: { danger: true },
       centered: true,
       onOk: async () => {
+        if (restartAction !== null) return;
         setPruning(true);
         try {
           const next = await backend.pruneSettings();
           if (disposedRef.current) return;
+          settingsRef.current = next;
           setSettings(next);
+          setPendingWebuiRestart((pending) => (next.restartRequired ? pending : false));
           message.success('已清空无用配置项');
         } catch (error) {
           message.error(`清空失败：${describeError(error)}`);
@@ -739,6 +822,7 @@ export function SettingsConfigView({
             options={options}
             placeholder={placeholder}
             allowClear={field.nullable}
+            disabled={restartLocked}
             showSearch
             optionFilterProp="value"
             style={{ flex: 1, minWidth: 0 }}
@@ -749,6 +833,7 @@ export function SettingsConfigView({
             <Button
               icon={<ReloadOutlined />}
               loading={modelsLoading}
+              disabled={restartLocked}
               aria-label="从提供商 /models 刷新模型列表"
               onClick={() => void loadModels(true)}
             />
@@ -787,6 +872,7 @@ export function SettingsConfigView({
           <Switch
             checked={current === 'true'}
             aria-label={field.label}
+            disabled={restartLocked}
             onChange={(checked) => setFieldValue(field, checked ? 'true' : 'false')}
           />
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -801,6 +887,7 @@ export function SettingsConfigView({
         <Select
           value={current}
           aria-label={field.label}
+          disabled={restartLocked}
           style={{ width: '100%', maxWidth: 280 }}
           options={(field.options ?? []).map((option) => ({ value: option, label: option }))}
           onChange={(next) => setFieldValue(field, next)}
@@ -815,6 +902,7 @@ export function SettingsConfigView({
           <Input.Password
             value={pendingClear ? '' : value}
             aria-label={field.label}
+            disabled={restartLocked}
             placeholder={
               pendingClear
                 ? '保存后将清空'
@@ -833,8 +921,10 @@ export function SettingsConfigView({
                   type="link"
                   size="small"
                   danger
+                  disabled={restartLocked}
                   style={{ padding: 0 }}
                   onClick={() => {
+                    if (restartAction !== null) return;
                     setDraft((prev) => {
                       const next = { ...prev };
                       delete next[field.key];
@@ -852,8 +942,12 @@ export function SettingsConfigView({
                 <Button
                   type="link"
                   size="small"
+                  disabled={restartLocked}
                   style={{ padding: 0 }}
-                  onClick={() => setClearSecrets((prev) => prev.filter((key) => key !== field.key))}
+                  onClick={() => {
+                    if (restartAction !== null) return;
+                    setClearSecrets((prev) => prev.filter((key) => key !== field.key));
+                  }}
                 >
                   取消清空
                 </Button>
@@ -873,6 +967,7 @@ export function SettingsConfigView({
         <Input
           value={current}
           aria-label={field.label}
+          disabled={restartLocked}
           inputMode={field.kind === 'int' || field.kind === 'float' ? 'decimal' : undefined}
           placeholder={field.kind === 'list' ? '用逗号分隔' : undefined}
           status={issue ? 'error' : undefined}
@@ -914,11 +1009,7 @@ export function SettingsConfigView({
           type="warning"
           showIcon
           title="配置已修改，重启 daemon 后生效"
-          description={
-            restartAction === 'reconnect'
-              ? '正在重启 daemon，页面会自动等待重连，登录状态保持不变。'
-              : '重启会短暂断开 WebUI，页面会自动等待重连，登录状态保持不变；有运行中的回合时不会强制重启。'
-          }
+          description={restartBannerDescription(restartAction, pendingWebuiRestart)}
           action={
             <Space size={8} wrap>
               <Button
@@ -930,7 +1021,11 @@ export function SettingsConfigView({
                 disabled={restartAction !== null}
                 onClick={handleQuickRestart}
               >
-                {restartAction === 'reconnect' ? '正在重启…' : '立即重启'}
+                {restartAction === 'reconnect'
+                  ? '正在重启…'
+                  : restartAction !== null
+                    ? '重启中…'
+                    : '立即重启'}
               </Button>
               <Button size="small" disabled={restartAction !== null} onClick={onOpenRuntime}>
                 前往运行与维护
@@ -946,7 +1041,16 @@ export function SettingsConfigView({
           showIcon
           icon={<Spin size="small" />}
           title="daemon 正在重启，等待重新连接…"
-          description="连接恢复后会自动刷新设置并解除重启提示，超时未恢复时请手动刷新页面。"
+          description={reconnectProgressDescription(pendingWebuiRestart)}
+        />
+      )}
+
+      {restartAction === 'manual' && (
+        <Alert
+          type="warning"
+          showIcon
+          title="WebUI 配置变更即将生效"
+          description={WEBUI_RESTART_MANUAL_MESSAGE}
         />
       )}
 
@@ -959,7 +1063,9 @@ export function SettingsConfigView({
           action={
             <Button
               size="small"
+              disabled={restartLocked}
               onClick={() => {
+                if (restartAction !== null) return;
                 setExternalStale(false);
                 void loadSettings();
               }}
@@ -990,7 +1096,13 @@ export function SettingsConfigView({
             </Flex>
           }
           action={
-            <Button size="small" danger loading={pruning} onClick={handlePruneUnused}>
+            <Button
+              size="small"
+              danger
+              loading={pruning}
+              disabled={restartLocked}
+              onClick={handlePruneUnused}
+            >
               清空无用配置项
             </Button>
           }
@@ -1007,6 +1119,7 @@ export function SettingsConfigView({
             <Button
               icon={<ReloadOutlined />}
               loading={settingsLoading}
+              disabled={restartLocked}
               onClick={() => void loadSettings()}
             >
               重试
@@ -1024,7 +1137,11 @@ export function SettingsConfigView({
               title="重新读取配置失败"
               description={settingsError}
               action={
-                <Button size="small" onClick={() => void loadSettings()}>
+                <Button
+                  size="small"
+                  disabled={restartLocked}
+                  onClick={() => void loadSettings()}
+                >
                   重试
                 </Button>
               }
@@ -1049,13 +1166,14 @@ export function SettingsConfigView({
                   <Button
                     icon={<ReloadOutlined />}
                     loading={settingsLoading || modelsLoading}
+                    disabled={restartLocked}
                     aria-label="刷新全部"
                     onClick={requestReloadAll}
                   />
                 </Tooltip>
                 <Button
                   icon={<RollbackOutlined />}
-                  disabled={pendingCount === 0 || saving}
+                  disabled={pendingCount === 0 || saving || restartLocked}
                   onClick={handleResetDraft}
                 >
                   放弃更改
@@ -1064,7 +1182,7 @@ export function SettingsConfigView({
                   type="primary"
                   icon={<SaveOutlined />}
                   loading={saving}
-                  disabled={pendingCount === 0}
+                  disabled={pendingCount === 0 || restartLocked}
                   onClick={() => void handleSave()}
                 >
                   保存配置
@@ -1142,7 +1260,11 @@ export function SettingsConfigView({
                   );
                 })}
               </div>
-              <div className="settings-sections" ref={sectionsRef}>
+              <div
+                className={`settings-sections${restartLocked ? ' is-locked' : ''}`}
+                ref={sectionsRef}
+                aria-busy={restartLocked || undefined}
+              >
                 {visibleGroups.map(({ group, fields }) => (
                   <section
                     key={group.id}
@@ -1255,6 +1377,7 @@ export function SettingsConfigView({
                                         type="link"
                                         size="small"
                                         className="settings-reset-btn"
+                                        disabled={restartLocked}
                                         onClick={() => resetToDefault(field)}
                                       >
                                         恢复默认
@@ -1277,7 +1400,11 @@ export function SettingsConfigView({
                                 <Flex vertical gap={8}>
                                   <PricingEditor
                                     entries={pricingDraft}
-                                    onChange={setPricingDraft}
+                                    disabled={restartLocked}
+                                    onChange={(entries) => {
+                                      if (restartAction !== null) return;
+                                      setPricingDraft(entries);
+                                    }}
                                   />
                                   {pricingDirty && pricingIssue && (
                                     <Typography.Text type="danger" style={{ fontSize: 12 }}>

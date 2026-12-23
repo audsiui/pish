@@ -28,8 +28,9 @@ pub struct UsageInfo {
 }
 
 /// Aggregate token and estimated-cost ledger for one bucket. Token breakdowns
-/// follow the stored `sessions` columns; `estimated_cost_usd` stays the stored
-/// estimate and is zero for models without configured pricing.
+/// follow the append-only usage ledger; `estimated_cost_usd` is the historical
+/// estimate computed at booking time with the pricing configured then. Later
+/// pricing edits never rewrite this value and it is always reported as stored.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageTotalsInfo {
@@ -53,19 +54,28 @@ pub struct UsageBreakdownInfo {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeUsageSummary {
     pub totals: UsageTotalsInfo,
-    /// Usage split by `sessions.kind`. Background review calls accrue onto
-    /// their owning session, so they are included in that kind rather than
-    /// reported as a separate source.
+    /// Usage split by the session kind snapshotted with each ledger entry.
+    /// Background review and compression calls accrue onto their owning
+    /// session, so they are included in that kind rather than reported as a
+    /// separate source.
     pub by_source: Vec<UsageBreakdownInfo>,
-    /// Usage split by the model stored on each session.
+    /// Usage split by the model billed with each ledger entry (snapshotted at
+    /// booking time). Switching a session's model later does not reattribute
+    /// earlier usage. Sorted by total tokens descending, then model name.
     pub by_model: Vec<UsageBreakdownInfo>,
-    /// True when at least one model has pricing configured.
+    /// True when at least one model currently has pricing configured. This
+    /// only affects usage booked from now on, not historical estimates.
     pub pricing_configured: bool,
     /// True when the daemon's current default model has configured pricing.
     pub current_model_priced: bool,
-    /// Models with recorded usage that have no entry in `pricing`, sorted by
-    /// name. Their estimated cost is zero because no price is known.
+    /// Models whose recorded historical usage includes tokens booked while no
+    /// price was configured, sorted by name. Their estimated cost was recorded
+    /// as zero and adding pricing later does not reprice it.
     pub unpriced_models: Vec<String>,
+    /// Models with recorded usage that have no price entry in the current
+    /// `pricing` configuration, sorted by name. New usage on them is estimated
+    /// at zero; historical stored cost is unaffected.
+    pub currently_unpriced_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1687,7 +1697,9 @@ pub struct RuntimeStatus {
     pub sessions: i64,
     pub usage: UsageInfo,
     /// Global usage ledger with per-source and per-model breakdowns plus
-    /// pricing coverage metadata.
+    /// pricing coverage metadata. Totals persist across session deletion and
+    /// cron retention pruning. Missing for older daemon payloads.
+    #[serde(default)]
     pub usage_summary: RuntimeUsageSummary,
     pub update: UpdateStatusInfo,
     pub service: ServiceStatusInfo,

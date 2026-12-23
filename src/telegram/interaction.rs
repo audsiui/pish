@@ -115,11 +115,18 @@ pub async fn switch_session(state: &AppState, route: &str, target: Arc<Session>)
     state.sessions.set_route(route, &target.id).await?;
     let info = target.info();
     let mut message = format!("已恢复会话: {}", info.id);
-    if let Some(when) = info.interrupted_at.as_deref() {
+    if target.is_queue_paused() {
+        let when = info
+            .interrupted_at
+            .as_deref()
+            .map(|when| format!("在 {when} "))
+            .unwrap_or_default();
         message.push_str(&format!(
-            "\n提示: 上一回合在 {when} 因程序重启或中断没有正常结束，结果可能不完整。发送 /retry 可重试上一轮，发送 /discard 可丢弃未知回合继续，/status 查看当前状态。"
+            "\n提示: 上一回合{when}因程序重启或中断没有正常结束，结果可能不完整。发送 /retry 可重试上一轮（已有排队消息或待生效插话时先用 /queue clear 并取消插话），发送 /discard 可丢弃未知回合继续，/status 查看当前状态。"
         ));
-        if let Err(err) = target.clear_interrupted(state.sessions.store()).await {
+        if info.interrupted_at.is_some()
+            && let Err(err) = target.clear_interrupted(state.sessions.store()).await
+        {
             log::warn!("清理 interrupted_at 失败: {err:#}");
         }
     }

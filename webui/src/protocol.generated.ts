@@ -972,7 +972,7 @@ export interface RuntimeStatus {
   telegramState: string;
   update: UpdateStatusInfo;
   usage: UsageInfo;
-  usageSummary: RuntimeUsageSummary;
+  usageSummary?: RuntimeUsageSummary;
   version: string;
   workspace: string;
 }
@@ -991,17 +991,21 @@ export interface UpdateStatusInfo {
 }
 /**
  * Global usage ledger with per-source and per-model breakdowns plus
- * pricing coverage metadata.
+ * pricing coverage metadata. Totals persist across session deletion and
+ * cron retention pruning. Missing for older daemon payloads.
  */
 export interface RuntimeUsageSummary {
   /**
-   * Usage split by the model stored on each session.
+   * Usage split by the model billed with each ledger entry (snapshotted at
+   * booking time). Switching a session's model later does not reattribute
+   * earlier usage. Sorted by total tokens descending, then model name.
    */
   byModel: UsageBreakdownInfo[];
   /**
-   * Usage split by `sessions.kind`. Background review calls accrue onto
-   * their owning session, so they are included in that kind rather than
-   * reported as a separate source.
+   * Usage split by the session kind snapshotted with each ledger entry.
+   * Background review and compression calls accrue onto their owning
+   * session, so they are included in that kind rather than reported as a
+   * separate source.
    */
   bySource: UsageBreakdownInfo[];
   /**
@@ -1009,13 +1013,21 @@ export interface RuntimeUsageSummary {
    */
   currentModelPriced: boolean;
   /**
-   * True when at least one model has pricing configured.
+   * Models with recorded usage that have no price entry in the current
+   * `pricing` configuration, sorted by name. New usage on them is estimated
+   * at zero; historical stored cost is unaffected.
+   */
+  currentlyUnpricedModels: string[];
+  /**
+   * True when at least one model currently has pricing configured. This
+   * only affects usage booked from now on, not historical estimates.
    */
   pricingConfigured: boolean;
   totals: UsageTotalsInfo;
   /**
-   * Models with recorded usage that have no entry in `pricing`, sorted by
-   * name. Their estimated cost is zero because no price is known.
+   * Models whose recorded historical usage includes tokens booked while no
+   * price was configured, sorted by name. Their estimated cost was recorded
+   * as zero and adding pricing later does not reprice it.
    */
   unpricedModels: string[];
 }
@@ -1028,8 +1040,9 @@ export interface UsageBreakdownInfo {
 }
 /**
  * Aggregate token and estimated-cost ledger for one bucket. Token breakdowns
- * follow the stored `sessions` columns; `estimated_cost_usd` stays the stored
- * estimate and is zero for models without configured pricing.
+ * follow the append-only usage ledger; `estimated_cost_usd` is the historical
+ * estimate computed at booking time with the pricing configured then. Later
+ * pricing edits never rewrite this value and it is always reported as stored.
  */
 export interface UsageTotalsInfo {
   cachedTokens: number;

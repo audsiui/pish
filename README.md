@@ -55,7 +55,7 @@ pish logs -f               # 跟随日志
 pish update                # 更新 pish（aic 用 aic update）
 ```
 
-日常对话、会话管理和定时任务都在 Telegram 或 WebUI 里完成；CLI 只做安装、服务、排障和升级。`pish setup` 结束时会打印下一步指引：WebUI 访问地址与登录 token 来源、Telegram `/id` 绑定方式；若 Telegram 和 WebUI 都未启用会明确警告。
+日常对话、会话管理和定时任务都在 Telegram 或 WebUI 里完成；CLI 只做安装、服务、排障和升级。`pish setup` 结束时会按实际生效配置（`PISH_WEBUI_*` / `PISH_TELEGRAM_*` 环境变量优先）打印下一步指引：WebUI 访问地址与登录 token 来源、Telegram `/id` 绑定方式；若 Telegram 和 WebUI 都未启用，或 Telegram 只有 token 而缺少 `allowed_user_id`（尚未完成绑定），会明确警告暂时没有可用的对话入口。
 
 ## 配置
 
@@ -79,6 +79,9 @@ pish restart
 
 默认监听 `127.0.0.1:8787`，也可配置 `webui.host`、`webui.port`。登录 token 来自 `webui.token`、
 环境变量 `PISH_WEBUI_TOKEN`，或首次启动时生成的 `$PISH_HOME/webui.token` 文件。
+
+设置页保存后可在重启提示条点击“立即重启”：未修改 WebUI 自身配置时页面会自动等待重连；若修改了
+`webui.enabled` / `webui.host` / `webui.port` / `webui.token`，重启后需手动打开新地址并使用新 token 重新登录（页面不会自动重连）。
 
 ## 从源码构建
 

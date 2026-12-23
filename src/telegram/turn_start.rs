@@ -42,6 +42,9 @@ pub(crate) async fn start_turn(
     let cancel = CancellationToken::new();
     // `state` moves into the submit below; the reaction flag is needed after it.
     let reactions = state.config.telegram.reactions;
+    // Serialize with /retry and /discard for this session so a new message
+    // cannot race the recovery rewind/submit.
+    let _lock = state.sessions.lock_session_ops(&session_id).await;
     match daemon::submit_turn(
         state,
         session,

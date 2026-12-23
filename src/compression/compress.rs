@@ -525,6 +525,7 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
         attempts: attempt.saturating_add(1),
         usage: summary_usage,
         estimated_cost_usd: cost,
+        billing_model: model,
         cancelled: false,
         timed_out: false,
         restated_user: plan.restate_user.is_some(),
