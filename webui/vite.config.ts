@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -6,11 +7,33 @@ import { defineConfig, type Plugin } from 'vite'
 
 const backend = process.env.PISH_WEBUI_URL ?? 'http://127.0.0.1:8787'
 
+const PDFJS_DIRS = ['cmaps', 'standard_fonts', 'wasm', 'iccs']
+const pdfjsRoot = (() => {
+  const require = createRequire(import.meta.url)
+  return dirname(require.resolve('pdfjs-dist/package.json'))
+})()
+
+/**
+ * Content-version the PDF.js static assets so the Rust server can cache both
+ * `assets/*` and `pdfjs/<version>/*` as immutable without serving stale cmaps
+ * or fonts after a dependency upgrade.
+ */
+function pdfjsAssetVersion(): string {
+  const hash = createHash('sha256')
+  for (const dir of PDFJS_DIRS) {
+    for (const name of readdirSync(join(pdfjsRoot, dir)).sort()) {
+      hash.update(dir).update('/').update(name).update('\0')
+      hash.update(readFileSync(join(pdfjsRoot, dir, name)))
+    }
+  }
+  return hash.digest('hex').slice(0, 10)
+}
+
+const PDFJS_VERSION = pdfjsAssetVersion()
+export const PDFJS_ASSET_BASE = `/pdfjs/${PDFJS_VERSION}`
+
 /** Serve/emit PDF.js cmaps, standard fonts and wasm assets from node_modules. */
 function pdfjsAssets(): Plugin {
-  const require = createRequire(import.meta.url)
-  const root = dirname(require.resolve('pdfjs-dist/package.json'))
-  const dirs = ['cmaps', 'standard_fonts', 'wasm', 'iccs']
   const contentTypes: Record<string, string> = {
     '.wasm': 'application/wasm',
     '.js': 'text/javascript',
@@ -29,12 +52,15 @@ function pdfjsAssets(): Plugin {
         let rel: string
         try {
           rel = decodeURIComponent(url.slice('/pdfjs/'.length))
+          if (rel.startsWith(`${PDFJS_VERSION}/`)) {
+            rel = rel.slice(PDFJS_VERSION.length + 1)
+          }
         } catch {
           return next()
         }
         if (rel.includes('..') || rel.includes('\\')) return next()
         try {
-          const data = readFileSync(join(root, rel))
+          const data = readFileSync(join(pdfjsRoot, rel))
           res.setHeader('Content-Type', contentType(rel))
           res.end(data)
         } catch {
@@ -43,13 +69,13 @@ function pdfjsAssets(): Plugin {
       })
     },
     generateBundle() {
-      for (const dir of dirs) {
-        for (const name of readdirSync(join(root, dir))) {
+      for (const dir of PDFJS_DIRS) {
+        for (const name of readdirSync(join(pdfjsRoot, dir))) {
           const rel = `${dir}/${name}`
           this.emitFile({
             type: 'asset',
-            fileName: `pdfjs/${rel}`,
-            source: readFileSync(join(root, rel)),
+            fileName: `pdfjs/${PDFJS_VERSION}/${rel}`,
+            source: readFileSync(join(pdfjsRoot, rel)),
           })
         }
       }
@@ -60,8 +86,14 @@ function pdfjsAssets(): Plugin {
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), pdfjsAssets()],
+  define: {
+    __PDFJS_ASSET_BASE__: JSON.stringify(PDFJS_ASSET_BASE),
+  },
   build: {
-    chunkSizeWarningLimit: 1500,
+    target: 'es2020',
+    // The remaining large static vendor chunk is Ant Design; the real size
+    // gate is `pnpm check:bundle` (gzip budgets) in CI.
+    chunkSizeWarningLimit: 900,
     rolldownOptions: {
       output: {
         codeSplitting: {
@@ -73,9 +105,22 @@ export default defineConfig({
               priority: 60,
             },
             {
-              name: 'preview-docs',
-              test: /[\\/]node_modules[\\/](docx-preview|xlsx|jszip)[\\/]/,
-              priority: 56,
+              name: 'preview-xlsx',
+              test: /[\\/]node_modules[\\/]xlsx[\\/]/,
+              priority: 58,
+            },
+            {
+              name: 'preview-docx',
+              test: /[\\/]node_modules[\\/]docx-preview[\\/]/,
+              priority: 57,
+            },
+            {
+              // JSZip is shared by the document previewers (word/excel), so it
+              // gets its own chunk instead of being duplicated or tying the two
+              // previewers to one another.
+              name: 'preview-zip',
+              test: /[\\/]node_modules[\\/](jszip|pako|lie|immediate|setimmediate|readable-stream)[\\/]/,
+              priority: 55,
             },
             {
               name: 'preview-json',

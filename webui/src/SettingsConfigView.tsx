@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   App as AntdApp,
@@ -7,10 +7,8 @@ import {
   Flex,
   Input,
   Segmented,
-  Select,
   Space,
   Spin,
-  Switch,
   Tag,
   Tooltip,
   Typography,
@@ -25,8 +23,31 @@ import {
   SearchOutlined,
 } from '@ant-design/icons';
 import { AuthRequiredError, type GatewayBackend } from './gatewayBackend';
-import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
-import { UiEmptyState, UiSettingsSkeleton } from './UiState';
+import { FADE_IN_TRANSITION } from './motionUi';
+import { MotionFlex } from './motionPrimitives';
+import { UiEmptyState, UiSettingsSkeleton } from './UiPrimitives';
+import { PricingEditor } from './PricingEditor';
+import { SettingsFieldControl } from './SettingsFieldControl';
+import { useModels } from './hooks/useModels';
+import { useResource } from './hooks/useResource';
+import {
+  getRestartState,
+  isRestartInProgress,
+  setWebuiPending,
+  trySetRestartAction,
+  useRestartState,
+} from './restartStore';
+import { subscribeSettingsChanged } from './settingsEvents';
+import {
+  canonicalPricing,
+  convertScalar,
+  findPricingField,
+  isAdvancedField,
+  isPricingKey,
+  pricingEntriesForSettings,
+  pricingPayload,
+  settingsFieldId,
+} from './settingsConfigModel';
 import { useUnsavedChangesGuard } from './unsavedGuard';
 import {
   RESTART_TIMEOUT_MESSAGE,
@@ -39,9 +60,10 @@ import {
   restartBusyMessage,
   restartConfirmContent,
   snapshotChangedWebuiRestartKeys,
-  type RestartAction,
 } from './settingsRestart';
-import { describeError } from './utils/errors';
+import { sleep } from './utils/async';
+import { describeError, prefixedError } from './utils/errors';
+import { UI_TEXT } from './messages';
 import type {
   SettingsField,
   SettingsGroup,
@@ -51,248 +73,12 @@ import type {
 
 type SettingsScope = 'basic' | 'advanced';
 
-function sleep(ms: number): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  window.setTimeout(resolve, ms);
-  return promise;
-}
-
-const BASIC_FIELD_KEYS = new Set([
-  'api_base',
-  'api_key',
-  'model',
-  'reasoning_effort',
-  'preset',
-  'workspace',
-  'context_window',
-  'max_output_tokens',
-  'webui.enabled',
-  'webui.host',
-  'webui.port',
-  'webui.token',
-  'telegram.bot_token',
-  'telegram.allowed_user_id',
-  'cron.timezone',
-]);
-
-function isAdvancedField(field: SettingsField): boolean {
-  return !BASIC_FIELD_KEYS.has(field.key);
-}
-
-function convertScalar(
-  field: SettingsField,
-  raw: string,
-): { value?: unknown; error?: string } {
-  if (field.kind === 'bool') return { value: raw === 'true' };
-  if (field.kind === 'int' || field.kind === 'float') {
-    const trimmed = raw.trim();
-    if (trimmed === '') {
-      return field.nullable
-        ? { value: null }
-        : { error: `${field.label} 不能为空` };
-    }
-    const number = Number(trimmed);
-    if (!Number.isFinite(number)) return { error: `${field.label} 需要数字` };
-    if (field.kind === 'int' && !Number.isInteger(number)) {
-      return { error: `${field.label} 需要整数` };
-    }
-    if (field.kind === 'int' && number < 0) {
-      return { error: `${field.label} 需要非负整数` };
-    }
-    if (field.min != null && number < field.min) {
-      return { error: `${field.label} 不能小于 ${field.min}` };
-    }
-    if (field.max != null && number > field.max) {
-      return { error: `${field.label} 不能大于 ${field.max}` };
-    }
-    return { value: number };
-  }
-  if (field.kind === 'list') {
-    return {
-      value: raw
-        .split(',')
-        .map((item) => item.trim())
-        .filter(Boolean),
-    };
-  }
-  if (field.nullable && raw.trim() === '') return { value: null };
-  return { value: raw };
-}
-
-function pricingEntriesForSettings(settings: SettingsSnapshot): SettingsPricingEntry[] {
-  const pricingField = settings.fields.find((field) => field.kind === 'pricing');
-  const configured = pricingField?.entries ?? [];
-  const currentModel = settings.fields.find((field) => field.key === 'model')?.value.trim() ?? '';
-  if (!currentModel || configured.some((entry) => entry.model === currentModel)) {
-    return configured;
-  }
-  return [
-    {
-      model: currentModel,
-      inputPerMillion: '0',
-      outputPerMillion: '0',
-      cachedInputPerMillion: '0',
-    },
-    ...configured,
-  ];
-}
-
-function canonicalPricing(entries: SettingsPricingEntry[]): string {
-  const rows = entries
-    .map((entry) => [
-      entry.model.trim(),
-      entry.inputPerMillion.trim(),
-      entry.outputPerMillion.trim(),
-      entry.cachedInputPerMillion.trim(),
-    ])
-    .sort((left, right) => left[0].localeCompare(right[0]));
-  return JSON.stringify(rows);
-}
-
-function pricingPayload(entries: SettingsPricingEntry[]): {
-  value?: Record<string, Record<string, number>>;
-  error?: string;
-} {
-  const result: Record<string, Record<string, number>> = {};
-  for (const [index, entry] of entries.entries()) {
-    const model = entry.model.trim();
-    if (model === '') return { error: `第 ${index + 1} 行模型名不能为空` };
-    if (model in result) return { error: `模型名重复：${model}` };
-    const prices: Record<string, number> = {};
-    for (const [field, raw] of [
-      ['input_per_million', entry.inputPerMillion],
-      ['output_per_million', entry.outputPerMillion],
-      ['cached_input_per_million', entry.cachedInputPerMillion],
-    ] as const) {
-      const trimmed = raw.trim();
-      const number = trimmed === '' ? 0 : Number(trimmed);
-      if (!Number.isFinite(number) || number < 0) {
-        return { error: `${model} 的 ${field} 必须是非负数字` };
-      }
-      prices[field] = number;
-    }
-    result[model] = prices;
-  }
-  return { value: result };
-}
-
-function PricingEditor({
-  entries,
-  onChange,
-  disabled = false,
-}: {
-  entries: SettingsPricingEntry[];
-  onChange: (entries: SettingsPricingEntry[]) => void;
-  disabled?: boolean;
-}) {
-  const updateEntry = (index: number, patch: Partial<SettingsPricingEntry>) => {
-    if (disabled) return;
-    onChange(entries.map((entry, current) => (current === index ? { ...entry, ...patch } : entry)));
-  };
-  const removeEntry = (index: number) => {
-    if (disabled) return;
-    onChange(entries.filter((_, current) => current !== index));
-  };
-  return (
-    <Flex vertical gap={10}>
-      {entries.length === 0 && (
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          还没有计费配置，点击下方按钮添加模型价格。
-        </Typography.Text>
-      )}
-      {entries.map((entry, index) => (
-        <Flex key={`${entry.model}-${index}`} vertical gap={6} className="pricing-card">
-          <Flex align="center" justify="space-between" gap={8} wrap="wrap">
-            <Typography.Text strong>模型 {index + 1}</Typography.Text>
-            <Button
-              type="link"
-              size="small"
-              danger
-              disabled={disabled}
-              style={{ padding: 0 }}
-              onClick={() => removeEntry(index)}
-            >
-              删除
-            </Button>
-          </Flex>
-          <Flex vertical gap={4}>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              模型名
-            </Typography.Text>
-            <Input
-              value={entry.model}
-              aria-label="模型名"
-              disabled={disabled}
-              onChange={(event) => updateEntry(index, { model: event.target.value })}
-            />
-          </Flex>
-          <div className="pricing-inputs">
-            <label className="pricing-input">
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                输入价格 / 百万 token
-              </Typography.Text>
-              <Input
-                value={entry.inputPerMillion}
-                disabled={disabled}
-                onChange={(event) => updateEntry(index, { inputPerMillion: event.target.value })}
-              />
-            </label>
-            <label className="pricing-input">
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                输出价格 / 百万 token
-              </Typography.Text>
-              <Input
-                value={entry.outputPerMillion}
-                disabled={disabled}
-                onChange={(event) => updateEntry(index, { outputPerMillion: event.target.value })}
-              />
-            </label>
-            <label className="pricing-input">
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                缓存输入价格 / 百万 token
-              </Typography.Text>
-              <Input
-                value={entry.cachedInputPerMillion}
-                disabled={disabled}
-                onChange={(event) =>
-                  updateEntry(index, { cachedInputPerMillion: event.target.value })
-                }
-              />
-            </label>
-          </div>
-        </Flex>
-      ))}
-      <Flex>
-        <Button
-          size="small"
-          disabled={disabled}
-          onClick={() =>
-            onChange([
-              ...entries,
-              {
-                model: '',
-                inputPerMillion: '0',
-                outputPerMillion: '0',
-                cachedInputPerMillion: '0',
-              },
-            ])
-          }
-        >
-          添加模型价格
-        </Button>
-      </Flex>
-    </Flex>
-  );
-}
-
 export function SettingsConfigView({
   backend,
   onOpenRuntime,
-  syncVersion,
 }: {
   backend: GatewayBackend;
   onOpenRuntime: () => void;
-  syncVersion?: number;
 }) {
   const { message, modal } = AntdApp.useApp();
   const { token } = theme.useToken();
@@ -300,112 +86,92 @@ export function SettingsConfigView({
   const [scope, setScope] = useState<SettingsScope>('basic');
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const sectionsRef = useRef<HTMLDivElement | null>(null);
-  const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
-  const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [settingsLoading, setSettingsLoading] = useState(true);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [clearSecrets, setClearSecrets] = useState<string[]>([]);
   const [pricingDraft, setPricingDraft] = useState<SettingsPricingEntry[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [pruning, setPruning] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [restartAction, setRestartAction] = useState<RestartAction>(null);
-  const [pendingWebuiRestart, setPendingWebuiRestart] = useState(false);
+  const [saveError, setSaveError] = useState<{
+    kind: 'validation' | 'save';
+    message: string;
+  } | null>(null);
+  const [invalidField, setInvalidField] = useState<{
+    key: string;
+    message: string;
+  } | null>(null);
   const [externalStale, setExternalStale] = useState(false);
-  const [models, setModels] = useState<string[]>([]);
-  const [modelsLoading, setModelsLoading] = useState(true);
-  const [modelsError, setModelsError] = useState<string | null>(null);
-  const disposedRef = useRef(false);
-  const settingsRef = useRef<SettingsSnapshot | null>(null);
-  const lastSyncVersionRef = useRef(syncVersion ?? 0);
+  const restartState = useRestartState();
+  const restartAction = restartState.action;
+  const pendingWebuiRestart = restartState.webuiPending;
   const restartLocked = restartAction !== null;
+  const settingsRef = useRef<SettingsSnapshot | null>(null);
 
-  const fetchModels = async (refresh = false, useDraftProvider = true) => {
-    const apiBase = useDraftProvider ? draft.api_base?.trim() : undefined;
-    const apiKey = useDraftProvider ? draft.api_key?.trim() : undefined;
-    try {
-      const result = await backend.listModels({
-        refresh: refresh || Boolean(apiBase || apiKey),
-        ...(apiBase ? { apiBase } : {}),
-        ...(apiKey ? { apiKey } : {}),
-      });
-      if (disposedRef.current) return;
-      setModels((prev) =>
-        result.models.length > 0 || !result.error ? result.models : prev,
+  const applyLoadedSettings = useCallback((next: SettingsSnapshot) => {
+    const previous = settingsRef.current;
+    settingsRef.current = next;
+    setSaveError(null);
+    setInvalidField(null);
+    setExternalStale(false);
+    setDraft({});
+    setClearSecrets([]);
+    const pricingField = findPricingField(next);
+    setPricingDraft(pricingField ? pricingEntriesForSettings(next) : null);
+    if (!next.restartRequired) {
+      setWebuiPending(false);
+    } else {
+      setWebuiPending(
+        getRestartState().webuiPending || snapshotChangedWebuiRestartKeys(previous, next),
       );
-      setModelsError(result.error ?? null);
-    } catch (error) {
-      if (!disposedRef.current) setModelsError(describeError(error));
-    } finally {
-      if (!disposedRef.current) setModelsLoading(false);
     }
-  };
+  }, []);
 
-  const loadModels = async (refresh = false, useDraftProvider = true) => {
-    setModelsLoading(true);
-    await fetchModels(refresh, useDraftProvider);
-  };
+  const settingsResource = useResource<SettingsSnapshot>(
+    () => backend.getSettings(),
+    'config-settings',
+    {
+      onSuccess: applyLoadedSettings,
+      ignoreError: (error) => error instanceof AuthRequiredError,
+    },
+  );
+  const {
+    data: settings,
+    setData: setSettings,
+    loading: settingsLoading,
+    error: settingsError,
+    reload: reloadSettings,
+    isDisposed,
+  } = settingsResource;
 
-  const fetchSettings = async (): Promise<SettingsSnapshot | null> => {
-    try {
-      const next = await backend.getSettings();
-      if (disposedRef.current) return null;
-      const previous = settingsRef.current;
-      settingsRef.current = next;
-      setSettings(next);
-      setSettingsError(null);
-      setSaveError(null);
-      setExternalStale(false);
-      setDraft({});
-      setClearSecrets([]);
-      const pricingField = next.fields.find((field) => field.kind === 'pricing');
-      setPricingDraft(pricingField ? pricingEntriesForSettings(next) : null);
-      setPendingWebuiRestart((pending) => {
-        if (!next.restartRequired) return false;
-        return pending || snapshotChangedWebuiRestartKeys(previous, next);
-      });
-      return next;
-    } catch (error) {
-      if (error instanceof AuthRequiredError) throw error;
-      if (!disposedRef.current) setSettingsError(describeError(error));
-      return null;
-    } finally {
-      if (!disposedRef.current) setSettingsLoading(false);
-    }
-  };
+  const loadSettings = useCallback(async () => {
+    if (getRestartState().action !== null) return;
+    await reloadSettings();
+  }, [reloadSettings]);
 
-  const loadSettings = async () => {
-    if (restartAction !== null) return;
-    setSettingsLoading(true);
-    try {
-      await fetchSettings();
-    } catch (error) {
-      if (!(error instanceof AuthRequiredError) && !disposedRef.current) {
-        setSettingsError(describeError(error));
-      }
-    }
-  };
+  const {
+    models,
+    loading: modelsLoading,
+    error: modelsError,
+    refreshWith: refreshModelsWith,
+  } = useModels(backend);
 
-  useEffect(() => {
-    disposedRef.current = false;
-    void (async () => {
-      try {
-        await Promise.all([fetchSettings(), fetchModels()]);
-      } catch (error) {
-        if (!(error instanceof AuthRequiredError) && !disposedRef.current) {
-          setSettingsError(describeError(error));
-        }
-      }
-    })();
-    return () => {
-      disposedRef.current = true;
-    };
-    // fetchers only touch stable setters and the backend instance
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [backend]);
+  const refreshModels = useCallback(
+    async (refresh = true, useDraftProvider = true) => {
+      const apiBase = useDraftProvider ? draft.api_base?.trim() : undefined;
+      const apiKey = useDraftProvider ? draft.api_key?.trim() : undefined;
+      await refreshModelsWith({ refresh, apiBase, apiKey });
+    },
+    [draft.api_base, draft.api_key, refreshModelsWith],
+  );
+
+  const clearFieldFeedback = () => {
+    setSaveError(null);
+    setInvalidField(null);
+  };
 
   const setFieldValue = (field: SettingsField, value: string) => {
     if (restartAction !== null) return;
+    clearFieldFeedback();
     if (field.secret) {
       setClearSecrets((prev) => prev.filter((key) => key !== field.key));
       setDraft((prev) => {
@@ -426,6 +192,7 @@ export function SettingsConfigView({
 
   const resetToDefault = (field: SettingsField) => {
     if (restartAction !== null || field.defaultValue == null) return;
+    clearFieldFeedback();
     setDraft((prev) => {
       const next = { ...prev };
       if (field.defaultValue === field.value) delete next[field.key];
@@ -434,7 +201,7 @@ export function SettingsConfigView({
     });
   };
 
-  const pricingField = settings?.fields.find((field) => field.kind === 'pricing');
+  const pricingField = findPricingField(settings);
   const pricingOriginal = settings ? pricingEntriesForSettings(settings) : [];
   const pricingDirty =
     pricingDraft !== null &&
@@ -443,23 +210,27 @@ export function SettingsConfigView({
   const pricingIssue =
     pricingDraft !== null && pricingDirty ? pricingPayload(pricingDraft).error : undefined;
 
+  const configStateRef = useRef({ draft, clearSecrets, pricingDirty, restartAction });
   useEffect(() => {
-    if (syncVersion === undefined) return;
-    if (lastSyncVersionRef.current === syncVersion) return;
-    lastSyncVersionRef.current = syncVersion;
-    if (restartAction !== null) return;
-    const dirty =
-      Object.keys(draft).length + clearSecrets.length + (pricingDirty ? 1 : 0) > 0;
-    if (!dirty) {
-      // eslint-disable-next-line react/set-state-in-effect
-      void loadSettings();
-    } else {
-      // eslint-disable-next-line react/set-state-in-effect
-      setExternalStale(true);
-    }
-    // The version bump is the only trigger; draft state at that render decides stale vs reload.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncVersion]);
+    configStateRef.current = { draft, clearSecrets, pricingDirty, restartAction };
+  });
+
+  useEffect(
+    () =>
+      subscribeSettingsChanged(() => {
+        if (isDisposed()) return;
+        const current = configStateRef.current;
+        if (current.restartAction !== null) return;
+        const dirty =
+          Object.keys(current.draft).length +
+            current.clearSecrets.length +
+            (current.pricingDirty ? 1 : 0) >
+          0;
+        if (!dirty) void loadSettings();
+        else setExternalStale(true);
+      }),
+    [isDisposed, loadSettings],
+  );
 
   const groups = useMemo(() => {
     const map = new Map<string, SettingsField[]>();
@@ -522,8 +293,30 @@ export function SettingsConfigView({
   const pendingCount =
     Object.keys(draft).length + clearSecrets.length + (pricingDirty ? 1 : 0);
   const hiddenPending = query ? 0 : pendingForScope(scope === 'basic' ? 'advanced' : 'basic');
+  const hasSettings = settings !== null;
 
   useUnsavedChangesGuard(pendingCount > 0);
+
+  useEffect(() => {
+    const toolbar = toolbarRef.current;
+    const sections = sectionsRef.current;
+    if (!toolbar || !sections) return;
+    const update = () => {
+      const height = Math.ceil(toolbar.getBoundingClientRect().height);
+      sections.style.setProperty('--settings-toolbar-offset', `${height}px`);
+    };
+    update();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(update);
+      observer.observe(toolbar);
+    }
+    window.addEventListener('resize', update);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [hasSettings, visibleGroupKey, settingsError]);
 
   useEffect(() => {
     const scroller = sectionsRef.current?.closest('.settings-main') as HTMLElement | null;
@@ -531,15 +324,19 @@ export function SettingsConfigView({
     let frame = 0;
     const updateActive = () => {
       frame = 0;
-      const sections = Array.from(scroller.querySelectorAll<HTMLElement>('.settings-section'));
-      if (sections.length === 0) {
+      const sectionEls = Array.from(scroller.querySelectorAll<HTMLElement>('.settings-section'));
+      if (sectionEls.length === 0) {
         setActiveGroupId(null);
         return;
       }
       const scrollerTop = scroller.getBoundingClientRect().top;
-      let current = sections[0].id;
-      for (const section of sections) {
-        if (section.getBoundingClientRect().top - scrollerTop <= 150) current = section.id;
+      const styleRoot = sectionsRef.current ?? scroller;
+      const toolbarOffset =
+        parseFloat(getComputedStyle(styleRoot).getPropertyValue('--settings-toolbar-offset')) || 64;
+      const threshold = toolbarOffset + 40;
+      let current = sectionEls[0].id;
+      for (const section of sectionEls) {
+        if (section.getBoundingClientRect().top - scrollerTop <= threshold) current = section.id;
         else break;
       }
       setActiveGroupId(current.replace('settings-group-', ''));
@@ -571,27 +368,52 @@ export function SettingsConfigView({
     if (pendingCount > 0) {
       modal.confirm({
         title: '重新读取配置？',
-        content: '重新读取会放弃尚未保存的配置修改。',
+        content: `重新读取会放弃尚未保存的 ${pendingCount} 项配置修改，并从 /models 刷新模型列表。`,
         okText: '重新读取',
         cancelText: '继续编辑',
+        okButtonProps: { danger: true },
         centered: true,
         zIndex: 1200,
         onOk: () => {
-          if (restartAction !== null) return;
+          if (getRestartState().action !== null) return;
           void loadSettings();
-          void loadModels(true);
+          void refreshModels(true, false);
         },
       });
       return;
     }
     void loadSettings();
-    void loadModels(true);
+    void refreshModels(true, false);
+  };
+
+  const focusFirstInvalidField = (key: string, field: SettingsField | undefined) => {
+    if (query) setSearch('');
+    if (field) {
+      if (isAdvancedField(field) && scope === 'basic') setScope('advanced');
+      else if (!isAdvancedField(field) && scope === 'advanced') setScope('basic');
+    }
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const containers = Array.from(
+          sectionsRef.current?.querySelectorAll<HTMLElement>(
+            `[data-settings-field="${CSS.escape(key)}"]`,
+          ) ?? [],
+        );
+        const container = containers[containers.length - 1];
+        if (!container) return;
+        container.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const control = container.querySelector<HTMLElement>(
+          '.settings-field-control input, .settings-field-control textarea, .settings-field-control button, .settings-field-control .ant-select-selector, .pricing-card input, input, textarea',
+        );
+        control?.focus({ preventScroll: true });
+      });
+    });
   };
 
   const handleSave = async () => {
     if (!settings || saving || pendingCount === 0 || restartAction !== null) return;
     const changes: Record<string, unknown> = {};
-    const errors: string[] = [];
+    const errors: Array<{ key: string; message: string }> = [];
     const fieldByKey = new Map(settings.fields.map((field) => [field.key, field]));
     for (const key of clearSecrets) changes[key] = '';
     for (const [key, raw] of Object.entries(draft)) {
@@ -603,41 +425,55 @@ export function SettingsConfigView({
       }
       const converted = convertScalar(field, raw);
       if (converted.error) {
-        errors.push(converted.error);
+        errors.push({ key, message: converted.error });
         continue;
       }
       changes[key] = converted.value;
     }
     if (pricingDirty && pricingDraft) {
       const converted = pricingPayload(pricingDraft);
-      if (converted.error) errors.push(converted.error);
-      else changes.pricing = converted.value;
+      if (converted.error) {
+        errors.push({
+          key: pricingField?.key ?? 'pricing',
+          message: converted.error,
+        });
+      } else changes.pricing = converted.value;
     }
     if (errors.length > 0) {
-      setSaveError(errors.join('；'));
+      const first = errors[0]!;
+      setSaveError({
+        kind: 'validation',
+        message: errors.map((item) => item.message).join('；'),
+      });
+      setInvalidField(first);
+      focusFirstInvalidField(
+        first.key,
+        fieldByKey.get(first.key) ?? (isPricingKey(first.key, settings) ? pricingField : undefined),
+      );
       return;
     }
     if (Object.keys(changes).length === 0) return;
     setSaving(true);
     setSaveError(null);
+    setInvalidField(null);
     const providerChanged = 'api_base' in changes || 'api_key' in changes;
     const webuiChanged = hasWebuiRestartKeys(changes);
     try {
       const next = await backend.updateSettings(changes);
-      if (disposedRef.current) return;
+      if (isDisposed()) return;
       settingsRef.current = next;
       setSettings(next);
       setExternalStale(false);
       setDraft({});
       setClearSecrets([]);
-      const nextPricing = next.fields.find((field) => field.kind === 'pricing');
+      const nextPricing = findPricingField(next);
       setPricingDraft(nextPricing ? pricingEntriesForSettings(next) : null);
       const webuiPending = nextPendingWebuiRestart(
-        pendingWebuiRestart,
+        getRestartState().webuiPending,
         next.restartRequired,
         changes,
       );
-      setPendingWebuiRestart(webuiPending);
+      setWebuiPending(webuiPending);
       if (next.restartRequired) {
         message.success(
           webuiChanged && webuiPending
@@ -647,49 +483,50 @@ export function SettingsConfigView({
       } else {
         message.success('配置已保存');
       }
-      if (providerChanged) void loadModels(true, false);
+      if (providerChanged) void refreshModels(true, false);
     } catch (error) {
       const detail = describeError(error);
-      setSaveError(detail);
+      setSaveError({ kind: 'save', message: detail });
+      setInvalidField(null);
       message.error('保存失败，请查看错误详情');
     } finally {
-      if (!disposedRef.current) setSaving(false);
+      if (!isDisposed()) setSaving(false);
     }
   };
 
   const waitForRestartReconnect = async () => {
-    setRestartAction('reconnect');
+    trySetRestartAction('reconnect', 'config');
     for (let attempt = 0; attempt < 60; attempt += 1) {
       await sleep(1500);
-      if (disposedRef.current) return;
+      if (isDisposed()) return;
       try {
         await backend.getRuntimeStatus();
-        if (disposedRef.current) return;
-        const refreshed = await fetchSettings();
-        if (disposedRef.current) return;
-        if (!refreshed) continue;
-        const result = reconnectResult(refreshed);
-        setRestartAction(null);
+        if (isDisposed()) return;
+        const refreshed = await reloadSettings({ quiet: true });
+        if (isDisposed()) return;
+        if (refreshed.status !== 'ok') continue;
+        const result = reconnectResult(refreshed.data);
+        trySetRestartAction(null, 'config');
         if (result.kind === 'pending') {
           message.warning(result.message);
           return;
         }
-        setPendingWebuiRestart(false);
+        setWebuiPending(false);
         message.success(result.message);
-        void loadModels(true);
+        void refreshModels(true, false);
         return;
       } catch (error) {
-        if (disposedRef.current) return;
+        if (isDisposed()) return;
         if (error instanceof AuthRequiredError) {
-          setRestartAction(null);
+          trySetRestartAction(null, 'config');
           message.warning('登录状态已失效，请重新登录');
           return;
         }
         // daemon still restarting; keep polling until it answers again
       }
     }
-    if (disposedRef.current) return;
-    setRestartAction(null);
+    if (isDisposed()) return;
+    trySetRestartAction(null, 'config');
     message.error(RESTART_TIMEOUT_MESSAGE);
   };
 
@@ -707,11 +544,12 @@ export function SettingsConfigView({
       centered: true,
       zIndex: 1200,
       onOk: async () => {
-        setRestartAction('restart');
+        if (isRestartInProgress(getRestartState().action)) return;
+        if (!trySetRestartAction('restart', 'config')) return;
         let started = false;
         try {
           const result = await backend.restartRuntime(false);
-          if (disposedRef.current) return;
+          if (isDisposed()) return;
           if (!result.started) {
             message.warning(restartBusyMessage(result.message));
             return;
@@ -719,15 +557,15 @@ export function SettingsConfigView({
           started = true;
           message.info(result.message || '正在重启 daemon…');
           if (webuiPending) {
-            setRestartAction('manual');
+            trySetRestartAction('manual', 'config');
             message.warning(WEBUI_RESTART_MANUAL_MESSAGE);
             return;
           }
           void waitForRestartReconnect();
         } catch (error) {
-          message.error(`重启失败：${describeError(error)}`);
+          message.error(prefixedError('重启失败', error));
         } finally {
-          if (!started && !disposedRef.current) setRestartAction(null);
+          if (!started) trySetRestartAction(null, 'config');
         }
       },
     });
@@ -737,13 +575,28 @@ export function SettingsConfigView({
     if (restartAction !== null) return;
     setDraft({});
     setClearSecrets([]);
-    const pricing = settings?.fields.find((field) => field.kind === 'pricing');
+    const pricing = findPricingField(settings ?? null);
     setPricingDraft(pricing && settings ? pricingEntriesForSettings(settings) : null);
-    setSaveError(null);
+    clearFieldFeedback();
     if (externalStale) {
       setExternalStale(false);
       void loadSettings();
+      void refreshModels(true, false);
     }
+  };
+
+  const requestResetDraft = () => {
+    if (restartAction !== null || saving || pendingCount === 0) return;
+    modal.confirm({
+      title: '放弃未保存的修改？',
+      content: `将撤销 ${pendingCount} 项尚未保存的配置修改。`,
+      okText: '放弃更改',
+      cancelText: '继续编辑',
+      okButtonProps: { danger: true },
+      centered: true,
+      zIndex: 1200,
+      onOk: handleResetDraft,
+    });
   };
 
   const handlePruneUnused = () => {
@@ -759,7 +612,7 @@ export function SettingsConfigView({
           </Typography.Text>
           <div className="settings-unused-list">
             {keys.map((key) => (
-              <Typography.Text key={key} code style={{ fontSize: 12 }}>
+              <Typography.Text key={key} code className="ui-text-meta">
                 {key}
               </Typography.Text>
             ))}
@@ -775,15 +628,15 @@ export function SettingsConfigView({
         setPruning(true);
         try {
           const next = await backend.pruneSettings();
-          if (disposedRef.current) return;
+          if (isDisposed()) return;
           settingsRef.current = next;
           setSettings(next);
-          setPendingWebuiRestart((pending) => (next.restartRequired ? pending : false));
+          if (!next.restartRequired) setWebuiPending(false);
           message.success('已清空无用配置项');
         } catch (error) {
-          message.error(`清空失败：${describeError(error)}`);
+          message.error(prefixedError('清空失败', error));
         } finally {
-          if (!disposedRef.current) setPruning(false);
+          if (!isDisposed()) setPruning(false);
         }
       },
     });
@@ -794,193 +647,6 @@ export function SettingsConfigView({
     document
       .getElementById(`settings-group-${id}`)
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
-
-  const renderModelControl = (field: SettingsField) => {
-    const current = draft[field.key] ?? field.value;
-    const options = models.map((model) => ({ value: model, label: model }));
-    if (current && !models.includes(current)) {
-      options.unshift({
-        value: current,
-        label: `${current}（当前配置，不在 /models 列表中）`,
-      });
-    }
-    const placeholder =
-      field.key === 'model'
-        ? modelsLoading
-          ? '正在从提供商 /models 获取…'
-          : '从提供商 /models 选择模型'
-        : field.nullable
-          ? '留空则沿用默认模型'
-          : '从提供商 /models 选择模型';
-    return (
-      <Flex vertical gap={6} style={{ width: '100%', maxWidth: 420 }}>
-        <Flex align="center" gap={8}>
-          <Select
-            aria-label={field.label}
-            value={current || undefined}
-            options={options}
-            placeholder={placeholder}
-            allowClear={field.nullable}
-            disabled={restartLocked}
-            showSearch
-            optionFilterProp="value"
-            style={{ flex: 1, minWidth: 0 }}
-            notFoundContent={modelsLoading ? <Spin size="small" /> : '没有匹配的模型'}
-            onChange={(value) => setFieldValue(field, value == null ? '' : String(value))}
-          />
-          <Tooltip title="从提供商 /models 刷新模型列表">
-            <Button
-              icon={<ReloadOutlined />}
-              loading={modelsLoading}
-              disabled={restartLocked}
-              aria-label="从提供商 /models 刷新模型列表"
-              onClick={() => void loadModels(true)}
-            />
-          </Tooltip>
-        </Flex>
-        {field.key === 'model' && (
-          <Typography.Text
-            type={modelsError ? 'warning' : 'secondary'}
-            style={{ fontSize: 12 }}
-          >
-            {modelsLoading
-              ? '正在从提供商 /models 刷新模型列表…'
-              : modelsError
-                ? `从提供商 /models 获取失败：${modelsError}${models.length > 0 ? '（已保留上次列表）' : ''}`
-                : models.length > 0
-                  ? `来自提供商 /models，共 ${models.length} 个模型`
-                  : '尚未获取提供商 /models 模型列表'}
-          </Typography.Text>
-        )}
-      </Flex>
-    );
-  };
-
-  const renderFieldControl = (field: SettingsField) => {
-    if (
-      field.key === 'model' ||
-      field.key === 'vision_model' ||
-      field.key === 'compression_model'
-    ) {
-      return renderModelControl(field);
-    }
-    if (field.kind === 'bool') {
-      const current = draft[field.key] ?? field.value;
-      return (
-        <Flex align="center" gap={8}>
-          <Switch
-            checked={current === 'true'}
-            aria-label={field.label}
-            disabled={restartLocked}
-            onChange={(checked) => setFieldValue(field, checked ? 'true' : 'false')}
-          />
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {current === 'true' ? '开启' : '关闭'}
-          </Typography.Text>
-        </Flex>
-      );
-    }
-    if (field.kind === 'select') {
-      const current = draft[field.key] ?? field.value;
-      return (
-        <Select
-          value={current}
-          aria-label={field.label}
-          disabled={restartLocked}
-          style={{ width: '100%', maxWidth: 280 }}
-          options={(field.options ?? []).map((option) => ({ value: option, label: option }))}
-          onChange={(next) => setFieldValue(field, next)}
-        />
-      );
-    }
-    if (field.kind === 'secret') {
-      const pendingClear = clearSecrets.includes(field.key);
-      const value = draft[field.key] ?? '';
-      return (
-        <Flex vertical gap={6} style={{ width: '100%', maxWidth: 280 }}>
-          <Input.Password
-            value={pendingClear ? '' : value}
-            aria-label={field.label}
-            disabled={restartLocked}
-            placeholder={
-              pendingClear
-                ? '保存后将清空'
-                : field.configured
-                  ? '已设置（留空保持不变）'
-                  : '未设置'
-            }
-            style={{ width: '100%' }}
-            onChange={(event) => setFieldValue(field, event.target.value)}
-          />
-          {(field.configured && !pendingClear && !value && field.key !== 'api_key') ||
-          pendingClear ? (
-            <Space size={6} wrap>
-              {field.configured && !pendingClear && !value && field.key !== 'api_key' && (
-                <Button
-                  type="link"
-                  size="small"
-                  danger
-                  disabled={restartLocked}
-                  style={{ padding: 0 }}
-                  onClick={() => {
-                    if (restartAction !== null) return;
-                    setDraft((prev) => {
-                      const next = { ...prev };
-                      delete next[field.key];
-                      return next;
-                    });
-                    setClearSecrets((prev) =>
-                      prev.includes(field.key) ? prev : [...prev, field.key],
-                    );
-                  }}
-                >
-                  清除
-                </Button>
-              )}
-              {pendingClear && (
-                <Button
-                  type="link"
-                  size="small"
-                  disabled={restartLocked}
-                  style={{ padding: 0 }}
-                  onClick={() => {
-                    if (restartAction !== null) return;
-                    setClearSecrets((prev) => prev.filter((key) => key !== field.key));
-                  }}
-                >
-                  取消清空
-                </Button>
-              )}
-            </Space>
-          ) : null}
-        </Flex>
-      );
-    }
-    const current = draft[field.key] ?? field.value;
-    const issue =
-      field.kind === 'int' || field.kind === 'float'
-        ? convertScalar(field, current).error
-        : undefined;
-    return (
-      <Flex vertical gap={4} align="flex-end">
-        <Input
-          value={current}
-          aria-label={field.label}
-          disabled={restartLocked}
-          inputMode={field.kind === 'int' || field.kind === 'float' ? 'decimal' : undefined}
-          placeholder={field.kind === 'list' ? '用逗号分隔' : undefined}
-          status={issue ? 'error' : undefined}
-          style={{ width: '100%', maxWidth: 320 }}
-          onChange={(event) => setFieldValue(field, event.target.value)}
-        />
-        {issue && field.key in draft && (
-          <Typography.Text type="danger" style={{ fontSize: 12 }}>
-            {issue}
-          </Typography.Text>
-        )}
-      </Flex>
-    );
   };
 
   return (
@@ -1064,11 +730,7 @@ export function SettingsConfigView({
             <Button
               size="small"
               disabled={restartLocked}
-              onClick={() => {
-                if (restartAction !== null) return;
-                setExternalStale(false);
-                void loadSettings();
-              }}
+              onClick={requestReloadAll}
             >
               重新加载
             </Button>
@@ -1088,7 +750,7 @@ export function SettingsConfigView({
               </Typography.Text>
               <div className="settings-unused-list">
                 {settings.unusedKeys.map((key) => (
-                  <Typography.Text key={key} code style={{ fontSize: 12 }}>
+                  <Typography.Text key={key} code className="ui-text-meta">
                     {key}
                   </Typography.Text>
                 ))}
@@ -1122,7 +784,7 @@ export function SettingsConfigView({
               disabled={restartLocked}
               onClick={() => void loadSettings()}
             >
-              重试
+              {UI_TEXT.retry}
             </Button>
           }
         />
@@ -1140,14 +802,14 @@ export function SettingsConfigView({
                 <Button
                   size="small"
                   disabled={restartLocked}
-                  onClick={() => void loadSettings()}
+                  onClick={requestReloadAll}
                 >
-                  重试
+                  {UI_TEXT.retry}
                 </Button>
               }
             />
           )}
-          <div className="settings-toolbar">
+          <div className="settings-toolbar" ref={toolbarRef}>
             <Flex align="center" justify="space-between" gap={12} wrap="wrap">
               <Input
                 allowClear
@@ -1174,7 +836,7 @@ export function SettingsConfigView({
                 <Button
                   icon={<RollbackOutlined />}
                   disabled={pendingCount === 0 || saving || restartLocked}
-                  onClick={handleResetDraft}
+                  onClick={requestResetDraft}
                 >
                   放弃更改
                 </Button>
@@ -1214,19 +876,22 @@ export function SettingsConfigView({
             </Flex>
             {saveError && (
               <Alert
-                type="error"
+                type={saveError.kind === 'validation' ? 'warning' : 'error'}
                 showIcon
                 closable
-                onClose={() => setSaveError(null)}
-                title="保存失败"
-                description={saveError}
+                onClose={() => {
+                  setSaveError(null);
+                  setInvalidField(null);
+                }}
+                title={saveError.kind === 'validation' ? '配置校验失败' : '保存失败'}
+                description={saveError.message}
                 style={{ marginTop: 10 }}
               />
             )}
           </div>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          <Typography.Text type="secondary" className="ui-text-meta">
             配置文件：
-            <Typography.Text code copyable style={{ fontSize: 12 }}>
+            <Typography.Text code copyable className="ui-text-meta">
               {settings.configPath}
             </Typography.Text>
             。标记“被环境变量覆盖”的项修改后不会立即生效。
@@ -1278,7 +943,8 @@ export function SettingsConfigView({
                           <Typography.Text strong>{group.title}</Typography.Text>
                           <Typography.Text
                             type="secondary"
-                            style={{ fontSize: 12, fontWeight: 400 }}
+                            className="ui-text-meta"
+                            style={{ fontWeight: 400 }}
                           >
                             {group.description}
                           </Typography.Text>
@@ -1289,9 +955,16 @@ export function SettingsConfigView({
                       <Flex vertical>
                         {fields.map((field, index) => {
                           const pending = isPending(field);
+                          const controlId = settingsFieldId(field.key);
                           const currentValue = field.secret
                             ? (draft[field.key] ?? '')
                             : (draft[field.key] ?? field.value);
+                          const pricingInvalid =
+                            field.kind === 'pricing' &&
+                            invalidField !== null &&
+                            isPricingKey(invalidField.key, settings)
+                              ? invalidField
+                              : null;
                           const defaultResettable =
                             field.defaultValue != null &&
                             field.kind !== 'secret' &&
@@ -1303,6 +976,7 @@ export function SettingsConfigView({
                               vertical
                               gap={8}
                               className="settings-field"
+                              data-settings-field={field.key}
                               style={
                                 index + 1 < fields.length
                                   ? { borderBottom: `1px solid ${token.colorBorderSecondary}` }
@@ -1318,9 +992,12 @@ export function SettingsConfigView({
                               >
                                 <Flex vertical gap={3} style={{ flex: '1 1 300px', minWidth: 0 }}>
                                   <Flex align="center" gap={6} wrap="wrap">
-                                    <Typography.Text strong className="settings-field-label">
+                                    <label
+                                      className="settings-field-label"
+                                      htmlFor={field.kind === 'pricing' ? undefined : controlId}
+                                    >
                                       {field.label}
-                                    </Typography.Text>
+                                    </label>
                                     <Typography.Text
                                       code
                                       type="secondary"
@@ -1343,11 +1020,22 @@ export function SettingsConfigView({
                                     )}
                                   </Flex>
                                   <Typography.Text
+                                    id={`${controlId}-desc`}
                                     type="secondary"
                                     className="settings-field-desc"
                                   >
                                     {field.description}
                                   </Typography.Text>
+                                  {field.kind !== 'pricing' &&
+                                    invalidField?.key === field.key && (
+                                      <Typography.Text
+                                        id={`${controlId}-error`}
+                                        type="danger"
+                                        className="ui-text-meta"
+                                      >
+                                        {invalidField.message}
+                                      </Typography.Text>
+                                    )}
                                   <Flex align="center" gap={10} wrap="wrap">
                                     {(field.envVars?.length ?? 0) > 0 && (
                                       <Typography.Text
@@ -1392,25 +1080,76 @@ export function SettingsConfigView({
                                     className="settings-field-control"
                                     style={{ flex: '0 1 auto' }}
                                   >
-                                    {renderFieldControl(field)}
+                                    <SettingsFieldControl
+                                      field={field}
+                                      current={currentValue}
+                                      dirty={field.key in draft}
+                                      models={models}
+                                      modelsLoading={modelsLoading}
+                                      modelsError={modelsError}
+                                      restartLocked={restartLocked}
+                                      invalid={invalidField?.key === field.key}
+                                      pendingClear={clearSecrets.includes(field.key)}
+                                      onChange={setFieldValue}
+                                      onRefreshModels={() => void refreshModels(true, true)}
+                                      onClearSecret={(key) => {
+                                        if (restartAction !== null) return;
+                                        setDraft((prev) => {
+                                          const next = { ...prev };
+                                          delete next[key];
+                                          return next;
+                                        });
+                                        setClearSecrets((prev) =>
+                                          prev.includes(key) ? prev : [...prev, key],
+                                        );
+                                      }}
+                                      onCancelClearSecret={(key) => {
+                                        if (restartAction !== null) return;
+                                        setClearSecrets((prev) =>
+                                          prev.filter((item) => item !== key),
+                                        );
+                                      }}
+                                    />
                                   </Flex>
                                 )}
                               </Flex>
                               {field.kind === 'pricing' && pricingDraft && (
-                                <Flex vertical gap={8}>
+                                <Flex
+                                  vertical
+                                  gap={8}
+                                  data-settings-field={pricingInvalid?.key ?? field.key}
+                                >
                                   <PricingEditor
                                     entries={pricingDraft}
                                     disabled={restartLocked}
+                                    invalid={
+                                      Boolean(pricingInvalid) ||
+                                      Boolean(pricingDirty && pricingIssue)
+                                    }
+                                    errorId={`${controlId}-error`}
                                     onChange={(entries) => {
                                       if (restartAction !== null) return;
+                                      clearFieldFeedback();
                                       setPricingDraft(entries);
                                     }}
                                   />
-                                  {pricingDirty && pricingIssue && (
-                                    <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                                  {pricingInvalid ? (
+                                    <Typography.Text
+                                      id={`${controlId}-error`}
+                                      type="danger"
+                                      className="ui-text-meta"
+                                    >
+                                      {pricingInvalid.message}
+                                    </Typography.Text>
+                                  ) : pricingDirty && pricingIssue ? (
+                                    <Typography.Text
+                                      id={`${controlId}-error`}
+                                      type="danger"
+                                      className="ui-text-meta"
+                                    >
                                       {pricingIssue}
                                     </Typography.Text>
-                                  )}
+                                  ) : null}
                                 </Flex>
                               )}
                             </Flex>

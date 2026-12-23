@@ -14,3 +14,8 @@ export function isNotFoundError(error: unknown): boolean {
     error.code === 'not_found'
   );
 }
+
+/** Build a user-facing message such as `保存失败：<reason>`. */
+export function prefixedError(prefix: string, error: unknown, fallback?: string): string {
+  return `${prefix}：${describeError(error, fallback)}`;
+}

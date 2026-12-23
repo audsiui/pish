@@ -1,8 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { Avatar, Empty, Flex, Spin, Typography, theme } from 'antd';
-import { motion } from 'motion/react';
 import { BrandMark } from './BrandMark';
-import { SKELETON_PULSE } from './motionUi';
 
 type EmptyTone = 'neutral' | 'accent' | 'warning' | 'danger';
 
@@ -115,14 +113,11 @@ export function UiSkeleton({
 /** Layout-matched placeholder while a conversation switches. */
 export function UiChatSkeleton() {
   return (
-    <motion.div
-      className="ui-chat-skeleton"
+    <div
+      className="ui-chat-skeleton ui-skeleton-pulse"
       role="status"
       aria-live="polite"
       aria-label="正在加载会话"
-      initial={SKELETON_PULSE.initial}
-      animate={SKELETON_PULSE.animate}
-      transition={SKELETON_PULSE.transition}
     >
       <div className="ui-chat-skel-row is-ai">
         <span className="ui-skeleton ui-chat-skel-avatar" />
@@ -146,7 +141,7 @@ export function UiChatSkeleton() {
           <UiSkeleton width="72%" />
         </div>
       </div>
-    </motion.div>
+    </div>
   );
 }
 
@@ -163,12 +158,9 @@ export function UiCardsSkeleton({
   className?: string;
 }) {
   return (
-    <motion.div
-      className={`ui-cards-skeleton ${className}`}
+    <div
+      className={`ui-cards-skeleton${reveal ? ' ui-skeleton-pulse' : ''} ${className}`}
       aria-hidden="true"
-      initial={reveal ? SKELETON_PULSE.initial : false}
-      animate={reveal ? SKELETON_PULSE.animate : undefined}
-      transition={reveal ? SKELETON_PULSE.transition : undefined}
     >
       {Array.from({ length: cards }, (_, card) => (
         <div key={card} className="ui-skel-card">
@@ -181,25 +173,19 @@ export function UiCardsSkeleton({
           ))}
         </div>
       ))}
-    </motion.div>
+    </div>
   );
 }
 
 export function UiSettingsSkeleton() {
   return (
-    <motion.div
-      className="ui-settings-skeleton"
-      aria-hidden="true"
-      initial={SKELETON_PULSE.initial}
-      animate={SKELETON_PULSE.animate}
-      transition={SKELETON_PULSE.transition}
-    >
+    <div className="ui-settings-skeleton ui-skeleton-pulse" aria-hidden="true">
       <div className="ui-skel-toolbar">
         <UiSkeleton width={280} height={32} radius={10} />
         <UiSkeleton width={168} height={30} radius={999} />
       </div>
       <UiCardsSkeleton cards={2} rows={5} reveal={false} />
-    </motion.div>
+    </div>
   );
 }
 
@@ -225,7 +211,7 @@ export function UiLoadingState({
       <Avatar
         shape="square"
         size={compact ? 36 : 44}
-        icon={<BrandMark size={compact ? 22 : 28} />}
+        icon={<BrandMark size={compact ? 22 : 28} decorative />}
         style={{ background: token.colorPrimaryBg, borderRadius: token.borderRadiusLG }}
       />
       <Flex vertical gap={2}>
@@ -234,7 +220,7 @@ export function UiLoadingState({
           <Spin size="small" />
         </Flex>
         {description ? (
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          <Typography.Text type="secondary" className="ui-text-meta">
             {description}
           </Typography.Text>
         ) : null}

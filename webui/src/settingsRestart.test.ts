@@ -1,14 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
-  RESTART_TIMEOUT_MESSAGE,
-  WEBUI_RESTART_MANUAL_MESSAGE,
   hasWebuiRestartKeys,
+  isWebuiRestartKey,
   nextPendingWebuiRestart,
-  reconnectProgressDescription,
+  reconnectProgressSpec,
   reconnectResult,
-  restartBannerDescription,
-  restartBusyMessage,
-  restartConfirmContent,
+  restartBannerSpec,
+  restartBusySpec,
+  restartConfirmSpec,
   snapshotChangedWebuiRestartKeys,
 } from './settingsRestart';
 import type { SettingsField, SettingsSnapshot } from './types';
@@ -41,6 +40,8 @@ function snapshot(restartRequired: boolean, fields: SettingsField[] = []): Setti
 
 describe('webui restart pending tracking', () => {
   it('recognizes WebUI own configuration keys', () => {
+    expect(isWebuiRestartKey('webui.port')).toBe(true);
+    expect(isWebuiRestartKey('model')).toBe(false);
     expect(hasWebuiRestartKeys({ 'webui.port': 9000 })).toBe(true);
     expect(hasWebuiRestartKeys({ 'webui.token': 'secret' })).toBe(true);
     expect(hasWebuiRestartKeys({ model: 'other', 'webui.enabled': true })).toBe(true);
@@ -80,43 +81,84 @@ describe('webui restart pending tracking', () => {
   });
 });
 
-describe('restart copy', () => {
-  it('does not promise auto reconnect when WebUI config changed', () => {
-    const withWebui = restartConfirmContent({ unsavedCount: 2, webuiRestartPending: true });
-    expect(withWebui).toContain('当前还有 2 项修改未保存');
-    expect(withWebui).toContain('WebUI 配置变更');
-    expect(withWebui).toContain('页面不会自动重连');
-    expect(withWebui).not.toContain('登录状态保持不变');
-
-    const normal = restartConfirmContent({ unsavedCount: 0, webuiRestartPending: false });
-    expect(normal).toContain('自动等待重连');
-    expect(normal).toContain('登录状态保持不变');
-
-    expect(restartBannerDescription('manual', true)).toContain('手动');
-    expect(restartBannerDescription('manual', true)).toContain('不会自动重连');
-    expect(restartBannerDescription('reconnect', true)).toContain('不会自动重连');
-    expect(restartBannerDescription('reconnect', false)).toContain('自动等待重连');
-    expect(restartBannerDescription(null, true)).toContain('不会自动重连');
-    expect(restartBannerDescription(null, true)).not.toContain('登录状态保持不变');
-    expect(reconnectProgressDescription(true)).toContain('重新登录');
+describe('restart coordination specs', () => {
+  it('marks WebUI listener changes as manual and non-auto-reconnecting', () => {
+    const withWebui = restartConfirmSpec({ unsavedCount: 2, webuiRestartPending: true });
+    expect(withWebui).toEqual({
+      unsavedCount: 2,
+      dropsUnsaved: true,
+      autoReconnect: false,
+      manualAddressChange: true,
+      busyCheck: true,
+    });
+    const clean = restartConfirmSpec({ unsavedCount: 0, webuiRestartPending: false });
+    expect(clean).toEqual({
+      unsavedCount: 0,
+      dropsUnsaved: false,
+      autoReconnect: true,
+      manualAddressChange: false,
+      busyCheck: true,
+    });
   });
 
-  it('explains WebUI changes in manual and timeout guidance', () => {
-    expect(WEBUI_RESTART_MANUAL_MESSAGE).toContain('新 token');
-    expect(WEBUI_RESTART_MANUAL_MESSAGE).toContain('不会自动重连');
-    expect(RESTART_TIMEOUT_MESSAGE).toContain('WebUI 地址、端口或 Token');
+  it('selects banner and progress behavior from the action + WebUI flag', () => {
+    expect(restartBannerSpec('manual', true)).toEqual({
+      mode: 'manual',
+      autoReconnect: false,
+      manualAddressChange: true,
+      busyProtected: true,
+    });
+    expect(restartBannerSpec('reconnect', true)).toMatchObject({
+      mode: 'reconnect',
+      autoReconnect: false,
+      manualAddressChange: true,
+    });
+    expect(restartBannerSpec('reconnect', false)).toMatchObject({
+      mode: 'reconnect',
+      autoReconnect: true,
+      manualAddressChange: false,
+    });
+    expect(restartBannerSpec(null, true)).toMatchObject({
+      mode: 'idle',
+      autoReconnect: false,
+      manualAddressChange: true,
+    });
+    expect(restartBannerSpec(null, false)).toMatchObject({
+      mode: 'idle',
+      autoReconnect: true,
+      manualAddressChange: false,
+    });
+    expect(reconnectProgressSpec(true)).toEqual({
+      autoReconnect: false,
+      manualAddressChange: true,
+      timeoutManualRefresh: true,
+    });
+    expect(reconnectProgressSpec(false)).toEqual({
+      autoReconnect: true,
+      manualAddressChange: false,
+      timeoutManualRefresh: true,
+    });
   });
 
-  it('gives actionable busy guidance for quick restart', () => {
-    expect(restartBusyMessage('有 1 个会话正在运行')).toContain('运行与维护');
-    expect(restartBusyMessage('有 1 个会话正在运行')).toContain('勾选强制');
-    expect(restartBusyMessage()).toContain('勾选强制');
-  });
+  it('returns structured busy guidance and reconnect results', () => {
+    const busy = restartBusySpec('  running turn  ');
+    expect(busy.hasDetail).toBe(true);
+    expect(busy.detail).toBe('running turn');
+    expect(busy.forceHint).toBe(true);
+    expect(busy.message).toContain('running turn');
+    const generic = restartBusySpec('');
+    expect(generic.hasDetail).toBe(false);
+    expect(generic.detail).toBeNull();
+    expect(generic.forceHint).toBe(true);
+    expect(generic.message.length).toBeGreaterThan(0);
 
-  it('only reports success once restartRequired is cleared', () => {
-    expect(reconnectResult(snapshot(false)).kind).toBe('applied');
+    const applied = reconnectResult(snapshot(false));
+    expect(applied.kind).toBe('applied');
+    expect(applied.requiresAnotherRestart).toBe(false);
+    expect(applied.autoReload).toBe(true);
     const pending = reconnectResult(snapshot(true));
     expect(pending.kind).toBe('pending');
-    expect(pending.message).toContain('还有新的待生效配置');
+    expect(pending.requiresAnotherRestart).toBe(true);
+    expect(pending.autoReload).toBe(true);
   });
 });

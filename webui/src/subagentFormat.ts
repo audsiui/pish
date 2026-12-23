@@ -1,3 +1,4 @@
+import { subagentExitReasonLabel } from './messages';
 import type { SubagentInfo } from './types';
 
 export function isSubagentActive(status: string): boolean {
@@ -21,7 +22,7 @@ export function subagentStatusLabel(status: string): string {
     case 'unknown':
       return '未知';
     default:
-      return status || '未知';
+      return '未知';
   }
 }
 
@@ -73,7 +74,7 @@ export function subagentActivity(subagent: SubagentInfo): string {
   if (result) {
     if (result.error?.trim()) return oneLineText(result.error);
     if (result.summary?.trim()) return oneLineText(result.summary);
-    return `退出原因：${result.exitReason}`;
+    return `退出原因：${subagentExitReasonLabel(result.exitReason)}`;
   }
   if (subagent.status === 'running') return '正在启动…';
   if (subagent.status === 'stopping') return '正在停止…';

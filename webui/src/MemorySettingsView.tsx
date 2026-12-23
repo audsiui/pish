@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import {
   Alert,
   App as AntdApp,
@@ -29,31 +29,22 @@ import {
   SearchOutlined,
 } from '@ant-design/icons';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { LOCALE } from './messages';
 import type { GatewayBackend } from './gatewayBackend';
 import { formatBytes, formatDateTime, formatRelativeTime } from './format';
 import { Markdown } from './Markdown';
-import { EASE_OUT, FADE_IN_TRANSITION, MotionFlex } from './motionUi';
-import { UiCardsSkeleton, UiEmptyState } from './UiState';
+import { EASE_OUT, FADE_IN_TRANSITION } from './motionUi';
+import { MotionFlex } from './motionPrimitives';
+import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
+import { useMemoryEntryEditor } from './hooks/useMemoryEntryEditor';
+import { useResource } from './hooks/useResource';
 import { useUnsavedChangesGuard } from './unsavedGuard';
-import { describeError } from './utils/errors';
+import { prefixedError } from './utils/errors';
 import { validateSkillName } from './utils/validation';
 import type { MemoryEntryDetail, MemoryFileInfo, MemorySnapshot } from './types';
 
 type MemoryTargetKey = 'memory' | 'user';
 type FileMode = 'view' | 'edit';
-type EntryBodyTab = 'edit' | 'preview';
-
-interface EntryDraft {
-  name: string;
-  description: string;
-  content: string;
-}
-
-type EntryDrawerState =
-  | null
-  | { mode: 'create' }
-  | { mode: 'view'; name: string }
-  | { mode: 'edit'; name: string; fromView: boolean };
 
 function normalizeEntries(entries: string[]): string[] {
   const seen = new Set<string>();
@@ -135,11 +126,11 @@ function MemoryEntriesPanel({
           <Flex align="center" justify="space-between" gap={12} wrap="wrap">
             <Flex vertical gap={2} style={{ minWidth: 0 }}>
               <Typography.Text strong>{file.filename}</Typography.Text>
-              <Typography.Text code copyable style={{ fontSize: 12, wordBreak: 'break-all' }}>
+              <Typography.Text code copyable className="ui-text-meta" style={{ wordBreak: 'break-all' }}>
                 {file.path}
               </Typography.Text>
             </Flex>
-            <Typography.Text type={overBudget ? 'danger' : 'secondary'} style={{ fontSize: 12 }}>
+            <Typography.Text type={overBudget ? 'danger' : 'secondary'} className="ui-text-meta">
               {chars} / {file.limit} 字符
             </Typography.Text>
           </Flex>
@@ -151,7 +142,7 @@ function MemoryEntriesPanel({
             style={{ margin: 0 }}
           />
           {overBudget && (
-            <Typography.Text type="danger" style={{ fontSize: 12 }}>
+            <Typography.Text type="danger" className="ui-text-meta">
               已超出 {chars - file.limit} 字符，保存会被拒绝；请精简或删除条目。
             </Typography.Text>
           )}
@@ -248,7 +239,7 @@ function MemoryEntriesPanel({
                   >
                     <Flex vertical gap={6}>
                       <Flex align="center" justify="space-between" gap={8}>
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        <Typography.Text type="secondary" className="ui-text-meta">
                           条目 {index + 1}
                         </Typography.Text>
                         <Button
@@ -264,6 +255,7 @@ function MemoryEntriesPanel({
                       </Flex>
                       <Input.TextArea
                         value={entry}
+                        aria-label={`记忆条目 ${index + 1}`}
                         autoSize={{ minRows: 2, maxRows: 8 }}
                         placeholder="输入一条记忆…"
                         status={entry.trim() === '' ? 'error' : undefined}
@@ -284,7 +276,7 @@ function MemoryEntriesPanel({
                   添加条目
                 </Button>
                 {hasEmpty && (
-                  <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                  <Typography.Text type="danger" className="ui-text-meta">
                     存在空白条目，请填写或删除
                   </Typography.Text>
                 )}
@@ -300,69 +292,59 @@ function MemoryEntriesPanel({
 export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
   const { message, modal } = AntdApp.useApp();
   const reduceMotion = useReducedMotion();
-  const [snapshot, setSnapshot] = useState<MemorySnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Partial<Record<MemoryTargetKey, string[]>>>({});
+  const {
+    data: snapshot,
+    setData: setSnapshot,
+    loading,
+    error,
+    reload: reloadMemory,
+    isDisposed,
+  } = useResource<MemorySnapshot>(() => backend.getMemory(), 'memory', {
+    onSuccess: () => setDrafts({}),
+  });
   const [tab, setTab] = useState<MemoryTargetKey | 'entries'>('memory');
   const [fileModes, setFileModes] = useState<Record<MemoryTargetKey, FileMode>>({
     memory: 'view',
     user: 'view',
   });
-  const [drafts, setDrafts] = useState<Partial<Record<MemoryTargetKey, string[]>>>({});
   const [savingTarget, setSavingTarget] = useState<MemoryTargetKey | null>(null);
   const [entryQuery, setEntryQuery] = useState('');
-  const [entryDrawer, setEntryDrawer] = useState<EntryDrawerState>(null);
-  const [entryDetail, setEntryDetail] = useState<MemoryEntryDetail | null>(null);
-  const [entryDetailLoading, setEntryDetailLoading] = useState(false);
-  const [entryDetailError, setEntryDetailError] = useState<string | null>(null);
-  const [entryDraft, setEntryDraft] = useState<EntryDraft>({
-    name: '',
-    description: '',
-    content: '',
-  });
-  const [entryBaseline, setEntryBaseline] = useState<EntryDraft | null>(null);
-  const [entryBodyTab, setEntryBodyTab] = useState<EntryBodyTab>('edit');
-  const [entrySaving, setEntrySaving] = useState(false);
-  const [entryError, setEntryError] = useState<string | null>(null);
-  const disposedRef = useRef(false);
-  const entryDetailSeqRef = useRef(0);
-
-  const fetchMemory = async () => {
-    try {
-      const next = await backend.getMemory();
-      if (disposedRef.current) return;
-      setSnapshot(next);
-      setError(null);
-      setDrafts({});
-    } catch (err) {
-      if (!disposedRef.current) setError(describeError(err));
-    } finally {
-      if (!disposedRef.current) setLoading(false);
-    }
-  };
+  const {
+    entryDrawer,
+    entryDetail,
+    entryDetailLoading,
+    entryDetailError,
+    entryDraft,
+    setEntryDraft,
+    entryBodyTab,
+    setEntryBodyTab,
+    entrySaving,
+    entryError,
+    setEntryError,
+    entryErrorKind,
+    setEntryErrorKind,
+    entryDirty,
+    resetDrawer,
+    openViewEntry,
+    beginEditEntry,
+    beginEditFromView,
+    openCreateEntry,
+    retryLoadEntry,
+    handleSaveEntry,
+    requestCloseDrawer,
+    handleCancelDrawerAction,
+  } = useMemoryEntryEditor({ backend, message, modal, setSnapshot, isDisposed });
 
   const load = async () => {
-    setLoading(true);
-    await fetchMemory();
+    await reloadMemory();
   };
-
-  useEffect(() => {
-    disposedRef.current = false;
-    void (async () => {
-      await fetchMemory();
-    })();
-    return () => {
-      disposedRef.current = true;
-    };
-    // fetchMemory only touches stable setters and the backend instance
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [backend]);
 
   const commitSave = async (target: MemoryTargetKey, entries: string[]) => {
     setSavingTarget(target);
     try {
       const next = await backend.saveMemory(target, normalizeEntries(entries));
-      if (disposedRef.current) return;
+      if (isDisposed()) return;
       setSnapshot(next);
       setDrafts((prev) => {
         const copy = { ...prev };
@@ -372,9 +354,9 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
       setFileModes((prev) => ({ ...prev, [target]: 'view' }));
       message.success('记忆已保存');
     } catch (err) {
-      message.error(`保存失败：${describeError(err)}`);
+      message.error(prefixedError('保存失败', err));
     } finally {
-      if (!disposedRef.current) setSavingTarget(null);
+      if (!isDisposed()) setSavingTarget(null);
     }
   };
 
@@ -396,141 +378,6 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
     void commitSave(target, normalized);
   };
 
-  const resetDrawer = () => {
-    entryDetailSeqRef.current += 1;
-    setEntryDrawer(null);
-    setEntryDetail(null);
-    setEntryDetailError(null);
-    setEntryDetailLoading(false);
-    setEntryBaseline(null);
-    setEntryError(null);
-  };
-
-  const loadEntryForDrawer = async (name: string, mode: 'view' | 'edit') => {
-    const seq = ++entryDetailSeqRef.current;
-    setEntryDetail(null);
-    setEntryDetailError(null);
-    setEntryDetailLoading(true);
-    setEntryError(null);
-    if (mode === 'edit') setEntryBaseline(null);
-    try {
-      const detail = await backend.getMemoryEntry(name);
-      if (disposedRef.current || seq !== entryDetailSeqRef.current) return;
-      setEntryDetail(detail);
-      if (mode === 'edit') {
-        const loaded = {
-          name: detail.name,
-          description: detail.description,
-          content: detail.content,
-        };
-        setEntryDraft(loaded);
-        setEntryBaseline(loaded);
-        setEntryBodyTab('edit');
-      }
-    } catch (err) {
-      if (disposedRef.current || seq !== entryDetailSeqRef.current) return;
-      setEntryDetailError(describeError(err));
-    } finally {
-      if (!disposedRef.current && seq === entryDetailSeqRef.current) {
-        setEntryDetailLoading(false);
-      }
-    }
-  };
-
-  const openViewEntry = (name: string) => {
-    setEntryDrawer({ mode: 'view', name });
-    setEntryBodyTab('edit');
-    void loadEntryForDrawer(name, 'view');
-  };
-
-  const beginEditEntry = (name: string) => {
-    setEntryDrawer({ mode: 'edit', name, fromView: false });
-    setEntryBodyTab('edit');
-    void loadEntryForDrawer(name, 'edit');
-  };
-
-  const beginEditFromView = () => {
-    if (!entryDetail) return;
-    const loaded = {
-      name: entryDetail.name,
-      description: entryDetail.description,
-      content: entryDetail.content,
-    };
-    setEntryDraft(loaded);
-    setEntryBaseline(loaded);
-    setEntryError(null);
-    setEntryBodyTab('edit');
-    setEntryDrawer({ mode: 'edit', name: entryDetail.name, fromView: true });
-  };
-
-  const openCreateEntry = () => {
-    const empty = { name: '', description: '', content: '' };
-    entryDetailSeqRef.current += 1;
-    setEntryDrawer({ mode: 'create' });
-    setEntryDraft(empty);
-    setEntryBaseline(empty);
-    setEntryDetail(null);
-    setEntryDetailError(null);
-    setEntryDetailLoading(false);
-    setEntryError(null);
-    setEntryBodyTab('edit');
-  };
-
-  const retryLoadEntry = () => {
-    if (!entryDrawer || entryDrawer.mode === 'create') return;
-    void loadEntryForDrawer(entryDrawer.name, entryDrawer.mode);
-  };
-
-  const handleSaveEntry = async () => {
-    if (!entryDrawer || entryDrawer.mode === 'view' || entrySaving) return;
-    if (entryDetailLoading) return;
-    const name = entryDraft.name.trim();
-    const description = entryDraft.description.trim();
-    const content = entryDraft.content;
-    const nameError = validateSkillName(name);
-    if (nameError) {
-      setEntryError(nameError);
-      return;
-    }
-    if (!description || !content.trim()) {
-      setEntryError('描述和正文都不能为空');
-      return;
-    }
-    if (Array.from(content).length > 20_000) {
-      setEntryError('正文不能超过 20,000 字符');
-      return;
-    }
-    setEntrySaving(true);
-    setEntryError(null);
-    try {
-      const next = await backend.saveMemoryEntry({ name, description, content });
-      if (disposedRef.current) return;
-      setSnapshot(next);
-      const info = next.entries.find((entry) => entry.name === name);
-      const savedDetail: MemoryEntryDetail = {
-        name,
-        description,
-        content,
-        updatedAt: info?.updatedAt ?? '',
-      };
-      setEntryDetail(savedDetail);
-      const savedDraft = { name, description, content };
-      setEntryDraft(savedDraft);
-      setEntryBaseline(savedDraft);
-      if (entryDrawer.mode === 'create') {
-        resetDrawer();
-        message.success('记忆条目已创建');
-      } else {
-        setEntryDrawer({ mode: 'view', name });
-        setEntryBodyTab('edit');
-        message.success('记忆条目已保存');
-      }
-    } catch (err) {
-      if (!disposedRef.current) setEntryError(describeError(err));
-    } finally {
-      if (!disposedRef.current) setEntrySaving(false);
-    }
-  };
 
   const handleDeleteEntry = (name: string) => {
     modal.confirm({
@@ -544,7 +391,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
       onOk: async () => {
         try {
           const next = await backend.deleteMemoryEntry(name);
-          if (disposedRef.current) return;
+          if (isDisposed()) return;
           setSnapshot(next);
           if (
             entryDrawer &&
@@ -555,7 +402,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           }
           message.success('记忆条目已删除');
         } catch (err) {
-          message.error(`删除失败：${describeError(err)}`);
+          message.error(prefixedError('删除失败', err));
         }
       },
     });
@@ -574,14 +421,6 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
         );
       })
     : false;
-  const entryDirty =
-    entryDrawer !== null &&
-    (entryDrawer.mode === 'edit' || entryDrawer.mode === 'create') &&
-    !entryDetailLoading &&
-    entryBaseline !== null &&
-    (entryDraft.name !== entryBaseline.name ||
-      entryDraft.description !== entryBaseline.description ||
-      entryDraft.content !== entryBaseline.content);
 
   useUnsavedChangesGuard(fileDraftsDirty || entryDirty);
 
@@ -601,55 +440,27 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
     void load();
   };
 
-  const requestCloseDrawer = () => {
-    if (entrySaving) return;
-    if (!entryDirty) {
-      resetDrawer();
-      return;
-    }
-    modal.confirm({
-      title: '放弃未保存的记忆条目？',
-      content: '当前条目的修改尚未保存，关闭后将丢失。',
-      okText: '放弃修改',
-      cancelText: '继续编辑',
-      okButtonProps: { danger: true },
-      centered: true,
-      zIndex: 1300,
-      onOk: () => resetDrawer(),
+
+  const resetFileDraft = (target: MemoryTargetKey) => {
+    setDrafts((prev) => {
+      const copy = { ...prev };
+      delete copy[target];
+      return copy;
     });
   };
 
-  const handleCancelDrawerAction = () => {
-    if (entrySaving) return;
-    if (entryDrawer?.mode === 'edit' && entryDetail) {
-      const returnToView = () => {
-        const loaded = {
-          name: entryDetail.name,
-          description: entryDetail.description,
-          content: entryDetail.content,
-        };
-        setEntryDraft(loaded);
-        setEntryBaseline(loaded);
-        setEntryError(null);
-        setEntryDrawer({ mode: 'view', name: entryDetail.name });
-      };
-      if (!entryDirty) {
-        returnToView();
-        return;
-      }
-      modal.confirm({
-        title: '放弃未保存的修改？',
-        content: '当前条目的修改尚未保存，将返回查看态。',
-        okText: '放弃修改',
-        cancelText: '继续编辑',
-        okButtonProps: { danger: true },
-        centered: true,
-        zIndex: 1300,
-        onOk: returnToView,
-      });
-      return;
-    }
-    requestCloseDrawer();
+  const requestResetFileDraft = (target: MemoryTargetKey) => {
+    if (!snapshot || !drafts[target]) return;
+    modal.confirm({
+      title: '放弃未保存的修改？',
+      content: `将撤销 ${snapshot[target].filename} 的未保存修改。`,
+      okText: '放弃更改',
+      cancelText: '继续编辑',
+      okButtonProps: { danger: true },
+      centered: true,
+      zIndex: 1200,
+      onOk: () => resetFileDraft(target),
+    });
   };
 
   const renderFilePanel = (target: MemoryTargetKey) => {
@@ -663,13 +474,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
         onModeChange={(mode) => setFileModes((prev) => ({ ...prev, [target]: mode }))}
         saving={savingTarget === target}
         onChange={(entries) => setDrafts((prev) => ({ ...prev, [target]: entries }))}
-        onReset={() =>
-          setDrafts((prev) => {
-            const copy = { ...prev };
-            delete copy[target];
-            return copy;
-          })
-        }
+        onReset={() => requestResetFileDraft(target)}
         onSave={() => handleSaveTarget(target, entriesFor(target))}
       />
     );
@@ -694,13 +499,18 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
       <Flex vertical gap={12}>
         <Flex align="flex-start" justify="space-between" gap={10} wrap="wrap">
           <Flex vertical gap={2} style={{ minWidth: 0 }}>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" className="ui-text-meta">
               记忆条目存于本地 SQLite，可用 memory_search / memory_view 按需检索；
               {snapshot.embeddingEnabled
                 ? '已配置 embedding，关键词与语义检索已启用。'
                 : '未配置 embedding，当前仅关键词检索。'}
             </Typography.Text>
-            <Typography.Text code copyable style={{ fontSize: 12, wordBreak: 'break-all' }}>
+            <Typography.Text
+              code
+              copyable
+              className="ui-text-meta"
+              style={{ wordBreak: 'break-all' }}
+            >
               {snapshot.dbPath}
             </Typography.Text>
           </Flex>
@@ -719,7 +529,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
               onChange={(event) => setEntryQuery(event.target.value)}
               style={{ flex: '1 1 220px', maxWidth: 340 }}
             />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" className="ui-text-meta">
               {normalizedQuery
                 ? `匹配 ${visible.length} / ${snapshot.entries.length} 条`
                 : `共 ${snapshot.entries.length} 条`}
@@ -837,11 +647,11 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           </Typography.Text>
           <Flex wrap gap={6} align="center">
             <Tag style={{ margin: 0 }}>{formatBytes(bytes)}</Tag>
-            <Tag style={{ margin: 0 }}>{chars.toLocaleString()} 字符</Tag>
+            <Tag style={{ margin: 0 }}>{chars.toLocaleString(LOCALE)} 字符</Tag>
             {detail.updatedAt && (
               <Typography.Text
                 type="secondary"
-                style={{ fontSize: 12 }}
+                className="ui-text-meta"
                 title={formatDateTime(detail.updatedAt)}
               >
                 更新于 {formatRelativeTime(detail.updatedAt)}
@@ -874,15 +684,19 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
             showIcon
             closable
             onClose={() => setEntryError(null)}
-            title="保存失败"
+            title={entryErrorKind === 'validation' ? '校验失败' : '保存失败'}
             description={entryError}
           />
         )}
         <Flex vertical gap={4}>
-          <Typography.Text strong>名称</Typography.Text>
+          <label className="settings-field-label" htmlFor="memory-entry-name">
+            名称
+          </label>
           <Input
+            id="memory-entry-name"
             value={entryDraft.name}
             aria-label="记忆条目名称"
+            aria-describedby="memory-entry-name-hint"
             disabled={isEdit}
             maxLength={64}
             placeholder="例如 deploy-prod"
@@ -891,16 +705,20 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
             }
             onBlur={() => {
               if (isEdit || !entryDraft.name.trim()) return;
+              setEntryErrorKind('validation');
               setEntryError(validateSkillName(entryDraft.name));
             }}
           />
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          <Typography.Text id="memory-entry-name-hint" type="secondary" className="ui-text-meta">
             小写字母或数字开头，只含小写字母、数字、. _ -，最长 64 字符。
           </Typography.Text>
         </Flex>
         <Flex vertical gap={4}>
-          <Typography.Text strong>描述</Typography.Text>
+          <label className="settings-field-label" htmlFor="memory-entry-description">
+            描述
+          </label>
           <Input
+            id="memory-entry-description"
             value={entryDraft.description}
             aria-label="记忆条目描述"
             placeholder="一句话说明这个条目里有什么"
@@ -913,7 +731,9 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
         </Flex>
         <Flex vertical gap={6}>
           <Flex align="center" justify="space-between" gap={8} wrap="wrap">
-            <Typography.Text strong>正文</Typography.Text>
+            <label className="settings-field-label" htmlFor="memory-entry-content">
+              正文
+            </label>
             <Segmented
               size="small"
               value={entryBodyTab}
@@ -939,8 +759,10 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
               >
                 <Flex vertical gap={4}>
                   <Input.TextArea
+                    id="memory-entry-content"
                     value={entryDraft.content}
                     aria-label="记忆条目正文"
+                    aria-describedby="memory-entry-content-hint"
                     disabled={entryDetailLoading}
                     autoSize={{ minRows: 14, maxRows: 28 }}
                     placeholder="条目正文（Markdown）"
@@ -949,10 +771,11 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
                     }
                   />
                   <Typography.Text
+                    id="memory-entry-content-hint"
                     type={overContent ? 'danger' : 'secondary'}
-                    style={{ fontSize: 12 }}
+                    className="ui-text-meta"
                   >
-                    {contentChars.toLocaleString()} / 20,000 字符
+                    {contentChars.toLocaleString(LOCALE)} / 20,000 字符
                   </Typography.Text>
                 </Flex>
               </motion.div>
@@ -1050,7 +873,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
               title="刷新记忆失败"
               description={error}
               action={
-                <Button size="small" onClick={() => void load()}>
+                <Button size="small" onClick={requestReloadMemory}>
                   重试
                 </Button>
               }

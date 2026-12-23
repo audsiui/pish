@@ -131,7 +131,7 @@ function PreviewError({ message }: { message: string }) {
     <Alert
       type="error"
       showIcon
-      message="无法预览此文件"
+      title="无法预览此文件"
       description={message}
       className="attachment-preview-error"
     />
@@ -169,6 +169,7 @@ function PdfPreview({ attachment }: { attachment: AttachmentInfo }) {
         const viewport = page.getViewport({ scale: scale * ratio });
         const canvas = document.createElement('canvas');
         canvas.className = 'attachment-pdf-page';
+        canvas.setAttribute('aria-hidden', 'true');
         canvas.width = Math.max(1, Math.floor(viewport.width));
         canvas.height = Math.max(1, Math.floor(viewport.height));
         const context = canvas.getContext('2d');
@@ -224,13 +225,14 @@ function PdfPreview({ attachment }: { attachment: AttachmentInfo }) {
         ]);
         if (!active) return;
         pdfjsLib.GlobalWorkerOptions.workerSrc = workerModule.default;
+        const pdfjsBase = __PDFJS_ASSET_BASE__;
         const loadingTask = pdfjsLib.getDocument({
           data,
-          cMapUrl: '/pdfjs/cmaps/',
+          cMapUrl: `${pdfjsBase}/cmaps/`,
           cMapPacked: true,
-          standardFontDataUrl: '/pdfjs/standard_fonts/',
-          wasmUrl: '/pdfjs/wasm/',
-          iccUrl: '/pdfjs/iccs/',
+          standardFontDataUrl: `${pdfjsBase}/standard_fonts/`,
+          wasmUrl: `${pdfjsBase}/wasm/`,
+          iccUrl: `${pdfjsBase}/iccs/`,
           disableWorkerRendering: true,
         });
         destroyPdf = () => {
@@ -245,6 +247,8 @@ function PdfPreview({ attachment }: { attachment: AttachmentInfo }) {
           const shell = document.createElement('div');
           shell.className = 'attachment-pdf-page-shell';
           shell.dataset.pageNumber = String(pageNumber);
+          shell.setAttribute('role', 'img');
+          shell.setAttribute('aria-label', `PDF 第 ${pageNumber} 页，共 ${pdf.numPages} 页`);
           shell.textContent = `第 ${pageNumber} 页`;
           host.appendChild(shell);
           shells.push(shell);
@@ -290,7 +294,7 @@ function PdfPreview({ attachment }: { attachment: AttachmentInfo }) {
     <div className="attachment-pdf-viewer">
       {state.status === 'loading' && <PreviewLoading />}
       {state.status === 'error' && <PreviewError message={state.message} />}
-      <div ref={containerRef} className="attachment-pdf-pages" />
+      <div ref={containerRef} className="attachment-pdf-pages" aria-label="PDF 页面列表" role="group" />
     </div>
   );
 }
@@ -615,7 +619,7 @@ export function AttachmentPreviewModal({
       footer={
         attachment ? (
           <Flex align="center" justify="space-between" gap={8} wrap="wrap">
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" className="ui-text-meta">
               {attachment.mime}
               {attachment.size > 0 ? ` · ${formatBytes(attachment.size)}` : ''}
             </Typography.Text>

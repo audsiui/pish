@@ -91,3 +91,10 @@ pish restart
 cd webui && pnpm install --frozen-lockfile && pnpm build && cd ..
 cargo build --release
 ```
+
+### WebUI 开发环境与支持范围
+
+- 构建环境：Node.js `>=24`、pnpm `12.16.1`（与 `webui/package.json` 及 CI 一致）。
+- 浏览器支持（见 `webui/package.json` 的 `browserslist`）：Chrome / Edge `>=111`、Firefox `>=121`、Safari `>=16.4`。构建目标为 `es2020`。
+- 前端检查命令（在 `webui/` 下）：`pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm build`、`pnpm check:bundle`（构建后检查首屏 gzip 体积预算与懒加载块是否被提前预加载）。
+- `xlsx` 依赖来自 SheetJS 官方 CDN tarball（`https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz`），锁文件已记录其 sha512 完整性。如果 CI 或内网无法访问该 CDN，可将该 tarball 镜像到内部地址并同步更新 `webui/package.json` 中的 URL（保持版本与锁文件 integrity 一致后重新运行 `pnpm install`）。

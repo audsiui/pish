@@ -22,7 +22,8 @@ import {
   WarningOutlined,
 } from '@ant-design/icons';
 import type { ReactNode } from 'react';
-import { UiCardsSkeleton, UiEmptyState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
+import { UI_TEXT } from './messages';
 import {
   formatSubagentDuration,
   isSubagentActive,
@@ -36,6 +37,7 @@ import {
   formatCost,
   formatTokens,
 } from './format';
+import { retryReasonLabel } from './messages';
 import type { SubagentInfo } from './types';
 
 interface SubagentsDrawerProps {
@@ -45,6 +47,7 @@ interface SubagentsDrawerProps {
   subagents: SubagentInfo[];
   runningCount: number;
   loading?: boolean;
+  error?: string | null;
   activeSubagentId: string | null;
   onSelect: (subagent: SubagentInfo) => void;
   onRefresh: () => void | Promise<void>;
@@ -52,20 +55,28 @@ interface SubagentsDrawerProps {
 
 function StatusIcon({ status }: { status: string }) {
   const { token } = theme.useToken();
-  if (status === 'running') return <LoadingOutlined spin style={{ color: token.colorPrimary }} />;
-  if (status === 'stopping') return <LoadingOutlined spin style={{ color: token.colorWarning }} />;
-  if (status === 'completed') return <CheckCircleOutlined style={{ color: token.colorSuccess }} />;
-  if (status === 'failed') return <CloseCircleOutlined style={{ color: token.colorError }} />;
-  if (status === 'interrupted' || status === 'timeout') {
-    return <WarningOutlined style={{ color: token.colorWarning }} />;
+  if (status === 'running') {
+    return <LoadingOutlined spin aria-hidden="true" style={{ color: token.colorPrimary }} />;
   }
-  return <ClockCircleOutlined style={{ color: token.colorTextSecondary }} />;
+  if (status === 'stopping') {
+    return <LoadingOutlined spin aria-hidden="true" style={{ color: token.colorWarning }} />;
+  }
+  if (status === 'completed') {
+    return <CheckCircleOutlined aria-hidden="true" style={{ color: token.colorSuccess }} />;
+  }
+  if (status === 'failed') {
+    return <CloseCircleOutlined aria-hidden="true" style={{ color: token.colorError }} />;
+  }
+  if (status === 'interrupted' || status === 'timeout') {
+    return <WarningOutlined aria-hidden="true" style={{ color: token.colorWarning }} />;
+  }
+  return <ClockCircleOutlined aria-hidden="true" style={{ color: token.colorTextSecondary }} />;
 }
 
 function Metric({ label, value }: { label: string; value: ReactNode }) {
   return (
-    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-      {label} <Typography.Text style={{ fontSize: 12 }}>{value}</Typography.Text>
+    <Typography.Text type="secondary" className="ui-text-meta">
+      {label} <Typography.Text className="ui-text-meta">{value}</Typography.Text>
     </Typography.Text>
   );
 }
@@ -77,6 +88,7 @@ export function SubagentsDrawer({
   subagents,
   runningCount,
   loading = false,
+  error = null,
   activeSubagentId,
   onSelect,
   onRefresh,
@@ -113,7 +125,7 @@ export function SubagentsDrawer({
             loading={loading}
             onClick={() => void onRefresh()}
           >
-            刷新
+            {UI_TEXT.refresh}
           </Button>
         </Tooltip>
       }
@@ -129,6 +141,23 @@ export function SubagentsDrawer({
         </Flex>
         {loading && subagents.length === 0 ? (
           <UiCardsSkeleton cards={3} rows={2} />
+        ) : error && subagents.length === 0 ? (
+          <UiEmptyState
+            compact
+            tone="danger"
+            icon={<CloseCircleOutlined />}
+            title="加载子代理失败"
+            description={error}
+            actions={
+              <Button
+                icon={<ReloadOutlined />}
+                loading={loading}
+                onClick={() => void onRefresh()}
+              >
+                {UI_TEXT.retry}
+              </Button>
+            }
+          />
         ) : subagents.length === 0 ? (
           <UiEmptyState
             compact
@@ -137,6 +166,24 @@ export function SubagentsDrawer({
             description="当前会话还没有派发过子代理。派发后会在这里实时显示运行进度、工具调用和结果。"
           />
         ) : (
+          <>
+          {error && (
+            <Alert
+              type="error"
+              showIcon
+              title="刷新子代理失败"
+              description={error}
+              action={
+                <Button
+                  size="small"
+                  loading={loading}
+                  onClick={() => void onRefresh()}
+                >
+                  {UI_TEXT.retry}
+                </Button>
+              }
+            />
+          )}
           <List
             dataSource={subagents}
             split={false}
@@ -198,11 +245,12 @@ export function SubagentsDrawer({
                           <Tag
                             color={subagentStatusColor(item.status)}
                             icon={<StatusIcon status={item.status} />}
-                            style={{ margin: 0, fontSize: 12 }}
+                            className="ui-text-meta"
+                            style={{ margin: 0 }}
                           >
                             {subagentStatusLabel(item.status)}
                           </Tag>
-                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          <Typography.Text type="secondary" className="ui-text-meta">
                             任务 {item.taskIndex + 1} · {item.delegationId}
                           </Typography.Text>
                         </Flex>
@@ -212,7 +260,7 @@ export function SubagentsDrawer({
                     <Typography.Text
                       type="secondary"
                       ellipsis={{ tooltip: subagentActivity(item) }}
-                      style={{ fontSize: 12 }}
+                      className="ui-text-meta"
                     >
                       {active ? subagentActivity(item) : summary || subagentActivity(item)}
                     </Typography.Text>
@@ -247,9 +295,9 @@ export function SubagentsDrawer({
                           <Typography.Paragraph
                             type="secondary"
                             ellipsis={{ rows: 2 }}
+                            className="ui-text-meta"
                             style={{
                               margin: 0,
-                              fontSize: 12,
                               whiteSpace: 'pre-wrap',
                               wordBreak: 'break-word',
                             }}
@@ -262,8 +310,9 @@ export function SubagentsDrawer({
                             type="warning"
                             showIcon
                             title={`重试 ${live.retry.attempt}/${live.retry.maxAttempts}`}
-                            description={live.retry.reason}
-                            style={{ padding: '5px 8px', fontSize: 12 }}
+                            description={retryReasonLabel(live.retry.reason)}
+                            className="ui-text-meta"
+                            style={{ padding: '5px 8px' }}
                           />
                         )}
                       </Flex>
@@ -276,7 +325,8 @@ export function SubagentsDrawer({
                             type="error"
                             showIcon
                             title={oneLineText(result.error, 240)}
-                            style={{ padding: '5px 8px', fontSize: 12 }}
+                            className="ui-text-meta"
+                            style={{ padding: '5px 8px' }}
                           />
                         )}
                         <Flex wrap gap={8} style={{ rowGap: 3 }}>
@@ -296,7 +346,7 @@ export function SubagentsDrawer({
                           <Metric label="费用" value={formatCost(result.costUsd)} />
                         </Flex>
                         {result.summaryTruncated && (
-                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          <Typography.Text type="secondary" className="ui-text-meta">
                             摘要已截断
                             {result.summaryFullPath ? ` · 完整输出：${result.summaryFullPath}` : ''}
                           </Typography.Text>
@@ -308,6 +358,7 @@ export function SubagentsDrawer({
               );
             }}
           />
+          </>
         )}
       </Flex>
     </Drawer>

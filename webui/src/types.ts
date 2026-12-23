@@ -1,13 +1,14 @@
 import type {
-  AssistantMessage,
   AssistantPart,
-  ConversationMeta,
-  NotificationInfo,
+  ConversationRemovedPayload,
+  ConversationUpsertPayload,
+  NotificationCreatedPayload,
 } from './protocol.generated';
 
 export type {
   AssistantActivity,
   AssistantMessage,
+  AssistantState,
   AssistantPart,
   AttachmentInfo,
   AttachmentKind,
@@ -20,7 +21,9 @@ export type {
   ConversationDetail,
   ConversationEvent,
   ConversationMeta,
+  ConversationRemovedPayload,
   ConversationSettings,
+  ConversationUpsertPayload,
   ContextUsageInfo,
   ContextUsageSource,
   CronJobInfo,
@@ -111,11 +114,22 @@ export type TextPart = Extract<AssistantPart, { kind: 'text' }>;
 export type ToolPart = Extract<AssistantPart, { kind: 'tool' }>;
 export type NoticePart = Extract<AssistantPart, { kind: 'notice' }>;
 export type ClarifyPart = Extract<AssistantPart, { kind: 'clarify' }>;
-export type AssistantState = AssistantMessage['state'];
 
+/** App-level authentication/view state shared by App and polling hooks. */
+export type AppAuthState = 'checking' | 'login' | 'unavailable' | 'ready';
+export type AppView = 'chat' | 'cron' | 'settings';
+
+/**
+ * Client-side global events emitted by the gateway layer. Payload fields are
+ * derived from the generated protocol payloads so they cannot drift.
+ */
 export type GlobalEvent =
-  | { type: 'conversation_upsert'; meta: ConversationMeta }
-  | { type: 'conversation_removed'; id: string }
-  | { type: 'notification_created'; notification: NotificationInfo; unreadCount: number }
+  | { type: 'conversation_upsert'; meta: ConversationUpsertPayload['conversation'] }
+  | { type: 'conversation_removed'; id: ConversationRemovedPayload['id'] }
+  | {
+      type: 'notification_created';
+      notification: NotificationCreatedPayload['notification'];
+      unreadCount: NotificationCreatedPayload['unreadCount'];
+    }
   | { type: 'resync_required'; missed?: number }
   | { type: 'reconnected' };

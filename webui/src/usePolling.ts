@@ -10,7 +10,8 @@ export function pollingRetryDelay(attempt: number): number {
  * Runs `task` immediately, then repeats after the delay it resolves to.
  * Resolving `null` stops polling until `enabled` or `restartKey` changes.
  * Polling pauses while the page is hidden and resumes immediately when the
- * tab becomes visible again. `attempt` restarts at 1 for every effect run.
+ * tab becomes visible again, unless polling has already stopped.
+ * `attempt` restarts at 1 for every effect run.
  */
 export function usePolling(task: PollTask, enabled: boolean, restartKey: string): void {
   const runTask = useEffectEvent(task);
@@ -20,6 +21,7 @@ export function usePolling(task: PollTask, enabled: boolean, restartKey: string)
 
     let disposed = false;
     let loading = false;
+    let stopped = false;
     let attempt = 0;
     let timer: number | undefined;
     const controller = new AbortController();
@@ -31,19 +33,26 @@ export function usePolling(task: PollTask, enabled: boolean, restartKey: string)
     }
 
     function schedule(delay: number) {
-      if (disposed || controller.signal.aborted || document.hidden) return;
+      if (disposed || stopped || controller.signal.aborted || document.hidden) return;
       clearTimer();
       timer = window.setTimeout(() => void load(), delay);
     }
 
     async function load() {
-      if (disposed || loading) return;
+      if (disposed || loading || stopped) return;
       clearTimer();
       loading = true;
       attempt += 1;
       try {
         const delay = await runTask(controller.signal, attempt);
-        if (!disposed && delay !== null) schedule(delay);
+        if (!disposed && !controller.signal.aborted) {
+          if (delay === null) {
+            stopped = true;
+            clearTimer();
+          } else {
+            schedule(delay);
+          }
+        }
       } catch {
         // A task that throws should back off instead of becoming an unhandled rejection.
         if (!disposed) schedule(pollingRetryDelay(attempt));

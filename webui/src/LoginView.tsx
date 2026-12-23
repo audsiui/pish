@@ -33,7 +33,7 @@ export function LoginView({
       >
         <Flex vertical gap={18}>
           <Flex vertical align="center" gap={10}>
-            <BrandMark size={52} />
+            <BrandMark size={52} decorative />
             <Typography.Title level={1} className="login-title">
               pish
             </Typography.Title>
@@ -46,6 +46,8 @@ export function LoginView({
                 type="password"
                 prefix={<LockOutlined aria-hidden="true" />}
                 aria-label="访问密钥"
+                aria-invalid={Boolean(error)}
+                aria-describedby={error && !pending ? 'login-error' : undefined}
                 placeholder="访问密钥"
                 value={token}
                 onChange={(event) => setToken(event.target.value)}
@@ -53,7 +55,11 @@ export function LoginView({
                 autoFocus
                 autoComplete="current-password"
               />
-              {error && !pending && <Alert type="error" showIcon title={error} />}
+              {error && !pending && (
+                <div id="login-error" role="alert">
+                  <Alert type="error" showIcon title={error} />
+                </div>
+              )}
               <Button block type="primary" size="large" htmlType="submit" loading={pending}>
                 登录
               </Button>

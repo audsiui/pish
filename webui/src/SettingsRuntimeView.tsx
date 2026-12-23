@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
   Alert,
   App as AntdApp,
@@ -22,11 +22,26 @@ import {
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
 import { formatCost, formatDateTime, formatRelativeTime, formatTokens } from './format';
-import { FADE_IN_TRANSITION, MotionFlex, SKELETON_PULSE } from './motionUi';
-import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiState';
+import { FADE_IN_TRANSITION } from './motionUi';
+import { MotionFlex, useSkeletonPulse } from './motionPrimitives';
+import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiPrimitives';
 import { motion } from 'motion/react';
+import { useResource } from './hooks/useResource';
+import {
+  getRestartState,
+  isRestartInProgress,
+  trySetRestartAction,
+  useRestartState,
+} from './restartStore';
+import {
+  WEBUI_RESTART_MANUAL_MESSAGE,
+  restartBannerDescription,
+  restartConfirmContent,
+} from './settingsRestart';
 import { usePolling } from './usePolling';
+import { sleep } from './utils/async';
 import { describeError } from './utils/errors';
+import { settingsOptionLabel } from './messages';
 import type {
   RuntimeLogsResult,
   RuntimeStatus,
@@ -45,7 +60,7 @@ const TELEGRAM_STATE_LABELS: Record<string, string> = {
 
 const SOURCE_KIND_LABELS: Record<string, string> = {
   user: '用户对话',
-  cron: '定时任务',
+  cron: '计划任务',
   subagent: '子代理',
   ephemeral: '临时会话',
 };
@@ -67,7 +82,7 @@ function UsageBreakdownList({
 }) {
   if (rows.length === 0) {
     return (
-      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+      <Typography.Text type="secondary" className="ui-text-meta">
         暂无用量记录
       </Typography.Text>
     );
@@ -81,16 +96,13 @@ function UsageBreakdownList({
           align="baseline"
           gap={12}
           wrap
-          style={{
-            padding: '6px 10px',
-            borderRadius: 6,
-            background: 'rgba(128, 128, 128, 0.06)',
-          }}
+          className="runtime-usage-row"
+          style={{ padding: '6px 10px' }}
         >
           <Typography.Text strong style={{ fontSize: 13 }}>
             {labelFor(row.name)}
           </Typography.Text>
-          <Typography.Text style={{ fontSize: 12 }}>
+          <Typography.Text className="ui-text-meta">
             {formatTokens(row.usage.promptTokens)} 输入 · {formatTokens(row.usage.completionTokens)} 输出 ·{' '}
             {formatTokens(row.usage.totalTokens)} 合计 · {formatTokens(row.usage.cachedTokens)} 缓存 ·{' '}
             {formatTokens(row.usage.reasoningTokens)} 思考 · {formatCost(row.usage.estimatedCostUsd)}
@@ -177,12 +189,6 @@ function usageCostQualifier(summary: RuntimeUsageSummary | null): string {
   return '';
 }
 
-function sleep(ms: number): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  window.setTimeout(resolve, ms);
-  return promise;
-}
-
 function updateSummary(update: UpdateStatusInfo): ReactNode {
   if (update.available) {
     return (
@@ -200,13 +206,13 @@ function updateSummary(update: UpdateStatusInfo): ReactNode {
   }
   if (update.error) {
     return (
-      <Typography.Text type="warning" style={{ fontSize: 12 }}>
+      <Typography.Text type="warning" className="ui-text-meta">
         检查失败：{update.error}
       </Typography.Text>
     );
   }
   return (
-    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+    <Typography.Text type="secondary" className="ui-text-meta">
       已是最新版本
       {update.checkedAt ? (
         <>
@@ -221,91 +227,70 @@ function updateSummary(update: UpdateStatusInfo): ReactNode {
   );
 }
 
-export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
+export function SettingsRuntimeView({
+  backend,
+  active = true,
+}: {
+  backend: GatewayBackend;
+  active?: boolean;
+}) {
   const { message, modal } = AntdApp.useApp();
-  const [status, setStatus] = useState<RuntimeStatus | null>(null);
-  const [statusError, setStatusError] = useState<string | null>(null);
-  const [statusLoading, setStatusLoading] = useState(true);
-  const [logs, setLogs] = useState<RuntimeLogsResult | null>(null);
-  const [logsLoading, setLogsLoading] = useState(true);
+  const logSkeletonPulse = useSkeletonPulse();
+  const restartState = useRestartState();
+  const statusResource = useResource<RuntimeStatus>(
+    () => backend.getRuntimeStatus(),
+    'runtime-status',
+  );
+  const logsResource = useResource<RuntimeLogsResult>(
+    () => backend.getRuntimeLogs(300),
+    'runtime-logs',
+  );
+  const {
+    data: status,
+    setData: setStatus,
+    setError: setStatusError,
+    loading: statusLoading,
+    error: statusError,
+    reload: loadStatus,
+    isDisposed,
+  } = statusResource;
+  const {
+    data: logs,
+    loading: logsLoading,
+    error: logsError,
+    reload: loadLogs,
+  } = logsResource;
   const [autoLogs, setAutoLogs] = useState(false);
   const [force, setForce] = useState(false);
   const [busyAction, setBusyAction] = useState<
     'check' | 'update' | 'restart' | 'reconnect' | null
   >(null);
-  const disposedRef = useRef(false);
-
-  const fetchStatus = async () => {
-    try {
-      const next = await backend.getRuntimeStatus();
-      if (disposedRef.current) return;
-      setStatus(next);
-      setStatusError(null);
-    } catch (error) {
-      if (!disposedRef.current) setStatusError(describeError(error));
-    } finally {
-      if (!disposedRef.current) setStatusLoading(false);
-    }
-  };
-
-  const loadStatus = async () => {
-    setStatusLoading(true);
-    await fetchStatus();
-  };
-
-  const fetchLogs = async (quiet = false) => {
-    try {
-      const next = await backend.getRuntimeLogs(300);
-      if (!disposedRef.current) setLogs(next);
-    } catch (error) {
-      if (!quiet && !disposedRef.current) message.error(`读取日志失败：${describeError(error)}`);
-    } finally {
-      if (!quiet && !disposedRef.current) setLogsLoading(false);
-    }
-  };
-
-  const loadLogs = async (quiet = false) => {
-    if (!quiet) setLogsLoading(true);
-    await fetchLogs(quiet);
-  };
-
-  useEffect(() => {
-    disposedRef.current = false;
-    void (async () => {
-      await Promise.all([fetchStatus(), fetchLogs()]);
-    })();
-    return () => {
-      disposedRef.current = true;
-    };
-    // fetchers only touch stable setters and the backend instance
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [backend]);
+  const webuiPending = restartState.webuiPending;
+  const sharedRestartInProgress = isRestartInProgress(restartState.action);
+  const actionLocked = busyAction !== null || sharedRestartInProgress;
 
   usePolling(
-    async (signal) => {
-      try {
-        const next = await backend.getRuntimeLogs(300);
-        if (!signal.aborted && !disposedRef.current) setLogs(next);
-      } catch {
-        // Transient failures retry on the next interval.
-      }
+    async () => {
+      await loadLogs({ quiet: true, keepError: true });
       return 3000;
     },
-    autoLogs,
+    autoLogs && active,
     autoLogs ? 'auto-logs' : '',
   );
 
   const waitForReconnect = async (label: string) => {
     setBusyAction('reconnect');
+    trySetRestartAction('reconnect', 'runtime');
     for (let attempt = 0; attempt < 60; attempt += 1) {
       await sleep(1500);
-      if (disposedRef.current) return;
+      if (isDisposed()) return;
       try {
         const next = await backend.getRuntimeStatus();
-        if (disposedRef.current) return;
+        if (isDisposed()) return;
         setStatus(next);
         setStatusError(null);
         setBusyAction(null);
+        trySetRestartAction(null, 'runtime');
         message.success(`${label}完成，daemon 已重新连接`);
         void loadLogs();
         return;
@@ -313,17 +298,18 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
         // daemon still starting; keep waiting
       }
     }
-    if (disposedRef.current) return;
+    if (isDisposed()) return;
     setBusyAction(null);
+    trySetRestartAction(null, 'runtime');
     message.error('等待 daemon 重启超时，请稍后手动刷新');
   };
 
   const handleCheckUpdate = async () => {
-    if (busyAction) return;
+    if (actionLocked || isRestartInProgress(getRestartState().action)) return;
     setBusyAction('check');
     try {
       const update = await backend.checkUpdate();
-      if (disposedRef.current) return;
+      if (isDisposed()) return;
       setStatus((prev) => (prev ? { ...prev, update } : prev));
       message.success(
         update.available
@@ -333,26 +319,34 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
     } catch (error) {
       message.error(describeError(error));
     } finally {
-      if (!disposedRef.current) setBusyAction(null);
+      if (!isDisposed()) setBusyAction(null);
     }
   };
 
   const handleUpdate = () => {
-    if (busyAction) return;
+    if (actionLocked || isRestartInProgress(getRestartState().action)) return;
+    const webuiNote = restartConfirmContent({
+      unsavedCount: 0,
+      webuiRestartPending: webuiPending,
+    });
     modal.confirm({
       title: '执行更新',
-      content: force
-        ? '将强制检查并安装最新版本，可能打断运行中的回合。继续？'
-        : '将检查并安装最新版本，期间 daemon 会短暂离线；有运行中回合时会中止。继续？',
+      content: `${
+        force
+          ? '将强制检查并安装最新版本，可能打断运行中的回合。'
+          : '将检查并安装最新版本，期间 daemon 会短暂离线；有运行中回合时会中止。'
+      }${webuiNote}`,
       okText: '更新',
       cancelText: '取消',
       centered: true,
       onOk: async () => {
+        if (isRestartInProgress(getRestartState().action)) return;
+        if (!trySetRestartAction('restart', 'runtime')) return;
         setBusyAction('update');
         let started = false;
         try {
           const result = await backend.updateRuntime(force);
-          if (disposedRef.current) return;
+          if (isDisposed()) return;
           setStatus((prev) => (prev ? { ...prev, update: result.update } : prev));
           if (!result.started) {
             message.warning(result.message);
@@ -360,44 +354,70 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
           }
           started = true;
           message.info(result.message);
+          if (webuiPending) {
+            trySetRestartAction('manual', 'runtime');
+            setBusyAction(null);
+            message.warning(WEBUI_RESTART_MANUAL_MESSAGE);
+            return;
+          }
           void waitForReconnect('更新');
         } catch (error) {
           message.error(describeError(error));
         } finally {
-          if (!started && !disposedRef.current) setBusyAction(null);
+          if (!started && !isDisposed()) {
+            setBusyAction(null);
+            trySetRestartAction(null, 'runtime');
+          }
         }
       },
     });
   };
 
   const handleRestart = () => {
-    if (busyAction) return;
+    if (actionLocked || isRestartInProgress(getRestartState().action)) return;
+    const webuiNote = restartConfirmContent({
+      unsavedCount: 0,
+      webuiRestartPending: webuiPending,
+    });
     modal.confirm({
       title: '重启 daemon',
-      content: force
-        ? '将强制重启 daemon，可能打断运行中的回合与后台任务。继续？'
-        : '确定重启 pish daemon？运行中的回合会被忙碌检查拦住，空闲会话不受影响。',
+      content: `${
+        force
+          ? '将强制重启 daemon，可能打断运行中的回合与后台任务。'
+          : '确定重启 pish daemon？运行中的回合会被忙碌检查拦住，空闲会话不受影响。'
+      }${webuiNote}`,
       okText: '重启',
       cancelText: '取消',
       centered: true,
       okButtonProps: { danger: force },
       onOk: async () => {
+        if (isRestartInProgress(getRestartState().action)) return;
+        if (!trySetRestartAction('restart', 'runtime')) return;
         setBusyAction('restart');
         let started = false;
         try {
           const result = await backend.restartRuntime(force);
-          if (disposedRef.current) return;
+          if (isDisposed()) return;
           if (!result.started) {
             message.warning(result.message);
             return;
           }
           started = true;
           message.info(result.message);
+          if (webuiPending) {
+            trySetRestartAction('manual', 'runtime');
+            setBusyAction(null);
+            message.warning(WEBUI_RESTART_MANUAL_MESSAGE);
+            return;
+          }
           void waitForReconnect('重启');
         } catch (error) {
           message.error(describeError(error));
         } finally {
-          if (!started && !disposedRef.current) setBusyAction(null);
+          if (!started && !isDisposed()) {
+            setBusyAction(null);
+            trySetRestartAction(null, 'runtime');
+          }
         }
       },
     });
@@ -416,14 +436,14 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
       type="warning"
       showIcon
       title="磁盘配置与运行中的 daemon 不一致"
-      description="修改配置后需要重启 daemon 才能生效。重启会短暂断开 WebUI，页面会自动等待重连，登录状态保持不变。"
+      description={restartBannerDescription(restartState.action, webuiPending)}
       action={
         <Button
           size="small"
           danger
           icon={<PoweroffOutlined />}
           loading={busyAction === 'restart'}
-          disabled={busyAction !== null}
+          disabled={actionLocked}
           onClick={handleRestart}
         >
           立即重启
@@ -454,13 +474,17 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
       </div>
 
       {restartAlert}
-      {busyAction === 'reconnect' && (
+      {restartState.action === 'reconnect' && !isDisposed() && (
         <Alert
           type="info"
           showIcon
           icon={<Spin size="small" />}
           title="daemon 正在重启或更新，等待重新连接…"
-          description="连接恢复后会自动刷新运行状态与配置。"
+          description={
+            webuiPending
+              ? WEBUI_RESTART_MANUAL_MESSAGE
+              : '连接恢复后会自动刷新运行状态与配置。'
+          }
         />
       )}
       {!status && statusError ? (
@@ -518,13 +542,13 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
               {
                 key: 'model',
                 label: '默认模型',
-                children: `${status.model} · 思考 ${status.reasoningEffort ?? 'auto'}`,
+                children: `${status.model} · 思考 ${settingsOptionLabel(status.reasoningEffort ?? 'auto')}`,
               },
               {
                 key: 'home',
                 label: 'PISH_HOME',
                 children: (
-                  <Typography.Text code copyable style={{ wordBreak: 'break-all', fontSize: 12 }}>
+                  <Typography.Text code copyable className="ui-text-meta" style={{ wordBreak: 'break-all' }}>
                     {status.home}
                   </Typography.Text>
                 ),
@@ -533,7 +557,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
                 key: 'workspace',
                 label: '工作区',
                 children: (
-                  <Typography.Text code copyable style={{ wordBreak: 'break-all', fontSize: 12 }}>
+                  <Typography.Text code copyable className="ui-text-meta" style={{ wordBreak: 'break-all' }}>
                     {status.workspace}
                   </Typography.Text>
                 ),
@@ -542,7 +566,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
                 key: 'config',
                 label: '配置文件',
                 children: (
-                  <Typography.Text code copyable style={{ wordBreak: 'break-all', fontSize: 12 }}>
+                  <Typography.Text code copyable className="ui-text-meta" style={{ wordBreak: 'break-all' }}>
                     {status.configPath}
                   </Typography.Text>
                 ),
@@ -555,7 +579,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
                     <Tag color="success" style={{ margin: 0 }}>
                       已安装
                     </Tag>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    <Typography.Text type="secondary" className="ui-text-meta">
                       {status.service.name}
                     </Typography.Text>
                   </Space>
@@ -581,7 +605,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
                       {TELEGRAM_STATE_LABELS[status.telegramState] ?? status.telegramState}
                     </Tag>
                     {status.telegramError && (
-                      <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                      <Typography.Text type="danger" className="ui-text-meta">
                         {status.telegramError}
                       </Typography.Text>
                     )}
@@ -626,7 +650,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
           size="small"
           title="用量统计"
           extra={
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" className="ui-text-meta">
               持续累计（含已删除会话）
             </Typography.Text>
           }
@@ -687,15 +711,15 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
             <Flex vertical gap={8}>
               <Typography.Text strong>按来源</Typography.Text>
               <UsageBreakdownList rows={usageSummary.bySource} labelFor={sourceKindLabel} />
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              <Typography.Text type="secondary" className="ui-text-meta">
                 按会话类型拆分。后台自审、压缩摘要等调用会直接累加到所属会话，无法单独拆分；
-                子代理使用独立会话，因此单独列出。用量持续累计，删除会话或清理定时任务会话不会减少。
+                子代理使用独立会话，因此单独列出。用量持续累计，删除会话或清理计划任务会话不会减少。
               </Typography.Text>
             </Flex>
             <Flex vertical gap={8}>
               <Typography.Text strong>按模型</Typography.Text>
               <UsageBreakdownList rows={usageSummary.byModel} labelFor={modelLabel} />
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              <Typography.Text type="secondary" className="ui-text-meta">
                 按记账时的模型归因，中途切换会话模型不会改动历史用量；估算费用按记账时价格固化，之后修改价格只影响新用量。
               </Typography.Text>
             </Flex>
@@ -713,7 +737,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
           />
           <Checkbox
             checked={force}
-            disabled={busyAction !== null}
+            disabled={actionLocked}
             onChange={(event) => setForce(event.target.checked)}
           >
             强制操作（可能打断运行中的回合，或跳过开发构建检查）
@@ -722,7 +746,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
             <Button
               icon={<SyncOutlined />}
               loading={busyAction === 'check'}
-              disabled={busyAction !== null}
+              disabled={actionLocked}
               onClick={() => void handleCheckUpdate()}
             >
               检查更新
@@ -730,7 +754,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
             <Button
               icon={<CloudDownloadOutlined />}
               loading={busyAction === 'update'}
-              disabled={busyAction !== null}
+              disabled={actionLocked}
               onClick={handleUpdate}
             >
               执行更新
@@ -740,7 +764,7 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
                 danger
                 icon={<PoweroffOutlined />}
                 loading={busyAction === 'restart'}
-                disabled={busyAction !== null}
+                disabled={actionLocked}
                 onClick={handleRestart}
               >
                 重启 daemon
@@ -785,16 +809,36 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
       >
         <Flex vertical gap={8}>
           {logs?.updatedAt && (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" className="ui-text-meta">
               最后更新：
               <time dateTime={logs.updatedAt} title={formatDateTime(logs.updatedAt)}>
                 {formatRelativeTime(logs.updatedAt) || formatDateTime(logs.updatedAt)}
               </time>
             </Typography.Text>
           )}
+          {logsError && (
+            <Alert
+              type="error"
+              showIcon
+              title={logs ? '刷新运行日志失败' : '读取运行日志失败'}
+              description={logsError}
+              action={
+                <Button
+                  size="small"
+                  icon={<ReloadOutlined />}
+                  loading={logsLoading}
+                  onClick={() => void loadLogs()}
+                >
+                  重试
+                </Button>
+              }
+            />
+          )}
           {logs ? (
             <motion.pre
               className="runtime-log-pre"
+              tabIndex={0}
+              aria-label="运行日志"
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               transition={FADE_IN_TRANSITION}
@@ -805,17 +849,17 @@ export function SettingsRuntimeView({ backend }: { backend: GatewayBackend }) {
             <motion.div
               className="runtime-log-skeleton"
               aria-hidden="true"
-              initial={SKELETON_PULSE.initial}
-              animate={SKELETON_PULSE.animate}
-              transition={SKELETON_PULSE.transition}
+              initial={logSkeletonPulse.initial}
+              animate={logSkeletonPulse.animate}
+              transition={logSkeletonPulse.transition}
             >
               {['62%', '84%', '46%', '74%', '92%', '58%', '70%', '38%'].map((width, index) => (
                 <UiSkeleton key={index} width={width} height={10} />
               ))}
             </motion.div>
-          ) : (
+          ) : !logsError ? (
             <pre className="runtime-log-pre">暂无日志</pre>
-          )}
+          ) : null}
         </Flex>
       </Card>
     </MotionFlex>

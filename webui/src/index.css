@@ -1,14 +1,38 @@
+/* Runtime color/shadow values are applied from theme.ts; the values below are
+   the pre-hydration defaults and must stay in sync with that token source. */
 :root {
   --font-sans:
     -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
     'Microsoft YaHei', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  --font-size-2xs: 11px;
+  --font-size-xs: 11.5px;
+  --font-size-sm: 12px;
+  --font-size-md: 13px;
+  --font-size-base: 14px;
+  --font-size-lg: 15.5px;
+  --space-1: 4px;
+  --space-2: 6px;
+  --space-3: 8px;
+  --space-4: 10px;
+  --space-5: 12px;
+  --space-6: 16px;
+  --space-7: 20px;
+  --space-8: 24px;
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
+  --radius-2xl: 18px;
+  --radius-pill: 999px;
   --app-bg: #f3f5f9;
   --chat-bg: #ffffff;
   --sidebar-bg: #f7f8fb;
   --surface: #ffffff;
   --surface-2: #f3f5f9;
   --surface-3: #eef1f6;
+  --surface-soft: #f8f9fc;
   --text: #111827;
   --text-secondary: #525b6b;
   --text-tertiary: #5f6878;
@@ -22,15 +46,28 @@
   --accent-softer: rgba(37, 99, 235, 0.06);
   --bubble-user-bg: #2563eb;
   --bubble-user-text: #ffffff;
+  --bubble-shadow: 0 2px 8px rgba(37, 99, 235, 0.22);
   --code-bg: #0f172a;
   --code-text: #e2e8f0;
   --code-head: #1e293b;
-  --success: #16a34a;
-  --warning: #d97706;
+  --code-muted: #94a3b8;
+  --success: #15803d;
+  --success-soft: rgba(21, 128, 61, 0.1);
+  --warning: #b45309;
+  --warning-soft: rgba(180, 83, 9, 0.1);
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, 0.08);
-  --warning-soft: rgba(217, 119, 6, 0.1);
+  --tag-success-text: #166534;
+  --tag-success-bg: #e6f4ea;
+  --tag-warning-text: #92400e;
+  --tag-warning-bg: #fef3e2;
+  --tag-error-text: #b91c1c;
+  --tag-error-bg: #fef2f2;
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 8px 22px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 10px 28px rgba(15, 23, 42, 0.14);
+  --shadow-pop: 0 4px 14px rgba(15, 23, 42, 0.16);
+  --shadow-dropdown: 0 6px 18px -14px rgba(15, 23, 42, 0.35);
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
@@ -38,6 +75,7 @@
   --scrollbar-thumb: rgba(100, 116, 139, 0.32);
   --scrollbar-thumb-hover: rgba(71, 85, 105, 0.5);
   --skeleton-base: #eef1f6;
+  --settings-toolbar-offset: 64px;
 }
 
 [data-theme='dark'] {
@@ -47,6 +85,7 @@
   --surface: #151a22;
   --surface-2: #1a202a;
   --surface-3: #202734;
+  --surface-soft: #12161e;
   --text: #e6e9ef;
   --text-secondary: #a6b1c2;
   --text-tertiary: #8e99ac;
@@ -60,15 +99,28 @@
   --accent-softer: rgba(109, 155, 255, 0.09);
   --bubble-user-bg: #2f62d8;
   --bubble-user-text: #ffffff;
+  --bubble-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
   --code-bg: #080b10;
   --code-text: #dbe3ef;
   --code-head: #111823;
+  --code-muted: #94a3b8;
   --success: #4ade80;
+  --success-soft: rgba(74, 222, 128, 0.12);
   --warning: #fbbf24;
+  --warning-soft: rgba(251, 191, 36, 0.12);
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.12);
-  --warning-soft: rgba(251, 191, 36, 0.12);
+  --tag-success-text: #86efac;
+  --tag-success-bg: rgba(74, 222, 128, 0.14);
+  --tag-warning-text: #fcd34d;
+  --tag-warning-bg: rgba(251, 191, 36, 0.14);
+  --tag-error-text: #fca5a5;
+  --tag-error-bg: rgba(248, 113, 113, 0.14);
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 8px 22px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 12px 28px rgba(0, 0, 0, 0.45);
+  --shadow-pop: 0 4px 14px rgba(0, 0, 0, 0.38);
+  --shadow-dropdown: 0 6px 18px -14px rgba(0, 0, 0, 0.55);
   --scrollbar-thumb: rgba(148, 163, 184, 0.26);
   --scrollbar-thumb-hover: rgba(148, 163, 184, 0.46);
   --skeleton-base: #1c232e;
@@ -140,7 +192,7 @@ textarea {
 }
 
 .ant-modal-content {
-  border-radius: 18px !important;
+  border-radius: var(--radius-2xl) !important;
 }
 
 /* ============================ Focus & A11y ============================ */
@@ -151,9 +203,9 @@ textarea {
   left: 8px;
   z-index: 9999;
   padding: 8px 12px;
-  border-radius: 10px;
-  background: #2563eb;
-  color: #ffffff;
+  border-radius: var(--radius-md);
+  background: var(--accent-solid);
+  color: var(--bubble-user-text);
   font-size: 13px;
   font-weight: 600;
   text-decoration: none;
@@ -174,7 +226,21 @@ textarea {
 .search-hit-btn:focus-visible,
 .settings-rail-item:focus-visible,
 .settings-group-chip:focus-visible,
-.chat-jump-bottom:focus-visible {
+.chat-jump-bottom:focus-visible,
+.header-back-btn.ant-btn:focus-visible,
+.subagent-strip-row:focus-visible,
+.process-strip-row:focus-visible,
+.subagent-roster-item:focus-visible,
+.process-roster-item:focus-visible,
+.process-log-jump:focus-visible,
+.md-table-wrap:focus-visible,
+.card-title-action:focus-visible,
+.ant-card[role='button']:focus-visible,
+.skill-list-item:focus-visible,
+.skill-file-tab:focus-visible,
+.memory-entry-open-btn:focus-visible,
+.cron-run-btn.ant-btn:focus-visible,
+.field-help-btn:focus-visible {
   outline: 2px solid var(--focus-ring) !important;
   outline-offset: 2px;
 }
@@ -227,33 +293,18 @@ textarea::placeholder {
 }
 
 .ant-tag.ant-tag-filled.ant-tag-success {
-  color: #166534 !important;
-  background: #e6f4ea !important;
+  color: var(--tag-success-text) !important;
+  background: var(--tag-success-bg) !important;
 }
 
 .ant-tag.ant-tag-filled.ant-tag-warning {
-  color: #92400e !important;
-  background: #fef3e2 !important;
+  color: var(--tag-warning-text) !important;
+  background: var(--tag-warning-bg) !important;
 }
 
 .ant-tag.ant-tag-filled.ant-tag-error {
-  color: #b91c1c !important;
-  background: #fef2f2 !important;
-}
-
-[data-theme='dark'] .ant-tag.ant-tag-filled.ant-tag-success {
-  color: #86efac !important;
-  background: rgba(74, 222, 128, 0.14) !important;
-}
-
-[data-theme='dark'] .ant-tag.ant-tag-filled.ant-tag-warning {
-  color: #fcd34d !important;
-  background: rgba(251, 191, 36, 0.14) !important;
-}
-
-[data-theme='dark'] .ant-tag.ant-tag-filled.ant-tag-error {
-  color: #fca5a5 !important;
-  background: rgba(248, 113, 113, 0.14) !important;
+  color: var(--tag-error-text) !important;
+  background: var(--tag-error-bg) !important;
 }
 
 .ant-segmented:focus-visible {
@@ -329,21 +380,13 @@ textarea::placeholder {
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
-  box-shadow:
-    0 1px 2px rgba(15, 23, 42, 0.05),
-    0 10px 28px rgba(15, 23, 42, 0.12);
+  box-shadow: var(--shadow-sm), var(--shadow-lg);
   font-size: 12.5px;
   font-weight: 550;
   line-height: 1.2;
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
-}
-
-[data-theme='dark'] .connection-pill {
-  box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.35),
-    0 12px 28px rgba(0, 0, 0, 0.45);
 }
 
 .connection-pill-icon {
@@ -735,7 +778,7 @@ textarea::placeholder {
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
-  box-shadow: var(--shadow-sm), 0 8px 22px rgba(15, 23, 42, 0.12);
+  box-shadow: var(--shadow-sm), var(--shadow-md);
   font-size: 12px;
   font-weight: 550;
   cursor: pointer;
@@ -744,11 +787,6 @@ textarea::placeholder {
 .chat-jump-bottom:hover {
   border-color: var(--border-strong);
   color: var(--text);
-}
-
-.chat-jump-bottom:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .chat-jump-bottom.has-new {
@@ -855,7 +893,7 @@ textarea::placeholder {
   border-radius: 18px 18px 5px 18px !important;
   background: var(--bubble-user-bg) !important;
   color: var(--bubble-user-text) !important;
-  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.22);
+  box-shadow: var(--bubble-shadow);
   font-size: 15.5px;
   line-height: 1.55;
   word-break: break-word;
@@ -863,14 +901,14 @@ textarea::placeholder {
 
 .pish-user-content .attachment-file-card.ant-card,
 .pish-user-content .attachment-image-card.ant-card {
-  background: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.25);
-  color: #ffffff;
+  background: rgba(15, 23, 42, 0.18);
+  border-color: rgba(255, 255, 255, 0.4);
+  color: var(--bubble-user-text);
 }
 
 .pish-user-content .attachment-file-card .ant-typography,
 .pish-user-content .attachment-image-card .ant-typography {
-  color: rgba(255, 255, 255, 0.88) !important;
+  color: var(--bubble-user-text) !important;
 }
 
 .attachment-preview-title {
@@ -1006,10 +1044,9 @@ textarea::placeholder {
 
 .attachment-text-viewer {
   max-height: 68vh;
-  overflow: auto;
-  border: 1px solid var(--border);
-  border-radius: 10px;
   overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
 }
 
 .attachment-text-viewer .cm-editor {
@@ -1114,7 +1151,7 @@ textarea::placeholder {
 .user-message-actions .ant-btn {
   height: 24px;
   padding-inline: 6px;
-  color: rgba(255, 255, 255, 0.8);
+  color: var(--bubble-user-text);
   font-size: 12px;
 }
 
@@ -1146,11 +1183,6 @@ textarea::placeholder {
   border-color: var(--border-strong) !important;
   background: var(--surface-2) !important;
   color: var(--text) !important;
-}
-
-.header-back-btn.ant-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .header-back-btn .anticon {
@@ -1200,12 +1232,6 @@ textarea::placeholder {
 .subagent-strip-row:hover,
 .process-strip-row:hover {
   background: var(--surface-2);
-}
-
-.subagent-strip-row:focus-visible,
-.process-strip-row:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
 }
 
 .subagent-view {
@@ -1281,18 +1307,8 @@ textarea::placeholder {
   border-color: var(--border-strong) !important;
 }
 
-.subagent-roster-item:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .process-roster-item:hover {
   border-color: var(--border-strong) !important;
-}
-
-.process-roster-item:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
 }
 
 .process-log-body {
@@ -1339,7 +1355,7 @@ textarea::placeholder {
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-secondary);
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+  box-shadow: var(--shadow-pop);
   font-size: 12px;
   font-weight: 550;
   cursor: pointer;
@@ -1348,11 +1364,6 @@ textarea::placeholder {
 .process-log-jump:hover {
   border-color: var(--border-strong);
   color: var(--text);
-}
-
-.process-log-jump:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .history-more-btn.ant-btn {
@@ -1544,7 +1555,7 @@ button.context-meter:focus-visible {
 }
 
 button.context-meter:focus-visible {
-  outline: 2px solid var(--focus-ring);
+  outline: 2px solid var(--focus-ring) !important;
   outline-offset: 2px;
 }
 
@@ -1879,8 +1890,8 @@ button.context-meter:focus-visible {
 .md-code {
   margin: 8px 0 12px;
   overflow: hidden;
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--code-muted) 22%, transparent);
+  border-radius: var(--radius-lg);
   background: var(--code-bg);
 }
 
@@ -1890,7 +1901,7 @@ button.context-meter:focus-visible {
   justify-content: space-between;
   padding: 4px 6px 4px 12px;
   background: var(--code-head);
-  color: #94a3b8;
+  color: var(--code-muted);
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 18px;
@@ -1899,12 +1910,12 @@ button.context-meter:focus-visible {
 .md-copy-btn.ant-btn {
   height: 30px;
   padding-inline: 8px;
-  color: #cbd5e1 !important;
+  color: var(--code-text) !important;
   font-size: 12px;
 }
 
 .md-copy-btn.ant-btn:hover {
-  background: rgba(148, 163, 184, 0.16) !important;
+  background: color-mix(in srgb, var(--code-muted) 22%, transparent) !important;
   color: #ffffff !important;
 }
 
@@ -1933,11 +1944,6 @@ button.context-meter:focus-visible {
   border: 1px solid var(--border);
   border-radius: 12px;
   scrollbar-gutter: stable;
-}
-
-.md-table-wrap:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .md table {
@@ -1978,6 +1984,11 @@ button.context-meter:focus-visible {
   border-bottom: none;
 }
 
+.md.md-plain {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .md .md-tail {
   display: inline-block;
   width: 7px;
@@ -1990,6 +2001,24 @@ button.context-meter:focus-visible {
   font-size: 0;
   line-height: 0;
   vertical-align: -3px;
+  animation: md-tail-pulse 0.9s linear infinite;
+}
+
+@keyframes md-tail-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.15;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .md .md-tail {
+    animation: none;
+    opacity: 1;
+  }
 }
 
 /* ============================ Reasoning / Tool / Clarify ============================ */
@@ -2912,9 +2941,9 @@ button.context-meter:focus-visible {
   z-index: 5;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: var(--surface);
-  box-shadow: 0 6px 18px -14px rgba(15, 23, 42, 0.35);
+  box-shadow: var(--shadow-dropdown);
 }
 
 .settings-shell {
@@ -3070,12 +3099,19 @@ button.context-meter:focus-visible {
   font-weight: 600;
 }
 
+.settings-group-chip {
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
 .settings-chip-pending {
   min-width: 16px;
   padding: 0 4px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent-solid);
-  color: #fff;
+  color: var(--bubble-user-text);
   font-size: 12px;
   line-height: 16px;
   text-align: center;
@@ -3119,11 +3155,6 @@ button.context-meter:focus-visible {
   text-underline-offset: 2px;
 }
 
-.card-title-action:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
 .card-title-action-mono {
   font-family: var(--font-mono);
   font-size: 13px;
@@ -3132,17 +3163,6 @@ button.context-meter:focus-visible {
 
 .ant-card[role='button'] {
   cursor: pointer;
-}
-
-.ant-card[role='button']:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.settings-rail-item:focus-visible,
-.settings-group-chip:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .memory-budget-card .ant-card-body,
@@ -3172,7 +3192,7 @@ button.context-meter:focus-visible {
 }
 
 .settings-section {
-  scroll-margin-top: 78px;
+  scroll-margin-top: calc(var(--settings-toolbar-offset, 64px) + 12px);
   min-width: 0;
   max-width: 100%;
 }
@@ -3210,7 +3230,10 @@ button.context-meter:focus-visible {
 }
 
 .settings-field-label {
+  display: inline-block;
   font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
 }
 
 .settings-field-key {
@@ -3247,7 +3270,7 @@ button.context-meter:focus-visible {
   min-width: 0;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 899px) {
   .settings-shell {
     flex-direction: column;
     align-items: stretch;
@@ -3346,6 +3369,27 @@ button.context-meter:focus-visible {
   overflow: hidden;
   border-radius: 8px;
   background: var(--skeleton-base);
+}
+
+@keyframes ui-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.ui-skeleton-pulse {
+  animation: ui-skeleton-pulse 1.6s ease-in-out 0.14s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-skeleton-pulse {
+    animation: none;
+    opacity: 1;
+  }
 }
 
 .ui-chat-skeleton {
@@ -3455,7 +3499,7 @@ button.context-meter:focus-visible {
 }
 
 .runtime-log-skeleton .ui-skeleton {
-  background: rgba(226, 232, 240, 0.14);
+  background: color-mix(in srgb, var(--code-text) 14%, transparent);
 }
 
 /* ============================ Mobile essentials ============================ */
@@ -3483,7 +3527,6 @@ button.context-meter:focus-visible {
 }
 
 .field-help-btn:focus-visible {
-  outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
@@ -3803,19 +3846,6 @@ button.context-meter:focus-visible {
   gap: 6px;
 }
 
-.settings-group-chip.is-active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--text);
-}
-
-.settings-group-chip {
-  transition:
-    border-color 140ms ease,
-    background-color 140ms ease,
-    color 140ms ease;
-}
-
 .skills-chip-count {
   min-width: 16px;
   padding: 0 5px;
@@ -3828,8 +3858,8 @@ button.context-meter:focus-visible {
 }
 
 .settings-group-chip.is-active .skills-chip-count {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-solid);
+  color: var(--bubble-user-text);
 }
 
 .skills-list-scroll {
@@ -3885,11 +3915,6 @@ button.context-meter:focus-visible {
 .skill-list-item:hover {
   background: var(--surface-2);
   border-color: var(--border);
-}
-
-.skill-list-item:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .skill-list-item.is-active,
@@ -4070,11 +4095,6 @@ button.context-meter:focus-visible {
   color: var(--text);
 }
 
-.skill-file-tab:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
 .skill-file-tab.is-active {
   border-color: var(--accent);
   background: var(--accent-soft);
@@ -4189,7 +4209,7 @@ button.context-meter:focus-visible {
   padding: 18px 12px;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 899px) {
   .settings-pane.is-skills {
     height: auto;
   }
@@ -4309,23 +4329,17 @@ button.context-meter:focus-visible {
 }
 
 .memory-entry-hint {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   color: var(--text-tertiary);
+  font-size: 12px;
   transition: color 140ms ease;
 }
 
 .memory-entry-hint .anticon {
   transition: transform 140ms ease;
-}
-
-.memory-entry-list-card.ant-card:hover .memory-entry-hint {
-  color: var(--accent);
-}
-
-.memory-entry-list-card.ant-card:hover .memory-entry-hint .anticon {
-  transform: translateX(2px);
 }
 
 .memory-drawer-divider {
@@ -4387,7 +4401,6 @@ button.context-meter:focus-visible {
 }
 
 .memory-entry-open-btn:focus-visible {
-  outline: 2px solid var(--accent);
   outline-offset: 4px;
 }
 
@@ -4425,16 +4438,6 @@ button.context-meter:focus-visible {
   font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;
-}
-
-.memory-entry-hint {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--text-tertiary);
-  font-size: 12px;
-  transition: color 140ms ease;
 }
 
 .memory-entry-list-card.ant-card:hover .memory-entry-hint,
@@ -4502,7 +4505,6 @@ button.context-meter:focus-visible {
 }
 
 .cron-run-btn.ant-btn:focus-visible {
-  outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
@@ -4567,16 +4569,8 @@ button.context-meter:focus-visible {
   border: 1px solid var(--border);
   border-radius: 18px;
   background: var(--surface);
-  box-shadow:
-    var(--shadow-sm),
-    0 22px 52px -22px rgba(15, 23, 42, 0.38);
+  box-shadow: var(--shadow-sm), var(--shadow-lg);
   text-align: center;
-}
-
-[data-theme='dark'] .chat-drop-frame {
-  box-shadow:
-    var(--shadow-sm),
-    0 24px 60px -22px rgba(0, 0, 0, 0.62);
 }
 
 .chat-drop-icon {
@@ -4616,5 +4610,228 @@ button.context-meter:focus-visible {
 
   .chat-drop-frame {
     padding: 22px 20px 20px;
+  }
+}
+
+/* ============================ Shared semantic helpers ============================ */
+
+.ui-text-meta {
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+
+/* Ant Design injects component CSS after the app stylesheet; raise
+   specificity when the semantic meta class is applied to its components. */
+.ant-btn.ui-text-meta,
+.ant-tag.ui-text-meta,
+.ant-avatar.ui-text-meta,
+.ant-alert.ui-text-meta {
+  font-size: var(--font-size-sm);
+}
+
+.ui-text-sm {
+  font-size: var(--font-size-md);
+}
+
+.pricing-field-label {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+
+.attachment-grid > * {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.attachment-image-trigger {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: zoom-in;
+  overflow: hidden;
+}
+
+.attachment-image-trigger:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.attachment-image-trigger .ant-image,
+.attachment-image-trigger img {
+  display: block;
+  max-width: 100%;
+}
+
+.staged-image-trigger {
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.staged-image-trigger:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.runtime-usage-row {
+  border-radius: var(--radius-xs);
+  background: var(--surface-soft);
+}
+
+.tool-status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  line-height: 1;
+}
+
+.process-log-output:focus-visible,
+.runtime-log-pre:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.theme-mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.theme-mode-btn.ant-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+}
+
+.theme-mode-btn.ant-btn[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+/* ============================ CSS entrance / status animations ============================ */
+/* The chat shell uses CSS keyframes instead of the motion runtime so the
+   entry bundle stays small; reduced-motion media queries freeze every loop. */
+
+@keyframes pish-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pish-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.pish-view-pane {
+  animation: pish-fade-in 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.chat-subtitle-pending {
+  animation: chat-subtitle-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes chat-subtitle-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.connection-pill {
+  animation: pish-rise-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.connection-pill-icon.is-spinning {
+  animation: connection-pill-spin 1.1s linear infinite;
+}
+
+@keyframes connection-pill-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.chat-jump-bottom {
+  animation: pish-rise-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.chat-jump-dot {
+  animation: chat-jump-dot-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes chat-jump-dot-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.45);
+    opacity: 0.55;
+  }
+}
+
+.composer-dock-item {
+  animation: pish-rise-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.conv-draft-badge {
+  animation: pish-rise-in 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.process-log-jump {
+  animation: pish-rise-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.chat-drop-overlay {
+  animation: pish-fade-in 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.chat-drop-frame {
+  animation: pish-rise-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pish-view-pane,
+  .chat-subtitle-pending,
+  .connection-pill,
+  .connection-pill-icon.is-spinning,
+  .chat-jump-bottom,
+  .chat-jump-dot,
+  .composer-dock-item,
+  .conv-draft-badge,
+  .process-log-jump,
+  .chat-drop-overlay,
+  .chat-drop-frame {
+    animation: none;
+  }
+
+  .chat-subtitle-pending,
+  .chat-jump-dot {
+    opacity: 1;
+    transform: none;
   }
 }

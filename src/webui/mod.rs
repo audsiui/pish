@@ -22,6 +22,9 @@ use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate};
 
 use crate::daemon::AppState;
 use crate::webui::auth::{AuthState, SESSION_COOKIE, SESSION_TTL_SECONDS};
@@ -100,7 +103,81 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/conversations/{id}/images/{sha}", get(download_image))
         .fallback(get(serve_static))
         .layer(middleware::from_fn(guard))
+        .layer(compression_layer())
         .with_state(state)
+}
+
+/// Predicate selecting text-like responses that benefit from compression while
+/// leaving binary attachments, range responses, SSE and protocol upgrades alone.
+#[derive(Clone, Copy, Default)]
+struct CompressibleResponses;
+
+fn is_compressible_content_type(content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    (essence.starts_with("text/") && essence != "text/event-stream")
+        || matches!(
+            essence.as_str(),
+            "application/json"
+                | "application/javascript"
+                | "application/manifest+json"
+                | "application/xml"
+                | "image/svg+xml"
+        )
+        || essence.ends_with("+json")
+        || essence.ends_with("+xml")
+}
+
+impl Predicate for CompressibleResponses {
+    fn should_compress<B>(&self, response: &Response<B>) -> bool
+    where
+        B: axum::body::HttpBody,
+    {
+        if !DefaultPredicate::new().should_compress(response) {
+            return false;
+        }
+        let status = response.status();
+        if matches!(
+            status,
+            StatusCode::SWITCHING_PROTOCOLS
+                | StatusCode::NO_CONTENT
+                | StatusCode::NOT_MODIFIED
+                | StatusCode::PARTIAL_CONTENT
+        ) {
+            return false;
+        }
+        let headers = response.headers();
+        // Attachment downloads are binary payloads with byte-range and private
+        // cache semantics; never wrap them, and never compress upgrades.
+        if headers.contains_key(header::CONTENT_DISPOSITION)
+            || headers.contains_key(header::CONTENT_RANGE)
+            || headers.contains_key(header::UPGRADE)
+            || headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("private"))
+        {
+            return false;
+        }
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        is_compressible_content_type(content_type)
+    }
+}
+
+fn compression_layer() -> CompressionLayer<CompressibleResponses> {
+    CompressionLayer::new()
+        .br(true)
+        .gzip(true)
+        .no_deflate()
+        .no_zstd()
+        .compress_when(CompressibleResponses)
 }
 
 async fn guard(request: Request, next: Next) -> Response {
@@ -111,6 +188,10 @@ async fn guard(request: Request, next: Next) -> Response {
     response.headers_mut().insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
     );
     response
 }
@@ -612,20 +693,23 @@ async fn download_image(
     }
 }
 
-async fn serve_static(uri: Uri) -> Response {
+async fn serve_static(headers: HeaderMap, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path == "api" || path.starts_with("api/") {
         return json_error(StatusCode::NOT_FOUND, "not_found", "接口不存在");
     }
     let requested = if path.is_empty() { "index.html" } else { path };
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
     if let Some(file) = Assets::get(requested) {
-        return asset_response(requested, file.data.into_owned());
+        return asset_response(requested, file.data.into_owned(), if_none_match);
     }
     if requested.starts_with("assets/") || requested.contains('.') {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
     match Assets::get("index.html") {
-        Some(file) => asset_response("index.html", file.data.into_owned()),
+        Some(file) => asset_response("index.html", file.data.into_owned(), if_none_match),
         None => (
             StatusCode::NOT_FOUND,
             "WebUI 前端尚未构建，请先运行 `cd webui && pnpm build`",
@@ -656,18 +740,392 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
-fn asset_response(path: &str, bytes: Vec<u8>) -> Response {
-    let mut response = Response::new(Body::from(bytes));
-    if let Ok(value) = HeaderValue::from_str(content_type(path)) {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
+fn content_etag(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
     }
-    let cache = if path.starts_with("assets/") {
+    format!("\"{hex}\"")
+}
+
+fn if_none_match_matches(header: &str, etag: &str) -> bool {
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || candidate == etag || candidate.strip_prefix("W/") == Some(etag)
+    })
+}
+
+fn asset_cache_control(path: &str) -> &'static str {
+    if path.starts_with("assets/") || path.starts_with("pdfjs/") {
+        // Vite content-hashes `assets/*`, and the pdfjs plugin embeds a
+        // content-version prefix (`pdfjs/<build-hash>/...`), so both URLs are
+        // immutable for the lifetime of that build.
         "public, max-age=31536000, immutable"
     } else {
+        // index.html and root metadata must revalidate so a new build is
+        // picked up immediately; ETag keeps that revalidation cheap.
         "no-cache"
+    }
+}
+
+fn asset_response(path: &str, bytes: Vec<u8>, if_none_match: Option<&str>) -> Response {
+    let etag = content_etag(&bytes);
+    let not_modified = if_none_match.is_some_and(|value| if_none_match_matches(value, &etag));
+    let mut response = if not_modified {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        response
+    } else {
+        let len = bytes.len();
+        let mut response = Response::new(Body::from(bytes));
+        if let Ok(value) = HeaderValue::from_str(content_type(path)) {
+            response.headers_mut().insert(header::CONTENT_TYPE, value);
+        }
+        if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
+            response.headers_mut().insert(header::CONTENT_LENGTH, value);
+        }
+        response
     };
-    if let Ok(value) = HeaderValue::from_str(cache) {
+    if let Ok(value) = HeaderValue::from_str(asset_cache_control(path)) {
         response.headers_mut().insert(header::CACHE_CONTROL, value);
     }
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        response.headers_mut().insert(header::ETAG, value);
+    }
     response
+}
+
+#[cfg(test)]
+mod static_asset_tests {
+    use std::io::Read;
+
+    use axum::http::{Method, Request};
+    use axum::routing::get;
+    use flate2::read::GzDecoder;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn body_text(response: Response) -> String {
+        String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body")
+                .to_vec(),
+        )
+        .expect("utf8")
+    }
+
+    fn compressible_router() -> Router {
+        Router::new()
+            .route(
+                "/js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        "console.log('compress me');".repeat(32),
+                    )
+                }),
+            )
+            .route(
+                "/json",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        serde_json::json!({ "items": ["x".repeat(256)] }).to_string(),
+                    )
+                }),
+            )
+            .route(
+                "/png",
+                get(|| async { ([(header::CONTENT_TYPE, "image/png")], vec![0u8; 4096]) }),
+            )
+            .route(
+                "/attachment",
+                get(|| async {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                            (
+                                header::CONTENT_DISPOSITION,
+                                "attachment; filename=\"a.txt\"",
+                            ),
+                        ],
+                        "attachment text ".repeat(64),
+                    )
+                }),
+            )
+            .route(
+                "/sse",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "data: hello\n\n".repeat(32),
+                    )
+                }),
+            )
+            .route(
+                "/precompressed",
+                get(|| async {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "text/plain"),
+                            (header::CONTENT_ENCODING, "gzip"),
+                        ],
+                        "already encoded ".repeat(32),
+                    )
+                }),
+            )
+            .route("/small", get(|| async { "ok" }))
+            .layer(compression_layer())
+    }
+
+    #[tokio::test]
+    async fn compression_negotiates_br_and_gzip_for_text_and_json() {
+        let app = compressible_router();
+        let gzip = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/js")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gzip.status(), StatusCode::OK);
+        assert_eq!(
+            gzip.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("gzip")
+        );
+        let vary = gzip
+            .headers()
+            .get(header::VARY)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            vary.to_ascii_lowercase().contains("accept-encoding"),
+            "compression must vary on accept-encoding, got {vary:?}"
+        );
+        let compressed = to_bytes(gzip.into_body(), usize::MAX).await.unwrap();
+        let mut decoded = String::new();
+        GzDecoder::new(&compressed[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert!(decoded.contains("compress me"));
+
+        let br = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/json")
+                    .header(header::ACCEPT_ENCODING, "br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            br.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("br")
+        );
+
+        let identity = app
+            .oneshot(
+                Request::builder()
+                    .uri("/js")
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            identity.headers().get(header::CONTENT_ENCODING).is_none(),
+            "identity requests must not be compressed"
+        );
+    }
+
+    #[tokio::test]
+    async fn compression_skips_binary_attachments_sse_precompressed_and_small_bodies() {
+        let app = compressible_router();
+        for uri in ["/png", "/attachment", "/sse", "/small"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header(header::ACCEPT_ENCODING, "gzip, br")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert!(
+                response.headers().get(header::CONTENT_ENCODING).is_none(),
+                "{uri} must not be compressed"
+            );
+        }
+        let precompressed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/precompressed")
+                    .header(header::ACCEPT_ENCODING, "gzip, br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            precompressed
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            body_text(precompressed).await,
+            "already encoded ".repeat(32),
+            "already-encoded bodies must be passed through untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn static_assets_are_etag_validated_and_immutable_only_when_versioned() {
+        let js = asset_response("assets/index-abc.js", b"console.log(1);".to_vec(), None);
+        assert_eq!(
+            js.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(
+            js.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            js.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some("15")
+        );
+        let etag = js
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() > 10);
+
+        let pdf = asset_response(
+            "pdfjs/build123/cmaps/UniJIS-UCS2-H.json",
+            b"{}".to_vec(),
+            None,
+        );
+        assert_eq!(
+            pdf.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        let index = asset_response("index.html", b"<html></html>".to_vec(), None);
+        assert_eq!(
+            index
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
+        );
+        assert_eq!(
+            index
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+
+        let index_etag = index
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .to_string();
+        for candidate in [
+            index_etag.clone(),
+            format!("W/{index_etag}"),
+            "*".to_string(),
+        ] {
+            let revalidated =
+                asset_response("index.html", b"<html></html>".to_vec(), Some(&candidate));
+            assert_eq!(
+                revalidated.status(),
+                StatusCode::NOT_MODIFIED,
+                "{candidate}"
+            );
+            assert_eq!(
+                revalidated
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|value| value.to_str().ok()),
+                Some(index_etag.as_str())
+            );
+            assert_eq!(
+                revalidated
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-cache")
+            );
+            assert_eq!(body_text(revalidated).await, "");
+        }
+
+        let changed = asset_response("index.html", b"<html>v2</html>".to_vec(), Some(&index_etag));
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_ne!(
+            changed
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some(index_etag.as_str())
+        );
+        let mismatch = asset_response("index.html", b"<html></html>".to_vec(), Some("\"other\""));
+        assert_eq!(mismatch.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn content_types_and_ranges_are_classified() {
+        assert!(is_compressible_content_type("text/html; charset=utf-8"));
+        assert!(is_compressible_content_type("application/json"));
+        assert!(is_compressible_content_type("image/svg+xml"));
+        assert!(is_compressible_content_type("application/manifest+json"));
+        assert!(!is_compressible_content_type("image/png"));
+        assert!(!is_compressible_content_type("application/wasm"));
+        assert!(!is_compressible_content_type("font/woff2"));
+        assert!(!is_compressible_content_type("text/event-stream"));
+        assert!(matches!(
+            parse_byte_range("bytes=0-3", 10),
+            ByteRange::Partial { start: 0, end: 3 }
+        ));
+        assert!(matches!(
+            parse_byte_range("bytes=-4", 10),
+            ByteRange::Partial { start: 6, end: 9 }
+        ));
+        assert!(matches!(
+            parse_byte_range("bytes=10-", 10),
+            ByteRange::Unsatisfiable
+        ));
+        assert!(matches!(parse_byte_range("nonsense", 10), ByteRange::Full));
+    }
 }

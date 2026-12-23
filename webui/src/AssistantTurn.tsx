@@ -44,6 +44,8 @@ import {
   formatDurationMs,
   formatTokens,
 } from './format';
+import { describeError } from './utils/errors';
+import { LOCALE, TERMS, retryReasonLabel } from './messages';
 import type {
   AssistantActivity,
   AssistantMessage,
@@ -57,7 +59,7 @@ import type {
 const TOOL_META: Record<string, { label: string; icon: ReactNode }> = {
   terminal: { label: '运行命令', icon: <CodeOutlined /> },
   shell: { label: '运行命令', icon: <CodeOutlined /> },
-  process: { label: '后台进程', icon: <ThunderboltOutlined /> },
+  process: { label: TERMS.backgroundTerminal, icon: <ThunderboltOutlined /> },
   read_file: { label: '读取文件', icon: <ReadOutlined /> },
   write_file: { label: '写入文件', icon: <FileTextOutlined /> },
   patch: { label: '修改文件', icon: <EditOutlined /> },
@@ -79,18 +81,6 @@ const TOOL_META: Record<string, { label: string; icon: ReactNode }> = {
   skills_list: { label: '技能列表', icon: <ReadOutlined /> },
   skill_manage: { label: '管理技能', icon: <EditOutlined /> },
   clarify: { label: '提问确认', icon: <QuestionCircleOutlined /> },
-};
-
-const RETRY_REASON_LABELS: Record<string, string> = {
-  rate_limited: '触发限流',
-  server_error: '服务端错误',
-  timeout: '响应超时',
-  transport: '网络异常',
-  stream_error: '流中断',
-  stream_failed_after_output: '输出中断',
-  api_error: '请求失败',
-  empty_response: '空回复',
-  truncated: '回复被截断',
 };
 
 function useNow(active: boolean): number {
@@ -122,7 +112,7 @@ const ActivityStatus = memo(function ActivityStatus({
       break;
     case 'retrying': {
       icon = <SyncOutlined spin style={{ color: token.colorWarning }} />;
-      const reason = RETRY_REASON_LABELS[activity.reason] ?? activity.reason;
+      const reason = retryReasonLabel(activity.reason);
       const attempts = `第 ${activity.attempt}/${activity.maxAttempts} 次尝试`;
       label =
         activity.reason === 'truncated'
@@ -219,8 +209,8 @@ const ToolOutputBox = memo(function ToolOutputBox({
       </pre>
       {output.truncated && (
         <div className="tool-output-footer">
-          输出过长，仅显示前 {TOOL_OUTPUT_MAX_CHARS.toLocaleString()} 字符（共{' '}
-          {output.totalChars.toLocaleString()} 字符）
+          输出过长，仅显示前 {TOOL_OUTPUT_MAX_CHARS.toLocaleString(LOCALE)} 字符（共{' '}
+          {output.totalChars.toLocaleString(LOCALE)} 字符）
         </div>
       )}
     </div>
@@ -236,14 +226,23 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
   );
   const [copied, setCopied] = useState(false);
   const meta = TOOL_META[part.name] ?? { label: part.name, icon: <ThunderboltOutlined /> };
-  const statusIcon =
-    part.status === 'running' ? (
-      <LoadingOutlined spin style={{ color: token.colorPrimary }} />
-    ) : part.status === 'ok' ? (
-      <CheckCircleFilled style={{ color: token.colorSuccess }} />
-    ) : (
-      <CloseCircleFilled style={{ color: token.colorError }} />
-    );
+  const statusLabel =
+    part.status === 'running'
+      ? '工具执行中'
+      : part.status === 'ok'
+        ? '工具执行成功'
+        : '工具执行失败';
+  const statusIcon = (
+    <span className="tool-status-icon" role="img" aria-label={statusLabel}>
+      {part.status === 'running' ? (
+        <LoadingOutlined spin aria-hidden="true" style={{ color: token.colorPrimary }} />
+      ) : part.status === 'ok' ? (
+        <CheckCircleFilled aria-hidden="true" style={{ color: token.colorSuccess }} />
+      ) : (
+        <CloseCircleFilled aria-hidden="true" style={{ color: token.colorError }} />
+      )}
+    </span>
+  );
   const duration = part.durationMs != null ? formatDurationMs(part.durationMs) : '';
   const argumentsText = part.arguments ?? '';
   const hasInput = argumentsText.trim().length > 0;
@@ -268,8 +267,8 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
 
   const outputExtras = output ? (
     <Flex align="center" gap={4}>
-      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-        {output.totalChars.toLocaleString()} 字符
+      <Typography.Text type="secondary" className="ui-text-meta">
+        {output.totalChars.toLocaleString(LOCALE)} 字符
       </Typography.Text>
       <Button
         type="text"
@@ -308,13 +307,14 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
       <Typography.Text
         code
         ellipsis
-        style={{ fontSize: 12, minWidth: 0, flex: '0 1 auto' }}
+        className="ui-text-meta"
+        style={{ minWidth: 0, flex: '0 1 auto' }}
       >
         {part.name}
       </Typography.Text>
       <Flex align="center" gap={6} style={{ marginLeft: 'auto', flex: 'none' }}>
         {duration && (
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          <Typography.Text type="secondary" className="ui-text-meta">
             {duration}
           </Typography.Text>
         )}
@@ -461,15 +461,19 @@ function ClarifyChoiceBody({
 const ClarifyCard = memo(function ClarifyCard({
   part,
   onAnswer,
+  readOnly = false,
 }: {
   part: ClarifyPart;
   onAnswer: (clarifyId: string, values: string[]) => Promise<void>;
+  readOnly?: boolean;
 }) {
   const { token } = theme.useToken();
   const [selected, setSelected] = useState<number[]>(part.selected ?? []);
   const [otherOpen, setOtherOpen] = useState(false);
   const [otherText, setOtherText] = useState('');
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [lastValues, setLastValues] = useState<string[] | null>(null);
   const choices = part.choices ?? [];
 
   if (part.state === 'settled') {
@@ -501,20 +505,75 @@ const ClarifyCard = memo(function ClarifyCard({
     );
   }
 
+  if (readOnly) {
+    const recommendedFirst = choices.length > 1;
+    return (
+      <Card size="small" className="clarify-card clarify-readonly">
+        <Flex vertical gap={10}>
+          <Flex align="center" gap={6} wrap>
+            <Avatar
+              shape="square"
+              size={24}
+              icon={<QuestionCircleOutlined />}
+              style={{ background: token.colorFillTertiary, color: token.colorTextSecondary }}
+            />
+            <Typography.Text strong>历史待回答（只读）</Typography.Text>
+            {part.total > 1 && (
+              <Tag style={{ margin: 0 }}>
+                {part.index}/{part.total}
+              </Tag>
+            )}
+          </Flex>
+          <div className="clarify-question">
+            <Markdown text={part.question} />
+          </div>
+          {choices.length > 0 && (
+            <Flex vertical gap={8} role="group" aria-label="历史选项">
+              {choices.map((choice, index) => (
+                <div
+                  key={`${index}-${choice.label}`}
+                  className={`clarify-choice${index === 0 && recommendedFirst ? ' is-recommended' : ''}`}
+                >
+                  <ClarifyChoiceBody
+                    choice={choice}
+                    recommended={index === 0 && recommendedFirst}
+                  />
+                </div>
+              ))}
+            </Flex>
+          )}
+          <Typography.Text type="secondary" className="ui-text-meta">
+            这是只读转录中的历史问题，无法再提交回答。
+          </Typography.Text>
+        </Flex>
+      </Card>
+    );
+  }
+
   const submit = async (values: string[]) => {
     if (busy) return;
     setBusy(true);
+    setError(null);
+    setLastValues(values);
     try {
       await onAnswer(part.clarifyId, values);
+    } catch (err) {
+      setError(describeError(err, '提交回答失败'));
     } finally {
       setBusy(false);
     }
   };
 
   const toggle = (index: number) => {
+    setError(null);
     setSelected((prev) =>
       prev.includes(index) ? prev.filter((item) => item !== index) : [...prev, index],
     );
+  };
+
+  const selectSingle = (index: number) => {
+    setError(null);
+    setSelected([index]);
   };
 
   const submitSelected = () => {
@@ -577,6 +636,25 @@ const ClarifyCard = memo(function ClarifyCard({
         <div className="clarify-question">
           <Markdown text={part.question} />
         </div>
+        {error && (
+          <Alert
+            type="error"
+            showIcon
+            title="提交回答失败"
+            description={error}
+            action={
+              <Button
+                size="small"
+                disabled={busy || lastValues === null}
+                onClick={() => {
+                  if (lastValues) void submit(lastValues);
+                }}
+              >
+                重试
+              </Button>
+            }
+          />
+        )}
         {choices.length > 0 &&
           (part.multiSelect ? (
             <Flex vertical gap={8} role="group" aria-label="选项">
@@ -585,11 +663,11 @@ const ClarifyCard = memo(function ClarifyCard({
           ) : (
             <Radio.Group
               disabled={busy}
+              value={selected.length > 0 ? selected[0] : undefined}
               style={{ width: '100%' }}
               onChange={(event) => {
                 const index = Number(event.target.value);
-                const label = choices[index]?.label;
-                if (label) void submit([label]);
+                if (Number.isInteger(index)) selectSingle(index);
               }}
             >
               <Flex vertical gap={8} role="group" aria-label="选项">
@@ -597,7 +675,7 @@ const ClarifyCard = memo(function ClarifyCard({
               </Flex>
             </Radio.Group>
           ))}
-        {part.multiSelect && (
+        {choices.length > 0 && (
           <Button
             block
             type="primary"
@@ -606,7 +684,9 @@ const ClarifyCard = memo(function ClarifyCard({
             disabled={selected.length === 0}
             onClick={submitSelected}
           >
-            提交所选{selected.length > 0 ? `（${selected.length}）` : ''}
+            {part.multiSelect
+              ? `提交所选${selected.length > 0 ? `（${selected.length}）` : ''}`
+              : '提交所选'}
           </Button>
         )}
         {otherOpen && (
@@ -677,8 +757,7 @@ const UsageFooter = memo(function UsageFooter({ message }: { message: AssistantM
     <Flex align="center" justify="space-between" gap={8} className="ai-footer">
       <Typography.Text
         type="secondary"
-        className="ai-usage"
-        style={{ fontSize: 12 }}
+        className="ai-usage ui-text-meta"
         title={`本回合用量：输入 ${formatTokens(usage.promptTokens)}，缓存命中 ${formatTokens(
           cachedTokens,
         )}（${cacheRateLabel}），输出 ${formatTokens(
@@ -708,10 +787,12 @@ export const AssistantTurn = memo(function AssistantTurn({
   message,
   onClarifyAnswer,
   onRetry,
+  readOnly = false,
 }: {
   message: AssistantMessage;
   onClarifyAnswer: (clarifyId: string, values: string[]) => Promise<void>;
   onRetry?: () => void;
+  readOnly?: boolean;
 }) {
   return (
     <Flex vertical gap={8} className={`ai-turn ai-state-${message.state}`}>
@@ -740,6 +821,7 @@ export const AssistantTurn = memo(function AssistantTurn({
               key={`clarify-${part.clarifyId}`}
               part={part}
               onAnswer={onClarifyAnswer}
+              readOnly={readOnly}
             />
           );
         }
@@ -768,7 +850,7 @@ export const AssistantTurn = memo(function AssistantTurn({
           <Button size="small" icon={<ReloadOutlined />} onClick={onRetry}>
             重试
           </Button>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          <Typography.Text type="secondary" className="ui-text-meta">
             撤回上一条提问并重新发送
           </Typography.Text>
         </Flex>

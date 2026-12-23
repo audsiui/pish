@@ -68,8 +68,38 @@ function finalizeReasoning(parts: AssistantPart[]): AssistantPart[] {
 }
 
 /**
- * Applies one mock turn event to the active conversation snapshot.
- * Mirrors how the future WebSocket event stream will patch the UI state.
+ * Merge adjacent stream deltas for the same assistant message while keeping
+ * every other event in arrival order (terminal/snapshot events must not be
+ * reordered around deltas). Frame batching in the UI uses this to collapse a
+ * burst of token deltas into one Markdown re-render per frame.
+ */
+export function appendCoalescedConversationEvent(
+  list: ConversationEvent[],
+  event: ConversationEvent,
+): void {
+  const last = list[list.length - 1];
+  if (
+    event.type === 'text_delta' &&
+    last?.type === 'text_delta' &&
+    last.messageId === event.messageId
+  ) {
+    list[list.length - 1] = { ...last, delta: last.delta + event.delta };
+    return;
+  }
+  if (
+    event.type === 'reasoning_delta' &&
+    last?.type === 'reasoning_delta' &&
+    last.messageId === event.messageId
+  ) {
+    list[list.length - 1] = { ...last, delta: last.delta + event.delta };
+    return;
+  }
+  list.push(event);
+}
+
+/**
+ * Applies one live conversation event (from the gateway WebSocket stream) to
+ * the active conversation snapshot.
  */
 export function applyConversationEvent(
   detail: ConversationDetail,

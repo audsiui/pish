@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AttachmentInfo } from '../types';
 import type { GatewayBackend } from '../gatewayBackend';
+import { clientId } from '../utils/async';
 import { describeError } from '../utils/errors';
 
 export interface UploadTask {
@@ -24,12 +25,7 @@ interface UseComposerAttachmentsOptions {
   message: UploadMessages;
 }
 
-function newUploadTaskId(): string {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
-    return crypto.randomUUID();
-  }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
+const newUploadTaskId = clientId;
 
 export function useComposerAttachments({
   backend,

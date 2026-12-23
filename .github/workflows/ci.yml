@@ -37,6 +37,9 @@ jobs:
       - name: Install WebUI dependencies
         working-directory: webui
         run: pnpm install --frozen-lockfile
+      - name: Typecheck WebUI
+        working-directory: webui
+        run: pnpm typecheck
       - name: Lint WebUI
         working-directory: webui
         run: pnpm lint
@@ -46,6 +49,9 @@ jobs:
       - name: Build WebUI
         working-directory: webui
         run: pnpm build
+      - name: Check WebUI bundle budget
+        working-directory: webui
+        run: pnpm check:bundle
 
   protocol:
     runs-on: ubuntu-22.04

@@ -1,3 +1,4 @@
+import { LOCALE } from './messages';
 import { formatSubagentDuration } from './subagentFormat';
 
 export function isProcessRunning(status: string): boolean {
@@ -5,6 +6,7 @@ export function isProcessRunning(status: string): boolean {
 }
 
 export function processStatusLabel(status: string): string {
+  // Keep the known backend ProcessStatus values exhaustive with a Chinese fallback.
   switch (status) {
     case 'running':
       return '运行中';
@@ -13,7 +15,7 @@ export function processStatusLabel(status: string): string {
     case 'killed':
       return '已终止';
     default:
-      return status || '未知';
+      return '未知状态';
   }
 }
 
@@ -43,7 +45,7 @@ export function formatProcessRunningTime(startedAt: string): string {
 export function formatProcessStartedAt(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleTimeString('zh-CN', {
+  return date.toLocaleTimeString(LOCALE, {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',

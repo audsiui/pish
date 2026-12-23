@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  Alert,
   Avatar,
   Badge,
   Button,
@@ -23,8 +24,9 @@ import {
   PlayCircleOutlined,
   ReloadOutlined,
 } from '@ant-design/icons';
-import { UiEmptyState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { formatRelativeTime } from './format';
+import { UI_TEXT, notificationKindLabel } from './messages';
 import type { NotificationInfo } from './types';
 
 interface NotificationsDrawerProps {
@@ -33,6 +35,8 @@ interface NotificationsDrawerProps {
   afterOpenChange?: (open: boolean) => void;
   notifications: NotificationInfo[];
   unreadCount: number;
+  loading?: boolean;
+  error?: string | null;
   hasMore?: boolean;
   loadingMore?: boolean;
   onRefresh: () => Promise<void> | void;
@@ -43,9 +47,7 @@ interface NotificationsDrawerProps {
 }
 
 function kindLabel(kind: string): string {
-  if (kind === 'cron_failure' || kind.startsWith('cron_failure')) return '定时任务失败';
-  if (kind.startsWith('cron_')) return '定时任务结果';
-  return kind;
+  return notificationKindLabel(kind);
 }
 
 function isFailureKind(kind: string): boolean {
@@ -58,6 +60,8 @@ export function NotificationsDrawer({
   afterOpenChange,
   notifications,
   unreadCount,
+  loading = false,
+  error = null,
   hasMore = false,
   loadingMore = false,
   onRefresh,
@@ -71,6 +75,43 @@ export function NotificationsDrawer({
     typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
   );
   const [refreshing, setRefreshing] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const syncPermission = () => {
+      setPermission(typeof Notification === 'undefined' ? 'unsupported' : Notification.permission);
+    };
+    syncPermission();
+    let disposed = false;
+    let status: PermissionStatus | null = null;
+    const onFocus = () => syncPermission();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncPermission();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    if (typeof navigator !== 'undefined' && 'permissions' in navigator) {
+      try {
+        void navigator.permissions
+          .query({ name: 'notifications' })
+          .then((result) => {
+            if (disposed) return;
+            status = result;
+            result.addEventListener('change', syncPermission);
+            syncPermission();
+          })
+          .catch(() => undefined);
+      } catch {
+        // Some embedded browsers expose permissions.query but throw for notifications.
+      }
+    }
+    return () => {
+      disposed = true;
+      status?.removeEventListener('change', syncPermission);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [open]);
 
   const requestPermission = async () => {
     if (typeof Notification === 'undefined') return;
@@ -138,7 +179,30 @@ export function NotificationsDrawer({
       extra={extra}
       styles={{ body: { padding: '12px 16px 20px', display: 'flex', flexDirection: 'column', gap: 12 } }}
     >
-      {notifications.length === 0 ? (
+      {loading && notifications.length === 0 ? (
+        <Flex align="center" justify="center" flex={1}>
+          <UiCardsSkeleton cards={3} rows={2} />
+        </Flex>
+      ) : error && notifications.length === 0 ? (
+        <Flex align="center" justify="center" flex={1}>
+          <UiEmptyState
+            compact
+            tone="danger"
+            icon={<CloseCircleOutlined />}
+            title="加载通知失败"
+            description={error}
+            actions={
+              <Button
+                icon={<ReloadOutlined />}
+                loading={refreshing}
+                onClick={() => void handleRefresh()}
+              >
+                {UI_TEXT.retry}
+              </Button>
+            }
+          />
+        </Flex>
+      ) : notifications.length === 0 ? (
         <Flex align="center" justify="center" flex={1}>
           <UiEmptyState
             compact
@@ -151,12 +215,30 @@ export function NotificationsDrawer({
                 loading={refreshing}
                 onClick={() => void handleRefresh()}
               >
-                刷新通知
+                {UI_TEXT.refresh}通知
               </Button>
             }
           />
         </Flex>
       ) : (
+        <>
+        {error && (
+          <Alert
+            type="error"
+            showIcon
+            title="刷新通知失败"
+            description={error}
+            action={
+              <Button
+                size="small"
+                loading={refreshing}
+                onClick={() => void handleRefresh()}
+              >
+                {UI_TEXT.retry}
+              </Button>
+            }
+          />
+        )}
         <List
           className="notifications-list"
           dataSource={notifications}
@@ -175,17 +257,9 @@ export function NotificationsDrawer({
                   <Card
                     size="small"
                     hoverable
-                    role="button"
-                    tabIndex={0}
                     style={{ width: '100%' }}
                     styles={{ body: { padding: 12 } }}
                     onClick={() => void onOpenNotification(notification)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        void onOpenNotification(notification);
-                      }
-                    }}
                   >
                     <Flex align="flex-start" gap={12}>
                       <Avatar
@@ -207,7 +281,7 @@ export function NotificationsDrawer({
                           >
                             {kindLabel(notification.kind)}
                           </Tag>
-                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          <Typography.Text type="secondary" className="ui-text-meta">
                             {formatRelativeTime(notification.createdAt)}
                           </Typography.Text>
                         </Flex>
@@ -230,7 +304,7 @@ export function NotificationsDrawer({
                           {preview}
                         </Typography.Paragraph>
                         <Flex align="center" justify="space-between" gap={8} wrap="wrap">
-                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          <Typography.Text type="secondary" className="ui-text-meta">
                             {attachmentCount > 0 ? `${attachmentCount} 个产出附件` : ''}
                           </Typography.Text>
                           <Space size={4}>
@@ -280,6 +354,7 @@ export function NotificationsDrawer({
             );
           }}
         />
+        </>
       )}
 
       {notifications.length > 0 && hasMore && onLoadMore && (
@@ -301,16 +376,16 @@ export function NotificationsDrawer({
       >
         <Flex vertical gap={8}>
           {permission === 'unsupported' ? (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" className="ui-text-meta">
               当前浏览器不支持系统通知，页面内提醒仍会正常展示。
             </Typography.Text>
           ) : permission === 'granted' ? (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" className="ui-text-meta">
               浏览器通知已开启，页面在后台时会弹出系统提醒。
             </Typography.Text>
           ) : (
             <>
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              <Typography.Text type="secondary" className="ui-text-meta">
                 页面打开时实时提醒；关闭页面后未读保留在收件箱（不启用 Web Push）。
               </Typography.Text>
               <Button

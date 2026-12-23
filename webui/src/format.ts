@@ -1,4 +1,6 @@
-const numberFormatter = new Intl.NumberFormat('en-US');
+import { LOCALE } from './messages';
+
+const numberFormatter = new Intl.NumberFormat(LOCALE);
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '';
@@ -62,16 +64,16 @@ export function formatRelativeTime(iso: string): string {
     date.getMonth() === now.getMonth() &&
     date.getDate() === now.getDate();
   if (sameDay) {
-    return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    return date.toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' });
   }
   if (diff < 48 * 3_600_000) return '昨天';
-  return date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+  return date.toLocaleDateString(LOCALE, { month: 'numeric', day: 'numeric' });
 }
 
 export function formatDateTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString('zh-CN', {
+  return date.toLocaleString(LOCALE, {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',

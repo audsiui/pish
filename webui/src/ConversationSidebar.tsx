@@ -1,5 +1,6 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  Alert,
   Avatar,
   Badge,
   Button,
@@ -16,23 +17,27 @@ import {
 } from 'antd';
 import {
   ClockCircleOutlined,
+  CloseCircleOutlined,
   CloseOutlined,
   DeleteOutlined,
+  DesktopOutlined,
   EditOutlined,
   EllipsisOutlined,
   LogoutOutlined,
   MessageOutlined,
   MoonOutlined,
   PlusOutlined,
+  ReloadOutlined,
   SearchOutlined,
   SettingOutlined,
   SunOutlined,
 } from '@ant-design/icons';
-import { AnimatePresence, motion } from 'motion/react';
 import { BrandMark } from './BrandMark';
-import { UiEmptyState } from './UiState';
+import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { formatRelativeTime } from './format';
-import { EASE_OUT } from './motionUi';
+import { describeError } from './utils/errors';
+import { TERMS, UI_TEXT, roleLabel } from './messages';
+import type { ThemeMode } from './theme';
 import type { ConversationMeta, SearchHit } from './types';
 
 interface ConversationSidebarProps {
@@ -43,13 +48,16 @@ interface ConversationSidebarProps {
   onSelect: (id: string) => void;
   onNew: () => void;
   onMenu: (action: 'rename' | 'delete', conversation: ConversationMeta) => void;
-  dark: boolean;
-  onToggleDark: () => void;
+  themeMode: ThemeMode;
+  onThemeModeChange: (mode: ThemeMode) => void;
   onClose?: () => void;
   onLogout: () => void;
   onSearch: (query: string) => Promise<SearchHit[]>;
   onSelectSearchHit: (hit: SearchHit) => void;
   draftConversationIds: ReadonlySet<string>;
+  loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   hasMore: boolean;
   loadingMore: boolean;
   onLoadMore: () => Promise<void> | void;
@@ -63,13 +71,16 @@ export function ConversationSidebar({
   onSelect,
   onNew,
   onMenu,
-  dark,
-  onToggleDark,
+  themeMode,
+  onThemeModeChange,
   onClose,
   onLogout,
   onSearch,
   onSelectSearchHit,
   draftConversationIds,
+  loading = false,
+  error = null,
+  onRetry,
   hasMore,
   loadingMore,
   onLoadMore,
@@ -78,34 +89,54 @@ export function ConversationSidebar({
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const itemRefs = useRef(new Map<string, HTMLButtonElement>());
-  const search = useEffectEvent(onSearch);
+  const onSearchRef = useRef(onSearch);
+  const searchSeqRef = useRef(0);
 
   useEffect(() => {
+    onSearchRef.current = onSearch;
+  }, [onSearch]);
+
+  const runSearch = async (q: string) => {
+    const seq = ++searchSeqRef.current;
+    setSearching(true);
+    setSearchError(null);
+    try {
+      const results = await onSearchRef.current(q);
+      if (seq !== searchSeqRef.current) return;
+      setHits(results);
+    } catch (err) {
+      if (seq !== searchSeqRef.current) return;
+      setHits([]);
+      setSearchError(describeError(err, '搜索失败'));
+    } finally {
+      if (seq === searchSeqRef.current) setSearching(false);
+    }
+  };
+
+  useEffect(() => {
+    searchSeqRef.current += 1;
     const q = query.trim();
     if (!q) return;
-    let disposed = false;
     const timer = window.setTimeout(() => {
-      if (disposed) return;
-      setSearching(true);
-      void search(q)
-        .then((results) => {
-          if (disposed) return;
-          setHits(results);
-          setSearching(false);
-        })
-        .catch(() => {
-          if (disposed) return;
-          setHits([]);
-          setSearching(false);
-        });
+      void runSearch(q);
     }, 220);
     return () => {
-      disposed = true;
       window.clearTimeout(timer);
+      searchSeqRef.current += 1;
     };
+    // runSearch reads the latest onSearch through a ref; only query drives the debounce.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
+
+  useEffect(
+    () => () => {
+      searchSeqRef.current += 1;
+    },
+    [],
+  );
 
   const focusSibling = (currentId: string, key: string) => {
     const index = conversations.findIndex((conversation) => conversation.id === currentId);
@@ -132,22 +163,50 @@ export function ConversationSidebar({
         style={{ padding: '12px 12px 8px 14px' }}
       >
         <Flex align="center" gap={10} style={{ minWidth: 0 }}>
-          <BrandMark size={34} />
+          <BrandMark size={34} decorative />
           <Typography.Text strong style={{ fontSize: 18, lineHeight: 1.2 }}>
             pish
           </Typography.Text>
         </Flex>
         <Flex align="center" gap={2} style={{ flex: 'none' }}>
-          <Tooltip title={dark ? '切换浅色' : '切换深色'}>
-            <Button
-              type="text"
-              shape="circle"
-              className="icon-btn"
-              icon={dark ? <SunOutlined aria-hidden="true" /> : <MoonOutlined aria-hidden="true" />}
-              aria-label="切换主题"
-              onClick={onToggleDark}
-            />
-          </Tooltip>
+          <div className="theme-mode-group" role="group" aria-label="主题模式">
+            <Tooltip title="浅色主题">
+              <Button
+                type="text"
+                size="small"
+                shape="circle"
+                className="theme-mode-btn"
+                icon={<SunOutlined aria-hidden="true" />}
+                aria-label="浅色主题"
+                aria-pressed={themeMode === 'light'}
+                onClick={() => onThemeModeChange('light')}
+              />
+            </Tooltip>
+            <Tooltip title="深色主题">
+              <Button
+                type="text"
+                size="small"
+                shape="circle"
+                className="theme-mode-btn"
+                icon={<MoonOutlined aria-hidden="true" />}
+                aria-label="深色主题"
+                aria-pressed={themeMode === 'dark'}
+                onClick={() => onThemeModeChange('dark')}
+              />
+            </Tooltip>
+            <Tooltip title="跟随系统">
+              <Button
+                type="text"
+                size="small"
+                shape="circle"
+                className="theme-mode-btn"
+                icon={<DesktopOutlined aria-hidden="true" />}
+                aria-label="跟随系统主题"
+                aria-pressed={themeMode === 'system'}
+                onClick={() => onThemeModeChange('system')}
+              />
+            </Tooltip>
+          </div>
           {onClose && (
             <Button
               type="text"
@@ -181,7 +240,7 @@ export function ConversationSidebar({
               label: (
                 <Space size={5}>
                   <ClockCircleOutlined aria-hidden="true" />
-                  <span>计划任务</span>
+                  <span>{TERMS.cron}</span>
                 </Space>
               ),
             },
@@ -202,7 +261,9 @@ export function ConversationSidebar({
           onChange={(event) => {
             const value = event.target.value;
             setQuery(value);
+            setSearchError(null);
             if (!value.trim()) {
+              searchSeqRef.current += 1;
               setHits([]);
               setSearching(false);
             }
@@ -225,7 +286,25 @@ export function ConversationSidebar({
                 <Typography.Text type="secondary">搜索中…</Typography.Text>
               </Flex>
             )}
-            {!searching && hits.length === 0 && (
+            {!searching && searchError && (
+              <UiEmptyState
+                compact
+                tone="danger"
+                icon={<CloseCircleOutlined />}
+                title="搜索失败"
+                description={searchError}
+                actions={
+                  <Button
+                    size="small"
+                    icon={<ReloadOutlined />}
+                    onClick={() => void runSearch(query.trim())}
+                  >
+                    {UI_TEXT.retry}
+                  </Button>
+                }
+              />
+            )}
+            {!searching && !searchError && hits.length === 0 && (
               <UiEmptyState
                 compact
                 icon={<SearchOutlined />}
@@ -237,6 +316,7 @@ export function ConversationSidebar({
                     onClick={() => {
                       setQuery('');
                       setHits([]);
+                      setSearchError(null);
                     }}
                   >
                     清空搜索
@@ -244,7 +324,7 @@ export function ConversationSidebar({
                 }
               />
             )}
-            {!searching && hits.length > 0 && (
+            {!searching && !searchError && hits.length > 0 && (
               <ul className="search-results-list" aria-label="搜索结果">
                 {hits.map((hit) => (
                   <li key={`${hit.sessionId}-${hit.messageId}`}>
@@ -259,7 +339,7 @@ export function ConversationSidebar({
                       <span className="search-hit-head">
                         <span className="search-hit-title">{hit.conversationTitle || '新会话'}</span>
                         <Tag variant="filled" style={{ margin: 0 }}>
-                          {hit.role}
+                          {roleLabel(hit.role)}
                         </Tag>
                       </span>
                       <span className="search-hit-snippet">{hit.snippet}</span>
@@ -271,12 +351,52 @@ export function ConversationSidebar({
           </Flex>
         ) : (
           <Flex vertical flex={1} style={{ minHeight: 0, overflow: 'hidden' }}>
+            {loading && conversations.length === 0 ? (
+              <div className="conv-list-wrap" style={{ padding: '2px 10px' }}>
+                <UiCardsSkeleton cards={4} rows={2} />
+              </div>
+            ) : error && conversations.length === 0 ? (
+              <Flex align="center" justify="center" flex={1} style={{ padding: '12px 10px' }}>
+                <UiEmptyState
+                  compact
+                  tone="danger"
+                  icon={<CloseCircleOutlined />}
+                  title="加载会话列表失败"
+                  description={error}
+                  actions={
+                    <Button
+                      size="small"
+                      icon={<ReloadOutlined />}
+                      loading={loading}
+                      onClick={onRetry}
+                    >
+                      {UI_TEXT.retry}
+                    </Button>
+                  }
+                />
+              </Flex>
+            ) : (
             <div className="conv-list-wrap">
               <button type="button" className="conv-create-btn" onClick={onNew}>
                 <PlusOutlined aria-hidden="true" />
                 <span>新建会话</span>
               </button>
+              {error && conversations.length > 0 && (
+                <Alert
+                  type="error"
+                  showIcon
+                  title="刷新会话列表失败"
+                  description={error}
+                  style={{ marginBottom: 8 }}
+                  action={
+                    <Button size="small" loading={loading} onClick={onRetry}>
+                      {UI_TEXT.retry}
+                    </Button>
+                  }
+                />
+              )}
               {conversations.length > 0 && (
+                // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- roving-focus container resets the tab stop when focus leaves it
                 <ul
                   className="conv-list"
                   aria-label="会话列表"
@@ -334,20 +454,12 @@ export function ConversationSidebar({
                             </span>
                           </span>
                           <span className="conv-row-preview-line">
-                            <AnimatePresence initial={false}>
-                              {hasDraft && (
-                                <motion.span
-                                  className="conv-draft-badge"
-                                  initial={{ opacity: 0, scale: 0.92 }}
-                                  animate={{ opacity: 1, scale: 1 }}
-                                  exit={{ opacity: 0, scale: 0.92, transition: { duration: 0.12 } }}
-                                  transition={{ duration: 0.14, ease: EASE_OUT }}
-                                >
-                                  <span className="conv-draft-dot" aria-hidden="true" />
-                                  草稿
-                                </motion.span>
-                              )}
-                            </AnimatePresence>
+                            {hasDraft && (
+                              <span className="conv-draft-badge">
+                                <span className="conv-draft-dot" aria-hidden="true" />
+                                草稿
+                              </span>
+                            )}
                             <span className="conv-row-preview">
                               {conversation.preview || (hasDraft ? '尚未发送' : '还没有消息')}
                             </span>
@@ -418,13 +530,14 @@ export function ConversationSidebar({
                     <Typography.Text strong style={{ fontSize: 13 }}>
                       还没有会话
                     </Typography.Text>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    <Typography.Text type="secondary" className="ui-text-meta">
                       点击上方「新建会话」开始第一次对话。
                     </Typography.Text>
                   </Flex>
                 </Flex>
               )}
             </div>
+            )}
           </Flex>
         )}
       </Flex>

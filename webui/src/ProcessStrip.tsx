@@ -69,11 +69,12 @@ export function ProcessStrip({ processes, onOpenAll, onSelect }: ProcessStripPro
                 </Typography.Text>
                 <Tag
                   color={processStatusColor(item.status, item.exitCode)}
-                  style={{ margin: 0, flex: 'none', fontSize: 12 }}
+                  className="ui-text-meta"
+                  style={{ margin: 0, flex: 'none' }}
                 >
                   {processStatusLabel(item.status)}
                 </Tag>
-                <Typography.Text type="secondary" style={{ fontSize: 12, flex: 'none' }}>
+                <Typography.Text type="secondary" className="ui-text-meta" style={{ flex: 'none' }}>
                   {formatProcessRunningTime(item.startedAt)}
                 </Typography.Text>
               </Flex>
@@ -81,7 +82,8 @@ export function ProcessStrip({ processes, onOpenAll, onSelect }: ProcessStripPro
                 <Typography.Text
                   type="secondary"
                   ellipsis
-                  style={{ fontSize: 12, flex: 1, minWidth: 0 }}
+                  className="ui-text-meta"
+                  style={{ flex: 1, minWidth: 0 }}
                 >
                   {item.id}
                   {item.pid != null ? ` · PID ${item.pid}` : ''}

@@ -24,8 +24,9 @@ import { AssistantTurn } from './AssistantTurn';
 import { AttachmentGrid } from './AttachmentGrid';
 import { Markdown } from './Markdown';
 import { SystemNoticeCard } from './SystemNoticeCard';
-import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
-import { UiCardsSkeleton, UiEmptyState } from './UiState';
+import { FADE_IN_TRANSITION } from './motionUi';
+import { MotionFlex } from './motionPrimitives';
+import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import {
   cacheHitRate,
   formatCacheHitRate,
@@ -38,7 +39,9 @@ import {
   subagentStatusColor,
   subagentStatusLabel,
 } from './subagentFormat';
+import { retryReasonLabel, subagentExitReasonLabel } from './messages';
 import type { SubagentDetailResult } from './types';
+
 
 interface SubagentViewProps {
   detail: SubagentDetailResult | null;
@@ -46,6 +49,7 @@ interface SubagentViewProps {
   error: string | null;
   onBack: () => void;
   onOpenList: () => void;
+  onRetry?: () => void;
   onLoadOlder: () => Promise<void> | void;
   loadingOlder: boolean;
 }
@@ -58,6 +62,7 @@ export function SubagentView({
   error,
   onBack,
   onOpenList,
+  onRetry,
   onLoadOlder,
   loadingOlder,
 }: SubagentViewProps) {
@@ -71,6 +76,16 @@ export function SubagentView({
             <Flex vertical gap={12}>
               <Alert type="error" showIcon title="无法加载子代理" description={error} />
               <Space wrap>
+                {onRetry && (
+                  <Button
+                    type="primary"
+                    icon={<ReloadOutlined />}
+                    loading={loading}
+                    onClick={onRetry}
+                  >
+                    重试
+                  </Button>
+                )}
                 <Button icon={<ArrowLeftOutlined />} onClick={onBack}>
                   返回父会话
                 </Button>
@@ -162,7 +177,7 @@ export function SubagentView({
                     </Tag>
                     <Tag style={{ margin: 0 }}>任务 {subagent.taskIndex + 1}</Tag>
                     <Tag style={{ margin: 0 }}>只读</Tag>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    <Typography.Text type="secondary" className="ui-text-meta">
                       {subagent.delegationId} · {subagent.subagentId}
                     </Typography.Text>
                   </Flex>
@@ -217,7 +232,7 @@ export function SubagentView({
                           size="small"
                           style={{ margin: 0, flex: 1, minWidth: 48 }}
                         />
-                        <Typography.Text style={{ fontSize: 12 }}>
+                        <Typography.Text className="ui-text-meta">
                           {cacheRateLabel}
                         </Typography.Text>
                       </Flex>
@@ -248,7 +263,7 @@ export function SubagentView({
                   <Flex wrap gap={8} align="center">
                     {live.lastTool && (
                       <>
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        <Typography.Text type="secondary" className="ui-text-meta">
                           当前工具
                         </Typography.Text>
                         <Tag color="processing" style={{ margin: 0 }}>
@@ -260,13 +275,14 @@ export function SubagentView({
                       <Typography.Text
                         type="secondary"
                         ellipsis={{ tooltip: live.lastToolPreview }}
-                        style={{ fontSize: 12, minWidth: 0 }}
+                        className="ui-text-meta"
+                        style={{ minWidth: 0 }}
                       >
                         {live.lastToolPreview}
                       </Typography.Text>
                     )}
                     {live.requests > 0 && (
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      <Typography.Text type="secondary" className="ui-text-meta">
                         请求 {live.requests} 次
                       </Typography.Text>
                     )}
@@ -276,12 +292,12 @@ export function SubagentView({
                       type="warning"
                       showIcon
                       title={`模型重试 ${live.retry.attempt}/${live.retry.maxAttempts}`}
-                      description={live.retry.reason}
+                      description={retryReasonLabel(live.retry.reason)}
                     />
                   )}
                   {live.lastText.trim() && (
                     <div className="subagent-live-output">
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      <Typography.Text type="secondary" className="ui-text-meta">
                         实时输出（节选）
                       </Typography.Text>
                       <Typography.Paragraph
@@ -326,7 +342,7 @@ export function SubagentView({
                     />
                   )}
                   {result.summaryTruncated && (
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    <Typography.Text type="secondary" className="ui-text-meta">
                       摘要已截断
                       {result.summaryFullPath ? ` · 完整输出：${result.summaryFullPath}` : ''}
                     </Typography.Text>
@@ -340,8 +356,8 @@ export function SubagentView({
                     />
                   )}
                   {result.exitReason !== 'completed' && !result.error?.trim() && (
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      退出原因：{result.exitReason}
+                    <Typography.Text type="secondary" className="ui-text-meta">
+                      退出原因：{subagentExitReasonLabel(result.exitReason)}
                     </Typography.Text>
                   )}
                 </Flex>
@@ -407,7 +423,7 @@ export function SubagentView({
                               borderRadius: token.borderRadiusSM,
                             }}
                           />
-                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          <Typography.Text type="secondary" className="ui-text-meta">
                             任务输入
                           </Typography.Text>
                         </Space>
@@ -447,11 +463,15 @@ export function SubagentView({
                             borderRadius: token.borderRadiusSM,
                           }}
                         />
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        <Typography.Text type="secondary" className="ui-text-meta">
                           子代理
                         </Typography.Text>
                       </Space>
-                      <AssistantTurn message={message} onClarifyAnswer={noopClarifyAnswer} />
+                      <AssistantTurn
+                        message={message}
+                        onClarifyAnswer={noopClarifyAnswer}
+                        readOnly
+                      />
                     </Flex>
                   </Card>
                 );

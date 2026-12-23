@@ -22,21 +22,21 @@ const PROMPT_ACTIONS: PromptAction[] = [
   {
     key: 'clarify',
     label: '帮我选一个下一步方案',
-    description: '体验 Clarify 选择卡片',
+    description: '给出几个可选方案并说明推荐理由',
     icon: <BulbOutlined />,
     prompt: '帮我选一个下一步方案',
   },
   {
     key: 'queue',
     label: '总结一下 daemon 的队列设计',
-    description: '体验推理、工具调用与流式输出',
+    description: '阅读代码并梳理队列与调度逻辑',
     icon: <ThunderboltOutlined />,
     prompt: '总结一下 daemon 的队列设计',
   },
   {
     key: 'weekly',
     label: '把最近的改动整理成周报',
-    description: '体验 Markdown、表格与代码块',
+    description: '整理近期提交与变更，输出周报草稿',
     icon: <FileTextOutlined />,
     prompt: '把最近的改动整理成周报',
   },
@@ -54,7 +54,7 @@ export function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void })
     <Flex vertical align="center" gap={18} className="empty-state">
       <Welcome
         variant="borderless"
-        icon={<BrandMark size={64} />}
+        icon={<BrandMark size={64} decorative />}
         title="有什么可以帮你？"
       />
       <Prompts
@@ -75,7 +75,7 @@ export function NoConversation({ onNew }: { onNew: () => void }) {
     <Flex vertical align="center" gap={18} className="empty-state">
       <Welcome
         variant="borderless"
-        icon={<BrandMark size={64} />}
+        icon={<BrandMark size={64} decorative />}
         title="开始一个新的会话"
         extra={
           <Button type="primary" size="large" icon={<PlusOutlined />} onClick={onNew}>

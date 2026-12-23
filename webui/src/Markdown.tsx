@@ -1,11 +1,14 @@
-import { memo, useState } from 'react';
+import { lazy, memo, Suspense, useState } from 'react';
 import { App as AntdApp, Button } from 'antd';
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
-import { motion } from 'motion/react';
-import XMarkdown, {
-  type ComponentProps,
-  type StreamingOption,
-} from '@ant-design/x-markdown';
+import type { ComponentProps, StreamingOption } from '@ant-design/x-markdown';
+
+// Markdown rendering is only needed once a conversation has assistant/system
+// content; loading the parser lazily keeps it out of the chat-shell preload.
+const XMarkdown = lazy(async () => {
+  const module = await import('@ant-design/x-markdown');
+  return { default: module.default };
+});
 
 /** Read a string prop/attribute from a parser node or React prop bag. */
 function readString(source: unknown, key: string): string {
@@ -130,21 +133,16 @@ const COMPONENTS = {
   table: MarkdownTable,
 };
 
+/**
+ * Static span styled by the CSS `md-tail-pulse` keyframes so the streaming
+ * cursor never depends on JS animation and reduced-motion CSS can freeze it
+ * at full opacity regardless of when the preference changes.
+ */
 function StreamingTail({ content }: { content?: string }) {
   return (
-    <motion.span
-      className="md-tail"
-      aria-hidden="true"
-      animate={{ opacity: [1, 0.15, 1] }}
-      transition={{
-        duration: 0.9,
-        times: [0, 0.5, 1],
-        repeat: Infinity,
-        ease: 'linear',
-      }}
-    >
+    <span className="md-tail" aria-hidden="true">
       {content ?? '▋'}
-    </motion.span>
+    </span>
   );
 }
 
@@ -175,13 +173,15 @@ export const Markdown = memo(function Markdown({
   streaming?: boolean;
 }) {
   return (
-    <XMarkdown
-      className="md"
-      content={text}
-      streaming={streaming ? STREAMING : false}
-      components={COMPONENTS}
-      disableDefaultStyles
-      escapeRawHtml
-    />
+    <Suspense fallback={<div className="md md-plain">{text}</div>}>
+      <XMarkdown
+        className="md"
+        content={text}
+        streaming={streaming ? STREAMING : false}
+        components={COMPONENTS}
+        disableDefaultStyles
+        escapeRawHtml
+      />
+    </Suspense>
   );
 });

@@ -31,7 +31,7 @@ export const ContextUsageCard = memo(function ContextUsageCard({
           <Tag color={statusColor} style={{ margin: 0 }}>
             {statusLabel}
           </Tag>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          <Typography.Text type="secondary" className="ui-text-meta">
             {view.approximate ? '估算' : '精确'}
           </Typography.Text>
         </Flex>
@@ -44,7 +44,7 @@ export const ContextUsageCard = memo(function ContextUsageCard({
             {approx}
             {view.percent}%
           </Typography.Text>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          <Typography.Text type="secondary" className="ui-text-meta">
             {approx}
             {formatTokens(view.used)} / {formatTokens(view.limit)} tokens
           </Typography.Text>
@@ -70,13 +70,13 @@ export const ContextUsageCard = memo(function ContextUsageCard({
         </div>
 
         <Flex justify="space-between" wrap gap={6}>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          <Typography.Text type="secondary" className="ui-text-meta">
             自动压缩阈值 {formatTokens(view.threshold)} tokens（窗口{' '}
             {view.thresholdPercent.toFixed(1)}%）
           </Typography.Text>
           <Typography.Text
             type={view.remainingToThreshold > 0 ? 'secondary' : 'warning'}
-            style={{ fontSize: 12 }}
+            className="ui-text-meta"
           >
             {view.remainingToThreshold > 0
               ? `距阈值还剩 ${formatTokens(view.remainingToThreshold)} tokens`
@@ -103,7 +103,7 @@ export const ContextUsageCard = memo(function ContextUsageCard({
           </div>
         </div>
 
-        <Typography.Text type="secondary" style={{ fontSize: 12, lineHeight: 1.6 }}>
+        <Typography.Text type="secondary" className="ui-text-meta" style={{ lineHeight: 1.6 }}>
           {view.sourceLabel}。分项为粗估算，实际占用以模型返回的 token 用量为准。
         </Typography.Text>
       </Flex>

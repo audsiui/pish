@@ -1,6 +1,13 @@
 import { useId } from 'react';
 
-export function BrandMark({ size = 32 }: { size?: number }) {
+export function BrandMark({
+  size = 32,
+  decorative = false,
+}: {
+  size?: number;
+  /** Hide the mark from assistive tech when adjacent text already names the product. */
+  decorative?: boolean;
+}) {
   const gradientId = `pish-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   return (
     <svg
@@ -8,8 +15,10 @@ export function BrandMark({ size = 32 }: { size?: number }) {
       height={size}
       viewBox="0 0 48 48"
       fill="none"
-      role="img"
-      aria-label="pish"
+      role={decorative ? undefined : 'img'}
+      aria-label={decorative ? undefined : 'pish'}
+      aria-hidden={decorative ? 'true' : undefined}
+      focusable="false"
     >
       <defs>
         <linearGradient id={gradientId} x1="4" y1="4" x2="44" y2="44" gradientUnits="userSpaceOnUse">

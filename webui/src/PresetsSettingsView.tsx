@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Alert,
   App as AntdApp,
@@ -21,10 +21,12 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
-import { FADE_IN_TRANSITION, MotionFlex } from './motionUi';
-import { UiCardsSkeleton, UiEmptyState } from './UiState';
+import { FADE_IN_TRANSITION } from './motionUi';
+import { MotionFlex } from './motionPrimitives';
+import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
+import { useResource } from './hooks/useResource';
 import { useUnsavedChangesGuard } from './unsavedGuard';
-import { describeError } from './utils/errors';
+import { describeError, prefixedError } from './utils/errors';
 import { validatePresetName } from './utils/validation';
 import type { PresetMessageInfo, PresetsListResult } from './types';
 
@@ -73,9 +75,14 @@ export function PresetsSettingsView({
   onOpenRuntime: () => void;
 }) {
   const { message, modal } = AntdApp.useApp();
-  const [data, setData] = useState<PresetsListResult | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const {
+    data,
+    setData,
+    loading,
+    error,
+    reload: loadPresets,
+    isDisposed,
+  } = useResource<PresetsListResult>(() => backend.listPresets(), 'presets');
   const [editor, setEditor] = useState<{ mode: 'create' } | { mode: 'edit'; name: string } | null>(
     null,
   );
@@ -87,49 +94,44 @@ export function PresetsSettingsView({
   } | null>(null);
   const [editorLoading, setEditorLoading] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
-  const [editorError, setEditorError] = useState<string | null>(null);
-  const disposedRef = useRef(false);
+  const [editorError, setEditorError] = useState<{
+    kind: 'validation' | 'load' | 'save';
+    message: string;
+  } | null>(null);
+  const editorRequestRef = useRef(0);
+  const editorTargetRef = useRef<string | null>(null);
 
-  const fetchPresets = async () => {
-    try {
-      const next = await backend.listPresets();
-      if (disposedRef.current) return;
-      setData(next);
-      setError(null);
-    } catch (err) {
-      if (!disposedRef.current) setError(describeError(err));
-    } finally {
-      if (!disposedRef.current) setLoading(false);
-    }
+  const invalidateEditorRequest = () => {
+    editorRequestRef.current += 1;
+    editorTargetRef.current = null;
+  };
+
+  const closeEditor = () => {
+    invalidateEditorRequest();
+    setEditor(null);
+    setEditorBaseline(null);
+    setEditorLoading(false);
+    setEditorError(null);
   };
 
   const load = async () => {
-    setLoading(true);
-    await fetchPresets();
+    await loadPresets();
   };
-
-  useEffect(() => {
-    disposedRef.current = false;
-    void (async () => {
-      await fetchPresets();
-    })();
-    return () => {
-      disposedRef.current = true;
-    };
-    // fetchPresets only touches stable setters and the backend instance
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [backend]);
 
   const openCreate = () => {
     const initialPairs = [{ user: '', assistant: '', reasoning: '' }];
+    invalidateEditorRequest();
     setEditor({ mode: 'create' });
     setNameDraft('');
     setPairs(initialPairs);
     setEditorBaseline({ name: '', pairs: pairsSignature(initialPairs) });
     setEditorError(null);
+    setEditorLoading(false);
   };
 
   const openEdit = async (name: string) => {
+    const requestId = ++editorRequestRef.current;
+    editorTargetRef.current = name;
     setEditor({ mode: 'edit', name });
     setNameDraft(name);
     setPairs([]);
@@ -138,15 +140,42 @@ export function PresetsSettingsView({
     setEditorLoading(true);
     try {
       const detail = await backend.getPreset(name);
-      if (disposedRef.current) return;
+      if (
+        isDisposed() ||
+        requestId !== editorRequestRef.current ||
+        editorTargetRef.current !== name
+      ) {
+        return;
+      }
       const loadedPairs = pairsFromMessages(detail.messages);
       setPairs(loadedPairs);
       setEditorBaseline({ name, pairs: pairsSignature(loadedPairs) });
     } catch (err) {
-      if (!disposedRef.current) setEditorError(describeError(err));
+      if (
+        !isDisposed() &&
+        requestId === editorRequestRef.current &&
+        editorTargetRef.current === name
+      ) {
+        setEditorError({ kind: 'load', message: describeError(err) });
+      }
     } finally {
-      if (!disposedRef.current) setEditorLoading(false);
+      if (
+        !isDisposed() &&
+        requestId === editorRequestRef.current &&
+        editorTargetRef.current === name
+      ) {
+        setEditorLoading(false);
+      }
     }
+  };
+
+  const focusEditorField = (label: string) => {
+    window.requestAnimationFrame(() => {
+      const element = document.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+      if (!element) return;
+      element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      element.focus({ preventScroll: true });
+    });
   };
 
   const handleSaveEditor = async () => {
@@ -154,42 +183,55 @@ export function PresetsSettingsView({
     const name = nameDraft.trim();
     const nameError = validatePresetName(name);
     if (nameError) {
-      setEditorError(nameError);
+      setEditorError({ kind: 'validation', message: nameError });
+      focusEditorField('预设名');
       return;
     }
     if (pairs.length === 0) {
-      setEditorError('至少需要一轮对话');
+      setEditorError({ kind: 'validation', message: '至少需要一轮对话' });
       return;
     }
-    if (pairs.some((pair) => !pair.user.trim() || !pair.assistant.trim())) {
-      setEditorError('每一轮的用户消息和助手消息都不能为空');
+    const invalidPairIndex = pairs.findIndex(
+      (pair) => !pair.user.trim() || !pair.assistant.trim(),
+    );
+    if (invalidPairIndex >= 0) {
+      setEditorError({
+        kind: 'validation',
+        message: '每一轮的用户消息和助手消息都不能为空',
+      });
+      const pair = pairs[invalidPairIndex];
+      const label = pair && !pair.user.trim()
+        ? `第 ${invalidPairIndex + 1} 轮用户消息`
+        : `第 ${invalidPairIndex + 1} 轮助手回复`;
+      focusEditorField(label);
       return;
     }
     setEditorSaving(true);
     setEditorError(null);
     try {
       const next = await backend.savePreset(name, messagesFromPairs(pairs));
-      if (disposedRef.current) return;
+      if (isDisposed()) return;
       setData(next);
-      setEditor(null);
-      setEditorBaseline(null);
+      closeEditor();
       message.success('预设已保存');
     } catch (err) {
-      if (!disposedRef.current) setEditorError(describeError(err));
+      if (!isDisposed()) {
+        setEditorError({ kind: 'save', message: describeError(err) });
+      }
     } finally {
-      if (!disposedRef.current) setEditorSaving(false);
+      if (!isDisposed()) setEditorSaving(false);
     }
   };
 
   const handleActivate = async (name: string) => {
     try {
       const next = await backend.activatePreset(name);
-      if (disposedRef.current) return;
+      if (isDisposed()) return;
       setData(next);
       const label = name ? `已设为当前预设：${name}` : '已停用预设';
       message.success(next.restartRequired ? `${label}；重启 daemon 后生效` : label);
     } catch (err) {
-      message.error(`切换预设失败：${describeError(err)}`);
+      message.error(prefixedError('切换预设失败', err));
     }
   };
 
@@ -204,11 +246,11 @@ export function PresetsSettingsView({
       onOk: async () => {
         try {
           const next = await backend.deletePreset(name);
-          if (disposedRef.current) return;
+          if (isDisposed()) return;
           setData(next);
           message.success('预设已删除');
         } catch (err) {
-          message.error(`删除失败：${describeError(err)}`);
+          message.error(prefixedError('删除失败', err));
         }
       },
     });
@@ -231,8 +273,7 @@ export function PresetsSettingsView({
   const requestCloseEditor = () => {
     if (editorSaving) return;
     if (!editorDirty) {
-      setEditor(null);
-      setEditorBaseline(null);
+      closeEditor();
       return;
     }
     modal.confirm({
@@ -243,10 +284,7 @@ export function PresetsSettingsView({
       okButtonProps: { danger: true },
       centered: true,
       zIndex: 1200,
-      onOk: () => {
-        setEditor(null);
-        setEditorBaseline(null);
-      },
+      onOk: () => closeEditor(),
     });
   };
 
@@ -333,7 +371,7 @@ export function PresetsSettingsView({
                 ) : (
                   <Tag style={{ margin: 0 }}>未启用</Tag>
                 )}
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                <Typography.Text type="secondary" className="ui-text-meta">
                   新会话创建时注入开场对话
                 </Typography.Text>
               </Flex>
@@ -382,11 +420,11 @@ export function PresetsSettingsView({
                         )}
                       </Flex>
                       {preset.error ? (
-                        <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                        <Typography.Text type="danger" className="ui-text-meta">
                           {preset.error}
                         </Typography.Text>
                       ) : (
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        <Typography.Text type="secondary" className="ui-text-meta">
                           {preset.messageCount} 条消息 · {preset.chars} 字符
                         </Typography.Text>
                       )}
@@ -460,8 +498,14 @@ export function PresetsSettingsView({
               showIcon
               closable
               onClose={() => setEditorError(null)}
-              title="无法保存预设"
-              description={editorError}
+              title={
+                editorError.kind === 'validation'
+                  ? '预设校验失败'
+                  : editorError.kind === 'load'
+                    ? '加载预设失败'
+                    : '保存失败'
+              }
+              description={editorError.message}
             />
           )}
           <Flex vertical gap={4}>
@@ -474,10 +518,13 @@ export function PresetsSettingsView({
               onChange={(event) => setNameDraft(event.target.value)}
               onBlur={() => {
                 if (!nameDraft.trim()) return;
-                setEditorError(validatePresetName(nameDraft));
+                const nameError = validatePresetName(nameDraft);
+                setEditorError(
+                  nameError ? { kind: 'validation', message: nameError } : null,
+                );
               }}
             />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" className="ui-text-meta">
               只能包含 ASCII 字母、数字、- 和 _，最长 64 字符；对应 presets/&lt;name&gt;.json。
             </Typography.Text>
           </Flex>
@@ -509,7 +556,7 @@ export function PresetsSettingsView({
                 >
                   <Flex vertical gap={8}>
                     <Flex vertical gap={4}>
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      <Typography.Text type="secondary" className="ui-text-meta">
                         用户消息
                       </Typography.Text>
                       <Input.TextArea
@@ -521,7 +568,7 @@ export function PresetsSettingsView({
                       />
                     </Flex>
                     <Flex vertical gap={4}>
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      <Typography.Text type="secondary" className="ui-text-meta">
                         助手回复
                       </Typography.Text>
                       <Input.TextArea
@@ -533,7 +580,7 @@ export function PresetsSettingsView({
                       />
                     </Flex>
                     <Flex vertical gap={4}>
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      <Typography.Text type="secondary" className="ui-text-meta">
                         思考过程（可选，仅 assistant）
                       </Typography.Text>
                       <Input.TextArea

@@ -1,6 +1,7 @@
-import { useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
+  App as AntdApp,
   AutoComplete,
   Button,
   Card,
@@ -14,7 +15,6 @@ import {
   Typography,
   theme,
 } from 'antd';
-import { motion } from 'motion/react';
 import {
   ApartmentOutlined,
   CompressOutlined,
@@ -23,9 +23,10 @@ import {
   ReloadOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
-import { UiEmptyState } from './UiState';
+import { UiEmptyState } from './UiPrimitives';
 import { ContextUsageCard } from './ContextUsageCard';
 import { REASONING_FALLBACK_LABELS, REASONING_OPTIONS } from './constants';
+import { settingsOptionLabel } from './messages';
 import {
   cacheHitRate,
   formatCacheHitRate,
@@ -42,8 +43,8 @@ interface SettingsDrawerProps {
   modelsLoading: boolean;
   modelsError: string | null;
   onRefreshModels: (refresh?: boolean) => Promise<void>;
-  onModelChange: (model: string) => Promise<void>;
-  onReasoningChange: (level: ReasoningLevel) => Promise<void>;
+  onModelChange: (model: string) => Promise<boolean | void>;
+  onReasoningChange: (level: ReasoningLevel) => Promise<boolean | void>;
   onCompact: () => Promise<void>;
   onDelete: () => void;
 }
@@ -66,14 +67,14 @@ function UsageCard({
       styles={{ body: { padding: '10px 12px' } }}
     >
       <Flex vertical gap={4}>
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        <Typography.Text type="secondary" className="ui-text-meta">
           {label}
         </Typography.Text>
         <Typography.Text strong style={{ fontSize: 18, lineHeight: 1.3 }}>
           {value}
         </Typography.Text>
         {sub ? (
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          <Typography.Text type="secondary" className="ui-text-meta">
             {sub}
           </Typography.Text>
         ) : null}
@@ -97,7 +98,12 @@ export function SettingsDrawer({
   onDelete,
 }: SettingsDrawerProps) {
   const { token } = theme.useToken();
+  const { message } = AntdApp.useApp();
   const [compacting, setCompacting] = useState(false);
+  const [modelPending, setModelPending] = useState(false);
+  const [reasoningPending, setReasoningPending] = useState(false);
+  const modelRequestRef = useRef(0);
+  const reasoningRequestRef = useRef(0);
   const [modelEdit, setModelEdit] = useState<{ source: string; value: string } | null>(null);
   const modelSource = detail ? `${detail.meta.id}:${detail.meta.model}` : '';
   const modelDraft =
@@ -116,11 +122,42 @@ export function SettingsDrawer({
     }
   };
 
+  const submitModel = async (raw: string) => {
+    if (!detail || modelPending) return;
+    const model = raw.trim();
+    if (!model || model === detail.meta.model) return;
+    const requestId = ++modelRequestRef.current;
+    setModelPending(true);
+    try {
+      const ok = await onModelChange(model);
+      if (requestId === modelRequestRef.current && ok !== false) {
+        message.success('模型已切换');
+      }
+    } catch {
+      // The parent reports request failures via message.error.
+    } finally {
+      if (requestId === modelRequestRef.current) setModelPending(false);
+    }
+  };
+
   const commitModel = () => {
-    if (!detail) return;
-    const model = modelDraft.trim();
-    if (model && model !== detail.meta.model) {
-      void onModelChange(model);
+    void submitModel(modelDraft);
+  };
+
+  const submitReasoning = async (value: ReasoningLevel) => {
+    if (!detail || reasoningPending) return;
+    if (value === detail.settings.reasoning) return;
+    const requestId = ++reasoningRequestRef.current;
+    setReasoningPending(true);
+    try {
+      const ok = await onReasoningChange(value);
+      if (requestId === reasoningRequestRef.current && ok !== false) {
+        message.success('思考等级已更新');
+      }
+    } catch {
+      // The parent reports request failures via message.error.
+    } finally {
+      if (requestId === reasoningRequestRef.current) setReasoningPending(false);
     }
   };
 
@@ -162,7 +199,7 @@ export function SettingsDrawer({
     : undefined;
   const reasoningPlaceholder =
     detail && !reasoningValue
-      ? `当前：${REASONING_FALLBACK_LABELS[detail.settings.reasoning] ?? detail.settings.reasoning}`
+      ? `当前：${REASONING_FALLBACK_LABELS[detail.settings.reasoning] ?? settingsOptionLabel(detail.settings.reasoning)}`
       : '选择思考强度';
 
   return (
@@ -207,15 +244,9 @@ export function SettingsDrawer({
                     title="支持搜索或直接输入任意模型名；只影响当前会话，不修改全局默认值。"
                     trigger={['hover', 'focus', 'click']}
                   >
-                    <motion.button
-                      type="button"
-                      className="field-help-btn"
-                      aria-label="模型说明"
-                      whileTap={{ scale: 0.92 }}
-                      transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
-                    >
+                    <button type="button" className="field-help-btn" aria-label="模型说明">
                       <InfoCircleOutlined />
-                    </motion.button>
+                    </button>
                   </Tooltip>
                 </Flex>
                 <AutoComplete
@@ -225,29 +256,28 @@ export function SettingsDrawer({
                   options={modelOptions}
                   placeholder="选择或输入模型名"
                   size="large"
+                  disabled={modelPending}
                   style={{ width: '100%' }}
                   classNames={{ popup: { root: 'settings-model-popup' } }}
                   onChange={(value) => setModelDraft(String(value))}
                   onSelect={(value) => {
                     setModelDraft(String(value));
-                    if (String(value) !== detail.meta.model) {
-                      void onModelChange(String(value));
-                    }
+                    void submitModel(String(value));
                   }}
                 />
                 <Flex align="center" justify="space-between" wrap="wrap" gap={8}>
                   <Flex align="baseline" gap={6} flex={1} style={{ minWidth: 220 }}>
-                    <Typography.Text type="secondary" style={{ fontSize: 12, flex: 'none' }}>
+                    <Typography.Text type="secondary" className="ui-text-meta" style={{ flex: 'none' }}>
                       当前生效
                     </Typography.Text>
                     <Typography.Text
                       code
                       title={detail.meta.model}
+                      className="ui-text-meta"
                       style={{
                         minWidth: 0,
                         whiteSpace: 'normal',
                         overflowWrap: 'anywhere',
-                        fontSize: 12,
                       }}
                     >
                       {detail.meta.model}
@@ -256,7 +286,12 @@ export function SettingsDrawer({
                   <Space size={6} style={{ flex: 'none' }}>
                     <Button
                       type="primary"
-                      disabled={!modelDraft.trim() || modelDraft.trim() === detail.meta.model}
+                      loading={modelPending}
+                      disabled={
+                        !modelDraft.trim() ||
+                        modelDraft.trim() === detail.meta.model ||
+                        modelPending
+                      }
                       onClick={commitModel}
                     >
                       应用
@@ -289,15 +324,13 @@ export function SettingsDrawer({
                     title="仅对支持 reasoning_effort 的模型生效；此处调整当前会话的思考强度。"
                     trigger={['hover', 'focus', 'click']}
                   >
-                    <motion.button
+                    <button
                       type="button"
                       className="field-help-btn"
                       aria-label="思考等级说明"
-                      whileTap={{ scale: 0.92 }}
-                      transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
                     >
                       <InfoCircleOutlined />
-                    </motion.button>
+                    </button>
                   </Tooltip>
                 </Flex>
                 <Select
@@ -306,8 +339,10 @@ export function SettingsDrawer({
                   options={REASONING_OPTIONS}
                   placeholder={reasoningPlaceholder}
                   size="large"
+                  loading={reasoningPending}
+                  disabled={reasoningPending}
                   style={{ width: '100%' }}
-                  onChange={(value) => void onReasoningChange(value as ReasoningLevel)}
+                  onChange={(value) => void submitReasoning(value as ReasoningLevel)}
                 />
               </Flex>
             </Flex>
@@ -435,12 +470,13 @@ export function SettingsDrawer({
                 删除会话
               </Button>
               <Flex align="center" gap={8} style={{ minWidth: 0 }}>
-                <Typography.Text type="secondary" style={{ fontSize: 12, flex: 'none' }}>
+                <Typography.Text type="secondary" className="ui-text-meta" style={{ flex: 'none' }}>
                   会话 ID
                 </Typography.Text>
                 <Typography.Text
                   code
-                  style={{ fontSize: 12, overflowWrap: 'anywhere', minWidth: 0 }}
+                  className="ui-text-meta"
+                  style={{ overflowWrap: 'anywhere', minWidth: 0 }}
                 >
                   {detail.meta.id}
                 </Typography.Text>

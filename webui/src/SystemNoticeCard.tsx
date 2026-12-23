@@ -83,7 +83,8 @@ export function SystemNoticeCard({
             aria-expanded={expanded}
             icon={expanded ? <UpOutlined /> : <DownOutlined />}
             onClick={() => setExpanded((value) => !value)}
-            style={{ paddingInline: 0, fontSize: 12 }}
+            className="ui-text-meta"
+            style={{ paddingInline: 0 }}
           >
             {expanded ? '收起' : '展开全部'}
           </Button>

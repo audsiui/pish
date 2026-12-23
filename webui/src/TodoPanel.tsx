@@ -96,7 +96,8 @@ export function TodoPanel({
               type="secondary"
               ellipsis
               title={inProgress.content}
-              style={{ fontSize: 12, flex: 1, minWidth: 0 }}
+              className="ui-text-meta"
+              style={{ flex: 1, minWidth: 0 }}
             >
               {inProgress.content}
             </Typography.Text>

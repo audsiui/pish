@@ -47,6 +47,7 @@ strip-ansi-escapes = "0.2.1"
 teloxide = "0.17.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
+tower-http = { version = "0.6.11", features = ["compression-br", "compression-gzip"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
@@ -57,6 +58,7 @@ proptest = "1"
 tiktoken-rs = "0.12.1"
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-tungstenite = "0.29"
+tower = { version = "0.5.3", features = ["util"] }
 
 [lints.rust]
 # `unsafe` blocks must state why their invariants hold; see the `// SAFETY:`

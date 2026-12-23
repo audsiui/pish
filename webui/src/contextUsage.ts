@@ -1,3 +1,4 @@
+import { LOCALE } from './messages';
 import type { ContextUsageInfo } from './types';
 
 export type ContextUsageLevel = 'normal' | 'warning' | 'danger';
@@ -72,5 +73,5 @@ export function contextUsageView(
 
 export function contextUsageAriaLabel(view: ContextUsageView): string {
   const approx = view.approximate ? '约 ' : '';
-  return `上下文占用 ${approx}${view.percent}%，已用 ${view.used.toLocaleString('en-US')} / ${view.limit.toLocaleString('en-US')} tokens`;
+  return `上下文占用 ${approx}${view.percent}%，已用 ${view.used.toLocaleString(LOCALE)} / ${view.limit.toLocaleString(LOCALE)} tokens`;
 }
