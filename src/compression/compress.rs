@@ -17,7 +17,6 @@ use crate::provider::FinishReason;
 use crate::provider::system_message;
 use crate::provider::user_message;
 use crate::session::Session;
-use crate::store::MessageMeta;
 use crate::store::MessageRow;
 use crate::turn::TurnEvents;
 use crate::usage;
@@ -236,14 +235,18 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
     let timeout_seconds = state.config.compression_timeout_seconds;
     let result = if phase != CompactionPhase::Manual && timeout_seconds > 0 {
         let deadline = std::time::Duration::from_secs(timeout_seconds);
+        // The summary request gets its own token so a timeout can cancel the
+        // in-flight provider call (and its retries) without cancelling the turn.
+        let summary_cancel = cancel.child_token();
         match tokio::time::timeout(
             deadline,
-            crate::turn_loop::retry::complete_turn_with_retry(&provider, messages, cancel),
+            crate::turn_loop::retry::complete_turn_with_retry(&provider, messages, &summary_cancel),
         )
         .await
         {
             Ok(result) => result,
             Err(_) => {
+                summary_cancel.cancel();
                 // A deadline that fires after the user cancelled is an
                 // interruption, not a provider failure.
                 if cancel.is_cancelled() {
@@ -415,30 +418,34 @@ pub(crate) async fn maybe_compress(req: CompressionRequest<'_>) -> Result<Compre
             session.is_subagent()
         )
     );
+    let restate_content = plan.restate_user.map(|index| {
+        format!(
+            "[Active request restated after context compaction]\n{}",
+            history[index].content
+        )
+    });
+    let restate_attachments = plan
+        .restate_user
+        .and_then(|index| history[index].attachments_json.clone());
+    let restate_files = plan
+        .restate_user
+        .and_then(|index| history[index].files_json.clone());
+    let restated_user = restate_content.as_deref().map(|content| {
+        (
+            content,
+            restate_attachments.as_deref(),
+            restate_files.as_deref(),
+        )
+    });
     store
-        .replace_range_with_summary(&session.id, start_seq, end_seq, &stored_summary)
+        .replace_range_with_summary_and_restate(
+            &session.id,
+            start_seq,
+            end_seq,
+            &stored_summary,
+            restated_user,
+        )
         .await?;
-
-    if let Some(index) = plan.restate_user {
-        let source = &history[index];
-        session
-            .push_message_meta(
-                store,
-                "user",
-                &format!(
-                    "[Active request restated after context compaction]\n{}",
-                    source.content
-                ),
-                None,
-                None,
-                None,
-                MessageMeta {
-                    attachments_json: source.attachments_json.clone(),
-                    ..Default::default()
-                },
-            )
-            .await?;
-    }
 
     // A subagent keeps its focused prompt: rebuilding with the parent builder
     // would hand a compacting child the preset persona, memory and runtime

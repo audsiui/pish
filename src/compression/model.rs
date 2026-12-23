@@ -137,6 +137,7 @@ impl CompressionOutcome {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PruneOutcome {
+    #[allow(dead_code)] // Reported by prune for tests and diagnostics.
     pub reclaimed_tokens: usize,
     pub pruned: usize,
 }

@@ -115,7 +115,6 @@ const VALIDATION_HINTS: &[&str] = &[
     "unknown field",
     "unrecognized field",
     "unsupported parameter",
-    "not supported",
     "model not found",
     "model_not_found",
     "invalid api key",
@@ -148,6 +147,14 @@ const QUOTA_NEEDLES: &[&str] = &[
     "billing not active",
     "billing_not_active",
     "check your plan and billing",
+    // Common Chinese quota/billing messages.
+    "余额不足",
+    "额度不足",
+    "配额不足",
+    "配额已用尽",
+    "额度已用尽",
+    "额度已用完",
+    "今日额度",
 ];
 
 fn is_quota_exhausted(message: &str) -> bool {
@@ -234,10 +241,8 @@ pub(crate) fn decide(err: &ChatError, attempt: u32) -> Decision {
             reason: "interrupted".to_string(),
         },
         ChatErrorKind::Timeout | ChatErrorKind::Transport | ChatErrorKind::Stream => {
-            Decision::Retry {
-                delay_ms: backoff_ms(attempt),
-                reason: kind_reason(err),
-            }
+            let reason = kind_reason(err);
+            retry_with_hint(err, attempt, &reason)
         }
         ChatErrorKind::Api => match err.status {
             Some(429) => {
@@ -295,7 +300,11 @@ pub(crate) fn decide(err: &ChatError, attempt: u32) -> Decision {
             }
         },
         ChatErrorKind::Unknown => {
-            if let Some(reason) = transient_message_reason(&err.message) {
+            if is_quota_exhausted(&err.message) {
+                Decision::Fail {
+                    reason: "quota_exceeded".to_string(),
+                }
+            } else if let Some(reason) = transient_message_reason(&err.message) {
                 retry_with_hint(err, attempt, reason)
             } else {
                 Decision::Fail {
@@ -381,7 +390,9 @@ fn trim_duration_joiners(mut text: &str) -> &str {
     loop {
         let before = text;
         text = text.trim_start_matches([' ', '\t', ',', '\n', '\r']);
-        if text.len() >= 4 && text[..4].eq_ignore_ascii_case("and ") {
+        if let Some(head) = text.get(..4)
+            && head.eq_ignore_ascii_case("and ")
+        {
             text = &text[4..];
             continue;
         }
@@ -445,24 +456,31 @@ pub(crate) fn retry_after_seconds(message: &str) -> Option<u64> {
 
 pub(crate) fn is_context_overflow(message: &str) -> bool {
     let lower = message.to_lowercase();
-    [
-        "context length",
-        "maximum context",
-        "too many tokens",
-        "context_length_exceeded",
-        // Anthropic: "prompt is too long: 213765 tokens > 200000 maximum"
-        "prompt is too long",
-        // Google: "The input token count (300000) exceeds the maximum number of tokens allowed"
-        "exceed the maximum number of tokens",
-        "exceeds the maximum number of tokens",
-        "input is too long",
-        "exceeds the context window",
-        "context window exceeded",
-        // OpenAI's assistant hint on an over-long request.
-        "reduce the length of the messages",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    // "too many tokens requested for max_tokens" is an output-cap rejection,
+    // not a prompt overflow. Only exclude messages that tie the phrase to the
+    // requested completion budget, not any message mentioning max_tokens.
+    let output_cap_rejection = (lower.contains("max_tokens")
+        || lower.contains("max_completion_tokens"))
+        && lower.contains("requested");
+    let too_many_tokens = lower.contains("too many tokens") && !output_cap_rejection;
+    too_many_tokens
+        || [
+            "context length",
+            "maximum context",
+            "context_length_exceeded",
+            // Anthropic: "prompt is too long: 213765 tokens > 200000 maximum"
+            "prompt is too long",
+            // Google: "The input token count (300000) exceeds the maximum number of tokens allowed"
+            "exceed the maximum number of tokens",
+            "exceeds the maximum number of tokens",
+            "input is too long",
+            "exceeds the context window",
+            "context window exceeded",
+            // OpenAI's assistant hint on an over-long request.
+            "reduce the length of the messages",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 pub(crate) type RebuildFuture =
@@ -497,10 +515,29 @@ where
     let mut messages = messages;
     let tool_tokens = tools.as_ref().map(|payload| payload.tokens).unwrap_or(0);
     let mut attempt = 1;
+    // Hard cap on streaming provider requests per turn so retries cannot
+    // multiply into an unbounded loop. Summary/compaction calls have their own
+    // per-call retry cap and are bounded by max_compression_attempts.
+    let total_budget = state.max_iterations.saturating_mul(2).max(10);
     loop {
         if cancel.is_cancelled() {
             return Err(ChatError::interrupted());
         }
+        if state.total_api_attempts >= total_budget {
+            log::warn!(
+                "本回合模型请求总数已达上限({total_budget}): 会话={} 回合={}",
+                ctx.session.id,
+                ctx.turn_id
+            );
+            return Err(ChatError {
+                kind: ChatErrorKind::Unknown,
+                message: format!("本回合模型请求总数已达上限（{total_budget}）"),
+                status: None,
+                emitted: false,
+                usage: None,
+            });
+        }
+        state.total_api_attempts = state.total_api_attempts.saturating_add(1);
         super::emit(
             ctx,
             crate::turn::TurnEvent::ModelWaiting {
@@ -530,7 +567,7 @@ where
                     cancel,
                     move |delta| {
                         round_text.push_str(delta);
-                        *text_activity.lock().expect("lock poisoned") = std::time::Instant::now();
+                        *text_activity.lock().expect("lock poisoned") = tokio::time::Instant::now();
                         on_text_ref(delta);
                     },
                     move |delta, carrier| {
@@ -539,7 +576,7 @@ where
                             *round_reasoning_carrier = Some(carrier);
                         }
                         *reasoning_activity.lock().expect("lock poisoned") =
-                            std::time::Instant::now();
+                            tokio::time::Instant::now();
                         on_reasoning_ref(delta, carrier);
                     },
                 )
@@ -631,6 +668,15 @@ where
                 attempt += 1;
             }
             Decision::CompactThenRetry => {
+                let max_attempts = ctx.state.config.max_compression_attempts.max(1);
+                if state.compression_attempts >= max_attempts {
+                    log::warn!(
+                        "强制压缩次数已达上限({max_attempts})，停止重试: 会话={} 回合={}",
+                        ctx.session.id,
+                        ctx.turn_id
+                    );
+                    return Err(err);
+                }
                 let history = ctx.session.messages_snapshot();
                 let system_prompt = crate::prompt::request_system_prompt(
                     ctx.session.system_prompt(),
@@ -639,14 +685,20 @@ where
                 );
                 let tokens = state.budget(&history, &system_prompt, tool_tokens);
                 let window = compression::window_budget(&ctx.state, max_tokens);
+                // A forced compression waits on a model call with no deltas;
+                // keep the turn's inactivity watchdog fed while it runs.
+                let _heartbeat = super::compaction::spawn_activity_heartbeat(
+                    state.activity.clone(),
+                    ctx.cancel.clone(),
+                );
                 let outcome = compression::maybe_compress(compression::CompressionRequest {
                     state: &ctx.state,
                     session: &ctx.session,
                     cancel,
                     phase: CompactionPhase::PreApi,
                     force: true,
-                    attempt,
-                    max_attempts: MAX_API_ATTEMPTS,
+                    attempt: state.compression_attempts,
+                    max_attempts,
                     tokens,
                     history: &history,
                     tool_tokens,
@@ -1055,6 +1107,79 @@ mod tests {
         assert_eq!(retry_after_seconds("İ retry after 5s"), Some(5));
         assert_eq!(retry_after_seconds("İİ retry after 30s"), Some(30));
         assert_eq!(retry_after_seconds("İ retry after中"), None);
+    }
+
+    #[test]
+    fn retry_after_parser_handles_unicode_after_keyword() {
+        // The parser slices the text after "retry after"; non-ASCII content
+        // must not panic on a byte-index boundary.
+        assert_eq!(retry_after_seconds("retry after 你é"), None);
+        assert_eq!(retry_after_seconds("retry after 请稍后"), None);
+        assert_eq!(
+            retry_after_seconds("请求过于频繁，retry after 请稍后"),
+            None
+        );
+        assert_eq!(retry_after_seconds("retry after and 你 5s"), None);
+        assert_eq!(retry_after_seconds("retry after and 5s"), Some(5));
+    }
+
+    #[test]
+    fn stream_and_transport_errors_respect_retry_after_hint() {
+        let stream = ChatError {
+            kind: ChatErrorKind::Stream,
+            message: "connection reset; Retry-After: 4".to_string(),
+            status: None,
+            emitted: false,
+            usage: None,
+        };
+        assert!(matches!(
+            decide(&stream, 1),
+            Decision::Retry { delay_ms, .. } if delay_ms >= 4_000
+        ));
+        let transport = ChatError {
+            kind: ChatErrorKind::Transport,
+            message: "upstream reset, please retry in 2s".to_string(),
+            status: None,
+            emitted: false,
+            usage: None,
+        };
+        assert!(matches!(
+            decide(&transport, 1),
+            Decision::Retry { delay_ms, .. } if delay_ms >= 2_000
+        ));
+    }
+
+    #[test]
+    fn quota_heuristics_cover_unknown_and_chinese_messages() {
+        let unknown_quota = ChatError {
+            kind: ChatErrorKind::Unknown,
+            message: "insufficient_quota, please try again".to_string(),
+            status: None,
+            emitted: false,
+            usage: None,
+        };
+        assert_eq!(
+            decide(&unknown_quota, 1),
+            Decision::Fail {
+                reason: "quota_exceeded".to_string()
+            }
+        );
+        assert_eq!(
+            decide(&api(429, "账户余额不足，请充值"), 1),
+            Decision::Fail {
+                reason: "quota_exceeded".to_string()
+            }
+        );
+        // Output-cap rejections are not context overflow.
+        assert!(!is_context_overflow(
+            "too many tokens requested for max_tokens (65536 > 32768)"
+        ));
+        assert!(is_context_overflow(
+            "there are too many tokens in the prompt"
+        ));
+        assert!(is_context_overflow(
+            "too many tokens in prompt; max_tokens=4096"
+        ));
     }
 
     #[test]

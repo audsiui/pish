@@ -27,8 +27,8 @@ pub(crate) async fn handle_assistant_turn(
     mut turn: AssistantTurn,
     catalog: &ToolCatalog,
 ) -> TurnStep {
-    let usage = match turn.usage {
-        Some(usage) => usage,
+    let (usage, usage_reported) = match turn.usage {
+        Some(usage) => (usage, true),
         None => {
             // The rough fallback does not include the tool schema, so it cannot
             // become a provider-anchored prompt count for a later request.
@@ -40,10 +40,13 @@ pub(crate) async fn handle_assistant_turn(
             for call in &turn.tool_calls {
                 completion.push_str(&call.arguments);
             }
-            TokenUsage::new(prompt, compress::estimate_tokens_rough(&completion) as u64)
+            (
+                TokenUsage::new(prompt, compress::estimate_tokens_rough(&completion) as u64),
+                false,
+            )
         }
     };
-    record_response_usage(ctx, session, state, usage).await;
+    record_response_usage(ctx, session, state, usage, usage_reported).await;
     state.touch();
 
     if turn.finish_reason == FinishReason::ContentFilter {
@@ -170,6 +173,7 @@ pub(crate) async fn handle_assistant_turn(
             state.invalid_tool_rounds = 0;
             let records = match tool_batch::execute(
                 runtime,
+                catalog,
                 batch.valid,
                 &ctx.cancel,
                 &ctx.events,
@@ -248,7 +252,14 @@ pub(crate) async fn handle_assistant_turn(
             &ctx.options.excluded_tools,
         )
         .tokens;
-        let system_prompt = session.system_prompt();
+        // Match the request builder's prompt (including the request-only
+        // platform note) so a provider usage anchor's prompt hash still
+        // matches outside the PreApi round.
+        let system_prompt = crate::prompt::request_system_prompt(
+            session.system_prompt(),
+            ctx.input.origin.as_ref(),
+            session.cron(),
+        );
         let mut history = session.messages_snapshot();
         let mut tokens = state.budget(&history, &system_prompt, tool_tokens);
         compact_for_round(

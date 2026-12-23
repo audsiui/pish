@@ -22,6 +22,11 @@ pub(crate) async fn handle(
     state.empty_response_retries += 1;
     if state.empty_response_retries <= config.empty_response_retries {
         let delay_ms = super::retry::backoff_ms(state.empty_response_retries);
+        if !super::retry::sleep_or_cancel(&ctx.cancel, delay_ms).await {
+            // Cancelled during the backoff: let the turn loop report the
+            // interruption instead of emitting a retry that will not happen.
+            return EmptyAction::Retry;
+        }
         emit(
             ctx,
             TurnEvent::Retrying {
@@ -32,8 +37,7 @@ pub(crate) async fn handle(
                 reason: "empty_response".to_string(),
             },
         );
-        super::retry::sleep_or_cancel(&ctx.cancel, delay_ms).await;
-        state.request_hint = Some(EMPTY_HINT.to_string());
+        state.push_hint(EMPTY_HINT);
         return EmptyAction::Retry;
     }
 

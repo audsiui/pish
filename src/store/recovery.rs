@@ -15,6 +15,21 @@ impl Store {
         Ok(())
     }
 
+    /// Clear the active-turn marker only when it still names `turn_id`, so a
+    /// late cleanup cannot erase a newer turn's marker.
+    pub async fn clear_active_turn_if_matches(&self, id: &str, turn_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE sessions SET active_turn = NULL, interrupted_at = NULL, updated_at = ?
+             WHERE id = ? AND active_turn = ?",
+        )
+        .bind(now())
+        .bind(id)
+        .bind(turn_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn clear_interrupted(&self, id: &str) -> Result<()> {
         sqlx::query("UPDATE sessions SET interrupted_at = NULL, updated_at = ? WHERE id = ?")
             .bind(now())
@@ -83,6 +98,18 @@ impl Store {
             .execute(&mut *tx)
             .await?;
 
+        // Every started turn was paused above. Any remaining active_turn is a
+        // leftover from a turn that finalized its admission but crashed before
+        // clearing the session marker; it would otherwise show as running
+        // forever and block rewind.
+        let stale_active = sqlx::query(
+            "UPDATE sessions SET active_turn = NULL, updated_at = ? WHERE active_turn IS NOT NULL",
+        )
+        .bind(&timestamp)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
         let queued = sqlx::query_as::<_, AdmissionRow>(
             "SELECT id, session_id, submission_id, seq, status, text, origin, kind, delivery,
                     images_json, files_json, turn_id, created_at, started_at, finished_at, error,
@@ -96,10 +123,11 @@ impl Store {
 
         tx.commit().await?;
         log::info!(
-            "回合运行态已恢复: 未知启动={} 暂停会话={} 排队={}",
+            "回合运行态已恢复: 未知启动={} 暂停会话={} 排队={} 清理残留运行标记={}",
             started.len(),
             paused_sessions.len(),
             queued.len(),
+            stale_active,
         );
         Ok(RecoveryReport {
             paused_sessions,

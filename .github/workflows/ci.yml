@@ -113,3 +113,17 @@ jobs:
             echo "::error::${line# }"
           done
           exit 1
+
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check (Windows)
+        run: cargo check --all-targets
+      - name: Clippy (Windows)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test (Windows)
+        run: cargo test

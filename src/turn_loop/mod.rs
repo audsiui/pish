@@ -1,6 +1,6 @@
 mod accounting;
 pub(crate) mod admission;
-mod args;
+pub(crate) mod args;
 mod assistant;
 mod coerce;
 mod compaction;
@@ -22,7 +22,8 @@ pub(crate) mod test_support;
 mod tests;
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::compression;
@@ -93,10 +94,16 @@ pub(crate) struct TurnState {
     pub admission_id: Option<String>,
     pub iteration: u32,
     pub max_iterations: u32,
+    /// Provider requests (including retries) spent this turn across all
+    /// streaming rounds. Bounded so retries cannot multiply without limit.
+    pub total_api_attempts: u32,
     pub compression_attempts: u32,
     pub empty_response_retries: u32,
     pub truncation_retries: u32,
     pub invalid_tool_rounds: u32,
+    /// True once this turn has written its own user row. Pre-start failures
+    /// and lease contention must not append transcript rows to another turn.
+    pub user_message_persisted: bool,
     pub usage: TokenUsage,
     pub estimated_cost_usd: f64,
     pub final_message_id: Option<String>,
@@ -104,7 +111,7 @@ pub(crate) struct TurnState {
     pub round_text: String,
     pub round_reasoning: String,
     pub round_reasoning_carrier: Option<ReasoningCarrier>,
-    pub request_hint: Option<String>,
+    pub request_hint: Vec<String>,
     /// Tool rounds executed this turn; drives the skill-review cadence.
     pub tool_iterations: u32,
     /// Set when the turn successfully wrote to the skill library.
@@ -135,10 +142,12 @@ impl TurnState {
             admission_id,
             iteration: 0,
             max_iterations: max_iterations.max(1),
+            total_api_attempts: 0,
             compression_attempts: 0,
             empty_response_retries: 0,
             truncation_retries: 0,
             invalid_tool_rounds: 0,
+            user_message_persisted: false,
             usage: TokenUsage::default(),
             estimated_cost_usd: 0.0,
             final_message_id: None,
@@ -146,7 +155,7 @@ impl TurnState {
             round_text: String::new(),
             round_reasoning: String::new(),
             round_reasoning_carrier: None,
-            request_hint: None,
+            request_hint: Vec::new(),
             tool_iterations: 0,
             skill_manage_written: false,
             skill_manage_write_failed: false,
@@ -163,6 +172,14 @@ impl TurnState {
 
     fn touch(&self) {
         *self.activity.lock().expect("lock poisoned") = Instant::now();
+    }
+
+    /// Add a one-off request hint without discarding a hint left by another
+    /// retry path (for example truncation followed by an empty reply).
+    pub(crate) fn push_hint(&mut self, hint: &str) {
+        if !self.request_hint.iter().any(|existing| existing == hint) {
+            self.request_hint.push(hint.to_string());
+        }
     }
 
     fn budget(
@@ -199,6 +216,7 @@ pub(crate) enum TurnExitReason {
     ContextOverflow,
     InvalidToolCalls,
     LeaseLost,
+    LeaseBusy,
     InactivityTimeout,
 }
 
@@ -215,6 +233,7 @@ impl TurnExitReason {
             Self::ContextOverflow => "context_overflow",
             Self::InvalidToolCalls => "invalid_tool_calls",
             Self::LeaseLost => "lease_lost",
+            Self::LeaseBusy => "lease_busy",
             Self::InactivityTimeout => "inactivity_timeout",
         }
     }

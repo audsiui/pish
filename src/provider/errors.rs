@@ -111,13 +111,7 @@ pub(super) fn chat_error(err: APIError, emitted: bool) -> ChatError {
                 usage: None,
             }
         }
-        APIError::StreamError(message) => ChatError {
-            kind: ChatErrorKind::Stream,
-            message,
-            status: None,
-            emitted,
-            usage: None,
-        },
+        APIError::StreamError(message) => stream_error(message, emitted),
         APIError::ParseError(message) | APIError::FileError(message) => ChatError {
             kind: ChatErrorKind::Unknown,
             message,
@@ -127,6 +121,66 @@ pub(super) fn chat_error(err: APIError, emitted: bool) -> ChatError {
         },
         APIError::WebSocketError(message) => ChatError {
             kind: ChatErrorKind::Unknown,
+            message,
+            status: None,
+            emitted,
+            usage: None,
+        },
+    }
+}
+
+/// Errors delivered inside an SSE stream can carry a real provider error
+/// payload (`context_length_exceeded`, quota, auth, rate limit). openai_dive
+/// flattens that into `StreamError(text)`; recover the category so the retry
+/// policy does not mistake it for a transport interruption.
+fn stream_error(message: String, emitted: bool) -> ChatError {
+    let lower = message.to_ascii_lowercase();
+    let status = if lower.contains("context_length_exceeded")
+        || lower.contains("context length")
+        || lower.contains("maximum context")
+        || lower.contains("too many tokens")
+        || lower.contains("prompt is too long")
+        || lower.contains("exceeds the context window")
+        || lower.contains("reduce the length of the messages")
+    {
+        Some(400)
+    } else if lower.contains("insufficient_quota")
+        || lower.contains("insufficient quota")
+        || lower.contains("exceeded your current quota")
+        || lower.contains("rate_limit_exceeded")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || [
+            "余额不足",
+            "额度不足",
+            "配额不足",
+            "配额已用尽",
+            "额度已用尽",
+            "额度已用完",
+            "今日额度",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
+    {
+        Some(429)
+    } else if lower.contains("invalid_api_key")
+        || lower.contains("invalid api key")
+        || lower.contains("authentication_error")
+    {
+        Some(401)
+    } else {
+        None
+    };
+    match status {
+        Some(status) => ChatError {
+            kind: ChatErrorKind::Api,
+            message,
+            status: Some(status),
+            emitted,
+            usage: None,
+        },
+        None => ChatError {
+            kind: ChatErrorKind::Stream,
             message,
             status: None,
             emitted,
@@ -192,18 +246,7 @@ pub(crate) fn rejects_reasoning_effort(err: &ChatError) -> bool {
 }
 
 pub(super) fn reasoning_effort_rejected(status: u16, body: &str) -> bool {
-    (status == 400 || status == 422)
-        && (body.contains("reasoning_effort") || body.contains("reasoning effort"))
-        && [
-            "extra",
-            "not supported",
-            "unsupported",
-            "unrecognized",
-            "unexpected",
-            "unknown",
-        ]
-        .iter()
-        .any(|needle| body.contains(needle))
+    rejected_extra_field(status, body, &["reasoning_effort", "reasoning effort"])
 }
 
 pub(crate) fn rejects_stream_options(err: &ChatError) -> bool {
@@ -214,15 +257,29 @@ pub(crate) fn rejects_stream_options(err: &ChatError) -> bool {
 }
 
 pub(super) fn stream_options_rejected(status: u16, body: &str) -> bool {
+    rejected_extra_field(status, body, &["stream_options"])
+}
+
+/// True when a 400/422 says the named field is unknown/unsupported. Avoids
+/// broad words like bare "extra" or "unknown" that also appear in messages
+/// about an invalid *value* (e.g. "extra: invalid reasoning_effort value").
+fn rejected_extra_field(status: u16, body: &str, fields: &[&str]) -> bool {
+    let body = body.to_ascii_lowercase();
     (status == 400 || status == 422)
-        && body.contains("stream_options")
+        && fields.iter().any(|field| body.contains(field))
         && [
-            "extra",
             "not supported",
             "unsupported",
             "unrecognized",
             "unexpected",
-            "unknown",
+            "unknown field",
+            "unknown parameter",
+            "unexpected parameter",
+            "unexpected field",
+            "extra parameter",
+            "unsupported parameter",
+            "extra inputs are not permitted",
+            "extra fields not permitted",
         ]
         .iter()
         .any(|needle| body.contains(needle))
@@ -231,6 +288,54 @@ pub(super) fn stream_options_rejected(status: u16, body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_errors_recover_provider_classification() {
+        let overflow = chat_error(
+            APIError::StreamError("context_length_exceeded maximum context length".into()),
+            false,
+        );
+        assert_eq!(overflow.kind, ChatErrorKind::Api);
+        assert_eq!(overflow.status, Some(400));
+        assert!(crate::turn_loop::retry::is_context_overflow(
+            &overflow.message
+        ));
+        let quota = chat_error(APIError::StreamError("insufficient_quota".into()), false);
+        assert_eq!(quota.kind, ChatErrorKind::Api);
+        assert_eq!(quota.status, Some(429));
+        let auth = chat_error(APIError::StreamError("invalid_api_key".into()), false);
+        assert_eq!(auth.status, Some(401));
+        let quota_cn = chat_error(APIError::StreamError("账户余额不足，请充值".into()), false);
+        assert_eq!(quota_cn.kind, ChatErrorKind::Api);
+        assert_eq!(quota_cn.status, Some(429));
+        let generic = chat_error(APIError::StreamError("connection reset".into()), false);
+        assert_eq!(generic.kind, ChatErrorKind::Stream);
+        assert_eq!(generic.status, None);
+    }
+
+    #[test]
+    fn value_errors_do_not_disable_optional_fields() {
+        assert!(!reasoning_effort_rejected(
+            400,
+            "extra: invalid reasoning_effort value 'high'"
+        ));
+        assert!(!stream_options_rejected(
+            400,
+            "extra: stream_options.include_usage must be true"
+        ));
+        assert!(reasoning_effort_rejected(
+            400,
+            "unrecognized request argument supplied: reasoning_effort"
+        ));
+        assert!(reasoning_effort_rejected(
+            400,
+            "Unknown parameter: reasoning_effort"
+        ));
+        assert!(stream_options_rejected(
+            400,
+            "Extra parameter: stream_options"
+        ));
+    }
 
     #[test]
     fn api_body_keeps_structured_retry_after_hint() {

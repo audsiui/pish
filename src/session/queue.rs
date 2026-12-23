@@ -274,6 +274,20 @@ impl Session {
         self.take_next()
     }
 
+    /// End the current turn without popping the next queued prompt. Used when
+    /// the daemon is shutting down: the persisted queue stays intact for the
+    /// next startup and no prompt is dropped from the in-memory queue.
+    pub fn finish_turn_keep_queue(&self) {
+        *self.current_turn.lock().expect("lock poisoned") = None;
+        let mut state = self.state.lock().expect("lock poisoned");
+        if matches!(
+            state.activity,
+            SessionActivity::Running | SessionActivity::Compacting
+        ) {
+            state.activity = SessionActivity::Idle;
+        }
+    }
+
     pub fn finish_compaction(&self) -> Option<QueuedPrompt> {
         self.take_next()
     }

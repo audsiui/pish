@@ -147,12 +147,11 @@ pub(super) struct PartialCall {
     pub(super) arguments: String,
 }
 
+/// Same acceptance rules the turn loop's argument parser uses (including
+/// Markdown code fences), so a fenced-but-valid argument object is not
+/// misclassified as a truncated tool call before validation ever sees it.
 pub(super) fn tool_arguments_valid(arguments: &str) -> bool {
-    let arguments = arguments.trim();
-    arguments.is_empty()
-        || serde_json::from_str::<serde_json::Value>(arguments)
-            .map(|value| value.is_object())
-            .unwrap_or(false)
+    crate::turn_loop::args::parse_object(arguments).is_ok()
 }
 
 const MAX_STREAMED_TOOL_CALLS: usize = 128;
@@ -181,6 +180,15 @@ mod tests {
                 arguments: Some("{}".to_string()),
             },
         }
+    }
+
+    #[test]
+    fn tool_arguments_valid_uses_the_same_fence_aware_parser() {
+        assert!(tool_arguments_valid(""));
+        assert!(tool_arguments_valid("{\"a\":1}"));
+        assert!(tool_arguments_valid("```json\n{\"a\":1}\n```"));
+        assert!(!tool_arguments_valid("```json\n[1]\n```"));
+        assert!(!tool_arguments_valid("{oops"));
     }
 
     #[test]

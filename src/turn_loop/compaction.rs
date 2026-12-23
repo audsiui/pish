@@ -1,5 +1,6 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use crate::compress;
 use crate::compression::{self, CompactionPhase};
@@ -14,7 +15,7 @@ const COMPACTION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Keeps the turn's inactivity watchdog fed while pruning/compression runs.
 /// The summary request can block for minutes; the guard aborts on every exit.
-struct Heartbeat(tokio::task::JoinHandle<()>);
+pub(crate) struct Heartbeat(tokio::task::JoinHandle<()>);
 
 impl Drop for Heartbeat {
     fn drop(&mut self) {
@@ -22,7 +23,7 @@ impl Drop for Heartbeat {
     }
 }
 
-fn spawn_heartbeat(
+pub(crate) fn spawn_activity_heartbeat(
     activity: Arc<std::sync::Mutex<Instant>>,
     cancel: CancellationToken,
 ) -> Heartbeat {
@@ -53,7 +54,7 @@ pub(crate) async fn compact_for_round(
     tokens: &mut usize,
     tool_tokens: usize,
 ) {
-    let _heartbeat = spawn_heartbeat(state.activity.clone(), ctx.cancel.clone());
+    let _heartbeat = spawn_activity_heartbeat(state.activity.clone(), ctx.cancel.clone());
     let threshold = compression::threshold_tokens(&ctx.state);
     match compression::maybe_prune(
         &ctx.state,
@@ -69,10 +70,17 @@ pub(crate) async fn compact_for_round(
     {
         Ok(outcome) if outcome.pruned > 0 => {
             *history = session.messages_snapshot();
-            *tokens = (*tokens).saturating_sub(outcome.reclaimed_tokens);
-            // The persisted anchor was cleared by the prune; this round must
-            // not keep using it for the next request.
+            // The persisted anchor was cleared by the prune; recompute with the
+            // same rough estimator the pass-progress gate below uses instead of
+            // mixing the provider's anchor with rough reclaimed tokens.
             state.usage_anchor = None;
+            let system_prompt = crate::prompt::request_system_prompt(
+                session.system_prompt(),
+                ctx.input.origin.as_ref(),
+                session.cron(),
+            );
+            *tokens =
+                compress::estimate_request_tokens(&system_prompt, history.as_slice(), tool_tokens);
         }
         Ok(_) => {}
         Err(err) => log::warn!("裁剪工具结果失败，继续本轮: {err:#}"),
@@ -81,11 +89,13 @@ pub(crate) async fn compact_for_round(
         // The progress gate compares two sizes, so both must come from one
         // estimator: `tokens` may be the provider's anchored count, while a
         // pass reports its result as a rough estimate.
-        let before = compress::estimate_request_tokens(
-            &session.system_prompt(),
-            history.as_slice(),
-            tool_tokens,
+        let system_prompt = crate::prompt::request_system_prompt(
+            session.system_prompt(),
+            ctx.input.origin.as_ref(),
+            session.cron(),
         );
+        let before =
+            compress::estimate_request_tokens(&system_prompt, history.as_slice(), tool_tokens);
         let outcome = compression::maybe_compress(compression::CompressionRequest {
             state: &ctx.state,
             session,

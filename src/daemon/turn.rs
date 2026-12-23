@@ -69,36 +69,60 @@ pub(crate) async fn finish_turn_panic(
 ) -> turn_loop::TurnOutcome {
     let store = state.sessions.store();
     let error = "回合发生 panic".to_string();
-    if let Some(admission_id) = admission_id {
-        let _ = store
-            .finish_admission(
-                admission_id,
-                AdmissionStatus::Failed,
-                "turn_panic",
-                Some(&error),
+    // Write the assistant boundary first, but only when the transcript really
+    // ends on this turn's dangling user/tool row: a panic before the turn wrote
+    // anything (or after it already completed) must not append a second
+    // assistant row to someone else's tail.
+    let needs_boundary = session
+        .messages_snapshot()
+        .last()
+        .is_some_and(|message| message.role == "user" || message.role == "tool");
+    if needs_boundary
+        && let Err(err) = session
+            .push_message_meta(
+                store,
+                "assistant",
+                "[pish] 回合发生 panic",
+                None,
+                None,
+                None,
+                crate::store::MessageMeta {
+                    finish_reason: Some("failed".to_string()),
+                    ..Default::default()
+                },
             )
-            .await;
+            .await
+    {
+        log::warn!(
+            "panic 清理保存助手边界失败: 会话={} 回合={turn_id} error={err:#}",
+            session.id
+        );
     }
-    let _ = store.clear_turn_lease(&session.id).await;
-    let _ = store
-        .set_session_exit(&session.id, "turn_panic", Some(&error))
-        .await;
-    let _ = store.set_active_turn(&session.id, None).await;
-    session.finish_turn_state(turn_id);
-    let _ = session
-        .push_message_meta(
-            store,
-            "assistant",
-            "[pish] 回合发生 panic",
-            None,
-            None,
-            None,
-            crate::store::MessageMeta {
-                finish_reason: Some("failed".to_string()),
-                ..Default::default()
-            },
+    if let Err(err) = store
+        .finalize_turn_tx(
+            &session.id,
+            turn_id,
+            admission_id,
+            admission_id.map(|_| AdmissionStatus::Failed),
+            "turn_panic",
+            Some(&error),
         )
-        .await;
+        .await
+    {
+        log::warn!(
+            "panic 清理提交回合终态失败: 会话={} 回合={turn_id} error={err:#}",
+            session.id
+        );
+    }
+    if admission_id.is_some()
+        && let Err(err) = store.clear_turn_lease_for_turn(&session.id, turn_id).await
+    {
+        log::warn!(
+            "panic 清理删除租约失败: 会话={} 回合={turn_id} error={err:#}",
+            session.id
+        );
+    }
+    session.finish_turn_state(turn_id);
     let _ = events.send(TurnEvent::Failed {
         turn_id: turn_id.to_string(),
         error: error.clone(),

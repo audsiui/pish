@@ -4,6 +4,13 @@ use crate::channel::ChannelRoute;
 pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first: QueuedPrompt) {
     let mut next = Some(first);
     while let Some(queued) = next {
+        // Shutdown: leave this and later queued prompts durable for the next
+        // startup instead of starting a new turn while the daemon is exiting.
+        // Do not pop the next prompt on the way out.
+        if state.shutdown.is_cancelled() {
+            session.finish_turn_keep_queue();
+            break;
+        }
         if queued.from_steer {
             publish_steer_update(&state, &session).await;
             spawn_promoted_surface(&state, &session, &queued);
@@ -28,6 +35,7 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
             inactivity_timeout_seconds: None,
         };
         let notice = kind == PromptKind::SubagentNotice;
+        let panic_turn_id = turn_id.clone();
         let outcome = AssertUnwindSafe(run_turn_once(
             state.clone(),
             session.clone(),
@@ -52,7 +60,7 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
                 let _ = state
                     .sessions
                     .store()
-                    .set_active_turn(&session.id, None)
+                    .clear_active_turn_if_matches(&session.id, &panic_turn_id)
                     .await;
                 false
             }
@@ -88,9 +96,16 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
                 publish_steer_update(&state, &session).await;
             }
         }
-        next = session.finish_turn();
+        if state.shutdown.is_cancelled() {
+            session.finish_turn_keep_queue();
+            next = None;
+        } else {
+            next = session.finish_turn();
+        }
     }
-    deliver_pending_notices(state.clone(), session).await;
+    if !state.shutdown.is_cancelled() {
+        deliver_pending_notices(state.clone(), session).await;
+    }
     // The turn's history is what made this session grow; measure it again now
     // that the last external `Arc` is gone.
     state.sessions.enforce_limits();

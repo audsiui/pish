@@ -1,6 +1,7 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::store::{SessionLease, Store};
@@ -9,6 +10,18 @@ const LEASE_TTL: Duration = Duration::from_secs(300);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACQUIRE_POLL: Duration = Duration::from_millis(100);
+
+/// Why acquiring the session turn lease failed, kept typed so the turn loop
+/// can report cancellation, contention and store failures distinctly.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LeaseAcquireError {
+    #[error("session turn lease cancelled")]
+    Cancelled,
+    #[error("session turn lease busy")]
+    Busy,
+    #[error(transparent)]
+    Store(#[from] anyhow::Error),
+}
 
 /// Owns the durable session turn lease while a user-visible turn runs.
 ///
@@ -27,23 +40,24 @@ impl TurnLeaseGuard {
         holder: &str,
         cancel: CancellationToken,
         cancel_reason: Arc<Mutex<Option<String>>>,
-    ) -> Result<Self> {
+    ) -> Result<Self, LeaseAcquireError> {
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
         let lease = loop {
             if cancel.is_cancelled() {
-                bail!("session turn lease cancelled");
+                return Err(LeaseAcquireError::Cancelled);
             }
             if let Some(lease) = store
                 .acquire_turn_lease(session_id, holder, LEASE_TTL)
-                .await?
+                .await
+                .map_err(LeaseAcquireError::Store)?
             {
                 break lease;
             }
             if Instant::now() >= deadline {
-                bail!("session turn lease busy");
+                return Err(LeaseAcquireError::Busy);
             }
             tokio::select! {
-                _ = cancel.cancelled() => bail!("session turn lease cancelled"),
+                _ = cancel.cancelled() => return Err(LeaseAcquireError::Cancelled),
                 _ = tokio::time::sleep(ACQUIRE_POLL) => {}
             }
         };

@@ -456,6 +456,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn replace_range_with_summary(
         &self,
         session_id: &str,
@@ -463,7 +464,23 @@ impl Store {
         end_seq: i64,
         summary: &str,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        self.replace_range_with_summary_and_restate(session_id, start_seq, end_seq, summary, None)
+            .await
+    }
+
+    /// Archive the summarized range, insert the summary, and (optionally)
+    /// re-append the active user request in one transaction. Doing all three
+    /// together means a failed restate can never archive the user's current
+    /// request out of the active prompt.
+    pub async fn replace_range_with_summary_and_restate(
+        &self,
+        session_id: &str,
+        start_seq: i64,
+        end_seq: i64,
+        summary: &str,
+        restated_user: Option<(&str, Option<&str>, Option<&str>)>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Keep the original rows for FTS/session search; they leave only the
         // active prompt. The active-row partial unique index lets the summary
         // share the archived range's first seq.
@@ -494,6 +511,33 @@ impl Store {
         .bind(rough_text_tokens)
         .execute(&mut *tx)
         .await?;
+
+        if let Some((content, attachments_json, files_json)) = restated_user {
+            let id = uuid::Uuid::new_v4().to_string();
+            let created_at = now();
+            let rough_text_tokens =
+                crate::compress::estimate_message_rough("user", content, None) as i64;
+            let image_count = crate::attachments::count_images(attachments_json) as i64;
+            sqlx::query(
+                "INSERT INTO messages
+                 (id, session_id, role, content, seq, created_at, attachments_json,
+                  rough_text_tokens, image_count, files_json)
+                 VALUES (?, ?, 'user', ?,
+                         (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?),
+                         ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(session_id)
+            .bind(content)
+            .bind(session_id)
+            .bind(&created_at)
+            .bind(attachments_json)
+            .bind(rough_text_tokens)
+            .bind(image_count)
+            .bind(files_json)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(())

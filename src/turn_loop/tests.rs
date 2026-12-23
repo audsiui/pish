@@ -1,7 +1,7 @@
 use super::test_support::*;
 use super::tool_batch::{self, ToolStatus};
 use super::validation::ValidCall;
-use super::{TurnExitReason, TurnOptions, TurnStatus};
+use super::{TurnExitReason, TurnOptions, TurnState, TurnStatus};
 use crate::compression::{self, CompactionPhase};
 use crate::session::MemoryRecallStep;
 use crate::store::AdmissionStatus;
@@ -1182,9 +1182,17 @@ async fn tool_batch_parallel_segment_keeps_order() {
         },
     ];
     let (events, mut rx) = crate::turn::turn_events();
-    let results = tool_batch::execute(&runtime, calls, &CancellationToken::new(), &events, "t1")
-        .await
-        .expect("tool batch");
+    let catalog = crate::tools::ToolCatalog::test_catalog(&["read_file", "terminal"]);
+    let results = tool_batch::execute(
+        &runtime,
+        &catalog,
+        calls,
+        &CancellationToken::new(),
+        &events,
+        "t1",
+    )
+    .await
+    .expect("tool batch");
     assert_eq!(
         results
             .iter()
@@ -1244,6 +1252,74 @@ async fn tool_batch_parallel_segment_keeps_order() {
     harness.cleanup();
 }
 
+#[tokio::test(start_paused = true)]
+async fn turn_activity_uses_the_tokio_clock() {
+    let state = TurnState::new("t1".to_string(), None, 10);
+    state.touch();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    let idle = state.activity.lock().expect("lock poisoned").elapsed();
+    assert!(
+        idle >= std::time::Duration::from_secs(5),
+        "paused tokio time must advance the activity clock: {idle:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_mid_batch_marks_running_tool_skipped() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let runtime = harness.runtime();
+    let command = if cfg!(windows) {
+        "Start-Sleep -Seconds 3"
+    } else {
+        "sleep 3"
+    };
+    let calls = vec![ValidCall {
+        id: "call-sleep".to_string(),
+        name: "terminal".to_string(),
+        args: serde_json::json!({"command": command}),
+    }];
+    let cancel = CancellationToken::new();
+    let (events, mut events_rx) = crate::turn::turn_events();
+    let catalog = crate::tools::ToolCatalog::test_catalog(&["terminal"]);
+    let cancel_clone = cancel.clone();
+    let batch = tokio::spawn(async move {
+        crate::turn_loop::tool_batch::execute(
+            &runtime,
+            &catalog,
+            calls,
+            &cancel_clone,
+            &events,
+            "t1",
+        )
+        .await
+    });
+    // Wait for the tool to actually start before cancelling, so a slow test
+    // machine cannot pass by cancelling before execution began.
+    let tool_started = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events_rx.recv().await {
+                Ok(TurnEvent::ToolStarted { .. }) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(tool_started, "terminal tool must start before cancellation");
+    let started = std::time::Instant::now();
+    cancel.cancel();
+    let results = batch.await.unwrap().expect("tool batch");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "cancel must stop the in-flight tool promptly"
+    );
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, ToolStatus::Skipped);
+    harness.cleanup();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_tool_batch_persists_skipped_results() {
     let server = spawn(Vec::new()).await;
@@ -1257,7 +1333,8 @@ async fn cancelled_tool_batch_persists_skipped_results() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     let (events, _events_rx) = crate::turn::turn_events();
-    let results = tool_batch::execute(&runtime, calls, &cancel, &events, "t1")
+    let catalog = crate::tools::ToolCatalog::test_catalog(&["read_file"]);
+    let results = tool_batch::execute(&runtime, &catalog, calls, &cancel, &events, "t1")
         .await
         .expect("tool batch");
     assert_eq!(results.len(), 1);
@@ -1357,8 +1434,25 @@ async fn panic_cleanup_fails_admission_and_clears_lease() {
     let harness = harness(server.port, |_| {}).await;
     let admission_id = harness.enqueue_admission("boom").await;
     let store = harness.state.sessions.store().clone();
+    harness
+        .session
+        .push_message_meta(
+            &store,
+            "user",
+            "boom",
+            None,
+            None,
+            None,
+            crate::store::MessageMeta::default(),
+        )
+        .await
+        .unwrap();
     store
         .mark_admission_started(&admission_id, "turn-1")
+        .await
+        .unwrap();
+    store
+        .set_active_turn(&harness.session.id, Some("turn-1"))
         .await
         .unwrap();
     store

@@ -63,7 +63,7 @@ pub(crate) async fn handle_text(
             state.truncation_retries,
         ));
         state.truncation_retries += 1;
-        state.request_hint = Some(TRUNCATED_HINT.to_string());
+        state.push_hint(TRUNCATED_HINT);
         emit_retry(ctx, state, max_retries);
         return TruncationAction::Retry;
     }
@@ -106,29 +106,34 @@ pub(crate) async fn handle_incomplete_tool_calls(
     turn: &AssistantTurn,
     max_retries: u32,
 ) -> TruncationAction {
-    if !turn.text.trim().is_empty() {
-        // The model was mid-sentence (or mid-arguments); keep the prose but
-        // never execute the partial calls.
-        persist_final(
-            ctx,
-            state,
-            &turn.text,
-            "length",
-            turn.reasoning_content.as_deref(),
-            turn.reasoning_carrier,
-        )
-        .await;
-    }
+    // The model was mid-sentence (or mid-arguments); never execute the partial
+    // calls. Keep the prose across retries instead of persisting a fragment
+    // before every attempt, and persist it once as the final answer if the
+    // retries run out.
     if state.truncation_retries < max_retries {
+        state.truncated_text = output::merge_continuation(&state.truncated_text, &turn.text);
         state.max_tokens_override = Some(next_max_tokens(
             state.max_tokens_override,
             ctx.state.config.max_output_tokens,
             state.truncation_retries,
         ));
         state.truncation_retries += 1;
-        state.request_hint = Some(TRUNCATED_HINT.to_string());
+        state.push_hint(TRUNCATED_HINT);
         emit_retry(ctx, state, max_retries);
         return TruncationAction::Retry;
+    }
+    let content = output::merge_continuation(&state.truncated_text, &turn.text);
+    state.truncated_text.clear();
+    if !content.trim().is_empty() {
+        persist_final(
+            ctx,
+            state,
+            &content,
+            "length",
+            turn.reasoning_content.as_deref(),
+            turn.reasoning_carrier,
+        )
+        .await;
     }
     TruncationAction::Fail {
         error: format!("tool call truncated after {max_retries} retries"),

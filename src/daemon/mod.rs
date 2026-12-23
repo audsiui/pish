@@ -597,12 +597,34 @@ pub async fn run(paths: PishPaths, config: Config) -> Result<()> {
         }
     }
 
+    let busy_sessions = state.sessions.busy_sessions();
     log::info!(
         "daemon 已停止: 交接请求={} 定时任务运行中={} 忙碌会话={}",
         state.handoff_requested.load(Ordering::SeqCst),
         state.cron.running_ids().len(),
-        state.sessions.busy_sessions().len(),
+        busy_sessions.len(),
     );
+    // Interrupt running turns and give them a bounded window to write their
+    // terminal state, rather than exiting mid-turn and leaving the next start
+    // to report them as unknown.
+    for id in &busy_sessions {
+        if let Some(session) = state.sessions.peek_cached(id) {
+            let _ = session.interrupt(None);
+        }
+    }
+    if !busy_sessions.is_empty() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if state.sessions.busy_sessions().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let remaining = state.sessions.busy_sessions().len();
+        if remaining > 0 {
+            log::warn!("daemon 退出等待超时，仍有 {remaining} 个会话未收尾");
+        }
+    }
     // Ask every live child to stop. Anything that cannot finish is marked
     // `unknown` by the next startup's recovery, not re-run.
     state.subagents.cancel_all().await;

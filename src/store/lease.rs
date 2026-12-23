@@ -110,6 +110,23 @@ impl Store {
         Ok(())
     }
 
+    /// Delete a lease only when its holder ends with `:<turn_id>`, so a late
+    /// cleanup cannot drop a lease another turn has since acquired.
+    pub async fn clear_turn_lease_for_turn(&self, session_id: &str, turn_id: &str) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM session_turn_leases
+             WHERE session_id = ?
+               AND substr(holder, length(holder) - length(?)) = ':' || ?",
+        )
+        .bind(session_id)
+        .bind(turn_id)
+        .bind(turn_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub async fn clear_turn_lease(&self, session_id: &str) -> Result<()> {
         sqlx::query("DELETE FROM session_turn_leases WHERE session_id = ?")
             .bind(session_id)

@@ -165,7 +165,7 @@ pub(crate) fn test_runtime(state: &Arc<AppState>, session: &Arc<Session>) -> Too
         pending_images: std::sync::Mutex::new(Vec::new()),
         pending_files: std::sync::Mutex::new(Vec::new()),
         memory_failures: std::sync::Mutex::new(0),
-        activity: std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+        activity: std::sync::Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())),
         events: crate::turn::turn_events().0,
         clarify_timeout: std::time::Duration::from_secs(300),
         clarify_available: true,

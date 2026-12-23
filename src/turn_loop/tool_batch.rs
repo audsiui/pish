@@ -1,4 +1,5 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
@@ -12,6 +13,7 @@ use super::validation::ValidCall;
 /// How often a running tool batch proves the turn is still alive.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const PREVIEW_CHARS: usize = 200;
+const SKIPPED_TOOL_CONTENT: &str = "[tool execution skipped: turn interrupted]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolStatus {
@@ -77,6 +79,7 @@ impl Heartbeat {
 /// result that exists only in memory.
 pub(crate) async fn execute(
     runtime: &ToolRuntime,
+    catalog: &tools::ToolCatalog,
     mut calls: Vec<ValidCall>,
     cancel: &CancellationToken,
     events: &TurnEvents,
@@ -93,7 +96,7 @@ pub(crate) async fn execute(
                 let record = ToolResultRecord {
                     id: call.id.clone(),
                     name: call.name.clone(),
-                    content: "[tool execution skipped: turn interrupted]".to_string(),
+                    content: SKIPPED_TOOL_CONTENT.to_string(),
                     status: ToolStatus::Skipped,
                     duration_ms: 0,
                 };
@@ -104,9 +107,9 @@ pub(crate) async fn execute(
             break;
         }
 
-        if parallel_safe(&calls[index].name) {
+        if catalog.is_parallel_safe(&calls[index].name) {
             let mut end = index;
-            while end < total && parallel_safe(&calls[end].name) {
+            while end < total && catalog.is_parallel_safe(&calls[end].name) {
                 end += 1;
             }
             // Move each argument tree into its own future: a read-only batch
@@ -133,29 +136,48 @@ pub(crate) async fn execute(
                     total,
                 });
             }
-            let futures = batch.into_iter().map(|(_, name, _, args)| async move {
-                let budget = tools::timeout_budget(&name, &args, runtime.clarify_timeout);
-                let started = Instant::now();
-                let args_preview = serde_json::to_string(&args)
-                    .unwrap_or_else(|_| "{}".to_string())
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-                    .replace(['\n', '\r'], " ");
-                let outcome =
-                    tokio::time::timeout(budget, tools::execute(runtime, &name, args)).await;
-                let duration_ms = started.elapsed().as_millis() as u64;
-                match outcome {
-                    Ok(content) => (content, duration_ms, false, args_preview),
-                    Err(_) => (timed_out_payload(budget), duration_ms, true, args_preview),
+            let futures = batch.into_iter().map(|(_, name, _, args)| {
+                let cancel = cancel.clone();
+                async move {
+                    let budget = tools::timeout_budget(&name, &args, runtime.clarify_timeout);
+                    let started = Instant::now();
+                    let args_preview = serde_json::to_string(&args)
+                        .unwrap_or_else(|_| "{}".to_string())
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                        .replace(['\n', '\r'], " ");
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        out = tokio::time::timeout(budget, tools::execute(runtime, &name, args)) => Some(out),
+                    };
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    match outcome {
+                        None => (
+                            SKIPPED_TOOL_CONTENT.to_string(),
+                            duration_ms,
+                            false,
+                            true,
+                            args_preview,
+                        ),
+                        Some(Ok(content)) => (content, duration_ms, false, false, args_preview),
+                        Some(Err(_)) => {
+                            (timed_out_payload(budget), duration_ms, true, false, args_preview)
+                        }
+                    }
                 }
             });
             let executed = futures::future::join_all(futures).await;
-            for (offset, (content, duration_ms, timed_out, args_preview)) in
+            for (offset, (content, duration_ms, timed_out, skipped, args_preview)) in
                 executed.into_iter().enumerate()
             {
                 let call = &calls[index + offset];
-                let status = tool_status(&call.name, &content, timed_out);
+                let status = if skipped {
+                    ToolStatus::Skipped
+                } else {
+                    tool_status(&call.name, &content, timed_out)
+                };
                 if status == ToolStatus::Ok {
                     log::info!(
                         "工具成功: 会话={} 回合={turn_id} 名称={} 耗时毫秒={duration_ms} 参数={args_preview}",
@@ -200,13 +222,22 @@ pub(crate) async fn execute(
             .replace(['\n', '\r'], " ");
         let args = std::mem::take(&mut call.args);
         let started = Instant::now();
-        let (content, timed_out) =
-            match tokio::time::timeout(budget, tools::execute(runtime, &name, args)).await {
-                Ok(content) => (content, false),
-                Err(_) => (timed_out_payload(budget), true),
-            };
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            out = tokio::time::timeout(budget, tools::execute(runtime, &name, args)) => Some(out),
+        };
+        let (content, timed_out, skipped) = match outcome {
+            None => (SKIPPED_TOOL_CONTENT.to_string(), false, true),
+            Some(Ok(content)) => (content, false, false),
+            Some(Err(_)) => (timed_out_payload(budget), true, false),
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
-        let status = tool_status(&name, &content, timed_out);
+        let status = if skipped {
+            ToolStatus::Skipped
+        } else {
+            tool_status(&name, &content, timed_out)
+        };
         if status == ToolStatus::Ok {
             log::info!(
                 "工具成功: 会话={} 回合={turn_id} 名称={name} 耗时毫秒={duration_ms} 参数={args_preview}",
@@ -261,16 +292,87 @@ fn tool_status(name: &str, content: &str, timed_out: bool) -> ToolStatus {
     ToolStatus::Ok
 }
 
-fn parallel_safe(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file"
-            | "list_files"
-            | "search_files"
-            | "session_search"
-            | "skills_list"
-            | "skill_view"
-    )
+/// Upper bound on one tool result persisted into `messages.content` and
+/// replayed to the model. Larger results spill to disk and keep a head slice.
+const TOOL_RESULT_MAX_CHARS: usize = 100_000;
+
+/// Bound one tool result before it enters the transcript. Anything over the
+/// cap is written to a spill file (same directory/7-day cleanup as shell
+/// output) so the model gets a head preview and a path to the full text.
+fn bound_tool_result(spill_dir: &std::path::Path, content: &str) -> String {
+    let total = content.chars().count();
+    if total <= TOOL_RESULT_MAX_CHARS {
+        return content.to_string();
+    }
+    let full_path = match crate::spill::Spill::new(spill_dir) {
+        Ok(mut spill) => {
+            spill.write(content);
+            Some(spill.finish())
+        }
+        Err(err) => {
+            log::warn!("保存工具结果全文失败: {err:#}");
+            None
+        }
+    };
+    let note = match full_path {
+        Some(path) if total > crate::spill::SPILL_CAP => format!(
+            "[tool result truncated: {total} chars total; full output saved to {} (capped at {} chars)]",
+            path.display(),
+            crate::spill::SPILL_CAP
+        ),
+        Some(path) => format!(
+            "[tool result truncated: {total} chars total; full output saved to {}]",
+            path.display()
+        ),
+        None => format!("[tool result truncated: {total} chars total]"),
+    };
+    // Tool results are JSON documents whose small fields (exit_code,
+    // next_offset, truncated, ...) carry the protocol. Shrink the large string
+    // fields in place so the result stays valid JSON and those fields survive.
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(content)
+        && let Some(serialized) = truncate_json_result(&mut value, TOOL_RESULT_MAX_CHARS, &note)
+    {
+        return serialized;
+    }
+    let head: String = content.chars().take(TOOL_RESULT_MAX_CHARS).collect();
+    format!("{head}\n\n{note}")
+}
+
+/// Truncate the largest string fields of a JSON object until the serialized
+/// result fits `cap`. Returns None when the value is not an object or cannot
+/// be shrunk this way.
+fn truncate_json_result(value: &mut serde_json::Value, cap: usize, note: &str) -> Option<String> {
+    let note_chars = note.chars().count();
+    loop {
+        let serialized = serde_json::to_string(value).ok()?;
+        let serialized_chars = serialized.chars().count();
+        if serialized_chars <= cap {
+            return Some(serialized);
+        }
+        let map = value.as_object()?;
+        let (key, current_chars) = map
+            .iter()
+            .filter_map(|(key, val)| val.as_str().map(|text| (key.clone(), text.chars().count())))
+            .max_by_key(|(_, len)| *len)?;
+        // Reserve room for the note (paths can be long and JSON-escaped) so
+        // every pass actually shrinks the serialized document.
+        let shrink = serialized_chars
+            .saturating_sub(cap)
+            .max(64)
+            .saturating_add(note_chars.saturating_mul(2))
+            .saturating_add(8);
+        if current_chars <= shrink.saturating_add(16) {
+            return None;
+        }
+        let keep = current_chars - shrink;
+        let text = map.get(&key)?.as_str()?;
+        let trimmed: String = text.chars().take(keep).collect();
+        let note = note.trim_matches(|ch| ch == '[' || ch == ']');
+        value.as_object_mut()?.insert(
+            key,
+            serde_json::Value::String(format!("{trimmed}...{note}")),
+        );
+    }
 }
 
 async fn persist(runtime: &ToolRuntime, record: &ToolResultRecord) -> Result<()> {
@@ -281,12 +383,19 @@ async fn persist(runtime: &ToolRuntime, record: &ToolResultRecord) -> Result<()>
         attachments_json: None,
         ..Default::default()
     };
+    let spill_dir = runtime
+        .paths
+        .home
+        .join("shell")
+        .join(&runtime.session.id)
+        .join("spill");
+    let content = bound_tool_result(&spill_dir, &record.content);
     runtime
         .session
         .push_message_meta(
             &runtime.store,
             "tool",
-            &record.content,
+            &content,
             None,
             Some(&record.id),
             Some(&record.name),
@@ -345,12 +454,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_read_only_tools_are_parallel_safe() {
-        assert!(parallel_safe("read_file"));
-        assert!(parallel_safe("skill_view"));
-        assert!(!parallel_safe("terminal"));
-        assert!(!parallel_safe("write_file"));
-        assert!(!parallel_safe("view_image"));
+    fn tool_schedule_is_explicit_per_tool() {
+        assert_eq!(
+            tools::tool_schedule("read_file"),
+            tools::ToolSchedule::Parallel
+        );
+        assert_eq!(
+            tools::tool_schedule("skill_view"),
+            tools::ToolSchedule::Serial
+        );
+        assert_eq!(
+            tools::tool_schedule("terminal"),
+            tools::ToolSchedule::Serial
+        );
+        assert_eq!(
+            tools::tool_schedule("write_file"),
+            tools::ToolSchedule::Serial
+        );
+        assert_eq!(
+            tools::tool_schedule("view_image"),
+            tools::ToolSchedule::Serial
+        );
     }
 
     #[test]
@@ -369,6 +493,58 @@ mod tests {
             ToolStatus::Error
         );
         assert_eq!(tool_status("read_file", "hello", false), ToolStatus::Ok);
+    }
+
+    #[test]
+    fn oversized_tool_result_is_capped_and_spilled() {
+        let dir = std::env::temp_dir().join(format!("pish-tool-result-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let content = "x".repeat(TOOL_RESULT_MAX_CHARS + 500);
+        let bounded = bound_tool_result(&dir, &content);
+        assert!(bounded.chars().count() < content.chars().count());
+        assert!(bounded.contains("tool result truncated"));
+        assert!(bounded.contains("full output saved to"));
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        let saved = std::fs::read_to_string(entries[0].path()).unwrap();
+        assert_eq!(saved.len(), content.len());
+        let small = bound_tool_result(&dir, "tiny");
+        assert_eq!(small, "tiny");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_json_tool_result_keeps_valid_structure() {
+        let dir =
+            std::env::temp_dir().join(format!("pish-tool-result-json-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = serde_json::json!({
+            "ok": true,
+            "content": "a".repeat(TOOL_RESULT_MAX_CHARS + 500),
+            "next_offset": 42,
+            "truncated": false,
+        })
+        .to_string();
+        let bounded = bound_tool_result(&dir, &original);
+        assert!(bounded.chars().count() <= TOOL_RESULT_MAX_CHARS);
+        let value: serde_json::Value =
+            serde_json::from_str(&bounded).expect("bounded result must stay valid JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["next_offset"], 42);
+        assert_eq!(value["truncated"], false);
+        assert!(
+            value["content"]
+                .as_str()
+                .unwrap()
+                .contains("tool result truncated")
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(entries[0].path()).unwrap(),
+            original
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

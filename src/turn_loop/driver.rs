@@ -16,19 +16,18 @@ use crate::tools;
 use crate::tools::ToolRuntime;
 use crate::transcript;
 use crate::turn::TurnEvent;
-use crate::usage::TokenUsage;
 
 use super::accounting::budget_exhausted;
 use super::assistant::handle_assistant_turn;
 use super::compaction::compact_for_round;
 use super::finalize;
 use super::finalize::TurnExit;
-use super::lease::TurnLeaseGuard;
+use super::lease::{LeaseAcquireError, TurnLeaseGuard};
 use super::overflow::{local_overflow_message, provider_overflow_message};
 use super::retry;
 use super::{
-    TurnContext, TurnExitReason, TurnOutcome, TurnState, TurnStatus, TurnStep, cancellation_reason,
-    emit, interruption_reason, watchdog_interval,
+    TurnContext, TurnExitReason, TurnOutcome, TurnState, TurnStep, cancellation_reason, emit,
+    interruption_reason, watchdog_interval,
 };
 
 /// Run one full turn: lease, prompt replay, model/tool rounds, compression,
@@ -90,70 +89,43 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 .await;
                 if let Err(err) = start_state {
                     let error = format!("启动回合状态写入失败: {err:#}");
-                    emit(
+                    // The lease is already durable; release it after finalize
+                    // finishes or it blocks this session for its TTL.
+                    let outcome = finalize::finish(
                         &ctx,
-                        TurnEvent::Failed {
-                            turn_id: turn_id.clone(),
-                            error: error.clone(),
-                            exit_reason: TurnExitReason::Failed.as_str().to_string(),
-                        },
-                    );
-                    if let Some(admission_id) = ctx.admission_id.as_deref() {
-                        let _ = store
-                            .finish_admission(
-                                admission_id,
-                                crate::store::AdmissionStatus::Failed,
-                                "start_state_failed",
-                                Some(&error),
-                            )
-                            .await;
-                    }
-                    // The lease is already durable; release it before returning
-                    // or it blocks this session for its TTL.
+                        &mut state,
+                        TurnExit::Failed { error },
+                        TurnExitReason::Failed,
+                        None,
+                    )
+                    .await;
                     guard.release().await;
-                    ctx.session.finish_turn_state(&turn_id);
-                    return TurnOutcome {
-                        status: TurnStatus::Failed,
-                        exit_reason: TurnExitReason::Failed,
-                        final_response: None,
-                        message_id: None,
-                        usage: TokenUsage::default(),
-                        estimated_cost_usd: 0.0,
-                        iterations: 0,
-                    };
+                    return outcome;
                 }
                 lease = Some(guard);
             }
             Err(err) => {
-                let error = format!("{err:#}");
-                emit(
-                    &ctx,
-                    TurnEvent::Failed {
-                        turn_id: turn_id.clone(),
-                        error: error.clone(),
-                        exit_reason: TurnExitReason::LeaseLost.as_str().to_string(),
-                    },
-                );
-                if let Some(admission_id) = ctx.admission_id.as_deref() {
-                    let _ = store
-                        .finish_admission(
-                            admission_id,
-                            crate::store::AdmissionStatus::Failed,
-                            "lease_busy",
-                            Some(&error),
-                        )
-                        .await;
-                }
-                ctx.session.finish_turn_state(&turn_id);
-                return TurnOutcome {
-                    status: TurnStatus::Failed,
-                    exit_reason: TurnExitReason::LeaseLost,
-                    final_response: None,
-                    message_id: None,
-                    usage: TokenUsage::default(),
-                    estimated_cost_usd: 0.0,
-                    iterations: 0,
+                let (exit, reason) = match err {
+                    LeaseAcquireError::Cancelled => (
+                        TurnExit::Interrupted {
+                            reason: cancellation_reason(&ctx),
+                        },
+                        interruption_reason(&ctx),
+                    ),
+                    LeaseAcquireError::Busy => (
+                        TurnExit::Failed {
+                            error: "会话正在运行另一个回合，获取回合租约超时".to_string(),
+                        },
+                        TurnExitReason::LeaseBusy,
+                    ),
+                    LeaseAcquireError::Store(store_err) => (
+                        TurnExit::Failed {
+                            error: format!("获取回合租约失败: {store_err:#}"),
+                        },
+                        TurnExitReason::Failed,
+                    ),
                 };
+                return finalize::finish(&ctx, &mut state, exit, reason, None).await;
             }
         }
     }
@@ -183,10 +155,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             }
             Err(err) => {
                 let error = format!("保存图片附件失败: {err:#}");
-                if let Some(mut guard) = lease.take() {
-                    guard.release().await;
-                }
-                return finalize::finish(
+                let outcome = finalize::finish(
                     &ctx,
                     &mut state,
                     TurnExit::Failed { error },
@@ -194,6 +163,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                     None,
                 )
                 .await;
+                if let Some(mut guard) = lease.take() {
+                    guard.release().await;
+                }
+                return outcome;
             }
         }
     };
@@ -216,10 +189,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         .await
     {
         let error = format!("{err:#}");
-        if let Some(mut guard) = lease.take() {
-            guard.release().await;
-        }
-        return finalize::finish(
+        let outcome = finalize::finish(
             &ctx,
             &mut state,
             TurnExit::Failed { error },
@@ -227,7 +197,12 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             None,
         )
         .await;
+        if let Some(mut guard) = lease.take() {
+            guard.release().await;
+        }
+        return outcome;
     }
+    state.user_message_persisted = true;
     // A session may already carry synthetic preset turns; the title is still
     // derived from the first real user message because the title starts empty.
     if !session.is_subagent() && !ctx.input.background && session.info().title.trim().is_empty() {
@@ -307,6 +282,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         );
     }
 
+    // Setup (image writes, DB writes, memory recall) happened before the
+    // watchdog exists; start its idle baseline here so slow setup does not
+    // count as model inactivity.
+    state.touch();
     let watchdog = {
         let activity = state.activity.clone();
         let cancel = ctx.cancel.clone();
@@ -319,7 +298,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         let timeout = Duration::from_secs(timeout_seconds);
         let check_interval = watchdog_interval(timeout);
         (timeout_seconds > 0).then(move || {
-            tokio::spawn(async move {
+            Watchdog(Some(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(check_interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
@@ -335,7 +314,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                         break;
                     }
                 }
-            })
+            })))
         })
     };
 
@@ -445,8 +424,8 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
                 Err(err) => log::warn!("读取 todo 清单用于注入失败: {err:#}"),
             }
         }
-        if let Some(hint) = state.request_hint.take() {
-            hints.push(hint);
+        if !state.request_hint.is_empty() {
+            hints.append(&mut state.request_hint);
         }
         if let Some(hint) = checkpoint_hint {
             hints.push(hint);
@@ -619,7 +598,8 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
             },
             Err(err) => {
                 let interrupted = err.kind == ChatErrorKind::Interrupted;
-                let has_partial = !state.round_text.trim().is_empty();
+                let has_partial =
+                    !state.round_text.trim().is_empty() || !state.truncated_text.trim().is_empty();
                 if has_partial {
                     let mark = if interrupted { "interrupted" } else { "failed" };
                     if let Err(err) =
@@ -664,13 +644,13 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
         }
     };
 
-    if let Some(watchdog) = watchdog {
-        watchdog.abort();
-    }
+    drop(watchdog);
+    // Keep the lease and its heartbeat until the terminal transaction has
+    // committed: the finishing writes are part of the lease-protected turn.
+    let outcome = finalize::finish(&ctx, &mut state, exit, exit_reason, Some(&runtime)).await;
     if let Some(mut guard) = lease.take() {
         guard.release().await;
     }
-    let outcome = finalize::finish(&ctx, &mut state, exit, exit_reason, Some(&runtime)).await;
     log::info!(
         "回合结束: 会话={} 回合={} 状态={:?} 原因={} 迭代={} 耗时毫秒={} 消息={} prompt_tokens={} completion_tokens={} cached_tokens={} reasoning_tokens={} 成本美元={:.6}",
         session.id,
@@ -693,10 +673,22 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> TurnOutcome {
     outcome
 }
 
+/// Aborts the inactivity watchdog on drop so a panicking turn cannot leak a
+/// background task that keeps ticking for the whole timeout window.
+struct Watchdog(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 pub(crate) fn build_runtime(
     ctx: &TurnContext,
     session: &Arc<Session>,
-    activity: Arc<Mutex<Instant>>,
+    activity: Arc<Mutex<tokio::time::Instant>>,
 ) -> ToolRuntime {
     let telegram_config = ctx.state.config.telegram.clone();
     let file_client = ctx.state.telegram_client.get().cloned();

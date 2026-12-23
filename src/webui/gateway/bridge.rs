@@ -749,7 +749,10 @@ async fn run_turn_bridge(
                 publish_upsert(&state, &session).await;
                 break;
             }
-            TurnEvent::Interrupted { turn_id, reason } if started => {
+            // Terminal events are delivered even when `Started` never arrived:
+            // lease contention and start-up write failures finalize the turn
+            // and emit Failed/Interrupted before Started.
+            TurnEvent::Interrupted { turn_id, reason } => {
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
@@ -759,6 +762,23 @@ async fn run_turn_bridge(
                     "lease_lost" => "回合租约丢失".to_string(),
                     other => other.to_string(),
                 };
+                if !started {
+                    // No AssistantStarted placeholder exists for this turn, so
+                    // the terminal event alone has no visible message to attach
+                    // to. Post a notice the UI can always render.
+                    state
+                        .webui
+                        .publish_event(
+                            &session.id,
+                            ConversationEvent::SystemMessage {
+                                message: view::system_message(
+                                    format!("回合未能启动：{reason}"),
+                                    NoticeTone::Warn,
+                                ),
+                            },
+                        )
+                        .await;
+                }
                 publish_context_usage(&state, &session).await;
                 state
                     .webui
@@ -770,10 +790,24 @@ async fn run_turn_bridge(
                 publish_upsert(&state, &session).await;
                 break;
             }
-            TurnEvent::Failed { turn_id, error, .. } if started => {
+            TurnEvent::Failed { turn_id, error, .. } => {
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{turn_id}"));
+                if !started {
+                    state
+                        .webui
+                        .publish_event(
+                            &session.id,
+                            ConversationEvent::SystemMessage {
+                                message: view::system_message(
+                                    format!("回合失败：{error}"),
+                                    NoticeTone::Error,
+                                ),
+                            },
+                        )
+                        .await;
+                }
                 publish_context_usage(&state, &session).await;
                 state
                     .webui

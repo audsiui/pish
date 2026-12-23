@@ -1156,3 +1156,187 @@ async fn concurrent_admissions_and_leases_do_not_surface_busy_snapshot() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn finalize_turn_tx_commits_terminal_state_and_guards_active_turn() {
+    let dir = std::env::temp_dir().join(format!("pish-store-finalize-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session("s1", "Finish", "mock", "system")
+        .await
+        .unwrap();
+    let (admission, _) = store
+        .enqueue_admission(SubmitAdmission {
+            id: "a1",
+            session_id: "s1",
+            submission_id: "sub1",
+            text: "hi",
+            origin: None,
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .mark_admission_started(&admission.id, "turn-1")
+        .await
+        .unwrap();
+    store.set_active_turn("s1", Some("turn-1")).await.unwrap();
+    store
+        .finalize_turn_tx(
+            "s1",
+            "turn-1",
+            Some("a1"),
+            Some(AdmissionStatus::Failed),
+            "lease_busy",
+            Some("busy"),
+        )
+        .await
+        .unwrap();
+    let row = store.get_admission("a1").await.unwrap().unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.exit_reason.as_deref(), Some("lease_busy"));
+    assert_eq!(row.error.as_deref(), Some("busy"));
+    let session = store.get_session("s1").await.unwrap().unwrap();
+    assert_eq!(session.last_exit_reason.as_deref(), Some("lease_busy"));
+    assert_eq!(session.last_error.as_deref(), Some("busy"));
+    assert!(session.active_turn.is_none());
+
+    // A stale finalize must not clear a newer turn's marker.
+    store.set_active_turn("s1", Some("turn-2")).await.unwrap();
+    store
+        .finalize_turn_tx("s1", "turn-1", None, None, "failed", None)
+        .await
+        .unwrap();
+    let session = store.get_session("s1").await.unwrap().unwrap();
+    assert_eq!(session.active_turn.as_deref(), Some("turn-2"));
+    assert_eq!(
+        session.last_exit_reason.as_deref(),
+        Some("lease_busy"),
+        "a stale finalize must not overwrite the newer turn's session exit"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clear_turn_lease_for_turn_matches_holder_suffix() {
+    let dir = std::env::temp_dir().join(format!("pish-store-lease-owner-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session("s1", "Lease", "mock", "system")
+        .await
+        .unwrap();
+    let ttl = Duration::from_secs(300);
+    assert!(
+        store
+            .acquire_turn_lease("s1", "instance-a:turn-1", ttl)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Another turn's cleanup must leave this lease alone.
+    store
+        .clear_turn_lease_for_turn("s1", "turn-2")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .acquire_turn_lease("s1", "instance-b:turn-2", ttl)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .clear_turn_lease_for_turn("s1", "turn-1")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .acquire_turn_lease("s1", "instance-b:turn-2", ttl)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn recovery_clears_stale_active_turn_without_started_admission() {
+    let dir = std::env::temp_dir().join(format!(
+        "pish-store-recover-active-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session("s1", "Stale", "mock", "system")
+        .await
+        .unwrap();
+    store
+        .set_active_turn("s1", Some("ghost-turn"))
+        .await
+        .unwrap();
+    let report = store.recover_turn_runtime().await.unwrap();
+    assert!(report.paused_sessions.is_empty());
+    let session = store.get_session("s1").await.unwrap().unwrap();
+    assert!(session.active_turn.is_none());
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn compaction_restate_keeps_files_json_in_same_transaction() {
+    let dir = std::env::temp_dir().join(format!("pish-store-restate-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session("s1", "Restate", "mock", "system")
+        .await
+        .unwrap();
+    store
+        .insert_message(
+            "m1",
+            "s1",
+            NewMessage {
+                role: "user",
+                content: "old",
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .replace_range_with_summary_and_restate(
+            "s1",
+            1,
+            2,
+            "summary body",
+            Some((
+                "[Active request restated after context compaction]\nlatest",
+                None,
+                Some("[{\"name\":\"a.txt\"}]"),
+            )),
+        )
+        .await
+        .unwrap();
+    let rows = store.load_messages("s1").await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].role, "summary");
+    assert_eq!(rows[1].role, "user");
+    assert!(rows[1].content.contains("latest"));
+    assert_eq!(
+        rows[1].files_json.as_deref(),
+        Some("[{\"name\":\"a.txt\"}]")
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

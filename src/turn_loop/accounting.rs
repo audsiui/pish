@@ -58,21 +58,29 @@ pub(crate) async fn budget_exhausted(
         state.max_iterations
     )));
     let provider = daemon::provider_for(&ctx.state, &session.model());
+    // The summary request has no streamed deltas to feed the watchdog, so keep
+    // the turn alive while it waits for the provider.
+    let _heartbeat =
+        super::compaction::spawn_activity_heartbeat(state.activity.clone(), ctx.cancel.clone());
     match retry::complete_without_tools(&provider, messages, &ctx.cancel).await {
         Ok((summary, usage)) => {
-            let usage = usage.unwrap_or_else(|| {
-                TokenUsage::new(
-                    compress::estimate_tokens(
-                        &session.system_prompt(),
-                        &session.messages_snapshot(),
-                    ) as u64,
-                    compress::estimate_tokens_rough(&summary) as u64,
-                )
-            });
+            let (usage, reported) = match usage {
+                Some(usage) => (usage, true),
+                None => (
+                    TokenUsage::new(
+                        compress::estimate_tokens(
+                            &session.system_prompt(),
+                            &session.messages_snapshot(),
+                        ) as u64,
+                        compress::estimate_tokens_rough(&summary) as u64,
+                    ),
+                    false,
+                ),
+            };
             // This request deliberately omitted tools. Its prompt count must
             // not overwrite a valid anchor from the last real tool request.
             state.request_anchor = None;
-            record_response_usage(ctx, session, state, usage).await;
+            record_response_usage(ctx, session, state, usage, reported).await;
             if !summary.trim().is_empty() {
                 emit(
                     ctx,
@@ -100,18 +108,33 @@ pub(crate) async fn budget_exhausted(
                         state.final_message_id = Some(row.id);
                         state.final_response = Some(summary);
                     }
-                    Err(err) => log::warn!("保存预算耗尽摘要失败: {err:#}"),
+                    Err(err) => log::warn!(
+                        "保存预算耗尽摘要失败: 会话={} 回合={} error={err:#}",
+                        session.id,
+                        ctx.turn_id
+                    ),
                 }
             }
             let _ = ctx.state.sessions.store().touch_session(&session.id).await;
             (TurnExit::Completed, TurnExitReason::MaxIterations)
         }
-        Err(err) => (
-            TurnExit::Failed {
-                error: format!("max_iterations: {err}"),
-            },
-            TurnExitReason::MaxIterations,
-        ),
+        Err(err) => {
+            if err.kind == crate::provider::ChatErrorKind::Interrupted || ctx.cancel.is_cancelled()
+            {
+                return (
+                    TurnExit::Interrupted {
+                        reason: super::cancellation_reason(ctx),
+                    },
+                    super::interruption_reason(ctx),
+                );
+            }
+            (
+                TurnExit::Failed {
+                    error: format!("max_iterations: {err}"),
+                },
+                TurnExitReason::MaxIterations,
+            )
+        }
     }
 }
 
@@ -120,6 +143,7 @@ pub(crate) async fn record_response_usage(
     session: &Arc<Session>,
     state: &mut TurnState,
     usage: TokenUsage,
+    provider_reported: bool,
 ) -> f64 {
     let price = usage::price_for(&ctx.state.config, &session.model());
     let cost = usage.estimated_cost_usd(&price);
@@ -143,7 +167,11 @@ pub(crate) async fn record_response_usage(
     if let Some(anchor) = state.usage_anchor.as_ref() {
         let store = ctx.state.sessions.store();
         if let Err(err) = session.set_usage_anchor(store, anchor).await {
-            log::warn!("保存 usage anchor 失败: {err:#}");
+            log::warn!(
+                "保存 usage anchor 失败: 会话={} 回合={} error={err:#}",
+                session.id,
+                ctx.turn_id
+            );
         }
     }
     if let Err(err) = session
@@ -155,7 +183,11 @@ pub(crate) async fn record_response_usage(
         )
         .await
     {
-        log::warn!("累计会话 usage 失败: {err:#}");
+        log::warn!(
+            "累计会话 usage 失败: 会话={} 回合={} error={err:#}",
+            session.id,
+            ctx.turn_id
+        );
     }
     emit(
         ctx,
@@ -165,14 +197,19 @@ pub(crate) async fn record_response_usage(
             estimated_cost_usd: cost,
         },
     );
-    compression::apply_usage_verdict(
-        &ctx.state,
-        session,
-        usage.prompt_tokens,
-        &ctx.events,
-        &ctx.turn_id,
-    )
-    .await;
+    // Only a provider-reported prompt count can judge whether the last
+    // summary helped; a local estimate would systematically under-report and
+    // clear a legitimate compression cooldown.
+    if provider_reported {
+        compression::apply_usage_verdict(
+            &ctx.state,
+            session,
+            usage.prompt_tokens,
+            &ctx.events,
+            &ctx.turn_id,
+        )
+        .await;
+    }
     cost
 }
 
@@ -227,6 +264,9 @@ pub(crate) async fn record_compaction_usage(
     state.usage.add(outcome.usage);
     state.estimated_cost_usd += outcome.estimated_cost_usd;
     state.usage_anchor = None;
+    // The compaction rewrote the history that the in-flight request anchor
+    // described; a retry must not turn that stale anchor into a new usage anchor.
+    state.request_anchor = None;
     if let Err(err) = ctx
         .session
         .clear_usage_anchor(ctx.state.sessions.store())

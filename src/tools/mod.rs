@@ -8,7 +8,8 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::attachments::StoredImage;
@@ -138,6 +139,51 @@ pub fn definitions_for(
         .collect())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolSchedule {
+    /// Safe to run concurrently with other calls in the same read-only run.
+    Parallel,
+    /// Must run alone, in call order.
+    Serial,
+}
+
+/// Scheduling classification for every tool in `all_definitions`. Kept as an
+/// explicit table so a newly added tool cannot silently inherit a default;
+/// `every_tool_has_a_schedule` makes a missing entry a test failure.
+const TOOL_SCHEDULES: &[(&str, ToolSchedule)] = &[
+    ("read_file", ToolSchedule::Parallel),
+    ("view_image", ToolSchedule::Serial),
+    ("write_file", ToolSchedule::Serial),
+    ("patch", ToolSchedule::Serial),
+    ("list_files", ToolSchedule::Parallel),
+    ("search_files", ToolSchedule::Parallel),
+    ("session_search", ToolSchedule::Parallel),
+    ("session_delete", ToolSchedule::Serial),
+    ("terminal", ToolSchedule::Serial),
+    ("process", ToolSchedule::Serial),
+    ("send_file", ToolSchedule::Serial),
+    ("clarify", ToolSchedule::Serial),
+    ("todo_list", ToolSchedule::Serial),
+    ("memory", ToolSchedule::Serial),
+    ("memory_search", ToolSchedule::Serial),
+    ("memory_view", ToolSchedule::Parallel),
+    ("memory_list", ToolSchedule::Parallel),
+    ("memory_manage", ToolSchedule::Serial),
+    // skill_view records usage to disk, so it is not read-only.
+    ("skill_view", ToolSchedule::Serial),
+    ("skills_list", ToolSchedule::Parallel),
+    ("skill_manage", ToolSchedule::Serial),
+    ("delegate_task", ToolSchedule::Serial),
+    ("cronjob_manage", ToolSchedule::Serial),
+];
+
+pub(crate) fn tool_schedule(name: &str) -> ToolSchedule {
+    TOOL_SCHEDULES
+        .iter()
+        .find_map(|(tool, schedule)| (*tool == name).then_some(*schedule))
+        .unwrap_or(ToolSchedule::Serial)
+}
+
 /// The tool surface for one request: names for validation plus each tool's
 /// parameter schema for argument coercion. Built once per distinct tool
 /// surface alongside its `ToolPayload`.
@@ -145,18 +191,27 @@ pub fn definitions_for(
 pub(crate) struct ToolCatalog {
     names: HashSet<String>,
     schemas: HashMap<String, Value>,
+    parallel_safe: HashSet<String>,
 }
 
 impl ToolCatalog {
     pub(crate) fn from_definitions(definitions: &[ChatCompletionTool]) -> Self {
         let mut names = HashSet::with_capacity(definitions.len());
         let mut schemas = HashMap::with_capacity(definitions.len());
+        let mut parallel_safe = HashSet::new();
         for tool in definitions {
             let name = tool.function.name.clone();
+            if tool_schedule(&name) == ToolSchedule::Parallel {
+                parallel_safe.insert(name.clone());
+            }
             names.insert(name.clone());
             schemas.insert(name, tool.function.parameters.clone());
         }
-        Self { names, schemas }
+        Self {
+            names,
+            schemas,
+            parallel_safe,
+        }
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -165,6 +220,11 @@ impl ToolCatalog {
 
     pub(crate) fn schema(&self, name: &str) -> Option<&Value> {
         self.schemas.get(name)
+    }
+
+    /// Whether this catalog classifies the named tool as parallel-safe.
+    pub(crate) fn is_parallel_safe(&self, name: &str) -> bool {
+        self.parallel_safe.contains(name)
     }
 
     pub(crate) fn names_sorted(&self) -> Vec<&str> {
@@ -178,6 +238,11 @@ impl ToolCatalog {
         Self {
             names: names.iter().map(|name| (*name).to_string()).collect(),
             schemas: HashMap::new(),
+            parallel_safe: names
+                .iter()
+                .filter(|name| tool_schedule(name) == ToolSchedule::Parallel)
+                .map(|name| (*name).to_string())
+                .collect(),
         }
     }
 
@@ -185,6 +250,31 @@ impl ToolCatalog {
     pub(crate) fn with_schema(mut self, name: &str, schema: Value) -> Self {
         self.schemas.insert(name.to_string(), schema);
         self
+    }
+}
+
+/// Every defined tool must have an explicit schedule entry; otherwise a new
+/// tool would silently fall back to serial or (if mislabeled) run concurrently.
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_has_a_schedule() {
+        let mut defined: Vec<String> = all_definitions()
+            .into_iter()
+            .map(|tool| tool.function.name)
+            .collect();
+        let mut classified: Vec<String> = TOOL_SCHEDULES
+            .iter()
+            .map(|(name, _)| (*name).to_string())
+            .collect();
+        defined.sort();
+        classified.sort();
+        assert_eq!(
+            defined, classified,
+            "TOOL_SCHEDULES must list exactly every tool definition"
+        );
     }
 }
 

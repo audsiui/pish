@@ -109,6 +109,63 @@ impl Store {
         Ok(())
     }
 
+    /// Commit the durable end of a turn in one transaction: admission status,
+    /// session exit reason, and the active-turn marker owned by this turn.
+    pub async fn finalize_turn_tx(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        admission_id: Option<&str>,
+        admission_status: Option<AdmissionStatus>,
+        exit_reason: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let timestamp = now();
+        if let (Some(id), Some(status)) = (admission_id, admission_status) {
+            sqlx::query(
+                "UPDATE turn_admissions SET status = ?, finished_at = ?, exit_reason = ?, error = ?
+                 WHERE id = ? AND status IN ('queued', 'started')",
+            )
+            .bind(status.as_str())
+            .bind(&timestamp)
+            .bind(exit_reason)
+            .bind(error)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Admission-backed turns may only write the session exit fields while
+        // the session still points at them. A stale finisher arriving after a
+        // newer turn took over (or completed) must not overwrite that state.
+        // Turns without an admission (subagents) are not tracked by active_turn,
+        // so they may only write while the session has no active turn at all.
+        let admission_backed = i64::from(admission_id.is_some());
+        sqlx::query(
+            "UPDATE sessions SET last_exit_reason = ?, last_error = ?, updated_at = ?
+             WHERE id = ? AND (active_turn = ? OR (? = 0 AND active_turn IS NULL))",
+        )
+        .bind(exit_reason)
+        .bind(error)
+        .bind(&timestamp)
+        .bind(session_id)
+        .bind(turn_id)
+        .bind(admission_backed)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE sessions SET active_turn = NULL, interrupted_at = NULL, updated_at = ?
+             WHERE id = ? AND active_turn = ?",
+        )
+        .bind(&timestamp)
+        .bind(session_id)
+        .bind(turn_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn finish_admission(
         &self,
         id: &str,

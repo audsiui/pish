@@ -339,24 +339,6 @@ impl Store {
         Ok(())
     }
 
-    pub async fn set_session_exit(
-        &self,
-        session_id: &str,
-        exit_reason: &str,
-        error: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE sessions SET last_exit_reason = ?, last_error = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(exit_reason)
-        .bind(error)
-        .bind(now())
-        .bind(session_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     pub async fn update_title(&self, id: &str, title: &str) -> Result<()> {
         sqlx::query("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?")
             .bind(title)

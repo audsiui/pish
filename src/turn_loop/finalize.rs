@@ -49,10 +49,16 @@ pub(crate) async fn persist_partial(
     mark: &str,
     runtime: Option<&crate::tools::ToolRuntime>,
 ) -> anyhow::Result<Option<String>> {
-    let text = state.round_text.trim();
+    // Include prose accumulated across earlier truncated attempts, not just
+    // the latest round's text, so a cancel/failure mid-retry keeps it.
+    let combined = super::output::merge_continuation(&state.truncated_text, &state.round_text);
+    let text = combined.trim();
     if text.is_empty() {
         return Ok(None);
     }
+    state.truncated_text.clear();
+    let text = text.to_string();
+    let text = text.as_str();
     let files_json = runtime.and_then(|runtime| super::take_pending_files(ctx, runtime));
     let content = format!("{text}\n\n[{mark}]");
     let meta = MessageMeta {
@@ -96,6 +102,9 @@ async fn close_failed_turn(
             TurnExitReason::ContextOverflow | TurnExitReason::ContentFilter
         )
         || state.final_message_id.is_some()
+        // Pre-start failures (lease contention/cancellation, failed state
+        // write, failed user-row write) must not touch another turn's tail.
+        || !state.user_message_persisted
     {
         return None;
     }
@@ -131,7 +140,14 @@ async fn close_failed_turn(
             state.final_message_id = Some(row.id);
             None
         }
-        Err(err) => Some(format!("保存失败回合边界失败: {err:#}")),
+        Err(err) => {
+            log::warn!(
+                "保存失败回合边界失败: 会话={} 回合={} error={err:#}",
+                ctx.session.id,
+                ctx.turn_id
+            );
+            Some(format!("保存失败回合边界失败: {err:#}"))
+        }
     }
 }
 
@@ -160,7 +176,14 @@ pub(crate) async fn finish(
             .await
         {
             Ok(row) => state.final_message_id = Some(row.id),
-            Err(err) => state.persistence_error = Some(format!("保存最终回复失败: {err:#}")),
+            Err(err) => {
+                log::warn!(
+                    "保存最终回复失败: 会话={} 回合={} error={err:#}",
+                    ctx.session.id,
+                    ctx.turn_id
+                );
+                state.persistence_error = Some(format!("保存最终回复失败: {err:#}"));
+            }
         }
     }
 
@@ -223,26 +246,22 @@ pub(crate) async fn finish(
 
     let reason = exit_reason.as_str().to_string();
     let error = exit.error();
-    if let Some(admission_id) = ctx.admission_id.as_deref()
-        && let Err(err) = store
-            .finish_admission(
-                admission_id,
-                exit.admission_status(),
-                &reason,
-                error.as_deref(),
-            )
-            .await
-    {
-        log::warn!("更新 admission 终态失败: {err:#}");
-    }
     if let Err(err) = store
-        .set_session_exit(&ctx.session.id, &reason, error.as_deref())
+        .finalize_turn_tx(
+            &ctx.session.id,
+            &ctx.turn_id,
+            ctx.admission_id.as_deref(),
+            ctx.admission_id.as_deref().map(|_| exit.admission_status()),
+            &reason,
+            error.as_deref(),
+        )
         .await
     {
-        log::warn!("记录会话终态失败: {err:#}");
-    }
-    if let Err(err) = store.set_active_turn(&ctx.session.id, None).await {
-        log::warn!("清理 active_turn 失败: {err:#}");
+        log::warn!(
+            "提交回合终态失败: 会话={} 回合={} error={err:#}",
+            ctx.session.id,
+            ctx.turn_id
+        );
     }
     if let Some(admission_id) = ctx.admission_id.as_deref() {
         admission::delete_queue_images(&ctx.state.paths, &ctx.session.id, admission_id);
