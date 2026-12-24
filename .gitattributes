@@ -1,0 +1,2 @@
+# Shipped templates are embedded at compile time and must stay LF on every platform.
+templates/** text eol=lf

@@ -13,7 +13,9 @@ impl Store {
             // Strong durability: a committed write survives power loss. Do not
             // relax this to NORMAL without an explicit product decision.
             .synchronous(SqliteSynchronous::Full)
-            .busy_timeout(Duration::from_secs(5))
+            // Full-durability commits on slow CI disks can hold the WAL writer
+            // lock longer than a few seconds under bursty concurrent writes.
+            .busy_timeout(Duration::from_secs(30))
             .foreign_keys(true)
             // Read-mostly server workload: keep more pages hot per pooled
             // connection, sort FTS/listing work in memory, and let SQLite

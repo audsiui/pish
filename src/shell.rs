@@ -783,7 +783,12 @@ mod tests {
         };
         let out = shell.run(&command, &cancel).await.unwrap();
         assert_eq!(out.exit_code, Some(0), "{}", out.output);
-        assert_eq!(shell.cwd(), target);
+        // PowerShell may resolve a temp path to its long name while
+        // std::env::temp_dir() returns the 8.3 short name on Windows.
+        assert_eq!(
+            std::fs::canonicalize(shell.cwd()).unwrap(),
+            std::fs::canonicalize(&target).unwrap()
+        );
         assert_eq!(
             shell
                 .env_snapshot()
