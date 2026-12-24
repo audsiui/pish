@@ -148,6 +148,11 @@ export default defineConfig({
               priority: 25,
             },
             {
+              name: 'vendor-antd-icons',
+              test: /[\\/]node_modules[\\/]@ant-design[\\/]icons(?:-svg)?[\\/]/,
+              priority: 22,
+            },
+            {
               name: 'vendor-antd',
               test: /[\\/]node_modules[\\/](antd|@ant-design|@rc-component|rc-[^\\/]+)[\\/]/,
               priority: 20,
