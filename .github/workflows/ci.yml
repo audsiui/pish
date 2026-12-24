@@ -53,36 +53,6 @@ jobs:
         working-directory: webui
         run: pnpm check:bundle
 
-  protocol:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 12.16.1
-          run_install: false
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: webui/pnpm-lock.yaml
-      - name: Regenerate protocol schema
-        run: cargo test --bin pish export_protocol_schema -- --ignored
-      - name: Check schema drift
-        run: git diff --exit-code webui/protocol.schema.json
-      - name: Install WebUI dependencies
-        working-directory: webui
-        run: pnpm install --frozen-lockfile
-      - name: Regenerate protocol TypeScript
-        working-directory: webui
-        run: pnpm gen:protocol
-      - name: Check generated TypeScript drift
-        run: git diff --exit-code webui/src/protocol.generated.ts
-
   rust:
     runs-on: ubuntu-22.04
     steps:
@@ -91,6 +61,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Format
         run: cargo fmt --check
       - name: Check
@@ -121,6 +93,31 @@ jobs:
             echo "::error::${line# }"
           done
           exit 1
+      # Protocol checks reuse the test binary built by `cargo test` above
+      # instead of compiling everything again in a separate job.
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12.16.1
+          run_install: false
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: webui/pnpm-lock.yaml
+      - name: Regenerate protocol schema
+        run: cargo test --bin pish export_protocol_schema -- --ignored
+      - name: Check schema drift
+        run: git diff --exit-code webui/protocol.schema.json
+      - name: Install WebUI dependencies
+        working-directory: webui
+        run: pnpm install --frozen-lockfile
+      - name: Regenerate protocol TypeScript
+        working-directory: webui
+        run: pnpm gen:protocol
+      - name: Check generated TypeScript drift
+        run: git diff --exit-code webui/src/protocol.generated.ts
 
   rust-windows:
     runs-on: windows-latest
@@ -130,6 +127,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Check (Windows)
         run: cargo check --all-targets
       - name: Clippy (Windows)

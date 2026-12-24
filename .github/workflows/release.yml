@@ -168,6 +168,13 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
+      # Hand-maintained alongside cargo-dist output: reuse release dependency
+      # builds across tagged releases for the same target.
+      - name: Cache Rust release build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ join(matrix.targets, '-') }}
+          cache-on-failure: true
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest
