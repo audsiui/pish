@@ -51,6 +51,23 @@ function updateAssistant(
   return { ...detail, messages };
 }
 
+/**
+ * Whether a terminal event still belongs to the newest assistant turn.
+ * Queued turns can emit the previous turn's terminal event after the next
+ * turn has already opened its assistant message, so unmatched terminal events
+ * must only settle their own message and never clear the new turn's state.
+ */
+function terminalBelongsToLatestTurn(
+  detail: ConversationDetail,
+  messageId: string,
+): boolean {
+  for (let index = detail.messages.length - 1; index >= 0; index -= 1) {
+    const message = detail.messages[index];
+    if (message.role === 'assistant') return message.id === messageId;
+  }
+  return true;
+}
+
 function finalizeReasoning(parts: AssistantPart[]): AssistantPart[] {
   const hasStreaming = parts.some((part) => part.kind === 'reasoning' && part.streaming);
   if (!hasStreaming) return parts;
@@ -335,11 +352,14 @@ export function applyConversationEvent(
         activity: undefined,
         parts: finalizeReasoning(message.parts),
       }));
+      // Running is owned by the authoritative conversation_upsert/snapshot:
+      // a late terminal event from a previous queued turn must not clear a
+      // newer turn's state.
       return {
         ...updated,
-        running: false,
-        pendingClarify: null,
-        meta: { ...updated.meta, running: false },
+        pendingClarify: terminalBelongsToLatestTurn(detail, event.messageId)
+          ? null
+          : updated.pendingClarify,
       };
     }
 
@@ -351,9 +371,9 @@ export function applyConversationEvent(
       });
       return {
         ...updated,
-        running: false,
-        pendingClarify: null,
-        meta: { ...updated.meta, running: false },
+        pendingClarify: terminalBelongsToLatestTurn(detail, event.messageId)
+          ? null
+          : updated.pendingClarify,
       };
     }
 
@@ -365,9 +385,9 @@ export function applyConversationEvent(
       });
       return {
         ...updated,
-        running: false,
-        pendingClarify: null,
-        meta: { ...updated.meta, running: false },
+        pendingClarify: terminalBelongsToLatestTurn(detail, event.messageId)
+          ? null
+          : updated.pendingClarify,
       };
     }
 
@@ -381,7 +401,7 @@ export function applyConversationEvent(
       return { ...detail, todos: event.todos };
 
     case 'conversation_updated':
-      return { ...detail, meta: event.meta };
+      return { ...detail, running: event.meta.running, meta: event.meta };
 
     case 'snapshot': {
       const merged = mergeSnapshotMessages(detail.messages, event.conversation.messages);

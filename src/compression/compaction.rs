@@ -125,6 +125,9 @@ pub(crate) async fn start_compaction(
         } else {
             crate::daemon::deliver_pending_notices(state2.clone(), session2.clone()).await;
         }
+        // Publish only after finish_compaction()/notice delivery settled the
+        // activity (Idle, next queued turn Running, or a notice turn Running).
+        crate::webui::publish_upsert(&state2, &session2).await;
     });
     Ok(turn_id)
 }

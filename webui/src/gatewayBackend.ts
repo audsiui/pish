@@ -509,7 +509,7 @@ export class GatewayBackend {
     const cached = this.conversationCache.get(meta.id);
     if (!cached) return;
     this.touchCachedConversation(meta.id, {
-      detail: { ...cached.detail, meta },
+      detail: { ...cached.detail, meta, running: meta.running },
       latestSeq: cached.latestSeq,
       epoch: cached.epoch,
     });
@@ -572,7 +572,14 @@ export class GatewayBackend {
       'conversation.subscribe',
       params,
     );
-    let synced = this.applySubscribeResult(conversationId, result, base);
+    // A recovery snapshot must never be synthesized by replaying events onto
+    // stale cached metadata (for example an old running:true whose final
+    // upsert was lost while disconnected). Only an actual server snapshot is
+    // authoritative here; otherwise fall through to a full-snapshot request.
+    let synced =
+      options?.forceSnapshot === true && !result.snapshot
+        ? null
+        : this.applySubscribeResult(conversationId, result, base);
     if (!synced) {
       const fallback = await this.sendFrame<ConversationSubscribeResult>(
         'conversation.subscribe',
@@ -629,7 +636,12 @@ export class GatewayBackend {
     for (let attempt = 0; attempt <= RESYNC_RETRY_DELAYS_MS.length; attempt += 1) {
       if (!this.ready || this.manualClose) return null;
       try {
-        const synced = await this.syncConversationSubscriptionNow(conversationId);
+        // Reconnect and resync_required paths must rebuild from the server's
+        // authoritative snapshot so `running` is recomputed from live state
+        // instead of promoted from a replay of the old local cache.
+        const synced = await this.syncConversationSubscriptionNow(conversationId, {
+          forceSnapshot: true,
+        });
         this.clearResyncRetryTimer(conversationId);
         return synced;
       } catch (error) {
@@ -846,6 +858,7 @@ export class GatewayBackend {
             this.startLivenessWatch();
             this.setConnectionStatus('connected');
             for (const meta of hello.snapshot?.conversations ?? []) {
+              this.updateCachedMeta(meta);
               this.emitGlobal({ type: 'conversation_upsert', meta });
             }
             finishResolve();

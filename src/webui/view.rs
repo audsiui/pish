@@ -440,27 +440,45 @@ pub async fn list_conversations_page(
     Ok((out, has_more))
 }
 
+/// Conversation metadata backed by an existing DB row; `None` when the row
+/// was deleted (or never persisted) so callers can avoid resurrecting it.
+pub async fn conversation_meta_existing(
+    state: &AppState,
+    session: &Arc<Session>,
+) -> Result<Option<ConversationMeta>> {
+    let store = state.sessions.store();
+    let Some(row) = store.get_session(&session.id).await? else {
+        return Ok(None);
+    };
+    let preview = store
+        .last_message_preview(&session.id)
+        .await
+        .map(|content| preview_text(&content))
+        .unwrap_or_default();
+    Ok(Some(ConversationMeta {
+        id: row.id,
+        title: row.title,
+        model: row.model,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        preview,
+        running: session.is_busy() || row.active_turn.is_some(),
+    }))
+}
+
 pub async fn conversation_meta(
     state: &AppState,
     session: &Arc<Session>,
 ) -> Result<ConversationMeta> {
+    if let Some(meta) = conversation_meta_existing(state, session).await? {
+        return Ok(meta);
+    }
     let store = state.sessions.store();
     let preview = store
         .last_message_preview(&session.id)
         .await
         .map(|content| preview_text(&content))
         .unwrap_or_default();
-    if let Some(row) = store.get_session(&session.id).await? {
-        return Ok(ConversationMeta {
-            id: row.id,
-            title: row.title,
-            model: row.model,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            preview,
-            running: session.is_busy() || row.active_turn.is_some(),
-        });
-    }
     let info = session.info();
     Ok(ConversationMeta {
         id: info.id,
@@ -469,7 +487,7 @@ pub async fn conversation_meta(
         created_at: info.created_at,
         updated_at: info.updated_at,
         preview,
-        running: session.is_busy(),
+        running: !session.is_deleted() && session.is_busy(),
     })
 }
 

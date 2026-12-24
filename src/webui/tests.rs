@@ -6984,3 +6984,702 @@ async fn webui_retry_submit_failure_rolls_back_pause_and_unknown_state() {
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn drain_upserts(
+    rx: &mut tokio::sync::broadcast::Receiver<crate::webui::hub::HubBroadcast>,
+    id: &str,
+    out: &mut Vec<ConversationMeta>,
+) {
+    while let Ok(item) = rx.try_recv() {
+        if let crate::webui::hub::HubBroadcast::Upsert { conversation } = item
+            && conversation.id == id
+        {
+            out.push(conversation);
+        }
+    }
+}
+
+async fn wait_settled_upserts(
+    session: &Arc<crate::session::Session>,
+    rx: &mut tokio::sync::broadcast::Receiver<crate::webui::hub::HubBroadcast>,
+) -> Vec<ConversationMeta> {
+    let mut upserts = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(crate::webui::hub::HubBroadcast::Upsert { conversation }))
+                if conversation.id == session.id =>
+            {
+                let settled = !conversation.running && !session.is_busy();
+                upserts.push(conversation);
+                if settled {
+                    break;
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                panic!("webui broadcast closed before settled upsert: {upserts:?}");
+            }
+            Err(_) => panic!("timed out waiting for settled upsert: {upserts:?}"),
+        }
+    }
+    drain_upserts(rx, &session.id, &mut upserts);
+    upserts
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_turn_upsert_reports_not_running() {
+    use crate::turn_loop::test_support::{spawn, stop_stream, text_stream};
+    let dir = temp_webui_dir("upsert-terminal");
+    let server = spawn(vec![stop_stream(&text_stream("finished"))]).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{}/v1", server.port);
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let mut broadcasts = state.webui.subscribe_broadcast();
+    // No bridge spawned: before the queue-side authoritative publish this path
+    // emitted no upsert at all, so the regression test deterministically times
+    // out on the old code instead of depending on bridge scheduling.
+    let (events, _rx) = crate::turn::turn_events();
+    let outcome = crate::daemon::submit_turn(
+        state.clone(),
+        session.clone(),
+        crate::turn::TurnInput::text("hello"),
+        CancellationToken::new(),
+        events,
+        crate::session::PromptKind::User,
+        crate::session::QueuePlacement::Back,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.started);
+
+    let upserts = wait_settled_upserts(&session, &mut broadcasts).await;
+    assert_eq!(
+        upserts.iter().map(|meta| meta.running).collect::<Vec<_>>(),
+        vec![false],
+        "the settled turn must publish exactly one running=false upsert: {upserts:?}"
+    );
+    let meta = view::conversation_meta(&state, &session).await.unwrap();
+    assert!(!meta.running);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_turn_upsert_stays_running_until_queue_drains() {
+    use crate::turn_loop::test_support::{spawn, stop_stream, text_stream};
+    let dir = temp_webui_dir("upsert-queued");
+    let server = spawn(vec![
+        stop_stream(&text_stream("first reply")),
+        stop_stream(&text_stream("second reply")),
+    ])
+    .await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{}/v1", server.port);
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+
+    let store = state.sessions.store();
+    let admission_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_admission(crate::store::SubmitAdmission {
+            id: &admission_id,
+            session_id: &session.id,
+            submission_id: "queued-first",
+            text: "first",
+            origin: Some("webui:test"),
+            kind: "user",
+            delivery: "queue",
+            images_json: "[]",
+            files_json: None,
+        })
+        .await
+        .unwrap();
+    let (events1, _rx1) = crate::turn::turn_events();
+    let first_prompt = crate::session::QueuedPrompt {
+        admission_id,
+        turn_id: uuid::Uuid::new_v4().to_string(),
+        input: crate::turn::TurnInput::text("first"),
+        kind: crate::session::PromptKind::User,
+        created_at: crate::store::now(),
+        cancel: CancellationToken::new(),
+        events: events1,
+        from_steer: false,
+    };
+    let first = match session
+        .begin_or_enqueue(first_prompt, crate::session::QueuePlacement::Back, 32)
+        .unwrap()
+    {
+        crate::session::StartOutcome::Started(prompt) => *prompt,
+        other => panic!("first prompt must start: {other:?}"),
+    };
+    let (events2, _rx2) = crate::turn::turn_events();
+    let queued = crate::daemon::submit_turn(
+        state.clone(),
+        session.clone(),
+        crate::turn::TurnInput::text("second"),
+        CancellationToken::new(),
+        events2,
+        crate::session::PromptKind::User,
+        crate::session::QueuePlacement::Back,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(queued.queued, "second prompt must queue behind the first");
+
+    let mut broadcasts = state.webui.subscribe_broadcast();
+    crate::daemon::spawn_run_queue(state.clone(), session.clone(), first);
+    let upserts = wait_settled_upserts(&session, &mut broadcasts).await;
+    let running_positions: Vec<bool> = upserts.iter().map(|meta| meta.running).collect();
+    // Exactly one running=true when the first turn hands off to the queued
+    // prompt, then one running=false when the queue drains: no intermediate
+    // false and no duplicate boundary broadcasts.
+    assert_eq!(
+        running_positions,
+        vec![true, false],
+        "unexpected upsert sequence: {upserts:?}"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_queue_shutdown_publishes_not_running() {
+    let dir = temp_webui_dir("upsert-shutdown");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let (events, _rx) = crate::turn::turn_events();
+    let prompt = crate::session::QueuedPrompt {
+        admission_id: uuid::Uuid::new_v4().to_string(),
+        turn_id: uuid::Uuid::new_v4().to_string(),
+        input: crate::turn::TurnInput::text("interrupted by shutdown"),
+        kind: crate::session::PromptKind::User,
+        created_at: crate::store::now(),
+        cancel: CancellationToken::new(),
+        events,
+        from_steer: false,
+    };
+    let first = match session
+        .begin_or_enqueue(prompt, crate::session::QueuePlacement::Back, 32)
+        .unwrap()
+    {
+        crate::session::StartOutcome::Started(prompt) => *prompt,
+        other => panic!("prompt must start: {other:?}"),
+    };
+    let mut broadcasts = state.webui.subscribe_broadcast();
+    state.shutdown.cancel();
+    crate::daemon::run_queue(state.clone(), session.clone(), first).await;
+    let mut upserts = Vec::new();
+    drain_upserts(&mut broadcasts, &session.id, &mut upserts);
+    let last = upserts.last().expect("shutdown upsert");
+    assert!(
+        !last.running,
+        "shutdown finish must publish idle: {upserts:?}"
+    );
+    assert!(!session.is_busy());
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_compaction_upsert_reports_settled_state() {
+    use crate::turn_loop::test_support::{spawn, stop_stream, text_stream};
+    let dir = temp_webui_dir("upsert-compaction");
+    let server = spawn(vec![stop_stream(&text_stream("summarized context"))]).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{}/v1", server.port);
+        config.context_window = 200_000;
+        config.compression_threshold = 0.10;
+        config.compression_keep_last_messages = 1;
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let store = state.sessions.store();
+    session
+        .push_message(store, "user", "please summarize")
+        .await
+        .unwrap();
+    session
+        .push_message(store, "assistant", &"x".repeat(100_000))
+        .await
+        .unwrap();
+    session
+        .push_message(store, "assistant", "tail")
+        .await
+        .unwrap();
+    let mut broadcasts = state.webui.subscribe_broadcast();
+    // Call start_compaction directly without spawning the compaction bridge.
+    // On the old code nothing published an upsert after compaction finished, so
+    // this test deterministically fails there instead of passing through the
+    // bridge's post-close publish.
+    let (events, _rx) = crate::turn::turn_events();
+    crate::compression::start_compaction(state.clone(), session.clone(), events)
+        .await
+        .unwrap();
+    let upserts = wait_settled_upserts(&session, &mut broadcasts).await;
+    assert_eq!(
+        upserts.iter().map(|meta| meta.running).collect::<Vec<_>>(),
+        vec![false],
+        "compaction must publish exactly one running=false upsert after finish_compaction: {upserts:?}"
+    );
+    assert!(!session.is_busy());
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn wait_bridge_exit(events: &crate::turn::TurnEvents) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while events.receiver_count() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn bridge did not exit after the terminal event"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_bridge_terminal_events_while_busy_do_not_publish_stale_upserts() {
+    let dir = temp_webui_dir("upsert-bridge-busy");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    for terminal_kind in 0..3 {
+        let session = state
+            .sessions
+            .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+            .await
+            .unwrap();
+        // Keep the session busy, mirroring the window between finalize emitting
+        // the terminal event and run_queue calling finish_turn().
+        let (active_events, _active_rx) = crate::turn::turn_events();
+        let active = crate::session::QueuedPrompt {
+            admission_id: uuid::Uuid::new_v4().to_string(),
+            turn_id: uuid::Uuid::new_v4().to_string(),
+            input: crate::turn::TurnInput::text("still busy"),
+            kind: crate::session::PromptKind::User,
+            created_at: crate::store::now(),
+            cancel: CancellationToken::new(),
+            events: active_events,
+            from_steer: false,
+        };
+        assert!(matches!(
+            session
+                .begin_or_enqueue(active, crate::session::QueuePlacement::Back, 8)
+                .unwrap(),
+            crate::session::StartOutcome::Started(_)
+        ));
+        assert!(session.is_busy());
+
+        let (events, rx) = crate::turn::turn_events();
+        let mut broadcasts = state.webui.subscribe_broadcast();
+        crate::webui::spawn_turn_bridge(
+            state.clone(),
+            session.clone(),
+            "hello".to_string(),
+            Vec::new(),
+            false,
+            rx,
+        );
+        events
+            .send(crate::turn::TurnEvent::Started {
+                turn_id: "t1".to_string(),
+                admission_id: Some("a1".to_string()),
+            })
+            .unwrap();
+        let terminal = match terminal_kind {
+            0 => crate::turn::TurnEvent::Completed {
+                turn_id: "t1".to_string(),
+                message_id: "m1".to_string(),
+                exit_reason: "completed".to_string(),
+                usage: Default::default(),
+                estimated_cost_usd: 0.0,
+            },
+            1 => crate::turn::TurnEvent::Interrupted {
+                turn_id: "t1".to_string(),
+                reason: "user_stop".to_string(),
+            },
+            _ => crate::turn::TurnEvent::Failed {
+                turn_id: "t1".to_string(),
+                error: "panic cleanup".to_string(),
+                exit_reason: "failed".to_string(),
+            },
+        };
+        events.send(terminal).unwrap();
+        // Waiting for the bridge receiver to drop guarantees the bridge finished
+        // its terminal handler, including any buggy late upsert, without a
+        // fixed settle sleep.
+        wait_bridge_exit(&events).await;
+        let mut upserts = Vec::new();
+        drain_upserts(&mut broadcasts, &session.id, &mut upserts);
+        assert_eq!(
+            upserts.iter().map(|meta| meta.running).collect::<Vec<_>>(),
+            vec![true],
+            "terminal kind {terminal_kind} must not republish a stale running:true upsert: {upserts:?}"
+        );
+        assert!(session.is_busy());
+
+        assert!(session.finish_turn().is_none());
+        crate::webui::publish_upsert(&state, &session).await;
+        let mut settled = Vec::new();
+        drain_upserts(&mut broadcasts, &session.id, &mut settled);
+        assert_eq!(
+            settled.iter().map(|meta| meta.running).collect::<Vec<_>>(),
+            vec![false],
+            "the settled publish must report running=false: {settled:?}"
+        );
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_turn_upsert_reports_not_running() {
+    use crate::turn_loop::test_support::{spawn, unauthorized};
+    let dir = temp_webui_dir("upsert-failed");
+    let server = spawn(vec![unauthorized()]).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{}/v1", server.port);
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let mut broadcasts = state.webui.subscribe_broadcast();
+    let (events, _rx) = crate::turn::turn_events();
+    let outcome = crate::daemon::submit_turn(
+        state.clone(),
+        session.clone(),
+        crate::turn::TurnInput::text("hello"),
+        CancellationToken::new(),
+        events,
+        crate::session::PromptKind::User,
+        crate::session::QueuePlacement::Back,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.started);
+    let upserts = wait_settled_upserts(&session, &mut broadcasts).await;
+    assert_eq!(
+        upserts.iter().map(|meta| meta.running).collect::<Vec<_>>(),
+        vec![false],
+        "failed turn must publish running=false after settle: {upserts:?}"
+    );
+    assert!(
+        session
+            .messages_snapshot()
+            .iter()
+            .any(|message| message.finish_reason.as_deref() == Some("failed_turn")),
+        "the fake 401 should fail the turn"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn user_stop_upsert_reports_not_running() {
+    let dir = temp_webui_dir("upsert-stop");
+    let port = fake_slow_webui_reply_stream().await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{port}/v1");
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let mut broadcasts = state.webui.subscribe_broadcast();
+    let (events, mut rx) = crate::turn::turn_events();
+    let outcome = crate::daemon::submit_turn(
+        state.clone(),
+        session.clone(),
+        crate::turn::TurnInput::text("hello"),
+        CancellationToken::new(),
+        events,
+        crate::session::PromptKind::User,
+        crate::session::QueuePlacement::Back,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.started);
+    let saw_text = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Ok(event) = rx.recv().await {
+            if matches!(event, crate::turn::TurnEvent::Text { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(saw_text, "slow stream never produced first text");
+    assert!(matches!(
+        session.interrupt(None),
+        crate::session::InterruptOutcome::Interrupted { .. }
+    ));
+    let upserts = wait_settled_upserts(&session, &mut broadcasts).await;
+    assert_eq!(
+        upserts.iter().map(|meta| meta.running).collect::<Vec<_>>(),
+        vec![false],
+        "stopped turn must publish running=false after settle: {upserts:?}"
+    );
+    assert!(!session.is_busy());
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panic_cleanup_does_not_publish_stale_upsert_and_settles_idle() {
+    let dir = temp_webui_dir("upsert-panic");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let (active_events, _active_rx) = crate::turn::turn_events();
+    let active = crate::session::QueuedPrompt {
+        admission_id: uuid::Uuid::new_v4().to_string(),
+        turn_id: "panic-turn".to_string(),
+        input: crate::turn::TurnInput::text("will panic"),
+        kind: crate::session::PromptKind::User,
+        created_at: crate::store::now(),
+        cancel: CancellationToken::new(),
+        events: active_events,
+        from_steer: false,
+    };
+    assert!(matches!(
+        session
+            .begin_or_enqueue(active, crate::session::QueuePlacement::Back, 8)
+            .unwrap(),
+        crate::session::StartOutcome::Started(_)
+    ));
+    let (events, rx) = crate::turn::turn_events();
+    let mut broadcasts = state.webui.subscribe_broadcast();
+    crate::webui::spawn_turn_bridge(
+        state.clone(),
+        session.clone(),
+        "hello".to_string(),
+        Vec::new(),
+        false,
+        rx,
+    );
+    crate::daemon::finish_turn_panic(&state, &session, "panic-turn", None, &events).await;
+    wait_bridge_exit(&events).await;
+    let mut upserts = Vec::new();
+    drain_upserts(&mut broadcasts, &session.id, &mut upserts);
+    assert!(
+        upserts.is_empty(),
+        "panic Failed event while still busy must not publish a stale upsert: {upserts:?}"
+    );
+    assert!(session.is_busy());
+    assert!(session.finish_turn().is_none());
+    crate::webui::publish_upsert(&state, &session).await;
+    let mut settled = Vec::new();
+    drain_upserts(&mut broadcasts, &session.id, &mut settled);
+    assert_eq!(
+        settled.iter().map(|meta| meta.running).collect::<Vec<_>>(),
+        vec![false],
+        "panic cleanup must settle to running=false: {settled:?}"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn spawn_delayed_text_replies(delays_ms: &[u64]) -> u16 {
+    use crate::turn_loop::test_support::{read_request, text_stream};
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let delays = delays_ms.to_vec();
+    tokio::spawn(async move {
+        for (index, delay) in delays.into_iter().enumerate() {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = read_request(&mut socket).await;
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            let body = text_stream(&format!("reply-{index}"));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            if socket.write_all(response.as_bytes()).await.is_err() {
+                continue;
+            }
+            let _ = socket.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notice_turn_upsert_stays_running_until_notice_finishes() {
+    let dir = temp_webui_dir("upsert-notice");
+    let port = spawn_delayed_text_replies(&[0, 300]).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{port}/v1");
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    session.push_notice(crate::session::SessionNotice {
+        session_id: session.id.clone(),
+        origin: None,
+        text: "background job finished".to_string(),
+        delivery_id: None,
+    });
+    let mut broadcasts = state.webui.subscribe_broadcast();
+    let (events, _rx) = crate::turn::turn_events();
+    let outcome = crate::daemon::submit_turn(
+        state.clone(),
+        session.clone(),
+        crate::turn::TurnInput::text("user turn"),
+        CancellationToken::new(),
+        events,
+        crate::session::PromptKind::User,
+        crate::session::QueuePlacement::Back,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.started);
+    let upserts = wait_settled_upserts(&session, &mut broadcasts).await;
+    assert_eq!(
+        upserts.iter().map(|meta| meta.running).collect::<Vec<_>>(),
+        vec![true, false],
+        "draining the user turn must publish true while the pending notice turn runs, then false when it settles: {upserts:?}"
+    );
+    assert!(!session.is_busy());
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_upsert_after_delete_does_not_resurrect_conversation() {
+    let dir = temp_webui_dir("upsert-deleted");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let mut broadcasts = state.webui.subscribe_broadcast();
+    state.delete_session(&session.id).await.unwrap();
+    let mut removed = Vec::new();
+    let mut upserts = Vec::new();
+    while let Ok(item) = broadcasts.try_recv() {
+        match item {
+            crate::webui::hub::HubBroadcast::Removed { id } => removed.push(id),
+            crate::webui::hub::HubBroadcast::Upsert { conversation }
+                if conversation.id == session.id =>
+            {
+                upserts.push(conversation);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(removed, vec![session.id.clone()]);
+    assert!(
+        upserts.is_empty(),
+        "delete must not emit an upsert: {upserts:?}"
+    );
+
+    // Stale turn/title completion still holding this session Arc.
+    crate::webui::publish_upsert(&state, &session).await;
+    drain_upserts(&mut broadcasts, &session.id, &mut upserts);
+    assert!(
+        upserts.is_empty(),
+        "late publish_upsert after delete must be skipped: {upserts:?}"
+    );
+    assert!(session.is_deleted());
+    assert!(
+        !session.is_busy(),
+        "a deleted session must not count as busy"
+    );
+    let meta = view::conversation_meta(&state, &session).await.unwrap();
+    assert!(
+        !meta.running,
+        "deleted fallback meta must be idle: {meta:?}"
+    );
+
+    // Missing DB row with a still-busy in-memory session (row removal without
+    // the Deleted marker): publication must also be skipped.
+    let orphan = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let (events, _rx) = crate::turn::turn_events();
+    let active = crate::session::QueuedPrompt {
+        admission_id: uuid::Uuid::new_v4().to_string(),
+        turn_id: uuid::Uuid::new_v4().to_string(),
+        input: crate::turn::TurnInput::text("busy"),
+        kind: crate::session::PromptKind::User,
+        created_at: crate::store::now(),
+        cancel: CancellationToken::new(),
+        events,
+        from_steer: false,
+    };
+    assert!(matches!(
+        orphan
+            .begin_or_enqueue(active, crate::session::QueuePlacement::Back, 8)
+            .unwrap(),
+        crate::session::StartOutcome::Started(_)
+    ));
+    assert!(orphan.is_busy());
+    state
+        .sessions
+        .store()
+        .delete_session(&orphan.id)
+        .await
+        .unwrap();
+    crate::webui::publish_upsert(&state, &orphan).await;
+    let mut orphan_upserts = Vec::new();
+    drain_upserts(&mut broadcasts, &orphan.id, &mut orphan_upserts);
+    assert!(
+        orphan_upserts.is_empty(),
+        "publish_upsert must skip a session whose DB row is gone: {orphan_upserts:?}"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -202,7 +202,6 @@ async fn run_turn_bridge(
                             .await;
                     }
                 }
-                publish_upsert(&state, &session).await;
                 break;
             }
         };
@@ -746,7 +745,6 @@ async fn run_turn_bridge(
                     .webui
                     .publish_event(&session.id, ConversationEvent::Completed { message_id })
                     .await;
-                publish_upsert(&state, &session).await;
                 break;
             }
             // Terminal events are delivered even when `Started` never arrived:
@@ -787,7 +785,6 @@ async fn run_turn_bridge(
                         ConversationEvent::Interrupted { message_id, reason },
                     )
                     .await;
-                publish_upsert(&state, &session).await;
                 break;
             }
             TurnEvent::Failed { turn_id, error, .. } => {
@@ -813,7 +810,6 @@ async fn run_turn_bridge(
                     .webui
                     .publish_event(&session.id, ConversationEvent::Failed { message_id, error })
                     .await;
-                publish_upsert(&state, &session).await;
                 break;
             }
             _ => {}
@@ -893,7 +889,6 @@ pub(crate) fn spawn_compaction_bridge(
                 .publish_event(&session.id, ConversationEvent::SystemMessage { message })
                 .await;
         }
-        publish_upsert(&state, &session).await;
     });
 }
 

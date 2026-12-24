@@ -349,7 +349,10 @@ impl Session {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.state.lock().expect("lock poisoned").activity != SessionActivity::Idle
+        matches!(
+            self.state.lock().expect("lock poisoned").activity,
+            SessionActivity::Running | SessionActivity::Compacting
+        )
     }
 
     pub fn messages_len(&self) -> usize {
