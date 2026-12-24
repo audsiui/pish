@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 import { Typography } from 'antd';
 import { motion } from 'motion/react';
 import {
+  BarChartOutlined,
   DatabaseOutlined,
   ExperimentOutlined,
   IdcardOutlined,
@@ -9,6 +10,7 @@ import {
   ToolOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
+import { ModelUsageSettingsView } from './ModelUsageSettingsView';
 import { SettingsConfigView } from './SettingsConfigView';
 import { SettingsRuntimeView } from './SettingsRuntimeView';
 import { MemorySettingsView } from './MemorySettingsView';
@@ -23,7 +25,13 @@ import {
   subscribeSettingsChanged,
 } from './settingsEvents';
 
-export type SettingsSection = 'config' | 'skills' | 'memory' | 'presets' | 'runtime';
+export type SettingsSection =
+  | 'config'
+  | 'models'
+  | 'skills'
+  | 'memory'
+  | 'presets'
+  | 'runtime';
 
 const SECTIONS: Array<{
   key: SettingsSection;
@@ -34,8 +42,14 @@ const SECTIONS: Array<{
   {
     key: 'config',
     label: '通用设置',
-    hint: '模型、上下文、通道与预算',
+    hint: '上下文、通道、记忆与系统',
     icon: <SettingOutlined />,
+  },
+  {
+    key: 'models',
+    label: '模型与用量',
+    hint: '模型配置、计费与用量统计',
+    icon: <BarChartOutlined />,
   },
   {
     key: 'skills',
@@ -151,6 +165,30 @@ export function SettingsPage({
             >
               <SettingsConfigView
                 backend={backend}
+                onOpenRuntime={() => selectSection('runtime')}
+              />
+            </ErrorBoundary>
+          </motion.div>
+        )}
+        {visited.has('models') && (
+          <motion.div
+            className="settings-pane"
+            role="region"
+            aria-label={`${labelFor('models')}面板`}
+            style={{ display: section === 'models' ? 'block' : 'none' }}
+            initial={false}
+            animate={{ opacity: section === 'models' ? 1 : 0 }}
+            transition={FADE_IN_TRANSITION}
+          >
+            <ErrorBoundary
+              compact
+              scope="settings-models"
+              title="模型与用量渲染失败"
+              resetKey={`${section}:${settingsRevision}`}
+            >
+              <ModelUsageSettingsView
+                backend={backend}
+                active={section === 'models'}
                 onOpenRuntime={() => selectSection('runtime')}
               />
             </ErrorBoundary>

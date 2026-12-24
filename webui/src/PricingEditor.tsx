@@ -1,19 +1,24 @@
-import { Button, Flex, Input, Typography } from 'antd';
+import { AutoComplete, Button, Flex, Input, Typography } from 'antd';
 import type { SettingsPricingEntry } from './types';
 
 export function PricingEditor({
   entries,
+  suggestions = [],
   onChange,
   disabled = false,
   invalid = false,
   errorId,
 }: {
   entries: SettingsPricingEntry[];
+  suggestions?: string[];
   onChange: (entries: SettingsPricingEntry[]) => void;
   disabled?: boolean;
   invalid?: boolean;
   errorId?: string;
 }) {
+  const modelOptions = Array.from(
+    new Set([...suggestions, ...entries.map((entry) => entry.model.trim())].filter(Boolean)),
+  ).map((model) => ({ value: model, label: model }));
   const updateEntry = (index: number, patch: Partial<SettingsPricingEntry>) => {
     if (disabled) return;
     onChange(entries.map((entry, current) => (current === index ? { ...entry, ...patch } : entry)));
@@ -52,14 +57,17 @@ export function PricingEditor({
             >
               模型名
             </label>
-            <Input
+            <AutoComplete
               id={`pricing-model-${index}`}
               value={entry.model}
+              options={modelOptions}
               aria-label="模型名"
               aria-invalid={invalid || undefined}
               aria-describedby={describedBy}
               disabled={disabled}
-              onChange={(event) => updateEntry(index, { model: event.target.value })}
+              placeholder="选择或输入模型名"
+              style={{ width: '100%' }}
+              onChange={(value) => updateEntry(index, { model: String(value) })}
             />
           </Flex>
           <div className="pricing-inputs">

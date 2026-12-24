@@ -5,14 +5,8 @@ import type {
 } from './types';
 
 export const BASIC_FIELD_KEYS = new Set([
-  'api_base',
-  'api_key',
-  'model',
-  'reasoning_effort',
   'preset',
   'workspace',
-  'context_window',
-  'max_output_tokens',
   'webui.enabled',
   'webui.host',
   'webui.port',
@@ -21,6 +15,13 @@ export const BASIC_FIELD_KEYS = new Set([
   'telegram.allowed_user_id',
   'cron.timezone',
 ]);
+
+/** Groups owned by the dedicated “模型与用量” settings pane. */
+export const MODEL_USAGE_GROUP_IDS = new Set(['model', 'pricing']);
+
+export function isModelUsageField(field: SettingsField): boolean {
+  return MODEL_USAGE_GROUP_IDS.has(field.group);
+}
 
 export function isAdvancedField(field: SettingsField): boolean {
   return !BASIC_FIELD_KEYS.has(field.key);

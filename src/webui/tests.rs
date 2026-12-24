@@ -2268,6 +2268,27 @@ async fn webui_settings_snapshot_and_update_are_validated_and_masked() {
     assert_eq!(reasoning["defaultValue"], "auto");
     assert_eq!(reasoning["nullable"], true);
     assert!(fields.iter().any(|field| field["key"] == "cron.timezone"));
+    for (key, group) in [
+        ("api_base", "model"),
+        ("api_key", "model"),
+        ("model", "model"),
+        ("reasoning_effort", "model"),
+        ("vision_model", "model"),
+        ("context_window", "model"),
+        ("max_output_tokens", "model"),
+        ("compression_model", "model"),
+        ("pricing", "pricing"),
+        ("preset", "general"),
+        ("workspace", "general"),
+        ("turn_inactivity_timeout_seconds", "context"),
+        ("clarify_timeout_seconds", "context"),
+    ] {
+        let field = fields
+            .iter()
+            .find(|field| field["key"] == key)
+            .unwrap_or_else(|| panic!("missing settings field {key}"));
+        assert_eq!(field["group"], group, "unexpected group for {key}");
+    }
     let threshold = fields
         .iter()
         .find(|field| field["key"] == "compression_threshold")

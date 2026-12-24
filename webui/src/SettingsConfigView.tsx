@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
   App as AntdApp,
@@ -37,12 +37,13 @@ import {
   trySetRestartAction,
   useRestartState,
 } from './restartStore';
-import { subscribeSettingsChanged } from './settingsEvents';
+import { notifySettingsChanged, subscribeSettingsChanged } from './settingsEvents';
 import {
   canonicalPricing,
   convertScalar,
   findPricingField,
   isAdvancedField,
+  isModelUsageField,
   isPricingKey,
   pricingEntriesForSettings,
   pricingPayload,
@@ -72,16 +73,28 @@ import type {
 } from './types';
 
 type SettingsScope = 'basic' | 'advanced';
+export type SettingsConfigMode = 'general' | 'model';
+
+export interface SettingsOverviewActions {
+  onOpenPricing: () => void;
+  onEditPricingModel: (model: string) => void;
+  pricingDisabled: boolean;
+}
 
 export function SettingsConfigView({
   backend,
   onOpenRuntime,
+  mode = 'general',
+  renderOverview,
 }: {
   backend: GatewayBackend;
   onOpenRuntime: () => void;
+  mode?: SettingsConfigMode;
+  renderOverview?: (actions: SettingsOverviewActions) => ReactNode;
 }) {
   const { message, modal } = AntdApp.useApp();
   const { token } = theme.useToken();
+  const isModelMode = mode === 'model';
   const [search, setSearch] = useState('');
   const [scope, setScope] = useState<SettingsScope>('basic');
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
@@ -106,6 +119,7 @@ export function SettingsConfigView({
   const pendingWebuiRestart = restartState.webuiPending;
   const restartLocked = restartAction !== null;
   const settingsRef = useRef<SettingsSnapshot | null>(null);
+  const ignoreOwnNotifyRef = useRef(false);
 
   const applyLoadedSettings = useCallback((next: SettingsSnapshot) => {
     const previous = settingsRef.current;
@@ -209,6 +223,10 @@ export function SettingsConfigView({
     canonicalPricing(pricingDraft) !== canonicalPricing(pricingOriginal);
   const pricingIssue =
     pricingDraft !== null && pricingDirty ? pricingPayload(pricingDraft).error : undefined;
+  const pricingSuggestions = useMemo(() => {
+    const currentModel = settings?.fields.find((field) => field.key === 'model')?.value.trim();
+    return Array.from(new Set([...(currentModel ? [currentModel] : []), ...models]));
+  }, [settings, models]);
 
   const configStateRef = useRef({ draft, clearSecrets, pricingDirty, restartAction });
   useEffect(() => {
@@ -218,6 +236,10 @@ export function SettingsConfigView({
   useEffect(
     () =>
       subscribeSettingsChanged(() => {
+        if (ignoreOwnNotifyRef.current) {
+          ignoreOwnNotifyRef.current = false;
+          return;
+        }
         if (isDisposed()) return;
         const current = configStateRef.current;
         if (current.restartAction !== null) return;
@@ -235,6 +257,7 @@ export function SettingsConfigView({
   const groups = useMemo(() => {
     const map = new Map<string, SettingsField[]>();
     for (const field of settings?.fields ?? []) {
+      if (isModelUsageField(field) !== isModelMode) continue;
       const list = map.get(field.group) ?? [];
       list.push(field);
       map.set(field.group, list);
@@ -242,7 +265,7 @@ export function SettingsConfigView({
     return (settings?.groups ?? [])
       .map((group) => ({ group, fields: map.get(group.id) ?? [] }))
       .filter((entry) => entry.fields.length > 0);
-  }, [settings]);
+  }, [settings, isModelMode]);
 
   const query = search.trim().toLowerCase();
   const visibleGroups = groups
@@ -254,6 +277,7 @@ export function SettingsConfigView({
             (text) => text.toLowerCase().includes(query),
           );
         }
+        if (isModelMode) return true;
         return scope === 'advanced' ? isAdvancedField(field) : !isAdvancedField(field);
       }),
     }))
@@ -292,7 +316,8 @@ export function SettingsConfigView({
 
   const pendingCount =
     Object.keys(draft).length + clearSecrets.length + (pricingDirty ? 1 : 0);
-  const hiddenPending = query ? 0 : pendingForScope(scope === 'basic' ? 'advanced' : 'basic');
+  const hiddenPending =
+    isModelMode || query ? 0 : pendingForScope(scope === 'basic' ? 'advanced' : 'basic');
   const hasSettings = settings !== null;
 
   useUnsavedChangesGuard(pendingCount > 0);
@@ -468,6 +493,8 @@ export function SettingsConfigView({
       setClearSecrets([]);
       const nextPricing = findPricingField(next);
       setPricingDraft(nextPricing ? pricingEntriesForSettings(next) : null);
+      ignoreOwnNotifyRef.current = true;
+      notifySettingsChanged();
       const webuiPending = nextPendingWebuiRestart(
         getRestartState().webuiPending,
         next.restartRequired,
@@ -632,6 +659,8 @@ export function SettingsConfigView({
           settingsRef.current = next;
           setSettings(next);
           if (!next.restartRequired) setWebuiPending(false);
+          ignoreOwnNotifyRef.current = true;
+          notifySettingsChanged();
           message.success('已清空无用配置项');
         } catch (error) {
           message.error(prefixedError('清空失败', error));
@@ -649,6 +678,53 @@ export function SettingsConfigView({
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  const handleOpenPricing = () => {
+    scrollToGroup('pricing');
+  };
+
+  const handleEditPricingModel = (model: string) => {
+    if (restartAction !== null || !pricingField) return;
+    const target = model.trim();
+    if (!target) return;
+    clearFieldFeedback();
+    setPricingDraft((prev) => {
+      const entries = prev ?? [];
+      if (entries.some((entry) => entry.model.trim() === target)) return entries;
+      return [
+        ...entries,
+        {
+          model: target,
+          inputPerMillion: '0',
+          outputPerMillion: '0',
+          cachedInputPerMillion: '0',
+        },
+      ];
+    });
+    scrollToGroup('pricing');
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const cards = Array.from(
+          document.querySelectorAll<HTMLElement>('#settings-group-pricing .pricing-card'),
+        );
+        const card =
+          cards.find(
+            (item) =>
+              (item.querySelector<HTMLInputElement>('input[aria-label="模型名"]')?.value ?? '') ===
+              target,
+          ) ?? cards[cards.length - 1];
+        card?.querySelector<HTMLInputElement>('.pricing-input input')?.focus({
+          preventScroll: true,
+        });
+      });
+    });
+  };
+
+  const overview = renderOverview?.({
+    onOpenPricing: handleOpenPricing,
+    onEditPricingModel: handleEditPricingModel,
+    pricingDisabled: restartLocked || !pricingField || pricingDraft === null,
+  });
+
   return (
     <MotionFlex
       vertical
@@ -662,10 +738,12 @@ export function SettingsConfigView({
       <div className="settings-view-header">
         <div>
           <Typography.Title level={2} className="settings-view-title">
-            通用设置
+            {isModelMode ? '模型与用量' : '通用设置'}
           </Typography.Title>
           <Typography.Text type="secondary">
-            编辑 config.json 中的全局配置；环境变量优先于配置文件，保存后需重启 daemon。
+            {isModelMode
+              ? '配置默认模型、上下文参数与模型计费，并查看全局用量统计；保存后需重启 daemon 生效。'
+              : '编辑 config.json 中的全局配置；环境变量优先于配置文件，保存后需重启 daemon。'}
           </Typography.Text>
         </div>
       </div>
@@ -724,7 +802,7 @@ export function SettingsConfigView({
         <Alert
           type="warning"
           showIcon
-          title="技能管理已更新自动加载配置"
+          title="设置已在其他页面更新"
           description="当前页面的数据已过期；重新加载会放弃本页尚未保存的修改。"
           action={
             <Button
@@ -771,6 +849,8 @@ export function SettingsConfigView({
         />
       )}
 
+      {overview}
+
       {!settings && settingsError ? (
         <UiEmptyState
           tone="danger"
@@ -814,8 +894,10 @@ export function SettingsConfigView({
               <Input
                 allowClear
                 prefix={<SearchOutlined aria-hidden="true" />}
-                aria-label="搜索设置项"
-                placeholder="搜索设置项：名称、键名或说明"
+                aria-label={isModelMode ? '搜索模型设置' : '搜索设置项'}
+                placeholder={
+                  isModelMode ? '搜索模型参数、模型名或计费项' : '搜索设置项：名称、键名或说明'
+                }
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
                 style={{ flex: '1 1 240px', maxWidth: 420 }}
@@ -851,29 +933,31 @@ export function SettingsConfigView({
                 </Button>
               </Space>
             </Flex>
-            <Flex align="center" justify="space-between" gap={10} wrap="wrap" className="settings-scope-row">
-              <Segmented
-                aria-label="设置范围"
-                value={scope}
-                onChange={(value) => handleScopeChange(value as SettingsScope)}
-                options={[
-                  { value: 'basic', label: `基础 ${basicCount}` },
-                  { value: 'advanced', label: `高级 ${advancedCount}` },
-                ]}
-              />
-              <span className="settings-scope-hint">
-                {query
-                  ? '搜索覆盖基础与高级设置'
-                  : scope === 'basic'
-                    ? '默认只显示日常设置；压缩、缓存、计费、嵌入等调优项收在「高级」。'
-                    : '高级调优：压缩、缓存、计费、嵌入与重试策略等，修改前请确认理解后果。'}
-              </span>
-              {hiddenPending > 0 && (
-                <span className="settings-hidden-pending">
-                  {scope === 'basic' ? '高级' : '基础'}设置还有 {hiddenPending} 项待保存
+            {!isModelMode && (
+              <Flex align="center" justify="space-between" gap={10} wrap="wrap" className="settings-scope-row">
+                <Segmented
+                  aria-label="设置范围"
+                  value={scope}
+                  onChange={(value) => handleScopeChange(value as SettingsScope)}
+                  options={[
+                    { value: 'basic', label: `基础 ${basicCount}` },
+                    { value: 'advanced', label: `高级 ${advancedCount}` },
+                  ]}
+                />
+                <span className="settings-scope-hint">
+                  {query
+                    ? '搜索覆盖基础与高级设置'
+                    : scope === 'basic'
+                      ? '默认只显示日常设置；压缩、缓存、嵌入与重试策略等调优项收在「高级」。'
+                      : '高级调优：压缩、缓存、嵌入与重试策略等，修改前请确认理解后果。'}
                 </span>
-              )}
-            </Flex>
+                {hiddenPending > 0 && (
+                  <span className="settings-hidden-pending">
+                    {scope === 'basic' ? '高级' : '基础'}设置还有 {hiddenPending} 项待保存
+                  </span>
+                )}
+              </Flex>
+            )}
             {saveError && (
               <Alert
                 type={saveError.kind === 'validation' ? 'warning' : 'error'}
@@ -1121,6 +1205,7 @@ export function SettingsConfigView({
                                 >
                                   <PricingEditor
                                     entries={pricingDraft}
+                                    suggestions={pricingSuggestions}
                                     disabled={restartLocked}
                                     invalid={
                                       Boolean(pricingInvalid) ||

@@ -30,19 +30,24 @@ struct GroupSpec {
 
 const GROUPS: &[GroupSpec] = &[
     GroupSpec {
+        id: "general",
+        title: "工作区与预设",
+        description: "默认人格预设与工作区目录。",
+    },
+    GroupSpec {
         id: "model",
-        title: "模型与连接",
-        description: "API 凭据、默认模型、思考强度、人格预设与工作区。",
+        title: "模型配置",
+        description: "API 凭据、默认模型、思考强度、上下文参数与辅助模型。",
     },
     GroupSpec {
         id: "context",
-        title: "上下文与缓存",
-        description: "上下文窗口、单回合限制、排队上限与内存缓存预算。",
+        title: "回合与缓存",
+        description: "单回合限制、回合/工具超时、排队上限与内存缓存预算。",
     },
     GroupSpec {
         id: "compression",
         title: "压缩与重试",
-        description: "上下文自动压缩阈值、摘要模型与空响应/截断重试。",
+        description: "上下文自动压缩阈值、保留消息数与空响应/截断重试。",
     },
     GroupSpec {
         id: "vision",
@@ -174,14 +179,14 @@ const FIELDS: &[FieldSpec] = &[
     field!(
         Text,
         "preset",
-        "model",
+        "general",
         "人格预设",
         "~/.pish/presets/<name>.json；留空则不注入人格预设。"
     ),
     field!(
         Text,
         "workspace",
-        "model",
+        "general",
         "工作区目录",
         "相对路径按 PISH_HOME 解析；保存时会写入解析后的绝对路径。",
         env_vars = &["PISH_WORKSPACE"]
@@ -198,7 +203,7 @@ const FIELDS: &[FieldSpec] = &[
     field!(
         Int,
         "turn_inactivity_timeout_seconds",
-        "model",
+        "context",
         "回合空闲超时（秒）",
         "超过该时间没有服务商活动则取消回合；0 表示关闭。",
         min = Some(0.0),
@@ -207,7 +212,7 @@ const FIELDS: &[FieldSpec] = &[
     field!(
         Int,
         "clarify_timeout_seconds",
-        "model",
+        "context",
         "Clarify 超时（秒）",
         "clarify 工具等待用户回答的时限；有效范围 30-1800 秒。",
         min = Some(30.0),
@@ -218,7 +223,7 @@ const FIELDS: &[FieldSpec] = &[
     field!(
         Int,
         "context_window",
-        "context",
+        "model",
         "上下文窗口（tokens）",
         "用于计算压缩阈值；必须大于 0。",
         min = Some(1.0),
@@ -227,7 +232,7 @@ const FIELDS: &[FieldSpec] = &[
     field!(
         Int,
         "max_output_tokens",
-        "context",
+        "model",
         "最大输出 tokens",
         "计算压缩阈值时为输出预留的 token 数；留空表示不预留。",
         nullable = true,
@@ -300,7 +305,7 @@ const FIELDS: &[FieldSpec] = &[
     field!(
         Text,
         "compression_model",
-        "compression",
+        "model",
         "摘要模型",
         "用于生成上下文的摘要；留空复用会话模型。",
         nullable = true,
