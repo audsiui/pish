@@ -1,8 +1,24 @@
-import { useRef, type ReactNode } from 'react';
-import { Alert, Button, Card, Descriptions, Flex, Space, Tag, Typography } from 'antd';
-import { ReloadOutlined } from '@ant-design/icons';
+import { useRef, useState, type ReactNode } from 'react';
+import {
+  Alert,
+  Button,
+  Card,
+  Flex,
+  Space,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+  type TableColumnsType,
+} from 'antd';
+import {
+  DownOutlined,
+  ReloadOutlined,
+  UpOutlined,
+  WarningOutlined,
+} from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
-import { formatCost, formatTokens } from './format';
+import { formatCompactTokens, formatCost, formatTokens } from './format';
 import { usePolling } from './usePolling';
 import { useResource } from './hooks/useResource';
 import { UiCardsSkeleton } from './UiPrimitives';
@@ -19,6 +35,18 @@ const SOURCE_KIND_LABELS: Record<string, string> = {
   ephemeral: '临时会话',
 };
 
+const TOKEN_COLUMNS: Array<{
+  key: keyof UsageBreakdownInfo['usage'];
+  title: string;
+  width: number;
+}> = [
+  { key: 'promptTokens', title: '输入', width: 88 },
+  { key: 'completionTokens', title: '输出', width: 88 },
+  { key: 'totalTokens', title: '合计', width: 88 },
+  { key: 'cachedTokens', title: '缓存', width: 88 },
+  { key: 'reasoningTokens', title: '思考', width: 88 },
+];
+
 function sourceKindLabel(name: string): string {
   return SOURCE_KIND_LABELS[name] ?? (name || '未知来源');
 }
@@ -27,52 +55,131 @@ function modelLabel(name: string): string {
   return name || '未知模型';
 }
 
-function UsageBreakdownList({
-  rows,
-  labelFor,
-  actionFor,
-}: {
-  rows: UsageBreakdownInfo[];
-  labelFor: (name: string) => string;
-  actionFor?: (name: string) => ReactNode;
-}) {
-  if (rows.length === 0) {
-    return (
-      <Typography.Text type="secondary" className="ui-text-meta">
-        暂无用量记录
-      </Typography.Text>
-    );
-  }
+function TokenValue({ label, value }: { label: string; value: number }) {
+  const full = formatTokens(value);
+  const compact = formatCompactTokens(value);
   return (
-    <Flex vertical gap={6}>
-      {rows.map((row) => (
-        <Flex
-          key={row.name}
-          justify="space-between"
-          align="baseline"
-          gap={12}
-          wrap
-          className="runtime-usage-row"
-          style={{ padding: '6px 10px' }}
-        >
-          <Typography.Text strong style={{ fontSize: 13 }}>
-            {labelFor(row.name)}
-          </Typography.Text>
-          <Flex align="center" gap={8} wrap>
-            <Typography.Text className="ui-text-meta">
-              {formatTokens(row.usage.promptTokens)} 输入 · {formatTokens(row.usage.completionTokens)} 输出 ·{' '}
-              {formatTokens(row.usage.totalTokens)} 合计 · {formatTokens(row.usage.cachedTokens)} 缓存 ·{' '}
-              {formatTokens(row.usage.reasoningTokens)} 思考 · {formatCost(row.usage.estimatedCostUsd)}
-            </Typography.Text>
-            {actionFor?.(row.name)}
-          </Flex>
-        </Flex>
-      ))}
-    </Flex>
+    <Tooltip title={`${full} tokens`}>
+      <span className="usage-num" tabIndex={0} aria-label={`${label} tokens：${full}`}>
+        {compact}
+      </span>
+    </Tooltip>
   );
 }
 
-function UsagePricingAlert({
+function CostValue({ value }: { value: number }) {
+  const text = formatCost(value);
+  return (
+    <Tooltip title={`估算费用 ${text}`}>
+      <span className="usage-num usage-cost-cell" tabIndex={0} aria-label={`估算费用：${text}`}>
+        {text}
+      </span>
+    </Tooltip>
+  );
+}
+
+function UsageBreakdownTable({
+  title,
+  titleId,
+  nameTitle,
+  rows,
+  labelFor,
+  actionFor,
+  note,
+}: {
+  title: string;
+  titleId: string;
+  nameTitle: string;
+  rows: UsageBreakdownInfo[];
+  labelFor: (name: string) => string;
+  actionFor?: (name: string) => ReactNode;
+  note: string;
+}) {
+  const columns: TableColumnsType<UsageBreakdownInfo> = [
+    {
+      title: nameTitle,
+      dataIndex: 'name',
+      key: 'name',
+      width: actionFor ? 200 : 188,
+      ellipsis: { showTitle: false },
+      render: (name: string) => {
+        const label = labelFor(name);
+        return (
+          <Tooltip title={label} placement="topLeft">
+            <span className="usage-name-cell">{label}</span>
+          </Tooltip>
+        );
+      },
+    },
+    ...TOKEN_COLUMNS.map((column) => ({
+      title: column.title,
+      key: column.key,
+      width: column.width,
+      align: 'right' as const,
+      render: (_: unknown, row: UsageBreakdownInfo) => (
+        <TokenValue label={column.title} value={row.usage[column.key]} />
+      ),
+    })),
+    {
+      title: '费用',
+      key: 'cost',
+      width: 112,
+      align: 'right' as const,
+      render: (_: unknown, row: UsageBreakdownInfo) => (
+        <CostValue value={row.usage.estimatedCostUsd} />
+      ),
+    },
+    ...(actionFor
+      ? [
+          {
+            title: '操作',
+            key: 'action',
+            width: 92,
+            align: 'right' as const,
+            render: (_: unknown, row: UsageBreakdownInfo) => actionFor(row.name),
+          },
+        ]
+      : []),
+  ];
+  const scrollX =
+    188 +
+    TOKEN_COLUMNS.reduce((total, column) => total + column.width, 0) +
+    112 +
+    (actionFor ? 104 : 0);
+
+  return (
+    <section className="usage-breakdown" aria-labelledby={titleId}>
+      <Typography.Text id={titleId} strong className="usage-breakdown-title">
+        {title}
+      </Typography.Text>
+      <div className="usage-table-shell">
+        <Table<UsageBreakdownInfo>
+          className="usage-breakdown-table"
+          columns={columns}
+          dataSource={rows}
+          rowKey="name"
+          size="small"
+          pagination={false}
+          tableLayout="fixed"
+          scroll={{ x: scrollX }}
+          rowClassName="runtime-usage-row"
+          locale={{
+            emptyText: (
+              <Typography.Text type="secondary" className="ui-text-meta">
+                暂无用量记录
+              </Typography.Text>
+            ),
+          }}
+        />
+      </div>
+      <Typography.Text type="secondary" className="ui-text-meta usage-breakdown-note">
+        {note}
+      </Typography.Text>
+    </section>
+  );
+}
+
+function UsagePricingNotice({
   summary,
   model,
   onOpenPricing,
@@ -83,70 +190,111 @@ function UsagePricingAlert({
   onOpenPricing?: () => void;
   pricingDisabled?: boolean;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const historicalUnpriced = summary.unpricedModels;
   const currentlyUnpriced = summary.currentlyUnpricedModels;
   const defaultModelMissing =
     summary.pricingConfigured &&
     !summary.currentModelPriced &&
+    Boolean(model) &&
     !currentlyUnpriced.includes(model);
+  const hasCurrentGap =
+    summary.pricingConfigured && (currentlyUnpriced.length > 0 || defaultModelMissing);
   const needsWarning =
-    !summary.pricingConfigured ||
-    historicalUnpriced.length > 0 ||
-    currentlyUnpriced.length > 0 ||
-    defaultModelMissing;
+    !summary.pricingConfigured || historicalUnpriced.length > 0 || hasCurrentGap;
   if (!needsWarning) return null;
 
+  const detailGroups = [
+    {
+      key: 'current',
+      label: '当前缺价',
+      models: summary.pricingConfigured ? currentlyUnpriced : [],
+    },
+    {
+      key: 'default',
+      label: '默认模型缺价',
+      models: defaultModelMissing ? [model] : [],
+    },
+    {
+      key: 'history',
+      label: '历史缺价',
+      models: historicalUnpriced,
+    },
+  ].filter((group) => group.models.length > 0);
+
+  const summaryParts: string[] = [];
+  if (!summary.pricingConfigured) {
+    summaryParts.push(
+      '尚未配置任何模型价格，之后新产生的用量按 $0 计；估算费用为历史已记录值，在下方“模型计费”填写单价只影响之后的新用量',
+    );
+  } else {
+    if (currentlyUnpriced.length > 0) {
+      summaryParts.push(
+        `${currentlyUnpriced.length} 个模型当前缺价，之后新产生的用量按 $0 计`,
+      );
+    }
+    if (defaultModelMissing) {
+      summaryParts.push(`默认模型 ${model} 未配置价格，之后新产生的用量按 $0 计`);
+    }
+  }
+  if (historicalUnpriced.length > 0) {
+    summaryParts.push(
+      `${historicalUnpriced.length} 个模型的部分历史用量缺价，已按 $0 记录（实际花费更高）`,
+    );
+  }
   const title = !summary.pricingConfigured
-    ? '未配置模型价格，之后新产生的用量按 $0 计'
-    : historicalUnpriced.length > 0
-      ? '部分历史用量缺价格，已按 $0 记录'
-      : '部分模型缺少价格，之后新产生的用量按 $0 计';
+    ? '未配置模型价格'
+    : hasCurrentGap
+      ? '部分模型缺少价格'
+      : '部分历史用量缺价';
 
   return (
-    <Alert
-      type="warning"
-      showIcon
-      title={title}
-      description={
-        <Flex vertical gap={6}>
-          {!summary.pricingConfigured && (
-            <span>
-              当前未配置任何模型价格，之后新产生的用量按 $0 计；下方估算费用为历史已记录值（按记账时价格计算）。在下方“模型计费”中填写单价只对之后新产生的用量生效。
-            </span>
-          )}
-          {historicalUnpriced.length > 0 && (
-            <Space size={4} wrap>
-              <span>以下模型的部分历史用量在记账时未配置价格，已按 $0 记录（实际花费更高）：</span>
-              {historicalUnpriced.map((name) => (
-                <Tag key={name} style={{ margin: 0 }}>
-                  {name}
-                </Tag>
-              ))}
-            </Space>
-          )}
-          {summary.pricingConfigured && currentlyUnpriced.length > 0 && (
-            <Space size={4} wrap>
-              <span>以下模型当前未配置价格，之后新产生的用量按 $0 计：</span>
-              {currentlyUnpriced.map((name) => (
-                <Tag key={name} style={{ margin: 0 }}>
-                  {name}
-                </Tag>
-              ))}
-            </Space>
-          )}
-          {defaultModelMissing && (
-            <span>当前默认模型 {model} 未配置价格，之后新产生的用量按 $0 计。</span>
-          )}
-        </Flex>
-      }
-      action={
-        onOpenPricing ? (
+    <div className="usage-pricing-notice" role="note" aria-label={title}>
+      <WarningOutlined className="usage-pricing-notice-icon" aria-hidden="true" />
+      <div className="usage-pricing-notice-main">
+        <div className="usage-pricing-notice-head">
+          <Typography.Text strong>{title}</Typography.Text>
+          <Typography.Text type="secondary" className="ui-text-meta">
+            {summaryParts.join('；')}。
+          </Typography.Text>
+        </div>
+        {expanded && detailGroups.length > 0 && (
+          <div id="usage-pricing-notice-details" className="usage-pricing-notice-details">
+            {detailGroups.map((group) => (
+              <div key={group.key} className="usage-pricing-notice-group">
+                <span className="usage-pricing-notice-group-label">{group.label}</span>
+                <div className="usage-pricing-notice-tags">
+                  {group.models.map((name) => (
+                    <Tag key={name} className="usage-pricing-tag">
+                      {group.key === 'history' ? name : modelLabel(name)}
+                    </Tag>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="usage-pricing-notice-actions">
+        {detailGroups.length > 0 && (
+          <Button
+            size="small"
+            type="text"
+            icon={expanded ? <UpOutlined /> : <DownOutlined />}
+            aria-expanded={expanded}
+            aria-controls={expanded ? 'usage-pricing-notice-details' : undefined}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            {expanded ? '收起明细' : '查看缺价模型'}
+          </Button>
+        )}
+        {onOpenPricing && (
           <Button size="small" disabled={pricingDisabled} onClick={onOpenPricing}>
             维护价格
           </Button>
-        ) : undefined
-      }
-    />
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -211,17 +359,22 @@ export function UsageStatsCard({
 
   const summary = status.usageSummary ?? null;
   const unpricedNow = new Set(summary?.currentlyUnpricedModels ?? []);
-  if (!summary?.currentModelPriced && status.model) unpricedNow.add(status.model);
-  const hasHistoricalUnpriced = (summary?.unpricedModels.length ?? 0) > 0;
-  const hasCurrentPricingGap =
-    summary !== null &&
-    (!summary.pricingConfigured ||
-      summary.currentlyUnpricedModels.length > 0 ||
-      !summary.currentModelPriced);
+  if (summary && !summary.currentModelPriced && status.model) unpricedNow.add(status.model);
+
+  const tokenItems: Array<{ key: string; label: string; value: number }> = summary
+    ? [
+        { key: 'total', label: '合计 tokens', value: summary.totals.totalTokens },
+        { key: 'prompt', label: '输入 tokens', value: summary.totals.promptTokens },
+        { key: 'completion', label: '输出 tokens', value: summary.totals.completionTokens },
+        { key: 'cached', label: '缓存命中 tokens', value: summary.totals.cachedTokens },
+        { key: 'reasoning', label: '思考 tokens', value: summary.totals.reasoningTokens },
+      ]
+    : [];
 
   return (
     <Card
       size="small"
+      className="usage-stats-card"
       title={cardTitle}
       extra={
         <Space size={8} wrap>
@@ -260,74 +413,57 @@ export function UsageStatsCard({
         )}
         {summary ? (
           <>
-            <UsagePricingAlert
+            <div className="usage-kpi-grid">
+              <div className="usage-kpi usage-kpi-cost">
+                <span className="usage-kpi-label">估算费用</span>
+                <Tooltip title={`估算费用 ${formatCost(summary.totals.estimatedCostUsd)}`}>
+                  <span
+                    className="usage-kpi-value usage-kpi-cost-value usage-num"
+                    tabIndex={0}
+                    aria-label={`估算费用：${formatCost(summary.totals.estimatedCostUsd)}`}
+                  >
+                    {formatCost(summary.totals.estimatedCostUsd)}
+                  </span>
+                </Tooltip>
+                <span className="usage-kpi-hint">按记账时价格固化</span>
+              </div>
+              {tokenItems.map((item) => {
+                const full = formatTokens(item.value);
+                return (
+                  <div key={item.key} className="usage-kpi">
+                    <span className="usage-kpi-label">{item.label}</span>
+                    <Tooltip title={`${full} tokens`}>
+                      <span
+                        className="usage-kpi-value usage-num"
+                        tabIndex={0}
+                        aria-label={`${item.label}：${full}`}
+                      >
+                        {formatCompactTokens(item.value)}
+                      </span>
+                    </Tooltip>
+                  </div>
+                );
+              })}
+            </div>
+            <UsagePricingNotice
               summary={summary}
               model={status.model}
               onOpenPricing={onOpenPricing}
               pricingDisabled={pricingDisabled}
             />
-            <Descriptions
-              size="small"
-              column={{ xs: 1, sm: 2, md: 3 }}
-              colon={false}
-              items={[
-                {
-                  key: 'prompt',
-                  label: '输入 tokens',
-                  children: formatTokens(summary.totals.promptTokens),
-                },
-                {
-                  key: 'completion',
-                  label: '输出 tokens',
-                  children: formatTokens(summary.totals.completionTokens),
-                },
-                {
-                  key: 'total',
-                  label: '合计 tokens',
-                  children: formatTokens(summary.totals.totalTokens),
-                },
-                {
-                  key: 'cached',
-                  label: '缓存命中 tokens',
-                  children: formatTokens(summary.totals.cachedTokens),
-                },
-                {
-                  key: 'reasoning',
-                  label: '思考 tokens',
-                  children: formatTokens(summary.totals.reasoningTokens),
-                },
-                {
-                  key: 'cost',
-                  label: '估算费用',
-                  children: (
-                    <Space size={6} wrap>
-                      <span>{formatCost(summary.totals.estimatedCostUsd)}</span>
-                      {hasHistoricalUnpriced && (
-                        <Tag color="warning" style={{ margin: 0 }}>
-                          含历史缺价用量（已按 $0 记录）
-                        </Tag>
-                      )}
-                      {hasCurrentPricingGap && (
-                        <Tag color="warning" style={{ margin: 0 }}>
-                          当前缺价，之后新用量按 $0 计
-                        </Tag>
-                      )}
-                    </Space>
-                  ),
-                },
-              ]}
-            />
-            <Flex vertical gap={8}>
-              <Typography.Text strong>按来源</Typography.Text>
-              <UsageBreakdownList rows={summary.bySource} labelFor={sourceKindLabel} />
-              <Typography.Text type="secondary" className="ui-text-meta">
-                按会话类型拆分。后台自审、压缩摘要等调用会直接累加到所属会话，无法单独拆分；
-                子代理使用独立会话，因此单独列出。用量持续累计，删除会话或清理计划任务会话不会减少。
-              </Typography.Text>
-            </Flex>
-            <Flex vertical gap={8}>
-              <Typography.Text strong>按模型</Typography.Text>
-              <UsageBreakdownList
+            <div className="usage-breakdowns">
+              <UsageBreakdownTable
+                title="按来源"
+                titleId="usage-by-source-title"
+                nameTitle="来源"
+                rows={summary.bySource}
+                labelFor={sourceKindLabel}
+                note="按会话类型拆分。后台自审、压缩摘要等调用会直接累加到所属会话，无法单独拆分；子代理使用独立会话，因此单独列出。用量持续累计，删除会话或清理计划任务会话不会减少。"
+              />
+              <UsageBreakdownTable
+                title="按模型"
+                titleId="usage-by-model-title"
+                nameTitle="模型"
                 rows={summary.byModel}
                 labelFor={modelLabel}
                 actionFor={
@@ -337,6 +473,7 @@ export function UsageStatsCard({
                           <Button
                             type="link"
                             size="small"
+                            className="usage-price-action-btn"
                             style={{ padding: 0 }}
                             disabled={pricingDisabled}
                             onClick={() => onEditPricingModel(name)}
@@ -346,11 +483,9 @@ export function UsageStatsCard({
                         ) : null
                     : undefined
                 }
+                note="按记账时的模型归因，中途切换会话模型不会改动历史用量。未配置价格的模型可点击“设置价格”快速维护。"
               />
-              <Typography.Text type="secondary" className="ui-text-meta">
-                按记账时的模型归因，中途切换会话模型不会改动历史用量。未配置价格的模型可点击“设置价格”快速维护。
-              </Typography.Text>
-            </Flex>
+            </div>
           </>
         ) : (
           <Typography.Text type="secondary" className="ui-text-meta">

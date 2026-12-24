@@ -197,6 +197,17 @@ describe('Settings model / usage separation', () => {
     expect(screen.getByText('上下文窗口（tokens）')).toBeTruthy();
     expect(screen.getAllByText('模型计费').length).toBeGreaterThan(0);
 
+    expect(screen.getByText('估算费用')).toBeTruthy();
+    expect(screen.getAllByText('$0.0100').length).toBeGreaterThan(0);
+    expect(screen.getByText(/1 个模型当前缺价/)).toBeTruthy();
+    expect(document.querySelectorAll('.usage-breakdown-table').length).toBe(2);
+    expect(document.querySelectorAll('.usage-breakdown-table thead th').length).toBeGreaterThan(8);
+
+    const noticeToggle = screen.getByRole('button', { name: /查看缺价模型/ });
+    fireEvent.click(noticeToggle);
+    expect(noticeToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(document.querySelector('.usage-pricing-notice-details')?.textContent).toContain('gpt-z');
+
     const modelRows = await waitFor(() => {
       const rows = Array.from(document.querySelectorAll('.runtime-usage-row'));
       if (!rows.some((item) => item.textContent?.includes('gpt-z'))) {
@@ -227,5 +238,54 @@ describe('Settings model / usage separation', () => {
         },
       },
     });
+  });
+
+  it('keeps env metadata, reset-to-default and secret clearing usable in the grid layout', async () => {
+    const layoutSettings: SettingsSnapshot = {
+      ...SETTINGS,
+      groups: [
+        { id: 'general', title: '工作区与预设', description: '默认人格预设与工作区目录。' },
+        { id: 'telegram', title: 'Telegram', description: 'Telegram 通道设置。' },
+      ],
+      fields: [
+        field('preset', 'general', '人格预设', 'text', 'custom', {
+          defaultValue: 'default',
+          envVars: ['PISH_PRESET'],
+          envOverridden: true,
+        }),
+        field('telegram.bot_token', 'telegram', 'Bot Token', 'secret', '', {
+          configured: true,
+        }),
+      ],
+    };
+    const backend = makeBackend({ getSettings: vi.fn(async () => layoutSettings) });
+    render(
+      <AntdApp>
+        <SettingsConfigView backend={backend} onOpenRuntime={vi.fn()} />
+      </AntdApp>,
+    );
+
+    await screen.findByText('人格预设');
+    expect(screen.getByText('被环境变量覆盖')).toBeTruthy();
+    expect(screen.getByText('环境变量：PISH_PRESET')).toBeTruthy();
+    expect(screen.getByText('默认：default')).toBeTruthy();
+    expect(document.querySelectorAll('.settings-field-head').length).toBe(2);
+    expect(document.querySelectorAll('.settings-field-control').length).toBe(2);
+
+    const presetInput = document.getElementById('settings-field-preset') as HTMLInputElement;
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认' }));
+    expect(presetInput.value).toBe('default');
+    expect(screen.getByText(/1 项待保存/)).toBeTruthy();
+
+    const secretInput = document.getElementById(
+      'settings-field-telegram-bot_token',
+    ) as HTMLInputElement;
+    expect(secretInput.placeholder).toBe('已设置（留空保持不变）');
+    fireEvent.click(screen.getByRole('button', { name: '清除' }));
+    expect(secretInput.placeholder).toBe('保存后将清空');
+    expect(screen.getByText(/2 项待保存/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '取消清空' }));
+    expect(secretInput.placeholder).toBe('已设置（留空保持不变）');
+    expect(screen.getByText(/1 项待保存/)).toBeTruthy();
   });
 });

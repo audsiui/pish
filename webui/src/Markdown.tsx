@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useState } from 'react';
-import { App as AntdApp, Button } from 'antd';
+import { App as AntdApp, Button, Image } from 'antd';
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
 import type { ComponentProps, StreamingOption } from '@ant-design/x-markdown';
 
@@ -105,14 +105,16 @@ function MarkdownImage(props: ComponentProps) {
   const alt = readString(props, 'alt');
   if (!/^(https?:\/\/|\/api\/)/i.test(src)) return <span>{alt}</span>;
   return (
-    <img
+    <Image
       className="md-image"
+      rootClassName="md-image-root"
       src={src}
       alt={alt}
       loading="lazy"
       referrerPolicy="no-referrer"
       decoding="async"
       fetchPriority="low"
+      preview={{ cover: false }}
     />
   );
 }

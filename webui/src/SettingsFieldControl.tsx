@@ -72,7 +72,7 @@ function ModelControl({
         ? '留空则沿用默认模型'
         : '从提供商 /models 选择模型';
   return (
-    <Flex vertical gap={6} style={{ width: '100%', maxWidth: 420 }}>
+    <Flex vertical gap={6} className="settings-control-stack settings-model-control">
       <Flex align="center" gap={8}>
         <Select
           id={controlId}
@@ -157,7 +157,7 @@ export function SettingsFieldControl({
   const describedBy = `${controlId}-desc`;
   if (field.kind === 'bool') {
     return (
-      <Flex align="center" gap={8}>
+      <Flex align="center" gap={8} className="settings-control-bool">
         <Switch
           id={controlId}
           checked={current === 'true'}
@@ -176,12 +176,13 @@ export function SettingsFieldControl({
     return (
       <Select
         id={controlId}
+        className="settings-control-select"
         value={current}
         aria-label={field.label}
         aria-describedby={describedBy}
         aria-invalid={invalid || undefined}
         disabled={restartLocked}
-        style={{ width: '100%', maxWidth: 280 }}
+        style={{ width: '100%' }}
         options={(field.options ?? []).map((option) => ({
           value: option,
           label: settingsOptionLabel(option),
@@ -193,7 +194,7 @@ export function SettingsFieldControl({
   if (field.kind === 'secret') {
     const value = current;
     return (
-      <Flex vertical gap={6} style={{ width: '100%', maxWidth: 280 }}>
+      <Flex vertical gap={6} className="settings-control-stack settings-secret-control">
         <Input.Password
           id={controlId}
           value={pendingClear ? '' : value}
@@ -213,7 +214,7 @@ export function SettingsFieldControl({
         />
         {(field.configured && !pendingClear && !value && field.key !== 'api_key') ||
         pendingClear ? (
-          <Space size={6} wrap>
+          <Space size={8} wrap className="settings-inline-actions">
             {field.configured && !pendingClear && !value && field.key !== 'api_key' && (
               <Button
                 type="link"
@@ -254,7 +255,7 @@ export function SettingsFieldControl({
       : undefined;
   const issueId = `${controlId}-issue`;
   return (
-    <Flex vertical gap={4} align="flex-end">
+    <Flex vertical gap={4} className="settings-control-stack">
       <Input
         id={controlId}
         value={current}
@@ -269,7 +270,7 @@ export function SettingsFieldControl({
         inputMode={field.kind === 'int' || field.kind === 'float' ? 'decimal' : undefined}
         placeholder={field.kind === 'list' ? '用逗号分隔' : undefined}
         status={issue ? 'error' : undefined}
-        style={{ width: '100%', maxWidth: 320 }}
+        style={{ width: '100%' }}
         onChange={(event) => onChange(field, event.target.value)}
       />
       {issue && dirty && (

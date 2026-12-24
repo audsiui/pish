@@ -11,7 +11,7 @@ import {
   FileWordOutlined,
   VideoCameraOutlined,
 } from '@ant-design/icons';
-import { Avatar, Card, Flex, Typography, theme } from 'antd';
+import { Avatar, Card, Flex, Image, Typography, theme } from 'antd';
 import { ErrorBoundary } from './ErrorBoundary';
 import { formatBytes } from './format';
 import type { AttachmentInfo, AttachmentPreviewKind } from './types';
@@ -57,6 +57,9 @@ function AttachmentGridContent({
   const { token } = theme.useToken();
   const [preview, setPreview] = useState<AttachmentInfo | null>(null);
   if (!attachments || attachments.length === 0) return null;
+  const imageGallery = attachments.filter(
+    (attachment) => previewKindOf(attachment) === 'image' && Boolean(attachment.url),
+  );
   return (
     <>
       <Flex
@@ -82,12 +85,14 @@ function AttachmentGridContent({
                     aria-label={`预览图片：${attachment.name}`}
                     onClick={() => setPreview(attachment)}
                   >
-                    <img
+                    <Image
                       className="attachment-image"
+                      rootClassName="attachment-image-thumb"
                       src={attachment.url}
                       alt={attachment.name}
                       width={compact ? 98 : 150}
                       height={compact ? 98 : 150}
+                      preview={false}
                       loading="lazy"
                       decoding="async"
                       fetchPriority="low"
@@ -245,7 +250,12 @@ function AttachmentGridContent({
       </Flex>
       {preview && (
         <Suspense fallback={null}>
-          <AttachmentPreviewModal attachment={preview} onClose={() => setPreview(null)} />
+          <AttachmentPreviewModal
+            attachment={preview}
+            gallery={imageGallery}
+            onGalleryChange={(next) => setPreview(next)}
+            onClose={() => setPreview(null)}
+          />
         </Suspense>
       )}
     </>

@@ -12,7 +12,6 @@ import {
   Tag,
   Tooltip,
   Typography,
-  theme,
 } from 'antd';
 import {
   CloseCircleOutlined,
@@ -93,7 +92,6 @@ export function SettingsConfigView({
   renderOverview?: (actions: SettingsOverviewActions) => ReactNode;
 }) {
   const { message, modal } = AntdApp.useApp();
-  const { token } = theme.useToken();
   const isModelMode = mode === 'model';
   const [search, setSearch] = useState('');
   const [scope, setScope] = useState<SettingsScope>('basic');
@@ -1036,8 +1034,8 @@ export function SettingsConfigView({
                       }
                       extra={<Tag style={{ margin: 0 }}>{fields.length} 项</Tag>}
                     >
-                      <Flex vertical>
-                        {fields.map((field, index) => {
+                      <div className="settings-fields">
+                        {fields.map((field) => {
                           const pending = isPending(field);
                           const controlId = settingsFieldId(field.key);
                           const currentValue = field.secret
@@ -1054,31 +1052,24 @@ export function SettingsConfigView({
                             field.kind !== 'secret' &&
                             field.kind !== 'pricing' &&
                             currentValue !== field.defaultValue;
+                          const isPricing = field.kind === 'pricing';
+                          const hasMeta =
+                            (field.envVars?.length ?? 0) > 0 ||
+                            (field.defaultValue != null && !isPricing);
                           return (
-                            <Flex
+                            <div
                               key={field.key}
-                              vertical
-                              gap={8}
-                              className="settings-field"
+                              className={`settings-field${isPricing ? ' settings-field-pricing' : ''}`}
                               data-settings-field={field.key}
-                              style={
-                                index + 1 < fields.length
-                                  ? { borderBottom: `1px solid ${token.colorBorderSecondary}` }
-                                  : undefined
-                              }
                             >
-                              <Flex
-                                className="settings-field-head"
-                                justify="space-between"
-                                align="flex-start"
-                                gap={16}
-                                wrap="wrap"
+                              <div
+                                className={`settings-field-head${isPricing ? ' is-pricing' : ''}`}
                               >
-                                <Flex vertical gap={3} style={{ flex: '1 1 300px', minWidth: 0 }}>
-                                  <Flex align="center" gap={6} wrap="wrap">
+                                <div className="settings-field-info">
+                                  <div className="settings-field-title">
                                     <label
                                       className="settings-field-label"
-                                      htmlFor={field.kind === 'pricing' ? undefined : controlId}
+                                      htmlFor={isPricing ? undefined : controlId}
                                     >
                                       {field.label}
                                     </label>
@@ -1090,19 +1081,29 @@ export function SettingsConfigView({
                                       {field.key}
                                     </Typography.Text>
                                     {query && isAdvancedField(field) && (
-                                      <Tag style={{ margin: 0 }}>高级</Tag>
+                                      <Tag className="settings-field-tag" style={{ margin: 0 }}>
+                                        高级
+                                      </Tag>
                                     )}
                                     {pending && (
-                                      <Tag color="blue" style={{ margin: 0 }}>
+                                      <Tag
+                                        color="blue"
+                                        className="settings-field-tag"
+                                        style={{ margin: 0 }}
+                                      >
                                         待保存
                                       </Tag>
                                     )}
                                     {field.envOverridden && (
-                                      <Tag color="warning" style={{ margin: 0 }}>
+                                      <Tag
+                                        color="warning"
+                                        className="settings-field-tag"
+                                        style={{ margin: 0 }}
+                                      >
                                         被环境变量覆盖
                                       </Tag>
                                     )}
-                                  </Flex>
+                                  </div>
                                   <Typography.Text
                                     id={`${controlId}-desc`}
                                     type="secondary"
@@ -1110,60 +1111,58 @@ export function SettingsConfigView({
                                   >
                                     {field.description}
                                   </Typography.Text>
-                                  {field.kind !== 'pricing' &&
-                                    invalidField?.key === field.key && (
-                                      <Typography.Text
-                                        id={`${controlId}-error`}
-                                        type="danger"
-                                        className="ui-text-meta"
-                                      >
-                                        {invalidField.message}
-                                      </Typography.Text>
-                                    )}
-                                  <Flex align="center" gap={10} wrap="wrap">
-                                    {(field.envVars?.length ?? 0) > 0 && (
-                                      <Typography.Text
-                                        type="secondary"
-                                        className="settings-field-meta"
-                                      >
-                                        环境变量：{(field.envVars ?? []).join(' / ')}
-                                      </Typography.Text>
-                                    )}
-                                    {field.defaultValue != null && field.kind !== 'pricing' && (
-                                      <Typography.Text
-                                        type="secondary"
-                                        className="settings-field-meta"
-                                      >
-                                        默认：
-                                        {field.kind === 'bool'
-                                          ? field.defaultValue === 'true'
-                                            ? '开启'
-                                            : '关闭'
-                                          : field.defaultValue === ''
-                                            ? '（空）'
-                                            : field.defaultValue}
-                                      </Typography.Text>
-                                    )}
-                                    {defaultResettable && (
-                                      <Button
-                                        type="link"
-                                        size="small"
-                                        className="settings-reset-btn"
-                                        disabled={restartLocked}
-                                        onClick={() => resetToDefault(field)}
-                                      >
-                                        恢复默认
-                                      </Button>
-                                    )}
-                                  </Flex>
-                                </Flex>
-                                {field.kind !== 'pricing' && (
-                                  <Flex
-                                    align="center"
-                                    gap={6}
-                                    className="settings-field-control"
-                                    style={{ flex: '0 1 auto' }}
-                                  >
+                                  {!isPricing && invalidField?.key === field.key && (
+                                    <Typography.Text
+                                      id={`${controlId}-error`}
+                                      type="danger"
+                                      className="ui-text-meta settings-field-error"
+                                    >
+                                      {invalidField.message}
+                                    </Typography.Text>
+                                  )}
+                                  {(hasMeta || defaultResettable) && (
+                                    <div className="settings-field-meta-row">
+                                      <div className="settings-field-meta-list">
+                                        {(field.envVars?.length ?? 0) > 0 && (
+                                          <Typography.Text
+                                            type="secondary"
+                                            className="settings-field-meta"
+                                          >
+                                            环境变量：{(field.envVars ?? []).join(' / ')}
+                                          </Typography.Text>
+                                        )}
+                                        {field.defaultValue != null && !isPricing && (
+                                          <Typography.Text
+                                            type="secondary"
+                                            className="settings-field-meta"
+                                          >
+                                            默认：
+                                            {field.kind === 'bool'
+                                              ? field.defaultValue === 'true'
+                                                ? '开启'
+                                                : '关闭'
+                                              : field.defaultValue === ''
+                                                ? '（空）'
+                                                : field.defaultValue}
+                                          </Typography.Text>
+                                        )}
+                                      </div>
+                                      {defaultResettable && (
+                                        <Button
+                                          type="link"
+                                          size="small"
+                                          className="settings-reset-btn"
+                                          disabled={restartLocked}
+                                          onClick={() => resetToDefault(field)}
+                                        >
+                                          恢复默认
+                                        </Button>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                                {!isPricing && (
+                                  <div className="settings-field-control">
                                     <SettingsFieldControl
                                       field={field}
                                       current={currentValue}
@@ -1194,53 +1193,54 @@ export function SettingsConfigView({
                                         );
                                       }}
                                     />
-                                  </Flex>
+                                  </div>
                                 )}
-                              </Flex>
-                              {field.kind === 'pricing' && pricingDraft && (
-                                <Flex
-                                  vertical
-                                  gap={8}
+                              </div>
+                              {isPricing && pricingDraft && (
+                                <div
+                                  className="settings-pricing-editor"
                                   data-settings-field={pricingInvalid?.key ?? field.key}
                                 >
-                                  <PricingEditor
-                                    entries={pricingDraft}
-                                    suggestions={pricingSuggestions}
-                                    disabled={restartLocked}
-                                    invalid={
-                                      Boolean(pricingInvalid) ||
-                                      Boolean(pricingDirty && pricingIssue)
-                                    }
-                                    errorId={`${controlId}-error`}
-                                    onChange={(entries) => {
-                                      if (restartAction !== null) return;
-                                      clearFieldFeedback();
-                                      setPricingDraft(entries);
-                                    }}
-                                  />
-                                  {pricingInvalid ? (
-                                    <Typography.Text
-                                      id={`${controlId}-error`}
-                                      type="danger"
-                                      className="ui-text-meta"
-                                    >
-                                      {pricingInvalid.message}
-                                    </Typography.Text>
-                                  ) : pricingDirty && pricingIssue ? (
-                                    <Typography.Text
-                                      id={`${controlId}-error`}
-                                      type="danger"
-                                      className="ui-text-meta"
-                                    >
-                                      {pricingIssue}
-                                    </Typography.Text>
-                                  ) : null}
-                                </Flex>
+                                  <Flex vertical gap={8}>
+                                    <PricingEditor
+                                      entries={pricingDraft}
+                                      suggestions={pricingSuggestions}
+                                      disabled={restartLocked}
+                                      invalid={
+                                        Boolean(pricingInvalid) ||
+                                        Boolean(pricingDirty && pricingIssue)
+                                      }
+                                      errorId={`${controlId}-error`}
+                                      onChange={(entries) => {
+                                        if (restartAction !== null) return;
+                                        clearFieldFeedback();
+                                        setPricingDraft(entries);
+                                      }}
+                                    />
+                                    {pricingInvalid ? (
+                                      <Typography.Text
+                                        id={`${controlId}-error`}
+                                        type="danger"
+                                        className="ui-text-meta settings-field-error"
+                                      >
+                                        {pricingInvalid.message}
+                                      </Typography.Text>
+                                    ) : pricingDirty && pricingIssue ? (
+                                      <Typography.Text
+                                        id={`${controlId}-error`}
+                                        type="danger"
+                                        className="ui-text-meta settings-field-error"
+                                      >
+                                        {pricingIssue}
+                                      </Typography.Text>
+                                    ) : null}
+                                  </Flex>
+                                </div>
                               )}
-                            </Flex>
+                            </div>
                           );
                         })}
-                      </Flex>
+                      </div>
                     </Card>
                   </section>
                 ))}
