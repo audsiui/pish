@@ -59,6 +59,9 @@ impl Session {
         max_pending: usize,
     ) -> std::result::Result<Option<SteerItem>, String> {
         let mut state = self.state.lock().expect("lock poisoned");
+        if state.deleting {
+            return Err("会话正在删除".to_string());
+        }
         if state.activity != SessionActivity::Running || state.paused {
             return Ok(Some(item));
         }
@@ -245,6 +248,9 @@ impl Session {
         max_queue: usize,
     ) -> std::result::Result<StartOutcome, String> {
         let mut state = self.state.lock().expect("lock poisoned");
+        if state.deleting {
+            return Err("会话正在删除".to_string());
+        }
         match state.activity {
             SessionActivity::Idle if !state.paused => {
                 *self.current_turn.lock().expect("lock poisoned") =
@@ -275,7 +281,11 @@ impl Session {
 
     pub fn begin_compaction(&self) -> bool {
         let mut state = self.state.lock().expect("lock poisoned");
-        if state.activity != SessionActivity::Idle || !state.queue.is_empty() || state.paused {
+        if state.deleting
+            || state.activity != SessionActivity::Idle
+            || !state.queue.is_empty()
+            || state.paused
+        {
             return false;
         }
         state.activity = SessionActivity::Compacting;
@@ -314,6 +324,9 @@ impl Session {
             let prompt =
                 prompt_from_steer(item).ok_or_else(|| "通知插话缺少 admission".to_string())?;
             let mut state = self.state.lock().expect("lock poisoned");
+            if state.deleting {
+                return Err("会话正在删除".to_string());
+            }
             if state.activity == SessionActivity::Deleted {
                 return Err("会话已删除".to_string());
             }

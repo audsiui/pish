@@ -61,6 +61,16 @@ pub(crate) struct Harness {
 
 pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> Harness {
     let dir = std::env::temp_dir().join(format!("pish-turnloop-{}", Uuid::new_v4()));
+    harness_at_dir(api_port, dir, tweak).await
+}
+
+/// Build the standard test harness around an existing home directory, so a
+/// test can seed a legacy database there before `Store::open` migrates it.
+pub(crate) async fn harness_at_dir(
+    api_port: u16,
+    dir: std::path::PathBuf,
+    tweak: impl FnOnce(&mut Config),
+) -> Harness {
     std::fs::create_dir_all(&dir).unwrap();
     let paths = test_paths(&dir);
     paths.ensure().unwrap();
@@ -77,6 +87,7 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
     let store = Store::open(&paths).await.unwrap();
     let (notice_tx, notice_rx) = mpsc::unbounded_channel();
     let (cron, _trigger_rx) = CronService::new(&paths, &config).await.unwrap();
+    let max_children = config.delegation.max_concurrent_children;
     let state = Arc::new(AppState {
         sessions: SessionManager::new(store, workspace, dir.join("shell"), dir.join("attachments")),
         cron,
@@ -85,7 +96,7 @@ pub(crate) async fn harness(api_port: u16, tweak: impl FnOnce(&mut Config)) -> H
         paths,
         shutdown: CancellationToken::new(),
         processes: ProcessRegistry::default(),
-        subagents: crate::subagent::registry::SubagentRegistry::new(4, Some(notice_tx)),
+        subagents: crate::subagent::registry::SubagentRegistry::new(max_children, Some(notice_tx)),
         update: Arc::new(Mutex::new(UpdateInfo::default())),
         instance_id: Uuid::new_v4().to_string(),
         providers: Mutex::new(std::collections::HashMap::new()),

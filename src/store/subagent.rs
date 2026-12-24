@@ -2,8 +2,80 @@ use super::*;
 use crate::store::UsageTotals;
 use anyhow::Result;
 
-/// One `delegate_task` call: the parent-visible batch that results are
-/// delivered as exactly once.
+/// Extract the run ids encoded in a subagent notice admission's submission id:
+/// `subagent-delivery:{id1,id2}` or `...:try-{attempt}`. Other admissions
+/// return None so their completion never touches the subagent ledger.
+pub(crate) fn subagent_delivery_ids_from_submission(submission_id: &str) -> Option<Vec<String>> {
+    let base = submission_id.strip_prefix("subagent-delivery:")?;
+    let base = match base.rsplit_once(":try-") {
+        Some((head, attempt))
+            if !attempt.is_empty() && attempt.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            head
+        }
+        _ => base,
+    };
+    let ids = base
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    (!ids.is_empty()).then_some(ids)
+}
+
+async fn mark_subagent_run_delivered_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    subagent_id: &str,
+    timestamp: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE subagent_runs SET delivered_at = ?, updated_at = ?
+         WHERE subagent_id = ? AND delivered_at IS NULL",
+    )
+    .bind(timestamp)
+    .bind(timestamp)
+    .bind(subagent_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE subagent_delegations SET delivered_at = ?, updated_at = ?
+         WHERE delivered_at IS NULL
+           AND delegation_id = (
+               SELECT delegation_id FROM subagent_runs WHERE subagent_id = ?
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM subagent_runs r
+               WHERE r.delegation_id = subagent_delegations.delegation_id
+                 AND r.delivered_at IS NULL
+           )",
+    )
+    .bind(timestamp)
+    .bind(timestamp)
+    .bind(subagent_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Mark every run carried by a notice admission as delivered inside the same
+/// transaction that inserts the notice into the parent's context or closes its
+/// successful turn. Idempotent for retries and repeated notice turns.
+pub(crate) async fn mark_subagent_deliveries_for_submission_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    submission_id: &str,
+) -> Result<()> {
+    let Some(ids) = subagent_delivery_ids_from_submission(submission_id) else {
+        return Ok(());
+    };
+    let timestamp = now();
+    for id in ids {
+        mark_subagent_run_delivered_tx(tx, &id, &timestamp).await?;
+    }
+    Ok(())
+}
+
+/// One `delegate_task` call: the parent-visible batch whose runs are delivered
+/// as individual notices. `delivered_at` closes once every run is delivered.
 /// Mirrors `subagent_delegations`; not every column is read by the daemon, but
 /// keeping the full row avoids a second struct when one is needed.
 #[allow(dead_code)] // Row fields come from one SELECT; not every column is read in production.
@@ -19,8 +91,8 @@ pub struct SubagentDelegationRow {
 }
 
 /// One child task inside a delegation.
-/// Mirrors `subagent_runs`; `result_json` is the replayed result, the rest is
-/// ledger state for recovery and tests.
+/// Mirrors `subagent_runs`; `result_json` is the replayed result, and
+/// `delivered_at` is the run-level delivery ledger used by recovery.
 #[allow(dead_code)] // Row fields come from one SELECT; not every column is read in production.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SubagentRunRow {
@@ -33,6 +105,7 @@ pub struct SubagentRunRow {
     pub result_json: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub delivered_at: Option<String>,
 }
 
 impl Store {
@@ -120,16 +193,14 @@ impl Store {
         Ok(())
     }
 
-    pub async fn mark_subagent_delegation_delivered(&self, delegation_id: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE subagent_delegations SET delivered_at = ?, updated_at = ?
-             WHERE delegation_id = ? AND delivered_at IS NULL",
-        )
-        .bind(now())
-        .bind(now())
-        .bind(delegation_id)
-        .execute(&self.pool)
-        .await?;
+    /// Mark one run's completion notice as delivered. The delegation closes in
+    /// the same transaction once no run of the batch is left undelivered, so a
+    /// restart can tell exactly which incremental notices still need replay.
+    pub async fn mark_subagent_run_delivered(&self, subagent_id: &str) -> Result<()> {
+        let timestamp = now();
+        let mut tx = self.pool.begin().await?;
+        mark_subagent_run_delivered_tx(&mut tx, subagent_id, &timestamp).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -161,7 +232,7 @@ impl Store {
     pub async fn list_subagent_runs(&self, delegation_id: &str) -> Result<Vec<SubagentRunRow>> {
         let rows = sqlx::query_as::<_, SubagentRunRow>(
             "SELECT subagent_id, delegation_id, child_session_id, task_index, goal, status,
-                    result_json, created_at, updated_at
+                    result_json, created_at, updated_at, delivered_at
              FROM subagent_runs WHERE delegation_id = ? ORDER BY task_index",
         )
         .bind(delegation_id)
@@ -176,7 +247,7 @@ impl Store {
     ) -> Result<Vec<SubagentRunRow>> {
         let rows = sqlx::query_as::<_, SubagentRunRow>(
             "SELECT r.subagent_id, r.delegation_id, r.child_session_id, r.task_index, r.goal, r.status,
-                    r.result_json, r.created_at, r.updated_at
+                    r.result_json, r.created_at, r.updated_at, r.delivered_at
              FROM subagent_runs r
              JOIN subagent_delegations d ON d.delegation_id = r.delegation_id
              WHERE d.parent_session_id = ?
@@ -233,7 +304,7 @@ impl Store {
     pub async fn get_subagent_run(&self, subagent_id: &str) -> Result<Option<SubagentRunRow>> {
         Ok(sqlx::query_as::<_, SubagentRunRow>(
             "SELECT subagent_id, delegation_id, child_session_id, task_index, goal, status,
-                    result_json, created_at, updated_at
+                    result_json, created_at, updated_at, delivered_at
              FROM subagent_runs WHERE subagent_id = ?",
         )
         .bind(subagent_id)
@@ -301,8 +372,8 @@ impl Store {
     }
 
     /// Startup recovery: nothing can still be running in this process, so every
-    /// `running` row becomes `unknown`, and the undelivered delegations are
-    /// returned for one re-delivery attempt.
+    /// `running` row becomes `unknown`, and every delegation with at least one
+    /// undelivered run is returned so only those runs are replayed.
     pub async fn recover_subagent_delegations(&self) -> Result<Vec<SubagentDelegationRow>> {
         let mut tx = self.pool.begin().await?;
         let timestamp = now();
@@ -321,7 +392,12 @@ impl Store {
         let pending = sqlx::query_as::<_, SubagentDelegationRow>(
             "SELECT delegation_id, parent_session_id, origin, status, created_at, updated_at,
                     delivered_at
-             FROM subagent_delegations WHERE delivered_at IS NULL ORDER BY created_at",
+             FROM subagent_delegations d
+             WHERE EXISTS (
+                 SELECT 1 FROM subagent_runs r
+                 WHERE r.delegation_id = d.delegation_id AND r.delivered_at IS NULL
+             )
+             ORDER BY created_at",
         )
         .fetch_all(&mut *tx)
         .await?;

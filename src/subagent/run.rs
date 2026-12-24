@@ -16,7 +16,7 @@ use crate::turn::{TurnEvent, TurnInput};
 use crate::turn_loop::{TurnExitReason, TurnOptions, TurnStatus};
 
 use super::prompt::task_message;
-use super::result::apply_summary_budget;
+use super::result::apply_summary_budget_shared;
 use super::{SubagentResult, SubagentTokens, delivery};
 
 /// Everything one child needs, assembled by the dispatcher.
@@ -31,30 +31,36 @@ pub(crate) struct RunSeed {
     pub cancel: CancellationToken,
 }
 
-/// Run every child of one delegation to completion, then deliver the batch as a
-/// single notice. The permit lives here, so concurrency is released only after
-/// the results reach the parent's notice queue.
+/// Run every child of one delegation and deliver each result as its own
+/// incremental notice as soon as that child finishes. Each child task owns one
+/// semaphore permit, so a finishing child frees its concurrency slot without
+/// waiting for its slower siblings.
 pub(crate) async fn supervise(
     state: Arc<AppState>,
     delegation_id: String,
     parent: Arc<Session>,
     parent_origin: Option<ChannelRoute>,
     seeds: Vec<RunSeed>,
+    permits: Vec<OwnedSemaphorePermit>,
     options: TurnOptions,
-    _permit: OwnedSemaphorePermit,
 ) {
     let store = state.sessions.store().clone();
-    let mut pending = seeds
+    let total = seeds.len();
+    let mut pending: Vec<(usize, String)> = seeds
         .iter()
-        .map(|seed| seed.subagent_id.clone())
-        .collect::<Vec<_>>();
+        .map(|seed| (seed.task_index, seed.subagent_id.clone()))
+        .collect();
+    pending.sort_by_key(|(task_index, _)| *task_index);
     let mut set: JoinSet<SubagentResult> = JoinSet::new();
-    for seed in seeds {
+    for (seed, permit) in seeds.into_iter().zip(permits) {
         let state = state.clone();
         let options = options.clone();
         let cleanup = state.clone();
         let session_id = seed.child.id.clone();
         set.spawn(async move {
+            // Dropped when this child task finishes (including on panic), so
+            // the slot returns immediately rather than at batch completion.
+            let _permit = permit;
             let meta = (
                 seed.subagent_id.clone(),
                 seed.child.id.clone(),
@@ -74,14 +80,15 @@ pub(crate) async fn supervise(
             }
         });
     }
-    let mut results: Vec<SubagentResult> = Vec::new();
+    let mut completed = 0usize;
+    let mut finished = 0usize;
     while !set.is_empty() {
         if state.shutdown.is_cancelled() {
             // Nothing survives a shutdown: abort the children, mark every
             // unfinished run unknown, and let startup recovery re-deliver.
             set.abort_all();
             while set.join_next().await.is_some() {}
-            for subagent_id in pending {
+            for (_, subagent_id) in pending {
                 if let Err(err) = store
                     .finish_subagent_run(&subagent_id, "unknown", None)
                     .await
@@ -106,7 +113,12 @@ pub(crate) async fn supervise(
             // below; the run row stays `unknown` for startup recovery.
             continue;
         };
-        pending.retain(|id| id != &result.subagent_id);
+        let mut result = result;
+        pending.retain(|(_, id)| id != &result.subagent_id);
+        finished += 1;
+        if result.status == "completed" {
+            completed += 1;
+        }
         let payload = serde_json::to_string(&result).ok();
         if let Err(err) = store
             .finish_subagent_run(&result.subagent_id, &result.status, payload.as_deref())
@@ -115,56 +127,69 @@ pub(crate) async fn supervise(
             log::warn!("写入子代理结果失败 {}: {err:#}", result.subagent_id);
         }
         state.subagents.finish(&result.subagent_id);
-        results.push(result);
-    }
-
-    apply_summary_budget(
-        &mut results,
-        &parent,
-        &state.paths,
-        state.config.context_window,
-        state.config.max_output_tokens,
-        state.config.delegation.max_summary_chars,
-    );
-    results.sort_by_key(|result| result.task_index);
-    let completed = results
-        .iter()
-        .filter(|result| result.status == "completed")
-        .count();
-    let status = if completed == results.len() {
-        "completed"
-    } else if completed > 0 {
-        "partial"
-    } else {
-        "failed"
-    };
-    log::info!(
-        "子代理批次已结束: 批次={} 父会话={} 状态={status} 结果数={}",
-        delegation_id,
-        parent.id,
-        results.len(),
-    );
-    if let Err(err) = store
-        .finish_subagent_delegation(&delegation_id, status)
-        .await
-    {
-        log::warn!("写入子代理批次状态失败 {delegation_id}: {err:#}");
-    }
-    let text = delivery::format_result_notice(&delegation_id, &results);
-    if !state.subagents.send_notice(SessionNotice {
-        session_id: parent.id.clone(),
-        origin: parent_origin,
-        text,
-        delivery_id: Some(delegation_id.clone()),
-    }) {
-        log::warn!(
-            "子代理结果无法送达父会话 {}，delivered_at 留空等待补投",
-            parent.id
+        if pending.is_empty() {
+            // Persist the batch's final state before the last notice can reach
+            // the parent, so an immediate `action=result` sees it settled.
+            let status = if completed == finished {
+                "completed"
+            } else if completed > 0 {
+                "partial"
+            } else {
+                "failed"
+            };
+            log::info!(
+                "子代理批次已结束: 批次={} 父会话={} 状态={status} 结果数={finished}",
+                delegation_id,
+                parent.id,
+            );
+            if let Err(err) = store
+                .finish_subagent_delegation(&delegation_id, status)
+                .await
+            {
+                log::warn!("写入子代理批次状态失败 {delegation_id}: {err:#}");
+            }
+        }
+        // Budget each incremental notice against the whole batch's share so
+        // early arrivals cannot together exceed the context headroom.
+        apply_summary_budget_shared(
+            std::slice::from_mut(&mut result),
+            &parent,
+            &state.paths,
+            state.config.context_window,
+            state.config.max_output_tokens,
+            state.config.delegation.max_summary_chars,
+            total,
         );
+        let progress = delivery::BatchProgress {
+            total,
+            finished,
+            remaining: pending.clone(),
+        };
+        let text = delivery::format_result_notice(
+            &delegation_id,
+            std::slice::from_ref(&result),
+            &progress,
+        );
+        if !state.subagents.send_notice(SessionNotice {
+            session_id: parent.id.clone(),
+            origin: parent_origin.clone(),
+            text,
+            delivery_id: Some(result.subagent_id.clone()),
+        }) {
+            log::warn!(
+                "子代理 {} 结果无法送达父会话 {}，delivered_at 留空等待补投",
+                result.subagent_id,
+                parent.id
+            );
+        }
     }
 }
 
 async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) -> SubagentResult {
+    #[cfg(test)]
+    if seed.goal == "__test_panic_child__" {
+        panic!("injected child panic for tests");
+    }
     let before = seed.child.info();
     let start = Instant::now();
     let (events, mut progress_rx) = crate::turn::turn_events();

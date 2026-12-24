@@ -59,6 +59,7 @@ impl Session {
                 queue: VecDeque::new(),
                 steers: VecDeque::new(),
                 paused,
+                deleting: false,
             }),
             notices: Mutex::new(Vec::new()),
             current_turn: Mutex::new(None),

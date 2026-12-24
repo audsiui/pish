@@ -13,11 +13,7 @@ pub(crate) async fn notice_consumer(
                 // The parent is gone: the result can never be delivered, so
                 // mark it so recovery does not re-send it forever.
                 if let Some(id) = notice.delivery_id.as_deref()
-                    && let Err(err) = state
-                        .sessions
-                        .store()
-                        .mark_subagent_delegation_delivered(id)
-                        .await
+                    && let Err(err) = state.sessions.store().mark_subagent_run_delivered(id).await
                 {
                     log::warn!("子代理父会话不存在，标记结果已丢弃失败 {id}: {err:#}");
                 }
@@ -25,57 +21,86 @@ pub(crate) async fn notice_consumer(
                 continue;
             }
         };
+        // Deletion is in progress (children are already being cancelled): hold
+        // the notice instead of starting a notice turn that would make the
+        // delete fail as busy. If deletion aborts, the waiter delivers it; if
+        // it commits, the session and its runs disappear with it.
+        if session.is_deleting() {
+            session.push_notice(notice);
+            defer_notices_while_deleting(state.clone(), session);
+            continue;
+        }
         session.push_notice(notice);
-        let delivery_ids = match start_notice_turn(state.clone(), session).await {
-            Ok(ids) => ids,
-            Err(err) => {
-                log::warn!("启动后台通知回合失败: {err}");
-                continue;
-            }
-        };
-        for id in delivery_ids {
-            if let Err(err) = state
-                .sessions
-                .store()
-                .mark_subagent_delegation_delivered(&id)
-                .await
-            {
-                log::warn!("标记子代理结果已投递失败 {id}: {err:#}");
+        if let Err(err) = start_notice_turn(state.clone(), session.clone()).await {
+            log::warn!("启动后台通知回合失败: {err}");
+            if session.is_deleting() {
+                defer_notices_while_deleting(state.clone(), session);
             }
         }
     }
 }
 
-/// Deliver whatever notices the session is holding and mark every delegation
-/// they represent as delivered. The queue drain and compaction both end a turn
-/// outside the consumer, so they use this too instead of dropping the ids.
-pub(crate) async fn deliver_pending_notices(state: Arc<AppState>, session: Arc<Session>) {
-    let delivery_ids = match start_notice_turn(state.clone(), session).await {
-        Ok(ids) => ids,
-        Err(err) => {
-            log::warn!("启动后台通知回合失败: {err}");
-            return;
-        }
-    };
+async fn mark_delivery_ids(state: &AppState, delivery_ids: &[String]) {
     for id in delivery_ids {
-        if let Err(err) = state
-            .sessions
-            .store()
-            .mark_subagent_delegation_delivered(&id)
-            .await
-        {
+        if let Err(err) = state.sessions.store().mark_subagent_run_delivered(id).await {
             log::warn!("标记子代理结果已投递失败 {id}: {err:#}");
         }
     }
 }
 
-/// Start one notice turn for the session's pending notices. Returns the
-/// delegation ids that this turn delivers, so the caller can mark them only
-/// after the turn is durably admitted.
+/// Wait out a delete transition for a session that still has a notice held in
+/// memory. A committed delete removes the cache entry (the queued notice dies
+/// with the session); a failed delete clears the flag and lets the notice run.
+fn defer_notices_while_deleting(state: Arc<AppState>, session: Arc<Session>) {
+    tokio::spawn(async move {
+        loop {
+            let still_cached = state
+                .sessions
+                .peek_cached(&session.id)
+                .is_some_and(|cached| Arc::ptr_eq(&cached, &session));
+            if !still_cached {
+                return;
+            }
+            if !session.is_deleting() {
+                deliver_pending_notices(state, session).await;
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+}
+
+/// Deliver whatever notices the session is holding. The ledger is marked later
+/// by the path that actually lands the notice: turn completion for a normal
+/// notice turn, or the steer-insert transaction for a mid-turn steer.
+pub(crate) async fn deliver_pending_notices(state: Arc<AppState>, session: Arc<Session>) {
+    if session.is_deleting() {
+        if session.pending_notice_count() > 0 {
+            defer_notices_while_deleting(state, session);
+        }
+        return;
+    }
+    if let Err(err) = start_notice_turn(state.clone(), session.clone()).await {
+        log::warn!("启动后台通知回合失败: {err}");
+        if session.is_deleting() {
+            defer_notices_while_deleting(state, session);
+        }
+    }
+}
+
+/// Start one notice turn for the session's pending notices. Returns the run
+/// ids the notice carries; the delivery ledger is marked when the notice
+/// actually lands (turn completion or steer insertion), never at admission time.
 pub(crate) async fn start_notice_turn(
     state: Arc<AppState>,
     session: Arc<Session>,
 ) -> Result<Vec<String>, String> {
+    if session.is_deleting() {
+        return Err("会话正在删除".to_string());
+    }
+    if session.is_deleted() {
+        return Err("会话已删除".to_string());
+    }
     let notices = session.take_notices();
     if notices.is_empty() {
         return Ok(Vec::new());
@@ -88,8 +113,8 @@ pub(crate) async fn start_notice_turn(
     delivery_ids.dedup();
     let origin = notices.iter().find_map(|notice| notice.origin.clone());
     let text = format_notice_batch(&notices);
-    // Only a delegation result is mirrored to the notice stream; a background
-    // process or cron notice stays a history row.
+    // Only a subagent result notice is mirrored to the notice stream; a
+    // background process or cron notice stays a history row.
     let kind = if delivery_ids.is_empty() {
         PromptKind::Notice
     } else {
@@ -106,7 +131,7 @@ pub(crate) async fn start_notice_turn(
         clarify: false,
     };
     // A paused session has an unresolved turn: queue the notice durably and
-    // skip delivery, because no live frontend is waiting for it.
+    // skip the steer attempt, because no live frontend is waiting for it.
     let paused = session.is_queue_paused();
     let (outcome, rx) = match submit_notice_attempt(
         state.clone(),
@@ -126,6 +151,13 @@ pub(crate) async fn start_notice_turn(
             return Err(err);
         }
     };
+    if outcome.status == "completed" {
+        // An idempotent hit on an already completed notice turn (or an older
+        // row completed before the atomic finalize mark) still closes the
+        // ledger, but never starts another turn. Queued/started admissions are
+        // marked only when they actually complete or insert their steer row.
+        mark_delivery_ids(&state, &delivery_ids).await;
+    }
     if outcome.steered {
         log::info!(
             "后台通知作为插话进入运行回合: 会话={} 类型={} 通知数={}",
@@ -251,7 +283,7 @@ pub(crate) fn format_notice_batch(notices: &[SessionNotice]) -> String {
         return bodies[0].to_string();
     }
     format!(
-        "[后台任务结果：共 {} 项，全部已结束，可能包含失败或未完成项。逐项核对状态/错误信息，保留关键输出并跟进失败项。]\n\n{}",
+        "[后台任务结果：共 {} 项。逐项核对状态/错误信息与进度，保留关键输出并跟进未完成或失败项。]\n\n{}",
         bodies.len(),
         bodies.join("\n\n")
     )

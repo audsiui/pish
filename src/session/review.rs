@@ -6,9 +6,11 @@ use std::time::Duration;
 
 impl Session {
     pub fn install_review(&self, run: ReviewRun) -> bool {
-        if self.state.lock().expect("lock poisoned").activity == SessionActivity::Deleted {
+        let state = self.state.lock().expect("lock poisoned");
+        if state.deleting || state.activity == SessionActivity::Deleted {
             return false;
         }
+        drop(state);
         let mut slot = self.review.lock().expect("lock poisoned");
         if slot.as_ref().is_some_and(|existing| !existing.is_done()) {
             return false;

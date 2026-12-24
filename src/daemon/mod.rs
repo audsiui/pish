@@ -219,47 +219,63 @@ impl AppState {
         // Refuse before cancelling anything when the session has its own turn
         // running: the delete would fail anyway, and the children would have
         // been killed for nothing.
-        if let Ok(session) = self.sessions.get(session_id).await
-            && session.is_busy()
-        {
-            bail!("会话正忙，请先停止当前回合或等待压缩结束");
-        }
-        self.subagents.cancel_session(session_id).await;
-        if !self
-            .subagents
-            .wait_empty(session_id, std::time::Duration::from_secs(5))
-            .await
-        {
-            bail!("子代理仍在停止中，请稍后再删除会话");
-        }
-        // Commit the row deletion first. If it fails, the session is still
-        // usable and its background processes must not be collateral damage.
-        let child_ids = self.sessions.delete(session_id).await?;
-        self.webui.publish_removed(session_id.to_string());
-        for child_id in &child_ids {
-            self.webui.publish_removed(child_id.clone());
-        }
-        for id in std::iter::once(session_id).chain(child_ids.iter().map(String::as_str)) {
-            if let Err(err) = self
-                .sessions
-                .store()
-                .clear_notification_session_refs(id)
+        let deleting_session = match self.sessions.get(session_id).await {
+            Ok(session) => {
+                if session.is_busy() {
+                    bail!("会话正忙，请先停止当前回合或等待压缩结束");
+                }
+                if !session.begin_deleting() {
+                    bail!("会话正在删除或正忙，请稍后再试");
+                }
+                Some(session)
+            }
+            Err(_) => None,
+        };
+        let result = async {
+            self.subagents.cancel_session(session_id).await;
+            if !self
+                .subagents
+                .wait_empty(session_id, std::time::Duration::from_secs(5))
                 .await
             {
-                log::warn!("清理会话 {id} 的通知引用失败: {err:#}");
+                bail!("子代理仍在停止中，请稍后再删除会话");
             }
-            if let Err(err) = self.cron.store.clear_execution_session(id).await {
-                log::warn!("清理会话 {id} 的 cron 执行引用失败: {err:#}");
+            // Commit the row deletion first. If it fails, the session is still
+            // usable and its background processes must not be collateral damage.
+            let child_ids = self.sessions.delete(session_id).await?;
+            self.webui.publish_removed(session_id.to_string());
+            for child_id in &child_ids {
+                self.webui.publish_removed(child_id.clone());
             }
+            for id in std::iter::once(session_id).chain(child_ids.iter().map(String::as_str)) {
+                if let Err(err) = self
+                    .sessions
+                    .store()
+                    .clear_notification_session_refs(id)
+                    .await
+                {
+                    log::warn!("清理会话 {id} 的通知引用失败: {err:#}");
+                }
+                if let Err(err) = self.cron.store.clear_execution_session(id).await {
+                    log::warn!("清理会话 {id} 的 cron 执行引用失败: {err:#}");
+                }
+            }
+            self.processes.kill_session(session_id).await;
+            for child_id in &child_ids {
+                self.processes.kill_session(child_id).await;
+            }
+            // The manager removed the directories before the processes were killed;
+            // retry now that their script files can be released.
+            self.sessions.cleanup_deleted_dirs(session_id, &child_ids);
+            Ok(())
         }
-        self.processes.kill_session(session_id).await;
-        for child_id in &child_ids {
-            self.processes.kill_session(child_id).await;
+        .await;
+        if result.is_err()
+            && let Some(session) = deleting_session.as_ref()
+        {
+            session.cancel_deleting();
         }
-        // The manager removed the directories before the processes were killed;
-        // retry now that their script files can be released.
-        self.sessions.cleanup_deleted_dirs(session_id, &child_ids);
-        Ok(())
+        result
     }
 
     /// Delete cron sessions beyond the retention window through the same
