@@ -3,13 +3,17 @@ use std::sync::Arc;
 use crate::channel::ChannelRoute;
 use crate::daemon::AppState;
 use crate::session::SessionNotice;
+use crate::store::SubagentRunRow;
 
-use super::result::{apply_static_summary_budget, apply_summary_budget};
+use super::delivery::BatchProgress;
+use super::result::{apply_static_summary_budget, apply_summary_budget_shared};
 use super::{SubagentResult, SubagentTokens, delivery};
 
 /// Startup recovery: nothing from the previous process can still be running, so
-/// every unfinished run becomes `unknown` and every undelivered delegation is
-/// re-delivered exactly once.
+/// every unfinished run becomes `unknown` and only runs whose incremental
+/// notice was never delivered are replayed. Each replay carries one run id and
+/// uses the deterministic `subagent-delivery:{subagent_id}` key, so a replay of
+/// the same run is idempotent against its own earlier attempt.
 pub(crate) async fn recover(state: Arc<AppState>) {
     let pending: Vec<crate::store::SubagentDelegationRow> =
         match state.sessions.store().recover_subagent_delegations().await {
@@ -23,7 +27,7 @@ pub(crate) async fn recover(state: Arc<AppState>) {
         return;
     }
     for delegation in pending {
-        let runs: Vec<crate::store::SubagentRunRow> = match state
+        let runs: Vec<SubagentRunRow> = match state
             .sessions
             .store()
             .list_subagent_runs(&delegation.delegation_id)
@@ -38,8 +42,17 @@ pub(crate) async fn recover(state: Arc<AppState>) {
                 continue;
             }
         };
-        let mut results = runs
+        let total = runs.len();
+        let undelivered = runs
             .into_iter()
+            .filter(|run| run.delivered_at.is_none())
+            .collect::<Vec<_>>();
+        if undelivered.is_empty() {
+            continue;
+        }
+        let delivered_before = total.saturating_sub(undelivered.len());
+        let mut results = undelivered
+            .iter()
             .map(|row| {
                 row.result_json
                     .as_deref()
@@ -53,52 +66,71 @@ pub(crate) async fn recover(state: Arc<AppState>) {
                     })
             })
             .collect::<Vec<_>>();
-        results.sort_by_key(|result| result.task_index);
         // `result_json` keeps the full child output, so a restart must apply
-        // the same budget the live path applied before formatting the notice.
-        // Only load the parent when a summary actually needs the headroom;
-        // unknown/unfinished runs have no summary to budget.
+        // the same per-notice share of the budget the live path applied before
+        // formatting each notice. Only load the parent when a summary actually
+        // needs the headroom; unknown/unfinished runs have no summary to budget.
         let budget_summary = results.iter().any(|result| result.summary.is_some());
-        if budget_summary {
+        let parent = if budget_summary {
             match state.sessions.resume(&delegation.parent_session_id).await {
-                Ok(parent) => apply_summary_budget(
-                    &mut results,
-                    &parent,
-                    &state.paths,
-                    state.config.context_window,
-                    state.config.max_output_tokens,
-                    state.config.delegation.max_summary_chars,
-                ),
+                Ok(parent) => Some(parent),
                 Err(err) => {
                     log::warn!(
                         "恢复子代理结果时无法读取父会话 {}: {err:#}",
                         delegation.parent_session_id
                     );
-                    apply_static_summary_budget(
-                        &mut results,
-                        &state.paths,
-                        state.config.delegation.max_summary_chars,
-                    );
+                    None
                 }
             }
         } else {
-            apply_static_summary_budget(
-                &mut results,
-                &state.paths,
-                state.config.delegation.max_summary_chars,
+            None
+        };
+        let origin = delegation
+            .origin
+            .as_deref()
+            .and_then(ChannelRoute::parse_wire);
+        for (offset, (row, result)) in undelivered.iter().zip(results.iter_mut()).enumerate() {
+            if let Some(parent) = parent.as_ref() {
+                apply_summary_budget_shared(
+                    std::slice::from_mut(result),
+                    parent,
+                    &state.paths,
+                    state.config.context_window,
+                    state.config.max_output_tokens,
+                    state.config.delegation.max_summary_chars,
+                    total,
+                );
+            } else {
+                apply_static_summary_budget(
+                    std::slice::from_mut(result),
+                    &state.paths,
+                    state.config.delegation.max_summary_chars,
+                );
+            }
+            let progress = BatchProgress {
+                total,
+                finished: delivered_before + offset + 1,
+                remaining: undelivered[offset + 1..]
+                    .iter()
+                    .map(|run| (run.task_index as usize, run.subagent_id.clone()))
+                    .collect(),
+            };
+            let text = delivery::format_result_notice(
+                &delegation.delegation_id,
+                std::slice::from_ref(result),
+                &progress,
             );
-        }
-        let text = delivery::format_result_notice(&delegation.delegation_id, &results);
-        if !state.subagents.send_notice(SessionNotice {
-            session_id: delegation.parent_session_id,
-            origin: delegation
-                .origin
-                .as_deref()
-                .and_then(ChannelRoute::parse_wire),
-            text,
-            delivery_id: Some(delegation.delegation_id),
-        }) {
-            log::warn!("恢复的子代理结果无法投递，保留待下次启动补投");
+            if !state.subagents.send_notice(SessionNotice {
+                session_id: delegation.parent_session_id.clone(),
+                origin: origin.clone(),
+                text,
+                delivery_id: Some(row.subagent_id.clone()),
+            }) {
+                log::warn!(
+                    "恢复的子代理结果 {} 无法投递，保留待下次启动补投",
+                    row.subagent_id
+                );
+            }
         }
     }
 }

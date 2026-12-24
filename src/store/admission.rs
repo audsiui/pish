@@ -162,6 +162,19 @@ impl Store {
         .bind(turn_id)
         .execute(&mut *tx)
         .await?;
+        if matches!(admission_status, Some(AdmissionStatus::Completed))
+            && let Some(admission_id) = admission_id
+        {
+            let submission_id: Option<String> =
+                sqlx::query_scalar("SELECT submission_id FROM turn_admissions WHERE id = ?")
+                    .bind(admission_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some(submission_id) = submission_id.as_deref() {
+                super::subagent::mark_subagent_deliveries_for_submission_tx(&mut tx, submission_id)
+                    .await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -363,6 +376,15 @@ impl Store {
             // before delivery; drop the message row with the rolled-back tx.
             tx.rollback().await?;
             return Ok(None);
+        }
+        let submission_id: Option<String> =
+            sqlx::query_scalar("SELECT submission_id FROM turn_admissions WHERE id = ?")
+                .bind(admission_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(submission_id) = submission_id.as_deref() {
+            super::subagent::mark_subagent_deliveries_for_submission_tx(&mut tx, submission_id)
+                .await?;
         }
         tx.commit().await?;
         Ok(Some((

@@ -362,18 +362,20 @@ impl Session {
     /// A session the cache may drop without losing anything a caller could
     /// observe: no turn, no compaction, no queued prompt, no live review.
     pub fn is_evictable(&self) -> bool {
-        let (idle, queue_empty, steers_empty, paused) = {
+        let (idle, queue_empty, steers_empty, paused, deleting) = {
             let state = self.state.lock().expect("lock poisoned");
             (
                 state.activity == SessionActivity::Idle,
                 state.queue.is_empty(),
                 state.steers.is_empty(),
                 state.paused,
+                state.deleting,
             )
         };
         idle && queue_empty
             && steers_empty
             && !paused
+            && !deleting
             && self.current_turn.lock().expect("lock poisoned").is_none()
             && self
                 .review

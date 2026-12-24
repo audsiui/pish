@@ -7,9 +7,31 @@ use tokio_util::sync::CancellationToken;
 impl Session {
     pub fn restore_after_failed_delete(&self) {
         let mut state = self.state.lock().expect("lock poisoned");
+        state.deleting = false;
         if state.activity == SessionActivity::Deleted {
             state.activity = SessionActivity::Idle;
         }
+    }
+
+    /// Enter the delete transition while the session is still idle. Returns
+    /// false when busy or already being deleted, so callers can refuse before
+    /// cancelling children.
+    pub fn begin_deleting(&self) -> bool {
+        let mut state = self.state.lock().expect("lock poisoned");
+        if state.deleting || state.activity != SessionActivity::Idle {
+            return false;
+        }
+        state.deleting = true;
+        true
+    }
+
+    /// Abort the delete transition after a failure before the row was removed.
+    pub fn cancel_deleting(&self) {
+        self.state.lock().expect("lock poisoned").deleting = false;
+    }
+
+    pub fn is_deleting(&self) -> bool {
+        self.state.lock().expect("lock poisoned").deleting
     }
 
     pub fn push_notice(&self, notice: SessionNotice) {
@@ -18,6 +40,10 @@ impl Session {
 
     pub fn take_notices(&self) -> Vec<SessionNotice> {
         std::mem::take(&mut *self.notices.lock().expect("lock poisoned"))
+    }
+
+    pub fn pending_notice_count(&self) -> usize {
+        self.notices.lock().expect("lock poisoned").len()
     }
 
     /// Drain corrections a finished subagent turn never consumed.

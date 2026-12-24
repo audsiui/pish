@@ -18,12 +18,36 @@ pub(crate) fn apply_summary_budget(
     max_output_tokens: Option<u32>,
     static_cap: usize,
 ) {
+    apply_summary_budget_shared(
+        results,
+        parent,
+        paths,
+        context_window,
+        max_output_tokens,
+        static_cap,
+        results.len(),
+    );
+}
+
+/// Same budget as `apply_summary_budget`, but the headroom is divided by the
+/// whole batch size even when only one incremental notice is formatted now.
+/// Every child result therefore keeps the share it would have had in a merged
+/// batch notice instead of each early arrival taking the full context budget.
+pub(crate) fn apply_summary_budget_shared(
+    results: &mut [SubagentResult],
+    parent: &Session,
+    paths: &PishPaths,
+    context_window: u64,
+    max_output_tokens: Option<u32>,
+    static_cap: usize,
+    batch_results: usize,
+) {
     let used = (crate::compress::estimate_tokens_rough(&parent.system_prompt())
         .saturating_add(parent.estimated_tokens())) as u64;
     let reserve = max_output_tokens.unwrap_or(0) as u64;
     let headroom = context_window.saturating_sub(used).saturating_sub(reserve);
-    // Four characters per token, half the headroom, split across the results.
-    let per_result = (headroom as usize * 4 / 2 / results.len().max(1)).max(2_000);
+    // Four characters per token, half the headroom, split across the batch.
+    let per_result = (headroom as usize * 4 / 2 / batch_results.max(1)).max(2_000);
     apply_result_cap(results, paths, static_cap.min(per_result));
 }
 

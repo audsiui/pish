@@ -132,21 +132,34 @@ impl SubagentRegistry {
         self
     }
 
-    pub(crate) fn try_acquire(&self, count: usize) -> Result<OwnedSemaphorePermit, String> {
-        let count = count.max(1) as u32;
-        self.permits
-            .clone()
-            .try_acquire_many_owned(count)
-            .map_err(|_| {
-                format!(
-                    "后台子代理已达并发上限（{}）；等现有子代理全部结束后再派。",
-                    self.max_children
-                )
-            })
+    /// Admit a whole batch atomically: either every child gets its own permit or
+    /// none start. Each permit travels with one child task and is dropped as
+    /// soon as that child finishes, so a fast sibling frees its slot while a
+    /// slow sibling is still running.
+    pub(crate) fn try_acquire_each(
+        &self,
+        count: usize,
+    ) -> Result<Vec<OwnedSemaphorePermit>, String> {
+        let count = count.max(1);
+        let mut permits: Vec<OwnedSemaphorePermit> = Vec::with_capacity(count);
+        for _ in 0..count {
+            match self.permits.clone().try_acquire_owned() {
+                Ok(permit) => permits.push(permit),
+                Err(_) => {
+                    // Releasing the already-acquired permits happens on drop.
+                    drop(permits);
+                    return Err(format!(
+                        "后台子代理已达并发上限（{}）；等有子代理完成释放名额后再派。",
+                        self.max_children
+                    ));
+                }
+            }
+        }
+        Ok(permits)
     }
 
-    /// Concurrent children the semaphore can ever admit. A batch acquires its
-    /// permits as one unit, so this is also the per-call task ceiling.
+    /// Concurrent children the semaphore can ever admit. A batch must fit that
+    /// many permits at spawn time, so this is also the per-call task ceiling.
     pub(crate) fn max_children(&self) -> usize {
         self.max_children
     }
@@ -470,11 +483,37 @@ mod tests {
     #[tokio::test]
     async fn permits_bound_the_live_children() {
         let registry = SubagentRegistry::new(1, None);
-        let permit = registry.try_acquire(1).unwrap();
-        let err = registry.try_acquire(1).unwrap_err();
+        let permit = registry.try_acquire_each(1).unwrap();
+        let err = registry.try_acquire_each(1).unwrap_err();
         assert!(err.contains("并发上限"), "{err}");
         drop(permit);
-        assert!(registry.try_acquire(1).is_ok());
+        assert!(registry.try_acquire_each(1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_batch_admission_releases_the_permits_it_took() {
+        let registry = SubagentRegistry::new(2, None);
+        let held = registry.try_acquire_each(1).unwrap();
+        assert!(registry.try_acquire_each(2).is_err());
+        drop(held);
+        // The one permit taken before the failure must not leak.
+        let batch = registry.try_acquire_each(2).unwrap();
+        assert_eq!(batch.len(), 2);
+        drop(batch);
+    }
+
+    #[tokio::test]
+    async fn each_child_permit_is_released_independently() {
+        let registry = SubagentRegistry::new(2, None);
+        let mut batch = registry.try_acquire_each(2).unwrap();
+        let first = batch.pop().unwrap();
+        drop(first);
+        // One sibling is still running, but the finished child's slot is free.
+        let extra = registry.try_acquire_each(1).unwrap();
+        assert!(registry.try_acquire_each(1).is_err());
+        drop(extra);
+        drop(batch);
+        assert_eq!(registry.try_acquire_each(2).unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -242,9 +242,10 @@ pub struct SessionNotice {
     pub session_id: String,
     pub origin: Option<ChannelRoute>,
     pub text: String,
-    /// Set when the notice carries a durable result (a subagent delegation):
-    /// the daemon marks the row delivered only after the notice turn starts, so
-    /// a restart re-delivers at most once.
+    /// Set when the notice carries a durable result (one subagent run id):
+    /// the daemon marks that run delivered only once the notice actually lands
+    /// (successful notice turn completion or steer insertion into context), so
+    /// a restart re-delivers runs whose notice never reached the model.
     pub delivery_id: Option<String>,
 }
 
@@ -278,6 +279,10 @@ pub(super) struct SessionState {
     pub(super) queue: VecDeque<QueuedPrompt>,
     pub(super) steers: VecDeque<SteerItem>,
     pub(super) paused: bool,
+    /// Set while `AppState::delete_session` is stopping children and removing
+    /// the row, so new turns (especially background notices) cannot start and
+    /// make the delete fail as busy. Cleared when deletion aborts or completes.
+    pub(super) deleting: bool,
 }
 
 #[derive(Clone)]

@@ -229,6 +229,7 @@ async fn read_result(runtime: &ToolRuntime, args: DelegationArgs) -> String {
                 "task_index": run.task_index,
                 "goal": goal,
                 "status": run.status,
+                "delivered_at": run.delivered_at,
                 "live": snapshot,
                 "result": result,
                 "result_parse_error": parse_error,
@@ -273,9 +274,9 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
     if tasks.len() > max_tasks {
         return tool_error(format!("一次最多派发 {max_tasks} 个子代理"));
     }
-    // The semaphore is the real per-call ceiling: one batch holds every permit
-    // it acquires until all of its children finish, so a call larger than the
-    // slot count could never be admitted, however idle the daemon is.
+    // The semaphore is the real per-call ceiling: a batch is admitted as one
+    // unit of individual child permits, so a call larger than the slot count
+    // could never be admitted, however idle the daemon is.
     let max_children = state.subagents.max_children();
     if tasks.len() > max_children {
         return tool_error(format!(
@@ -296,8 +297,8 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
         }
     }
 
-    let permit = match state.subagents.try_acquire(tasks.len()) {
-        Ok(permit) => permit,
+    let permits = match state.subagents.try_acquire_each(tasks.len()) {
+        Ok(permits) => permits,
         Err(err) => return tool_error(err),
     };
     let delegation_id = format!("deleg_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
@@ -411,15 +412,15 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
         parent,
         parent_origin,
         seeds,
+        permits,
         options,
-        permit,
     );
     json!({
         "status": "dispatched",
         "delegation_id": delegation_id,
         "subagent_ids": subagent_ids,
         "count": count,
-        "note": "后台子代理已启动；结果会在完成后作为新消息回到对话。先结束当前回合，不要轮询。",
+        "note": "后台子代理已启动；每个子代理完成后，其结果会作为一条新消息逐条回到对话（含批次进度）。先结束当前回合，不要轮询。",
     })
     .to_string()
 }
@@ -495,8 +496,8 @@ fn spawn_supervisor(
     parent: Arc<Session>,
     parent_origin: Option<ChannelRoute>,
     seeds: Vec<RunSeed>,
+    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
     options: TurnOptions,
-    permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let future: futures::future::BoxFuture<'static, ()> = Box::pin(supervise(
         state,
@@ -504,8 +505,8 @@ fn spawn_supervisor(
         parent,
         parent_origin,
         seeds,
+        permits,
         options,
-        permit,
     ));
     tokio::spawn(future);
 }
