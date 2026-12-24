@@ -129,13 +129,7 @@ async fn generate_and_apply(
 }
 
 async fn publish_webui_meta(state: &AppState, session: &Arc<Session>) {
-    let info = session.info();
-    if !crate::channel::is_webui_conversation(&info.channel, &info.kind) {
-        return;
-    }
-    if let Ok(meta) = crate::webui::view::conversation_meta(state, session).await {
-        state.webui.publish_upsert(meta);
-    }
+    crate::webui::publish_upsert(state, session).await;
 }
 
 #[cfg(test)]

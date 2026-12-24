@@ -130,7 +130,9 @@ export function useConversationSync({
         current.conversationsRef.current = next;
         current.setConversations(next);
         current.setDetail((prev) =>
-          prev && prev.meta.id === event.meta.id ? { ...prev, meta: event.meta } : prev,
+          prev && prev.meta.id === event.meta.id
+            ? { ...prev, meta: event.meta, running: event.meta.running }
+            : prev,
         );
         return;
       }

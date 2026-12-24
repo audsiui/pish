@@ -164,7 +164,12 @@ impl WebuiHub {
         self.inner.lock().expect("lock poisoned").gates.len()
     }
 
-    pub fn publish_removed(&self, id: String) {
+    /// Serialize removal with upsert publication for the same conversation so
+    /// an already-running upsert either lands before `Removed` or observes the
+    /// missing row/deleted session and is skipped afterwards.
+    pub async fn publish_removed(&self, id: String) {
+        let gate = self.gate_for(&id);
+        let _guard = gate.write().await;
         self.remove_stream(&id);
         let _ = self.sender.send(HubBroadcast::Removed { id });
     }

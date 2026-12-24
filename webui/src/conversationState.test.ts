@@ -587,7 +587,7 @@ describe('applyConversationEvent live events', () => {
     expect(messageIds(appended.messages)).toEqual(['u1', 'sys-2']);
   });
 
-  it('finalizes turns on completed, interrupted and failed events', () => {
+  it('finalizes terminal messages without overriding authoritative running', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:03Z'));
     const running: ConversationDetail = {
@@ -606,8 +606,8 @@ describe('applyConversationEvent live events', () => {
       type: 'completed',
       messageId: 'a1',
     });
-    expect(completed.running).toBe(false);
-    expect(completed.meta.running).toBe(false);
+    expect(completed.running).toBe(true);
+    expect(completed.meta.running).toBe(true);
     expect(completed.pendingClarify).toBeNull();
     expect(completed.messages[0]).toMatchObject({ state: 'completed' });
     expect((completed.messages[0] as AssistantMessage).activity).toBeUndefined();
@@ -621,7 +621,8 @@ describe('applyConversationEvent live events', () => {
       messageId: 'a1',
       reason: 'user_stop',
     });
-    expect(interrupted.running).toBe(false);
+    expect(interrupted.running).toBe(true);
+    expect(interrupted.meta.running).toBe(true);
     expect(interrupted.pendingClarify).toBeNull();
     expect(interrupted.messages[0]).toMatchObject({ state: 'interrupted' });
     expect((interrupted.messages[0] as AssistantMessage).parts).toContainEqual({
@@ -635,7 +636,8 @@ describe('applyConversationEvent live events', () => {
       messageId: 'a1',
       error: 'network down',
     });
-    expect(failed.running).toBe(false);
+    expect(failed.running).toBe(true);
+    expect(failed.meta.running).toBe(true);
     expect(failed.pendingClarify).toBeNull();
     expect(failed.messages[0]).toMatchObject({ state: 'failed' });
     expect((failed.messages[0] as AssistantMessage).parts).toContainEqual({
@@ -643,6 +645,50 @@ describe('applyConversationEvent live events', () => {
       tone: 'error',
       text: `失败：${'network down'}`,
     });
+  });
+
+  it('does not let a late terminal event from an old turn clear a newer turn', () => {
+    const withNewTurn: ConversationDetail = {
+      ...detail([
+        assistantMessage('turn-old', { state: 'streaming' }),
+        assistantMessage('turn-new', { state: 'streaming' }),
+      ]),
+      running: true,
+      pendingClarify,
+      meta: { ...detail([]).meta, running: true },
+    };
+
+    for (const terminal of [
+      { type: 'completed' as const, messageId: 'turn-old' },
+      { type: 'interrupted' as const, messageId: 'turn-old', reason: 'user_stop' },
+      { type: 'failed' as const, messageId: 'turn-old', error: 'old failure' },
+    ]) {
+      const next = applyConversationEvent(withNewTurn, terminal);
+      expect(next.running).toBe(true);
+      expect(next.meta.running).toBe(true);
+      expect(next.pendingClarify).toEqual(pendingClarify);
+      expect(next.messages[0]).toMatchObject({
+        id: 'turn-old',
+        state:
+          terminal.type === 'completed'
+            ? 'completed'
+            : terminal.type === 'interrupted'
+              ? 'interrupted'
+              : 'failed',
+      });
+      expect(next.messages[1]).toMatchObject({ id: 'turn-new', state: 'streaming' });
+    }
+  });
+
+  it('clears pending clarify only when the terminal event matches the latest turn', () => {
+    const current: ConversationDetail = {
+      ...detail([assistantMessage('a1')]),
+      running: true,
+      pendingClarify,
+      meta: { ...detail([]).meta, running: true },
+    };
+    const cleared = applyConversationEvent(current, { type: 'completed', messageId: 'a1' });
+    expect(cleared.pendingClarify).toBeNull();
   });
 
   it('replaces queue, steers, todos, meta and ignores unknown events', () => {
@@ -664,9 +710,9 @@ describe('applyConversationEvent live events', () => {
       applyConversationEvent(base, { type: 'todo_updated', todos: [todo] }).todos,
     ).toEqual([todo]);
     const meta = { ...detail([]).meta, title: 'Renamed', running: true };
-    expect(
-      applyConversationEvent(base, { type: 'conversation_updated', meta }).meta,
-    ).toEqual(meta);
+    const updated = applyConversationEvent(base, { type: 'conversation_updated', meta });
+    expect(updated.meta).toEqual(meta);
+    expect(updated.running).toBe(true);
     const unknown = { type: 'unknown_future_event' } as unknown as ConversationEvent;
     expect(applyConversationEvent(base, unknown)).toBe(base);
   });

@@ -157,6 +157,27 @@ async function flush(): Promise<void> {
   }
 }
 
+async function waitUntil(predicate: () => boolean, label = 'condition'): Promise<void> {
+  for (let index = 0; index < 500; index += 1) {
+    if (predicate()) return;
+    await Promise.resolve();
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+async function waitForFrameCount(
+  ws: FakeWebSocket,
+  method: string,
+  count: number,
+): Promise<SentFrame> {
+  await waitUntil(
+    () => ws.sent.filter((frame) => frame.method === method).length >= count,
+    `${method} frame #${count}`,
+  );
+  const frames = ws.sent.filter((frame) => frame.method === method);
+  return frames[count - 1] as SentFrame;
+}
+
 function createHarness(): Harness {
   FakeWebSocket.instances = [];
   const timers = new ManualTimers();
@@ -551,7 +572,8 @@ describe('GatewayBackend subscription sequencing and resync', () => {
       parts: [{ kind: 'text', text: 'ab' }],
     });
 
-    // Seq gap triggers a resync delta-subscribe from the cached cursor.
+    // Seq gap triggers recovery from an authoritative full snapshot instead of
+    // promoting a replay of stale cached metadata.
     ws.emitMessage(
       eventFrame('conversation.event', {
         conversationId: 'c1',
@@ -559,22 +581,20 @@ describe('GatewayBackend subscription sequencing and resync', () => {
         event: { type: 'text_delta', messageId: 'a1', delta: 'gap' },
       }),
     );
-    await flush();
-    const resyncFrame = lastFrame(ws, 'conversation.subscribe');
-    expect(resyncFrame.params).toEqual({ id: 'c1', sinceSeq: 7, epoch: 'epoch-1' });
+    const resyncFrame = await waitForFrameCount(ws, 'conversation.subscribe', 2);
+    expect(resyncFrame.params).toEqual({ id: 'c1', sinceSeq: null });
     respondFrame(
       ws,
       resyncFrame,
-      subscribeResult(null, {
-        latestSeq: 9,
-        epoch: 'epoch-1',
-        replay: [
-          { seq: 8, event: { type: 'text_delta', messageId: 'a1', delta: 'c' } },
-          { seq: 9, event: { type: 'text_delta', messageId: 'a1', delta: 'd' } },
-        ],
-      }),
+      subscribeResult(
+        detail('c1', [{ ...assistant, parts: [{ kind: 'text', text: 'abcd' }] }]),
+        { latestSeq: 9, epoch: 'epoch-1' },
+      ),
     );
-    await flush();
+    await waitUntil(
+      () => received.some((event) => event.type === 'snapshot'),
+      'resync snapshot event',
+    );
     const snapshot = received.at(-1);
     expect(snapshot?.type).toBe('snapshot');
     expect(snapshot?.type === 'snapshot' && snapshot.conversation.messages[0]).toMatchObject({
@@ -620,33 +640,252 @@ describe('GatewayBackend subscription sequencing and resync', () => {
     unsubscribe();
   });
 
-  it('falls back to a full snapshot when the daemon epoch changes', async () => {
+  it('resync_required rejects replay-only recovery and rebuilds an authoritative idle snapshot', async () => {
     const harness = createHarness();
     const ws = await connectBackend(harness);
     const received: ConversationEvent[] = [];
     const unsubscribe = harness.backend.subscribe('c1', (event) => received.push(event));
-    await openConversation(harness, ws, 'c1', { latestSeq: 5, epoch: 'epoch-1' });
+    const runningDetail: ConversationDetail = {
+      ...detail('c1'),
+      running: true,
+      meta: { ...meta('c1'), running: true },
+    };
+    await openConversation(harness, ws, 'c1', {
+      latestSeq: 5,
+      epoch: 'epoch-1',
+      conversation: runningDetail,
+    });
+    expect(harness.backend.peekConversation('c1')?.running).toBe(true);
+    received.length = 0;
 
     ws.emitMessage(eventFrame('resync_required', { missed: 3 }));
-    await flush();
-    expect(harness.globals).toContainEqual({ type: 'resync_required', missed: 3 });
-    const deltaFrame = lastFrame(ws, 'conversation.subscribe');
-    expect(deltaFrame.params).toEqual({ id: 'c1', sinceSeq: 5, epoch: 'epoch-1' });
+    await waitUntil(
+      () =>
+        harness.globals.some(
+          (event) => event.type === 'resync_required' && event.missed === 3,
+        ),
+      'resync_required global event',
+    );
+    const firstFrame = await waitForFrameCount(ws, 'conversation.subscribe', 2);
+    expect(firstFrame.params).toEqual({ id: 'c1', sinceSeq: null });
 
-    // Epoch mismatch makes applySubscribeResult return null, forcing snapshot.
-    respondFrame(ws, deltaFrame, subscribeResult(null, { latestSeq: 8, epoch: 'epoch-2' }));
-    await flush();
-    const fallbackFrame = lastFrame(ws, 'conversation.subscribe');
+    // A replay-only reply with snapshot:null must not be promoted to an
+    // authoritative snapshot from the stale cached running:true.
+    respondFrame(
+      ws,
+      firstFrame,
+      subscribeResult(null, {
+        latestSeq: 6,
+        epoch: 'epoch-1',
+        replay: [{ seq: 6, event: { type: 'completed', messageId: 'turn-t1' } }],
+      }),
+    );
+    const fallbackFrame = await waitForFrameCount(ws, 'conversation.subscribe', 3);
     expect(fallbackFrame.params).toEqual({ id: 'c1', sinceSeq: null });
+
+    const idleDetail: ConversationDetail = {
+      ...detail('c1'),
+      running: false,
+      meta: { ...meta('c1'), running: false },
+    };
     respondFrame(
       ws,
       fallbackFrame,
-      subscribeResult(detail('c1'), { latestSeq: 8, epoch: 'epoch-2' }),
+      subscribeResult(idleDetail, { latestSeq: 6, epoch: 'epoch-1' }),
+    );
+    await waitUntil(
+      () => received.some((event) => event.type === 'snapshot'),
+      'recovered snapshot event',
+    );
+    expect(harness.backend.peekConversation('c1')).toMatchObject({
+      running: false,
+      meta: { running: false },
+    });
+    expect(received.filter((event) => event.type === 'snapshot').at(-1)).toMatchObject({
+      type: 'snapshot',
+      conversation: { running: false, meta: { running: false } },
+    });
+    expect(
+      received.some((event) => event.type === 'snapshot' && event.conversation.running),
+    ).toBe(false);
+    unsubscribe();
+  });
+
+  it('reconnect hello upsert clears cached running and replay-only recovery cannot restore stale true', async () => {
+    const harness = createHarness();
+    const ws = await connectBackend(harness);
+    const received: ConversationEvent[] = [];
+    const unsubscribe = harness.backend.subscribe('c1', (event) => received.push(event));
+    const runningDetail: ConversationDetail = {
+      ...detail('c1'),
+      running: true,
+      meta: { ...meta('c1'), running: true },
+    };
+    await openConversation(harness, ws, 'c1', {
+      latestSeq: 5,
+      epoch: 'epoch-1',
+      conversation: runningDetail,
+    });
+    expect(harness.backend.peekConversation('c1')?.running).toBe(true);
+    received.length = 0;
+
+    ws.emitClose(1006, 'network');
+    harness.timers.advance(800);
+    await flush();
+    const second = harness.socket();
+    second.emitOpen();
+    const helloFrame = lastFrame(second, 'connect');
+    const idleMeta = { ...meta('c1'), title: 'Finished while offline', running: false };
+    respondFrame(second, helloFrame, {
+      snapshot: { conversations: [idleMeta] },
+    });
+
+    const subscribeFrame = await waitForFrameCount(
+      second,
+      'conversation.subscribe',
+      1,
+    );
+    // Hello upsert immediately refreshed the cached detail before resubscribe.
+    expect(harness.globals).toContainEqual({
+      type: 'conversation_upsert',
+      meta: idleMeta,
+    });
+    expect(harness.backend.peekConversation('c1')).toMatchObject({
+      running: false,
+      meta: { running: false, title: 'Finished while offline' },
+    });
+    expect(subscribeFrame.params).toEqual({ id: 'c1', sinceSeq: null });
+
+    respondFrame(
+      second,
+      subscribeFrame,
+      subscribeResult(null, {
+        latestSeq: 6,
+        epoch: 'epoch-1',
+        replay: [{ seq: 6, event: { type: 'completed', messageId: 'turn-t1' } }],
+      }),
+    );
+    const fallbackFrame = await waitForFrameCount(
+      second,
+      'conversation.subscribe',
+      2,
+    );
+    expect(fallbackFrame.params).toEqual({ id: 'c1', sinceSeq: null });
+    const idleDetail: ConversationDetail = {
+      ...detail('c1'),
+      running: false,
+      meta: idleMeta,
+    };
+    respondFrame(
+      second,
+      fallbackFrame,
+      subscribeResult(idleDetail, { latestSeq: 6, epoch: 'epoch-1' }),
+    );
+    await waitUntil(
+      () => received.some((event) => event.type === 'snapshot'),
+      'reconnected snapshot event',
+    );
+    expect(harness.backend.peekConversation('c1')).toMatchObject({
+      running: false,
+      meta: { running: false },
+    });
+    expect(received.filter((event) => event.type === 'snapshot').at(-1)).toMatchObject({
+      type: 'snapshot',
+      conversation: { running: false, meta: { running: false } },
+    });
+    expect(
+      received.some((event) => event.type === 'snapshot' && event.conversation.running),
+    ).toBe(false);
+    unsubscribe();
+  });
+
+  it('reconnect keeps authoritative running true when the conversation is still running', async () => {
+    const harness = createHarness();
+    const ws = await connectBackend(harness);
+    const received: ConversationEvent[] = [];
+    const unsubscribe = harness.backend.subscribe('c1', (event) => received.push(event));
+    const runningMeta = { ...meta('c1'), running: true };
+    const runningDetail: ConversationDetail = {
+      ...detail('c1'),
+      running: true,
+      meta: runningMeta,
+    };
+    await openConversation(harness, ws, 'c1', {
+      latestSeq: 5,
+      epoch: 'epoch-1',
+      conversation: runningDetail,
+    });
+    received.length = 0;
+
+    ws.emitClose(1006, 'network');
+    harness.timers.advance(800);
+    await flush();
+    const second = harness.socket();
+    second.emitOpen();
+    const helloFrame = lastFrame(second, 'connect');
+    const resumedMeta = { ...runningMeta, title: 'Still running' };
+    respondFrame(second, helloFrame, {
+      snapshot: { conversations: [resumedMeta] },
+    });
+
+    const subscribeFrame = await waitForFrameCount(
+      second,
+      'conversation.subscribe',
+      1,
+    );
+    expect(subscribeFrame.params).toEqual({ id: 'c1', sinceSeq: null });
+    const resumedDetail: ConversationDetail = {
+      ...runningDetail,
+      meta: resumedMeta,
+    };
+    respondFrame(
+      second,
+      subscribeFrame,
+      subscribeResult(resumedDetail, { latestSeq: 6, epoch: 'epoch-1' }),
+    );
+    await waitUntil(
+      () => received.some((event) => event.type === 'snapshot'),
+      'running reconnect snapshot event',
+    );
+    expect(harness.backend.peekConversation('c1')).toMatchObject({
+      running: true,
+      meta: { running: true, title: 'Still running' },
+    });
+    expect(received.filter((event) => event.type === 'snapshot').at(-1)).toMatchObject({
+      type: 'snapshot',
+      conversation: { running: true, meta: { running: true, title: 'Still running' } },
+    });
+    unsubscribe();
+  });
+
+  it('syncs cached detail.running when conversation.upsert arrives', async () => {
+    const harness = createHarness();
+    const ws = await connectBackend(harness);
+    await openConversation(harness, ws, 'c1', {
+      conversation: {
+        ...detail('c1'),
+        running: true,
+        meta: { ...meta('c1'), running: true },
+      },
+    });
+    expect(harness.backend.peekConversation('c1')).toMatchObject({
+      running: true,
+      meta: { running: true },
+    });
+
+    ws.emitMessage(
+      eventFrame('conversation.upsert', {
+        conversation: { ...meta('c1'), title: 'Settled', running: false },
+      }),
     );
     await flush();
-    expect(received.at(-1)).toMatchObject({ type: 'snapshot' });
-    expect(harness.globals.at(-1)).toEqual({ type: 'resync_required', missed: 3 });
-    unsubscribe();
+    const cached = harness.backend.peekConversation('c1');
+    expect(cached?.running).toBe(false);
+    expect(cached?.meta).toMatchObject({ id: 'c1', title: 'Settled', running: false });
+    expect(harness.globals).toContainEqual({
+      type: 'conversation_upsert',
+      meta: { ...meta('c1'), title: 'Settled', running: false },
+    });
   });
 
   it('drops a removed conversation and keeps an LRU of five cached conversations', async () => {

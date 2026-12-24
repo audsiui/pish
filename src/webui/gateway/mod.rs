@@ -486,14 +486,32 @@ pub(crate) async fn handle_request(
     }
 }
 
-pub(super) async fn publish_upsert(state: &AppState, session: &Arc<Session>) {
+/// Recompute the conversation metadata while holding the per-conversation
+/// publication gate, then broadcast it. Serializing compute+publish keeps a
+/// concurrently finishing title/model update from broadcasting a stale
+/// `running: true` after the turn queue has already settled the session.
+/// Deleted sessions (or missing DB rows) are never broadcast, so a late turn
+/// finish/title update cannot resurrect a removed conversation in the list.
+pub(crate) async fn publish_upsert_with_meta(
+    state: &AppState,
+    session: &Arc<Session>,
+) -> anyhow::Result<crate::webui::protocol::ConversationMeta> {
+    let _gate = state.webui.begin_snapshot(&session.id).await;
+    if !session.is_deleted()
+        && let Some(meta) = view::conversation_meta_existing(state, session).await?
+    {
+        state.webui.publish_upsert(meta.clone());
+        return Ok(meta);
+    }
+    view::conversation_meta(state, session).await
+}
+
+pub(crate) async fn publish_upsert(state: &AppState, session: &Arc<Session>) {
     let info = session.info();
     if !crate::channel::is_webui_conversation(&info.channel, &info.kind) {
         return;
     }
-    if let Ok(meta) = view::conversation_meta(state, session).await {
-        state.webui.publish_upsert(meta);
-    }
+    let _ = publish_upsert_with_meta(state, session).await;
 }
 
 async fn create_conversation(state: &Arc<AppState>) -> Result<Value, GatewayError> {
@@ -512,11 +530,10 @@ async fn create_conversation(state: &Arc<AppState>) -> Result<Value, GatewayErro
         .create_with_preset_channel(&model, prompt, preset.as_ref(), "webui")
         .await
         .map_err(internal_error)?;
-    let conversation = view::conversation_meta(state, &session)
+    let conversation = publish_upsert_with_meta(state, &session)
         .await
         .map_err(internal_error)?;
     log::info!("WebUI 会话已创建: 会话={}", session.id);
-    state.webui.publish_upsert(conversation.clone());
     to_json(ConversationsCreateResult { conversation })
 }
 
@@ -543,10 +560,9 @@ async fn rename_conversation(state: &Arc<AppState>, params: Value) -> Result<Val
         .set_title(state.sessions.store(), &title)
         .await
         .map_err(internal_error)?;
-    let conversation = view::conversation_meta(state, &session)
+    let conversation = publish_upsert_with_meta(state, &session)
         .await
         .map_err(internal_error)?;
-    state.webui.publish_upsert(conversation.clone());
     to_json(ConversationsRenameResult { conversation })
 }
 
@@ -2119,7 +2135,6 @@ async fn interrupt_conversation(
     };
     if ok {
         log::info!("WebUI 会话中断请求: 会话={} 结果={:?}", session.id, outcome);
-        publish_upsert(state, &session).await;
     }
     to_json(ConversationInterruptResult { ok, code, message })
 }
@@ -2163,10 +2178,9 @@ async fn set_model(state: &Arc<AppState>, params: Value) -> Result<Value, Gatewa
     daemon::refresh_system_prompt(state, &session)
         .await
         .map_err(internal_error)?;
-    let conversation = view::conversation_meta(state, &session)
+    let conversation = publish_upsert_with_meta(state, &session)
         .await
         .map_err(internal_error)?;
-    state.webui.publish_upsert(conversation.clone());
     to_json(ConversationModelSetResult { conversation })
 }
 
@@ -2432,7 +2446,7 @@ mod tests {
             .expect("handle_request present");
         let rest = &source[start..];
         let end = rest
-            .find("\npub(super) async fn publish_upsert")
+            .find("\npub(crate) async fn publish_upsert_with_meta")
             .expect("handle_request end marker");
         let mut routed = std::collections::BTreeSet::new();
         for line in rest[..end].lines() {

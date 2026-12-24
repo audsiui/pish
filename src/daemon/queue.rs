@@ -101,11 +101,19 @@ pub(crate) async fn run_queue(state: Arc<AppState>, session: Arc<Session>, first
             next = None;
         } else {
             next = session.finish_turn();
+            if next.is_some() {
+                // The next queued prompt is already marked Running in memory;
+                // publish now so the sidebar never sees an intermediate Idle.
+                crate::webui::publish_upsert(&state, &session).await;
+            }
         }
     }
     if !state.shutdown.is_cancelled() {
-        deliver_pending_notices(state.clone(), session).await;
+        deliver_pending_notices(state.clone(), session.clone()).await;
     }
+    // Authoritative final state after finish_turn()/finish_turn_keep_queue() and
+    // any follow-up notice turn have settled the in-memory activity.
+    crate::webui::publish_upsert(&state, &session).await;
     // The turn's history is what made this session grow; measure it again now
     // that the last external `Arc` is gone.
     state.sessions.enforce_limits();

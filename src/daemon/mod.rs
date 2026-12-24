@@ -235,9 +235,9 @@ impl AppState {
         // Commit the row deletion first. If it fails, the session is still
         // usable and its background processes must not be collateral damage.
         let child_ids = self.sessions.delete(session_id).await?;
-        self.webui.publish_removed(session_id.to_string());
+        self.webui.publish_removed(session_id.to_string()).await;
         for child_id in &child_ids {
-            self.webui.publish_removed(child_id.clone());
+            self.webui.publish_removed(child_id.clone()).await;
         }
         for id in std::iter::once(session_id).chain(child_ids.iter().map(String::as_str)) {
             if let Err(err) = self

@@ -29,7 +29,7 @@ use tower_http::compression::predicate::{DefaultPredicate, Predicate};
 use crate::daemon::AppState;
 use crate::webui::auth::{AuthState, SESSION_COOKIE, SESSION_TTL_SECONDS};
 
-pub(crate) use gateway::spawn_turn_bridge;
+pub(crate) use gateway::{publish_upsert, spawn_turn_bridge};
 pub use hub::WebuiHub;
 
 #[derive(RustEmbed)]
