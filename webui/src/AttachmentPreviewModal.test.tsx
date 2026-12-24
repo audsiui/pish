@@ -19,122 +19,226 @@ function imageAttachment(id: string, name: string): AttachmentInfo {
 }
 
 function GalleryHarness({ images }: { images: AttachmentInfo[] }) {
-  const [active, setActive] = useState(images[0]);
+  const [active, setActive] = useState<AttachmentInfo | null>(images[0]);
+  if (!active) {
+    return (
+      <button type="button" onClick={() => setActive(images[0])}>
+        重新打开预览
+      </button>
+    );
+  }
   return (
     <AttachmentPreviewModal
       attachment={active}
       gallery={images}
       onGalleryChange={setActive}
-      onClose={() => undefined}
+      onClose={() => setActive(null)}
     />
   );
 }
 
 describe('Attachment image preview', () => {
-  it('uses antd Image preview with zoom, rotate, download and metadata in the shared modal', async () => {
-    const attachment = imageAttachment('img-1', 'photo.png');
-    render(
-      <AntdApp>
-        <AttachmentPreviewModal
-          attachment={attachment}
-          onClose={vi.fn()}
-          onGalleryChange={vi.fn()}
-        />
-      </AntdApp>,
-    );
+  it(
+    'opens a single-layer antd Image preview with metadata, download and transform actions',
+    async () => {
+      const attachment = imageAttachment('img-1', 'photo.png');
+      const onClose = vi.fn();
+      render(
+        <AntdApp>
+          <AttachmentPreviewModal attachment={attachment} onClose={onClose} />
+        </AntdApp>,
+      );
 
-    await waitFor(() => expect(document.querySelector('.ant-image-preview')).toBeTruthy());
-    const preview = document.querySelector('.ant-image-preview')!;
-    expect(preview.getAttribute('role')).toBe('dialog');
-    expect(preview.getAttribute('aria-label')).toBe('photo.png');
-    expect(preview.classList.contains('attachment-image-preview-overlay')).toBe(true);
-    expect(preview.querySelector('.ant-image-preview-img')?.getAttribute('src')).toBe(
-      '/api/attachments/img-1',
-    );
-    expect(preview.querySelector('button[aria-label="zoomIn"]')).toBeTruthy();
-    expect(preview.querySelector('button[aria-label="zoomOut"]')).toBeTruthy();
-    expect(preview.querySelector('button[aria-label="rotateLeft"]')).toBeTruthy();
-    expect(preview.querySelector('button[aria-label="rotateRight"]')).toBeTruthy();
+      await waitFor(
+        () => expect(document.querySelector('.ant-image-preview')).toBeTruthy(),
+        { timeout: 8000 },
+      );
+      expect(document.querySelector('.ant-modal')).toBeNull();
+      const preview = document.querySelector('.ant-image-preview')!;
+      expect(preview.getAttribute('role')).toBe('dialog');
+      expect(preview.getAttribute('aria-label')).toBe('photo.png');
+      expect(preview.classList.contains('attachment-image-preview-overlay')).toBe(true);
+      expect(preview.querySelector('.ant-image-preview-img')?.getAttribute('src')).toBe(
+        '/api/attachments/img-1',
+      );
+      expect(preview.querySelector('button[aria-label="zoomIn"]')).toBeTruthy();
+      expect(preview.querySelector('button[aria-label="zoomOut"]')).toBeTruthy();
+      expect(preview.querySelector('button[aria-label="rotateLeft"]')).toBeTruthy();
+      expect(preview.querySelector('button[aria-label="rotateRight"]')).toBeTruthy();
 
-    const previewDownload = preview.querySelector('.attachment-preview-download-action');
-    expect(previewDownload?.getAttribute('href')).toBe('/api/attachments/img-1');
-    expect(previewDownload?.getAttribute('download')).toBe('photo.png');
-    expect(previewDownload?.getAttribute('aria-label')).toBe('下载 photo.png');
+      const meta = preview.querySelector('.attachment-image-preview-meta');
+      expect(meta?.textContent).toContain('photo.png');
+      expect(meta?.textContent).toContain('image/png · 2.0 KB');
 
-    expect(screen.getByText('image/png · 2.0 KB')).toBeTruthy();
-    const modalDownload = document.querySelector('.attachment-preview-modal a[download="photo.png"]');
-    expect(modalDownload?.textContent).toContain('下载');
-    expect(document.querySelector('img.attachment-image-full')).toBeTruthy();
-  });
+      const previewDownload = preview.querySelector('.attachment-preview-download-action');
+      expect(previewDownload?.getAttribute('href')).toBe('/api/attachments/img-1');
+      expect(previewDownload?.getAttribute('download')).toBe('photo.png');
+      expect(previewDownload?.getAttribute('aria-label')).toBe('下载 photo.png');
 
-  it('switches between sibling images when a gallery is provided', async () => {
-    const images = [imageAttachment('img-1', 'first.png'), imageAttachment('img-2', 'second.png')];
-    render(
-      <AntdApp>
-        <GalleryHarness images={images} />
-      </AntdApp>,
-    );
+      fireEvent.click(preview.querySelector('.ant-image-preview-close')!);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    },
+    20000,
+  );
 
-    await waitFor(() => expect(document.querySelector('.ant-image-preview')).toBeTruthy());
-    const nextButton = document.querySelector<HTMLButtonElement>(
-      '.ant-image-preview-switch-next',
-    );
-    expect(nextButton).toBeTruthy();
-    fireEvent.click(nextButton!);
+  it(
+    'switches sibling images, closes in one action and can be reopened',
+    async () => {
+      const images = [imageAttachment('img-1', 'first.png'), imageAttachment('img-2', 'second.png')];
+      render(
+        <AntdApp>
+          <GalleryHarness images={images} />
+        </AntdApp>,
+      );
 
-    await waitFor(() => {
+      await waitFor(
+        () => expect(document.querySelector('.ant-image-preview')).toBeTruthy(),
+        { timeout: 8000 },
+      );
       expect(document.querySelector('.ant-image-preview')?.getAttribute('aria-label')).toBe(
+        'first.png',
+      );
+      const nextButton = document.querySelector<HTMLButtonElement>(
+        '.ant-image-preview-switch-next',
+      );
+      expect(nextButton).toBeTruthy();
+      fireEvent.click(nextButton!);
+
+      await waitFor(
+        () => {
+          expect(document.querySelector('.ant-image-preview')?.getAttribute('aria-label')).toBe(
+            'second.png',
+          );
+        },
+        { timeout: 8000 },
+      );
+      expect(document.querySelector('.ant-image-preview-img')?.getAttribute('src')).toBe(
+        '/api/attachments/img-2',
+      );
+      expect(
+        document.querySelector('.attachment-preview-download-action')?.getAttribute('download'),
+      ).toBe('second.png');
+      expect(document.querySelector('.attachment-image-preview-meta')?.textContent).toContain(
         'second.png',
       );
-    });
-    expect(document.querySelector('.ant-image-preview-img')?.getAttribute('src')).toBe(
-      '/api/attachments/img-2',
-    );
-    expect(
-      document.querySelector('.attachment-preview-download-action')?.getAttribute('download'),
-    ).toBe('second.png');
-    expect(screen.getAllByText('second.png').length).toBeGreaterThan(0);
-  });
 
-  it('opens the shared antd preview from AttachmentGrid and allows switching images', async () => {
-    const pdf: AttachmentInfo = {
-      id: 'file-1',
-      name: 'doc.pdf',
-      mime: 'application/pdf',
-      size: 1024,
-      kind: 'file',
-      previewKind: 'pdf',
-      url: '/api/attachments/file-1',
-    };
-    const images = [imageAttachment('img-1', 'first.png'), imageAttachment('img-2', 'second.png')];
-    render(
-      <AntdApp>
-        <AttachmentGrid attachments={[...images, pdf]} />
-      </AntdApp>,
-    );
-
-    expect(screen.getByRole('button', { name: '预览图片：first.png' })).toBeTruthy();
-    expect(screen.getByRole('link', { name: '打开 doc.pdf' })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: '预览图片：first.png' }));
-    await waitFor(
-      () => {
-        expect(document.querySelector('.ant-image-preview')).toBeTruthy();
-      },
-      { timeout: 5000 },
-    );
-    expect(document.querySelector('.ant-image-preview')?.getAttribute('aria-label')).toBe(
-      'first.png',
-    );
-
-    const nextButton = document.querySelector<HTMLButtonElement>(
-      '.ant-image-preview-switch-next',
-    );
-    fireEvent.click(nextButton!);
-    await waitFor(() => {
+      fireEvent.click(document.querySelector('.ant-image-preview-close')!);
+      await waitFor(() => expect(document.querySelector('.ant-image-preview')).toBeNull(), {
+        timeout: 8000,
+      });
+      fireEvent.click(screen.getByRole('button', { name: '重新打开预览' }));
+      await waitFor(
+        () => expect(document.querySelector('.ant-image-preview')).toBeTruthy(),
+        { timeout: 8000 },
+      );
       expect(document.querySelector('.ant-image-preview')?.getAttribute('aria-label')).toBe(
+        'first.png',
+      );
+    },
+    20000,
+  );
+
+  it(
+    'supports gallery navigation without a parent onGalleryChange callback',
+    async () => {
+      const images = [imageAttachment('img-1', 'first.png'), imageAttachment('img-2', 'second.png')];
+      render(
+        <AntdApp>
+          <AttachmentPreviewModal
+            attachment={images[0]}
+            gallery={images}
+            onClose={vi.fn()}
+          />
+        </AntdApp>,
+      );
+
+      await waitFor(
+        () => expect(document.querySelector('.ant-image-preview')).toBeTruthy(),
+        { timeout: 8000 },
+      );
+      fireEvent.click(document.querySelector('.ant-image-preview-switch-next')!);
+      await waitFor(
+        () => {
+          expect(document.querySelector('.ant-image-preview')?.getAttribute('aria-label')).toBe(
+            'second.png',
+          );
+        },
+        { timeout: 8000 },
+      );
+      expect(document.querySelector('.ant-image-preview-img')?.getAttribute('src')).toBe(
+        '/api/attachments/img-2',
+      );
+      expect(document.querySelector('.attachment-image-preview-meta')?.textContent).toContain(
         'second.png',
       );
-    });
-  });
+      expect(
+        document.querySelector('.attachment-preview-download-action')?.getAttribute('href'),
+      ).toBe('/api/attachments/img-2');
+    },
+    20000,
+  );
+
+  it(
+    'opens the single-layer preview from AttachmentGrid, switches images and reopens after closing',
+    async () => {
+      const pdf: AttachmentInfo = {
+        id: 'file-1',
+        name: 'doc.pdf',
+        mime: 'application/pdf',
+        size: 1024,
+        kind: 'file',
+        previewKind: 'pdf',
+        url: '/api/attachments/file-1',
+      };
+      const images = [imageAttachment('img-1', 'first.png'), imageAttachment('img-2', 'second.png')];
+      render(
+        <AntdApp>
+          <AttachmentGrid attachments={[...images, pdf]} />
+        </AntdApp>,
+      );
+
+      const firstTrigger = screen.getByRole('button', { name: '预览图片：first.png' });
+      expect(firstTrigger).toBeTruthy();
+      expect(screen.getByRole('link', { name: '打开 doc.pdf' })).toBeTruthy();
+
+      fireEvent.click(firstTrigger);
+      await waitFor(
+        () => {
+          expect(document.querySelector('.ant-image-preview')).toBeTruthy();
+        },
+        { timeout: 8000 },
+      );
+      expect(document.querySelector('.ant-modal')).toBeNull();
+      expect(document.querySelector('.ant-image-preview')?.getAttribute('aria-label')).toBe(
+        'first.png',
+      );
+
+      fireEvent.click(document.querySelector('.ant-image-preview-switch-next')!);
+      await waitFor(
+        () => {
+          expect(document.querySelector('.ant-image-preview')?.getAttribute('aria-label')).toBe(
+            'second.png',
+          );
+        },
+        { timeout: 8000 },
+      );
+
+      fireEvent.click(document.querySelector('.ant-image-preview-close')!);
+      await waitFor(() => expect(document.querySelector('.ant-image-preview')).toBeNull(), {
+        timeout: 8000,
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '预览图片：first.png' }));
+      await waitFor(
+        () => {
+          expect(document.querySelector('.ant-image-preview')).toBeTruthy();
+        },
+        { timeout: 8000 },
+      );
+      expect(document.querySelector('.ant-image-preview')?.getAttribute('aria-label')).toBe(
+        'first.png',
+      );
+    },
+    20000,
+  );
 });

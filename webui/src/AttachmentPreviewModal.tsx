@@ -569,18 +569,19 @@ function sameAttachment(a: AttachmentInfo, b: AttachmentInfo): boolean {
   return a === b || (a.id === b.id && a.url === b.url);
 }
 
-function ImagePreviewBody({
+function ImagePreviewModal({
   attachment,
   gallery,
   onGalleryChange,
+  onClose,
 }: {
   attachment: AttachmentInfo;
   gallery?: AttachmentInfo[];
   onGalleryChange?: (attachment: AttachmentInfo) => void;
+  onClose: () => void;
 }) {
-  const [previewOpen, setPreviewOpen] = useState(true);
+  const [open, setOpen] = useState(true);
   const images = useMemo(() => {
-    if (!attachment.url) return [];
     const list = (gallery ?? []).filter(
       (item) => previewKindOf(item) === 'image' && Boolean(item.url),
     );
@@ -589,96 +590,94 @@ function ImagePreviewBody({
     }
     return list;
   }, [attachment, gallery]);
-  const activeIndex = Math.max(
+  const attachmentIndex = Math.max(
     0,
     images.findIndex((item) => sameAttachment(item, attachment)),
   );
-  const currentImage = images[activeIndex] ?? attachment;
+  // When a parent gallery controller is present it owns the active attachment.
+  // Without one, navigate locally so switching still works for standalone callers.
+  const [localIndex, setLocalIndex] = useState(attachmentIndex);
+  const currentIndex = onGalleryChange
+    ? attachmentIndex
+    : Math.min(Math.max(localIndex, 0), Math.max(0, images.length - 1));
+  const currentImage = images[currentIndex] ?? attachment;
 
-  if (!currentImage.url) {
-    return <PreviewError message="图片地址不可用" />;
-  }
+  const handleChange = (next: number) => {
+    setLocalIndex(next);
+    const nextImage = images[next];
+    if (nextImage && !sameAttachment(nextImage, attachment)) {
+      onGalleryChange?.(nextImage);
+    }
+  };
 
-  const renderActions = (
-    originalNode: ReactElement,
-    current: number,
-  ): ReactNode => {
+  const renderFooter = (originalNode: ReactElement, current: number): ReactNode => {
     const target = images[current] ?? currentImage;
-    if (!isValidElement<{ children?: ReactNode }>(originalNode)) return originalNode;
-    const children = [
-      ...Children.toArray(originalNode.props.children),
-      <a
-        key="download"
-        className="ant-image-preview-actions-action attachment-preview-download-action"
-        href={target.url}
-        download={target.name}
-        title={`下载 ${target.name}`}
-        aria-label={`下载 ${target.name}`}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <DownloadOutlined />
-      </a>,
-    ];
-    return cloneElement(originalNode, {}, ...children);
+    const actionsNode = isValidElement<{ children?: ReactNode }>(originalNode)
+      ? cloneElement(
+          originalNode,
+          {},
+          ...Children.toArray(originalNode.props.children),
+          <a
+            key="download"
+            className="ant-image-preview-actions-action attachment-preview-download-action"
+            href={target.url}
+            download={target.name}
+            title={`下载 ${target.name}`}
+            aria-label={`下载 ${target.name}`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <DownloadOutlined />
+          </a>,
+        )
+      : originalNode;
+    return (
+      <div className="attachment-image-preview-footer">
+        <div className="attachment-image-preview-meta">
+          <span className="attachment-image-preview-name" title={target.name}>
+            {target.name}
+          </span>
+          <span className="attachment-image-preview-info">
+            {target.mime}
+            {target.size > 0 ? ` · ${formatBytes(target.size)}` : ''}
+          </span>
+        </div>
+        <div className="attachment-image-preview-actions">{actionsNode}</div>
+      </div>
+    );
   };
 
   const previewConfig = {
-    open: previewOpen,
-    current: activeIndex,
+    open,
+    current: currentIndex,
     alt: currentImage.name,
-    onOpenChange: (open: boolean) => setPreviewOpen(open),
-    onChange: (next: number) => {
-      const nextImage = images[next];
-      if (nextImage && !sameAttachment(nextImage, attachment)) {
-        onGalleryChange?.(nextImage);
-      }
+    onOpenChange: (next: boolean) => {
+      setOpen(next);
+      if (!next) onClose();
     },
+    onChange: handleChange,
+    countRender: (current: number, total: number) =>
+      total > 1 ? `${current} / ${total}` : null,
     actionsRender: (originalNode: ReactElement, info: { current?: number }) =>
-      renderActions(originalNode, info.current ?? activeIndex),
+      renderFooter(originalNode, info.current ?? currentIndex),
   };
 
   return (
-    <div className="attachment-image-stage">
-      <Image.PreviewGroup
-        items={images.map((item) => ({
-          src: item.url,
-          alt: item.name,
-        }))}
-        preview={previewConfig}
-        classNames={{ popup: { root: 'attachment-image-preview-overlay' } }}
-      >
-        <Image
-          className="attachment-image-full"
-          rootClassName="attachment-image-preview"
-          src={currentImage.url}
-          alt={currentImage.name}
-          aria-label={`查看大图：${currentImage.name}`}
-          preview={{ cover: false }}
-        />
-      </Image.PreviewGroup>
-    </div>
+    <Image.PreviewGroup
+      items={images.map((item) => ({
+        src: item.url,
+        alt: item.name,
+      }))}
+      preview={previewConfig}
+      classNames={{ popup: { root: 'attachment-image-preview-overlay' } }}
+    />
   );
 }
 
-function PreviewBody({
-  attachment,
-  gallery,
-  onGalleryChange,
-}: {
-  attachment: AttachmentInfo;
-  gallery?: AttachmentInfo[];
-  onGalleryChange?: (attachment: AttachmentInfo) => void;
-}) {
+function PreviewBody({ attachment }: { attachment: AttachmentInfo }) {
   const kind = previewKindOf(attachment);
   switch (kind) {
     case 'image':
-      return (
-        <ImagePreviewBody
-          attachment={attachment}
-          gallery={gallery}
-          onGalleryChange={onGalleryChange}
-        />
-      );
+      return <PreviewError message="图片地址不可用" />;
     case 'audio':
     case 'video':
       return <MediaPreview attachment={attachment} />;
@@ -709,6 +708,18 @@ export function AttachmentPreviewModal({
 }) {
   const { token } = theme.useToken();
   const kind = attachment ? previewKindOf(attachment) : undefined;
+
+  if (attachment && kind === 'image' && attachment.url) {
+    return (
+      <ImagePreviewModal
+        attachment={attachment}
+        gallery={gallery}
+        onGalleryChange={onGalleryChange}
+        onClose={onClose}
+      />
+    );
+  }
+
   const width =
     kind === 'spreadsheet' || kind === 'pdf'
       ? 960
@@ -774,14 +785,7 @@ export function AttachmentPreviewModal({
       onCancel={onClose}
       styles={{ body: { paddingTop: 4 } }}
     >
-      {attachment && (
-        <PreviewBody
-          key={kind === 'image' ? 'attachment-image' : attachment.id}
-          attachment={attachment}
-          gallery={gallery}
-          onGalleryChange={onGalleryChange}
-        />
-      )}
+      {attachment && <PreviewBody key={attachment.id} attachment={attachment} />}
     </Modal>
   );
 }

@@ -587,6 +587,8 @@ function PishApp({
             >
               <AttachmentPreviewModal
                 attachment={stagedPreview}
+                gallery={attachments.activeStagedAttachments}
+                onGalleryChange={setStagedPreview}
                 onClose={() => setStagedPreview(null)}
               />
             </ErrorBoundary>

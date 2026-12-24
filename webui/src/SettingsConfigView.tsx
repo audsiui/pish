@@ -1059,7 +1059,7 @@ export function SettingsConfigView({
                           return (
                             <div
                               key={field.key}
-                              className={`settings-field${isPricing ? ' settings-field-pricing' : ''}`}
+                              className="settings-field"
                               data-settings-field={field.key}
                             >
                               <div

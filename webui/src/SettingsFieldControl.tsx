@@ -72,7 +72,7 @@ function ModelControl({
         ? '留空则沿用默认模型'
         : '从提供商 /models 选择模型';
   return (
-    <Flex vertical gap={6} className="settings-control-stack settings-model-control">
+    <Flex vertical gap={6} className="settings-control-stack">
       <Flex align="center" gap={8}>
         <Select
           id={controlId}
@@ -176,7 +176,6 @@ export function SettingsFieldControl({
     return (
       <Select
         id={controlId}
-        className="settings-control-select"
         value={current}
         aria-label={field.label}
         aria-describedby={describedBy}
@@ -194,7 +193,7 @@ export function SettingsFieldControl({
   if (field.kind === 'secret') {
     const value = current;
     return (
-      <Flex vertical gap={6} className="settings-control-stack settings-secret-control">
+      <Flex vertical gap={6} className="settings-control-stack">
         <Input.Password
           id={controlId}
           value={pendingClear ? '' : value}

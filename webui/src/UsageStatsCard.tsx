@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useId, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
   Button,
@@ -191,6 +191,7 @@ function UsagePricingNotice({
   pricingDisabled?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
   const historicalUnpriced = summary.unpricedModels;
   const currentlyUnpriced = summary.currentlyUnpricedModels;
   const defaultModelMissing =
@@ -258,8 +259,12 @@ function UsagePricingNotice({
             {summaryParts.join('；')}。
           </Typography.Text>
         </div>
-        {expanded && detailGroups.length > 0 && (
-          <div id="usage-pricing-notice-details" className="usage-pricing-notice-details">
+        {detailGroups.length > 0 && (
+          <div
+            id={detailsId}
+            className="usage-pricing-notice-details"
+            hidden={!expanded}
+          >
             {detailGroups.map((group) => (
               <div key={group.key} className="usage-pricing-notice-group">
                 <span className="usage-pricing-notice-group-label">{group.label}</span>
@@ -282,7 +287,7 @@ function UsagePricingNotice({
             type="text"
             icon={expanded ? <UpOutlined /> : <DownOutlined />}
             aria-expanded={expanded}
-            aria-controls={expanded ? 'usage-pricing-notice-details' : undefined}
+            aria-controls={detailsId}
             onClick={() => setExpanded((value) => !value)}
           >
             {expanded ? '收起明细' : '查看缺价模型'}
@@ -337,7 +342,7 @@ export function UsageStatsCard({
 
   if (!status) {
     return (
-      <Card size="small" title={cardTitle}>
+      <Card size="small" className="usage-stats-card" title={cardTitle}>
         {error ? (
           <Alert
             type="error"
