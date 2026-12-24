@@ -160,7 +160,7 @@ WebUI 设置页的“立即重启”在未修改 `webui.enabled` / `webui.host` 
 
 ## 人格与项目上下文
 
-- `~/.pish/presets/<name>.json`：人格预设。顶层是 JSON 数组，≤64 条，以 `user` 开头、`user`/`assistant` 交替并以 `assistant` 结尾；每条只有 `role`、`content` 和可选 `reasoning`（只能写在 assistant 上）；`content` 非空，单字段 ≤12000 字符，总字段 ≤40000 字符，文件 ≤256KiB，未知字段会被拒绝。`reasoning` 会回放到 `reasoning_content` 和 `reasoning` 两个字段；如果目标 endpoint 不接受，删掉该字段。新建会话时，这些模拟消息会作为聊天记录的前几条写入；读不到预设文件时就不注入人格。首次运行或 `pish setup` 生成 `default.json`，不覆盖已有文件。
+- `~/.pish/presets/<name>.json`：人格预设。顶层是 JSON 数组，≤64 条，以 `user` 开头、`user`/`assistant` 交替并以 `assistant` 结尾；每条只有 `role`、`content` 和可选 `reasoning`（只能写在 assistant 上）；`content` 非空，单字段 ≤200000 字符，总字段 ≤200000 字符，文件 ≤2MiB，未知字段会被拒绝。`reasoning` 会回放到 `reasoning_content` 和 `reasoning` 两个字段；如果目标 endpoint 不接受，删掉该字段。新建会话时，这些模拟消息会作为聊天记录的前几条写入；读不到预设文件时就不注入人格。首次运行或 `pish setup` 生成 `default.json`，不覆盖已有文件。
 - 工作区 `AGENTS.md`：项目上下文。`pish setup` 在文件不存在时生成默认模板；系统提示词只自动注入这个工作区文件，不会自动读取仓库里的其他文件。
 
 ## 目录与状态

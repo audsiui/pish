@@ -28,13 +28,14 @@ use crate::paths::PishPaths;
 
 /// Config value used when no explicit preset was written.
 pub const DEFAULT_NAME: &str = "default";
-/// A preset is prompt material, not a media attachment. This is generous for a
-/// hand-written example dialogue and still catches accidental log-sized files.
-pub const MAX_PRESET_BYTES: u64 = 256 * 1024;
+/// A preset is prompt material, not a media attachment. This leaves room for
+/// JSON escaping and multi-byte characters at the 200k-char text budget while
+/// still catching accidental log-sized files.
+pub const MAX_PRESET_BYTES: u64 = 2 * 1024 * 1024;
 /// Total characters across all message bodies and reasoning fields.
-pub const MAX_TOTAL_CHARS: usize = 40_000;
+pub const MAX_TOTAL_CHARS: usize = 200_000;
 /// Per-field ceiling, so one runaway turn cannot consume the whole budget.
-pub const MAX_FIELD_CHARS: usize = 12_000;
+pub const MAX_FIELD_CHARS: usize = 200_000;
 /// Example dialogues longer than this are almost always an imported transcript.
 pub const MAX_MESSAGES: usize = 64;
 
@@ -272,6 +273,31 @@ mod tests {
         assert_eq!(preset.messages.len(), 2);
         assert_eq!(preset.messages[0].role, "user");
         assert_eq!(preset.messages[1].role, "assistant");
+    }
+
+    #[test]
+    fn enforces_the_200k_char_text_budget() {
+        let build = |content_chars: usize| {
+            let messages = vec![
+                PresetMessage {
+                    role: "user".to_string(),
+                    content: "x".repeat(content_chars - 1),
+                    reasoning: None,
+                },
+                PresetMessage {
+                    role: "assistant".to_string(),
+                    content: "y".to_string(),
+                    reasoning: None,
+                },
+            ];
+            serde_json::to_string(&messages).unwrap()
+        };
+
+        let preset = Preset::parse("big", &build(MAX_TOTAL_CHARS)).unwrap();
+        assert_eq!(preset.messages.len(), 2);
+
+        let err = Preset::parse("big", &build(MAX_TOTAL_CHARS + 1)).unwrap_err();
+        assert!(err.to_string().contains("200000"), "{err:#}");
     }
 
     #[test]

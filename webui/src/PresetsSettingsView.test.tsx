@@ -156,3 +156,61 @@ describe('PresetsSettingsView openEdit ordering', () => {
     expect(screen.queryByText('stale alpha failure')).toBeNull();
   });
 });
+
+describe('PresetsSettingsView JSON import', () => {
+  it('parses an uploaded JSON file into the editor and submits it on save', async () => {
+    const savePreset = vi.fn(async () => ({
+      active: '',
+      restartRequired: false,
+      presets: [],
+    }));
+    const backend = {
+      listPresets: vi.fn(async () => ({ active: '', restartRequired: false, presets: [] })),
+      getPreset: vi.fn(),
+      savePreset,
+      activatePreset: vi.fn(),
+      deletePreset: vi.fn(),
+    } as unknown as GatewayBackend;
+
+    render(
+      <AntdApp>
+        <PresetsSettingsView backend={backend} onOpenRuntime={vi.fn()} />
+      </AntdApp>,
+    );
+    await waitFor(() => expect(screen.getByText('暂无预设')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: /导入 JSON/ }));
+    const file = new File(
+      [
+        JSON.stringify([
+          { role: 'user', content: '你好' },
+          { role: 'assistant', content: '你好，我是 pish。', reasoning: '先问好' },
+        ]),
+      ],
+      'My Preset.json',
+      { type: 'application/json' },
+    );
+    fireEvent.change(screen.getByLabelText('选择预设 JSON 文件'), {
+      target: { files: [file] },
+    });
+
+    await waitFor(() =>
+      expect((screen.getByLabelText('第 1 轮用户消息') as HTMLTextAreaElement).value).toBe('你好'),
+    );
+    expect((screen.getByLabelText('预设名') as HTMLInputElement).value).toBe('My-Preset');
+    expect((screen.getByLabelText('第 1 轮助手回复') as HTMLTextAreaElement).value).toBe(
+      '你好，我是 pish。',
+    );
+    expect((screen.getByLabelText('第 1 轮思考过程') as HTMLTextAreaElement).value).toBe('先问好');
+
+    const saveButton = screen.getByRole('button', { name: /保\s*存/ }) as HTMLButtonElement;
+    await waitFor(() => expect(saveButton.disabled).toBe(false));
+    fireEvent.click(saveButton);
+    await waitFor(() =>
+      expect(savePreset).toHaveBeenCalledWith('My-Preset', [
+        { role: 'user', content: '你好' },
+        { role: 'assistant', content: '你好，我是 pish。', reasoning: '先问好' },
+      ]),
+    );
+  });
+});

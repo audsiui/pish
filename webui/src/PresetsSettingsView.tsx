@@ -19,6 +19,7 @@ import {
   IdcardOutlined,
   PlusOutlined,
   ReloadOutlined,
+  UploadOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
 import { FADE_IN_TRANSITION } from './motionUi';
@@ -27,6 +28,7 @@ import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { useResource } from './hooks/useResource';
 import { useUnsavedChangesGuard } from './unsavedGuard';
 import { describeError, prefixedError } from './utils/errors';
+import { parsePresetJson, presetNameFromFileName } from './utils/presetImport';
 import { validatePresetName } from './utils/validation';
 import type { PresetMessageInfo, PresetsListResult } from './types';
 
@@ -94,12 +96,14 @@ export function PresetsSettingsView({
   } | null>(null);
   const [editorLoading, setEditorLoading] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [editorError, setEditorError] = useState<{
-    kind: 'validation' | 'load' | 'save';
+    kind: 'validation' | 'load' | 'save' | 'import';
     message: string;
   } | null>(null);
   const editorRequestRef = useRef(0);
   const editorTargetRef = useRef<string | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const invalidateEditorRequest = () => {
     editorRequestRef.current += 1;
@@ -111,7 +115,34 @@ export function PresetsSettingsView({
     setEditor(null);
     setEditorBaseline(null);
     setEditorLoading(false);
+    setImporting(false);
     setEditorError(null);
+  };
+
+  const handleImportFile = async (file: File | undefined) => {
+    if (!file) return;
+    const requestId = editorRequestRef.current;
+    setImporting(true);
+    setEditorError(null);
+    try {
+      const raw = await file.text();
+      const importedPairs = pairsFromMessages(parsePresetJson(raw));
+      const inferredName = presetNameFromFileName(file.name);
+      if (isDisposed() || requestId !== editorRequestRef.current) return;
+      setPairs(importedPairs);
+      if (inferredName) {
+        setNameDraft((prev) => (prev.trim() ? prev : inferredName));
+      }
+      message.success('已解析 JSON，请确认内容后点击“保存”提交');
+    } catch (err) {
+      if (!isDisposed() && requestId === editorRequestRef.current) {
+        setEditorError({ kind: 'import', message: describeError(err) });
+      }
+    } finally {
+      if (!isDisposed() && requestId === editorRequestRef.current) {
+        setImporting(false);
+      }
+    }
   };
 
   const load = async () => {
@@ -311,11 +342,33 @@ export function PresetsSettingsView({
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
             刷新
           </Button>
+          <Button
+            icon={<UploadOutlined />}
+            onClick={() => {
+              openCreate();
+              importInputRef.current?.click();
+            }}
+          >
+            导入 JSON
+          </Button>
           <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
             新建预设
           </Button>
         </Space>
       </div>
+
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".json,application/json"
+        aria-label="选择预设 JSON 文件"
+        style={{ display: 'none' }}
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = '';
+          void handleImportFile(file);
+        }}
+      />
 
       {data?.restartRequired && (
         <Alert
@@ -482,7 +535,7 @@ export function PresetsSettingsView({
             <Button
               type="primary"
               loading={editorSaving}
-              disabled={editorLoading}
+              disabled={editorLoading || importing}
               onClick={() => void handleSaveEditor()}
             >
               保存
@@ -503,7 +556,9 @@ export function PresetsSettingsView({
                   ? '预设校验失败'
                   : editorError.kind === 'load'
                     ? '加载预设失败'
-                    : '保存失败'
+                    : editorError.kind === 'import'
+                      ? '导入 JSON 失败'
+                      : '保存失败'
               }
               description={editorError.message}
             />
@@ -526,6 +581,7 @@ export function PresetsSettingsView({
             />
             <Typography.Text type="secondary" className="ui-text-meta">
               只能包含 ASCII 字母、数字、- 和 _，最长 64 字符；对应 presets/&lt;name&gt;.json。
+              可导入顶层为消息数组的 JSON 文件，解析后点击“保存”提交。
             </Typography.Text>
           </Flex>
 
@@ -594,7 +650,7 @@ export function PresetsSettingsView({
                   </Flex>
                 </Card>
               ))}
-              <Flex>
+              <Flex gap={8} wrap="wrap">
                 <Button
                   icon={<PlusOutlined />}
                   onClick={() =>
@@ -602,6 +658,13 @@ export function PresetsSettingsView({
                   }
                 >
                   添加一轮对话
+                </Button>
+                <Button
+                  icon={<UploadOutlined />}
+                  loading={importing}
+                  onClick={() => importInputRef.current?.click()}
+                >
+                  导入 JSON
                 </Button>
               </Flex>
             </Flex>
