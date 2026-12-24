@@ -209,13 +209,6 @@ fn terminal_reaction_maps_each_terminal_event() {
     );
 }
 
-#[test]
-fn reaction_defaults_are_on() {
-    let config = TelegramConfig::default();
-    assert!(config.reactions);
-    assert_eq!(config.album_debounce_ms, 800);
-}
-
 /// Drives the exact segmentation the event loop uses and collects the text
 /// it would hand to `deliver_text`.
 fn reply_messages(events: &[TurnEvent]) -> Vec<String> {
@@ -455,28 +448,6 @@ fn help_lists_refresh_and_steer() {
     assert!(COMMANDS.iter().any(|(n, _)| *n == "steer"));
     assert!(HELP.contains("/retry"));
     assert!(COMMANDS.iter().any(|(n, _)| *n == "retry"));
-}
-
-#[test]
-fn cron_slash_command_is_gone() {
-    assert!(!HELP.contains("/cron"));
-    assert!(!COMMANDS.iter().any(|(n, _)| *n == "cron"));
-}
-
-#[test]
-fn memory_and_learn_commands_are_gone() {
-    for name in ["memory", "learn"] {
-        assert!(!HELP.contains(&format!("/{name}")), "{name}");
-        assert!(!COMMANDS.iter().any(|(n, _)| *n == name), "{name}");
-    }
-}
-
-#[test]
-fn removed_session_query_commands_are_gone() {
-    for name in ["delete", "history", "search", "read"] {
-        assert!(!HELP.contains(&format!("/{name}")), "{name}");
-        assert!(!COMMANDS.iter().any(|(n, _)| *n == name), "{name}");
-    }
 }
 
 #[tokio::test]

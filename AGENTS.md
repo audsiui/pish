@@ -50,10 +50,10 @@ hermes-agent 目录下的源码仅供参考，禁止做任何修改。
 3. Rust 格式、编译、lint、测试：
    ```bash
    cargo fmt --check
-   cargo check --all-targets
    cargo clippy --all-targets -- -D warnings
    cargo test
    ```
+   性能门禁（`src/perf_tests.rs`）在 debug 测试中标记为 ignored，完整门禁的 `cargo test` 不会运行它们；需要时单独运行 `cargo test --release perf_ -- --nocapture`。
 4. WebUI lint、测试与构建（包含 TypeScript 检查）：
    ```bash
    cd webui

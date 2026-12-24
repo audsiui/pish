@@ -121,6 +121,20 @@ fn backtick_matches(bytes: &[u8]) -> HashMap<usize, usize> {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'`' {
+            // A backtick escaped by an odd run of backslashes is literal text
+            // (MarkdownV2 escapes every backtick in prose and inside code
+            // spans), not a code-span delimiter.
+            let escaped = bytes[..i]
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'\\')
+                .count()
+                % 2
+                == 1;
+            if escaped {
+                i += 1;
+                continue;
+            }
             let start = i;
             i += 1;
             while i < bytes.len() && bytes[i] == b'`' {
@@ -726,7 +740,7 @@ mod properties {
             let bodies = pieces.iter().map(|piece| piece.body.as_str()).collect::<String>();
             prop_assert_eq!(bodies, formatted);
             for piece in &pieces {
-                prop_assert!(balanced(&piece.render()), "unbalanced piece");
+                prop_assert!(balanced(&piece.render()), "unbalanced piece: {:?}", piece.render());
             }
         }
 

@@ -348,6 +348,11 @@ pub(crate) fn backoff_ms(attempt: u32) -> u64 {
 
 /// Sleep unless the turn is cancelled. Returns false when cancelled.
 pub(crate) async fn sleep_or_cancel(cancel: &CancellationToken, delay_ms: u64) -> bool {
+    // Retry-path tests exercise the real decision delays in `Decision`/events,
+    // but actually sleeping the 1s+2s+4s+8s backoff ladder makes the suite
+    // needlessly slow. Cap only the test-time wait.
+    #[cfg(test)]
+    let delay_ms = delay_ms.min(20);
     tokio::select! {
         _ = cancel.cancelled() => false,
         _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => true,

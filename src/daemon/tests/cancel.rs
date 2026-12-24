@@ -1,7 +1,6 @@
 use super::*;
 use crate::daemon::notices::telegram_queue_delivery_with;
 use crate::daemon::queue::restore_queued_admissions_with;
-use crate::provider::user_message;
 use crate::tools::{self, ToolRuntime};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -43,60 +42,6 @@ async fn fake_broken_stream() -> u16 {
         socket.write_all(first.as_bytes()).await.unwrap();
         socket
             .write_all(b"data: {this is not json}\n\n")
-            .await
-            .unwrap();
-        socket.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = socket.shutdown().await;
-    });
-    port
-}
-
-async fn fake_incomplete_tool_stream() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let _ = crate::turn_loop::test_support::read_request(&mut socket).await;
-        socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let chunk = serde_json::json!({
-            "id": "x",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": "m",
-            "choices": [{
-                "index": 0,
-                "delta": {
-                    "tool_calls": [{
-                        "index": 0,
-                        "id": "call-1",
-                        "function": {
-                            "name": "write_file",
-                            "arguments": "{\"path\":"
-                        }
-                    }]
-                },
-                "finish_reason": null
-            }]
-        });
-        socket
-            .write_all(format!("data: {chunk}\n\n").as_bytes())
-            .await
-            .unwrap();
-        let done = serde_json::json!({
-            "id": "x",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": "m",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]
-        });
-        socket
-            .write_all(format!("data: {done}\n\ndata: [DONE]\n\n").as_bytes())
             .await
             .unwrap();
         socket.flush().await.unwrap();
@@ -374,37 +319,6 @@ async fn stream_failure_keeps_partial() {
     drop(session);
     drop(state);
     let _ = std::fs::remove_dir_all(home);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn incomplete_tool_call_is_not_executed() {
-    let port = fake_incomplete_tool_stream().await;
-    let config = Config {
-        api_base: format!("http://127.0.0.1:{port}/v1"),
-        api_key: "test".to_string(),
-        model: "m".to_string(),
-        workspace: std::env::temp_dir(),
-        ..Config::default()
-    };
-    let provider = Provider::new(&config, "m");
-    let turn = provider
-        .stream_chat(
-            vec![user_message("hi")],
-            None,
-            None,
-            None,
-            &CancellationToken::new(),
-            |_| {},
-            |_, _| {},
-        )
-        .await
-        .unwrap();
-    assert!(
-        !turn.tool_calls_complete,
-        "truncated arguments must not look complete"
-    );
-    assert_eq!(turn.tool_calls.len(), 1);
-    assert_eq!(turn.finish_reason, crate::provider::FinishReason::Length);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

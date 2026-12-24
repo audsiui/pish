@@ -26,7 +26,12 @@ const STREAM_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// After a finish_reason chunk, give the provider a brief grace period to send
 /// the trailing usage chunk / [DONE], then finish without waiting for EOF.
+#[cfg(not(test))]
 const STREAM_FINISH_GRACE: Duration = Duration::from_secs(2);
+// Tests use a local server that already buffered the trailing chunks, so a
+// short grace keeps the finish-without-[DONE] test from idling for seconds.
+#[cfg(test)]
+const STREAM_FINISH_GRACE: Duration = Duration::from_millis(300);
 
 /// Why a stream stopped. Mirrors the OpenAI wire values plus a catch-all.
 pub struct Provider {

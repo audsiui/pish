@@ -44,6 +44,14 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// How long session deletion waits for stopping subagents before refusing.
+/// Production waits 5s; tests use a shorter bound so the refusal path does
+/// not add five idle seconds to every suite run.
+#[cfg(not(test))]
+const SUBAGENT_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const SUBAGENT_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 use crate::config::Config;
 #[cfg(test)]
 use crate::config::TelegramConfig;
@@ -235,7 +243,7 @@ impl AppState {
             self.subagents.cancel_session(session_id).await;
             if !self
                 .subagents
-                .wait_empty(session_id, std::time::Duration::from_secs(5))
+                .wait_empty(session_id, SUBAGENT_STOP_WAIT)
                 .await
             {
                 bail!("子代理仍在停止中，请稍后再删除会话");

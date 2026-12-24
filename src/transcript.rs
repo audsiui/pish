@@ -1203,6 +1203,13 @@ mod tests {
             serde_json::to_string(&first).unwrap(),
             serde_json::to_string(&second).unwrap()
         );
+        // A summary never becomes a system row in the middle.
+        assert!(
+            first
+                .iter()
+                .skip(1)
+                .all(|message| !matches!(message, ChatMessage::System { .. }))
+        );
     }
 }
 
@@ -1356,25 +1363,5 @@ mod properties {
             );
         }
 
-        /// INV-TRANSCRIPT-3: the same history always rebuilds the same bytes.
-        #[test]
-        fn rebuild_is_deterministic(specs in proptest::collection::vec(spec(), 1..12)) {
-            let history = rows(&specs);
-            let images = HashMap::new();
-            let plan = ImageReplayPlan::new(0, 0);
-            let first = build_api_messages("sys", &history, Some("hint"), &images, plan, &cache()).unwrap();
-            let second = build_api_messages("sys", &history, Some("hint"), &images, plan, &cache()).unwrap();
-            assert_eq!(
-                serde_json::to_string(&first).unwrap(),
-                serde_json::to_string(&second).unwrap()
-            );
-            // A summary never becomes a system row in the middle.
-            let roles = first
-                .iter()
-                .skip(1)
-                .map(|message| matches!(message, ChatMessage::System { .. }))
-                .collect::<Vec<_>>();
-            assert!(!roles.iter().any(|is_system| *is_system));
-        }
     }
 }

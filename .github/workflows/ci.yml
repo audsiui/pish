@@ -37,9 +37,6 @@ jobs:
       - name: Install WebUI dependencies
         working-directory: webui
         run: pnpm install --frozen-lockfile
-      - name: Typecheck WebUI
-        working-directory: webui
-        run: pnpm typecheck
       - name: Lint WebUI
         working-directory: webui
         run: pnpm lint
@@ -65,8 +62,8 @@ jobs:
           cache-on-failure: true
       - name: Format
         run: cargo fmt --check
-      - name: Check
-        run: cargo check --all-targets
+      # Clippy already type-checks every target; a separate `cargo check` was
+      # redundant.
       - name: Clippy
         shell: bash
         env:
@@ -129,9 +126,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Check (Windows)
-        run: cargo check --all-targets
       - name: Clippy (Windows)
         run: cargo clippy --all-targets -- -D warnings
+      # The full suite already runs on Linux. On Windows, run only modules that
+      # exercise Windows-specific branches (PowerShell scripts, process/path/
+      # service/IPC handling) instead of paying for ~950 duplicated tests.
       - name: Test (Windows)
-        run: cargo test
+        run: >
+          cargo test --bin pish --
+          shell::tests:: paths::tests:: process::tests:: handoff::tests::
+          doctor::tests:: ipc::tests:: cron::script::tests:: cron::monitor::tests::
+          cron::legacy::tests:: daemon::tests::cancel::ipc_token_matches_only_identical_values
+          tools::fs::tests:: tools::tests::

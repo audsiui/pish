@@ -833,10 +833,16 @@ mod tests {
         } else {
             "printf partial; sleep 30"
         };
-        // 10s covers a loaded machine's PowerShell startup; the command
-        // itself sleeps far longer than the timeout.
+        // PowerShell startup needs a few seconds on a loaded Windows runner;
+        // a POSIX shell starts immediately. The command itself sleeps far
+        // longer than either timeout.
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_millis(500)
+        };
         let out = shell
-            .run_with_timeout(command, &cancel, Duration::from_secs(10))
+            .run_with_timeout(command, &cancel, timeout)
             .await
             .unwrap();
         assert_eq!(out.exit_code, Some(124));

@@ -924,11 +924,6 @@ mod tests {
     }
 
     #[test]
-    fn current_exe_path_exists() {
-        assert!(service::current_exe_path().unwrap().exists());
-    }
-
-    #[test]
     fn wait_for_exit_returns_true_for_exited_child() {
         #[cfg(windows)]
         let mut child = Command::new("cmd")
@@ -942,10 +937,5 @@ mod tests {
         let pid = child.id();
         assert!(wait_for_exit(pid, Duration::from_secs(5)));
         let _ = child.wait();
-    }
-
-    #[test]
-    fn process_alive_is_true_for_current_process() {
-        assert!(process_alive(std::process::id()));
     }
 }

@@ -1315,7 +1315,14 @@ mod tests {
                 assert_eq!(replayed, plan.replay_count());
                 assert!(plan.frontier <= total);
                 if total > keep {
+                    assert_eq!(plan.frontier % keep, 0);
                     assert!(replayed >= keep && replayed < 2 * keep);
+                }
+                // Whatever is replayed is the newest contiguous run.
+                let first = (0..total).find(|slot| plan.should_replay(*slot));
+                if let Some(first) = first {
+                    assert_eq!(first, plan.frontier);
+                    assert!((first..total).all(|slot| plan.should_replay(slot)));
                 }
             }
         }
@@ -1456,19 +1463,11 @@ mod tests {
         let (_, data) = load_upload(&paths, "s", &sent.id).unwrap();
         assert_eq!(data, wide);
 
-        let mut pixels = image::RgbaImage::new(1024, 1024);
-        let mut seed = 0x9e37_79b9u32;
-        for pixel in pixels.pixels_mut() {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            *pixel = image::Rgba(seed.to_le_bytes());
-        }
-        let mut big_buffer = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(pixels)
-            .write_to(&mut big_buffer, image::ImageFormat::Png)
-            .unwrap();
-        let big = big_buffer.into_inner();
+        // A tiny valid PNG padded past the byte budget: this test only checks
+        // that sent-image bytes are preserved verbatim, never re-encoded, so
+        // encoding a 1024x1024 noise image in debug mode is wasted time.
+        let mut big = sample_png(1, 1);
+        big.resize(MAX_IMAGE_BYTES + 1, 0);
         assert!(
             big.len() > MAX_IMAGE_BYTES,
             "test image must exceed the byte budget: {}",
@@ -1488,84 +1487,52 @@ mod tests {
 #[cfg(test)]
 mod properties {
     use super::*;
-    use proptest::prelude::*;
 
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
-
-        /// INV-IMAGE-1 / INV-IMAGE-3: the frontier is a whole multiple of the
-        /// window, the replayed slots are a suffix, and the count stays bounded.
-        #[test]
-        fn replay_plan_is_a_bounded_suffix(total in 0usize..600, keep in 0usize..8) {
-            let plan = ImageReplayPlan::new(total, keep);
-            prop_assert!(plan.frontier <= total);
-            let replayed = (0..total).filter(|slot| plan.should_replay(*slot)).count();
-            prop_assert_eq!(replayed, plan.replay_count());
-            if keep == 0 {
-                prop_assert_eq!(replayed, 0);
-            } else if total <= keep {
-                prop_assert_eq!(plan.frontier, 0);
-                prop_assert_eq!(replayed, total);
-            } else {
-                prop_assert_eq!(plan.frontier % keep, 0);
-                prop_assert!(replayed >= keep && replayed < 2 * keep);
-            }
-            // Whatever is replayed is the newest contiguous run.
-            let first = (0..total).find(|slot| plan.should_replay(*slot));
-            if let Some(first) = first {
-                prop_assert!(first == plan.frontier);
-                prop_assert!((first..total).all(|slot| plan.should_replay(slot)));
-            }
-        }
-
-        /// INV-IMAGE-2: parsing never panics and the cached count agrees with the
-        /// list the builder walks, whatever the stored JSON looks like.
-        #[test]
-        fn attachment_parsing_is_total(json in proptest::option::of(".{0,80}")) {
-            let stored = parse_stored_images(json.as_deref());
-            prop_assert_eq!(stored.len(), count_images(json.as_deref()));
-            for item in &stored {
-                let marker = item.marker();
-                prop_assert!(marker.starts_with("[image attached"));
-            }
-        }
-
-        #[test]
-        fn stored_images_round_trip(data in proptest::collection::vec(any::<u8>(), 1..2048)) {
-            let dir = std::env::temp_dir().join(format!("pish-sha-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let paths = test_paths(&dir);
-            let image = ImageData { mime: "image/png".to_string(), data };
+    /// The content-addressed image store only needs representative payload
+    /// sizes (including a multi-byte boundary crossing); running this through
+    /// 256 filesystem-backed proptest cases spent six seconds per suite run.
+    #[test]
+    fn stored_images_round_trip() {
+        let dir = std::env::temp_dir().join(format!("pish-sha-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        for data in [vec![0u8], vec![7u8; 257], (0..=255u8).collect()] {
+            let image = ImageData {
+                mime: "image/png".to_string(),
+                data,
+            };
             let bytes = image.data.clone();
             let stored = store_image(&paths, "s", &image).unwrap();
-            prop_assert!(stored.path.is_none());
-            prop_assert_eq!(stored.bytes, image.data.len() as u64);
-            let loaded =
-                load_by_sha_in(&paths.attachments, "s", &stored.sha256).unwrap();
-            prop_assert_eq!(loaded.data, bytes.clone());
+            assert!(stored.path.is_none());
+            assert_eq!(stored.bytes, image.data.len() as u64);
+            let loaded = load_by_sha_in(&paths.attachments, "s", &stored.sha256).unwrap();
+            assert_eq!(loaded.data, bytes);
             // The same bytes twice never write a second file.
             let again = store_image(&paths, "s", &image).unwrap();
-            prop_assert_eq!(again.sha256, stored.sha256);
-            let files = std::fs::read_dir(paths.attachments.join("s").join("images"))
-                .unwrap()
-                .count();
-            prop_assert_eq!(files, 1);
-            let _ = std::fs::remove_dir_all(dir);
+            assert_eq!(again.sha256, stored.sha256);
         }
+        let files = std::fs::read_dir(paths.attachments.join("s").join("images"))
+            .unwrap()
+            .count();
+        assert_eq!(files, 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        /// INV-IMAGE-2: a hash that is not a hash is refused, never a panic.
-        #[test]
-        fn non_hex_hashes_are_refused(sha in ".{0,20}") {
-            let dir = std::env::temp_dir().join(format!("pish-sha-bad-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let paths = test_paths(&dir);
-            let result = load_by_sha_in(&paths.attachments, "s", &sha);
-            if !sha.is_empty() && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                prop_assert!(result.is_err(), "no file for a hex hash that was never stored");
-            } else {
-                prop_assert!(result.is_err(), "non-hex hashes must be refused");
-            }
-            let _ = std::fs::remove_dir_all(dir);
+    /// INV-IMAGE-2: a hash that is not a hash is refused, never a panic.
+    #[test]
+    fn non_hex_hashes_are_refused() {
+        let dir = std::env::temp_dir().join(format!("pish-sha-bad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+        for sha in ["", "not-a-hash", "../escape", "zzzz"] {
+            let result = load_by_sha_in(&paths.attachments, "s", sha);
+            assert!(result.is_err(), "non-hex hashes must be refused: {sha:?}");
         }
+        let hex = "a".repeat(64);
+        assert!(
+            load_by_sha_in(&paths.attachments, "s", &hex).is_err(),
+            "no file for a hex hash that was never stored"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

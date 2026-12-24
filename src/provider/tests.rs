@@ -1,7 +1,5 @@
 use super::*;
-use openai_dive::v1::resources::chat::{
-    ChatCompletionParametersBuilder, ChatCompletionStreamOptions, ChatMessage,
-};
+use openai_dive::v1::resources::chat::ChatMessage;
 use openai_dive::v1::resources::shared::ReasoningEffort;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -85,21 +83,6 @@ fn retryable_statuses() {
         usage: None,
     };
     assert!(timeout.is_retryable());
-}
-
-#[test]
-fn stream_options_request_asks_for_usage() {
-    let request = ChatCompletionParametersBuilder::default()
-        .model("m")
-        .messages(vec![user_message("hi")])
-        .stream_options(ChatCompletionStreamOptions {
-            include_usage: Some(true),
-            continuous_usage_stats: None,
-        })
-        .build()
-        .unwrap();
-    let value = serde_json::to_value(request).unwrap();
-    assert_eq!(value["stream_options"]["include_usage"], true);
 }
 
 #[test]

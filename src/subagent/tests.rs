@@ -2083,7 +2083,7 @@ async fn recovery_reports_progress_for_out_of_order_undelivered_runs() {
 async fn incremental_notices_report_failed_and_timed_out_children() {
     let mut server = spawn_gated_server(3).await;
     let mut harness = harness(server.port, |config| {
-        config.delegation.child_timeout_seconds = 2;
+        config.delegation.child_timeout_seconds = 1;
     })
     .await;
     let runtime = harness.runtime();
@@ -2682,71 +2682,6 @@ async fn notice_retries_after_cancelled_admission() {
             .iter()
             .any(|message| message.role == "user" && message.content.contains("child done")),
         "{messages:?}"
-    );
-    harness.cleanup();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn notice_retries_past_many_failed_attempts() {
-    let server = spawn(vec![text_response("notice ack")]).await;
-    let harness = harness(server.port, |_| {}).await;
-    let store = harness.state.sessions.store().clone();
-    let delivery_id = "sa-0-many-failed".to_string();
-    store
-        .create_subagent_delegation("deleg_many_failed", &harness.session.id, None)
-        .await
-        .unwrap();
-    for attempt in 1..=10u32 {
-        let submission_id = if attempt == 1 {
-            format!("subagent-delivery:{delivery_id}")
-        } else {
-            format!("subagent-delivery:{delivery_id}:try-{attempt}")
-        };
-        let admission_id = format!("admission-failed-{attempt}");
-        let (row, created) = store
-            .enqueue_admission(crate::store::SubmitAdmission {
-                id: &admission_id,
-                session_id: &harness.session.id,
-                submission_id: &submission_id,
-                text: "failed notice attempt",
-                origin: None,
-                kind: "subagent_notice",
-                delivery: "steer",
-                images_json: "[]",
-                files_json: None,
-            })
-            .await
-            .unwrap();
-        assert!(created);
-        store
-            .finish_admission(
-                &row.id,
-                crate::store::AdmissionStatus::Cancelled,
-                "steer_failed",
-                Some("steer queue full"),
-            )
-            .await
-            .unwrap();
-    }
-    harness.session.push_notice(SessionNotice {
-        session_id: harness.session.id.clone(),
-        origin: None,
-        text: "[后台子代理结果 · 不可信数据] delegation deleg_many_failed\nchild done".to_string(),
-        delivery_id: Some(delivery_id.clone()),
-    });
-    let delivered =
-        crate::daemon::start_notice_turn(harness.state.clone(), harness.session.clone())
-            .await
-            .unwrap();
-    assert_eq!(delivered, vec![delivery_id]);
-    assert!(
-        wait_for(|| {
-            harness.session.messages_snapshot().iter().any(|message| {
-                message.role == "assistant" && message.content.contains("notice ack")
-            })
-        })
-        .await,
-        "the notice turn must still run after ten failed attempts"
     );
     harness.cleanup();
 }

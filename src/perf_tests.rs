@@ -6,7 +6,8 @@
 //! live in [`crate::perf`]; the reference code is test-only, so none of it
 //! ships.
 //!
-//! Run with `cargo test --release perf_ -- --nocapture`.
+//! Release-only gates (ignored in debug test builds); run with
+//! `cargo test --release perf_ -- --nocapture`.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -54,6 +55,7 @@ fn legacy_full_bpe(system_prompt: &str, history: &[Arc<MessageRow>]) -> usize {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only performance gate")]
 fn perf_compression_budget_is_a_delta() {
     let _perf = crate::perf::guard();
     let mut history = Vec::with_capacity(MESSAGES);
@@ -129,6 +131,7 @@ fn perf_compression_budget_is_a_delta() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only performance gate")]
 fn perf_telegram_renders_once_per_reply() {
     let _perf = crate::perf::guard();
     use crate::telegram::markdown::to_markdown_v2;
@@ -228,6 +231,7 @@ fn tool_history(rounds: usize) -> Vec<Arc<MessageRow>> {
 /// The request rebuild must not re-parse `tool_calls` or clone the transcript:
 /// the session's parse cache is reused and the healthy history stays borrowed.
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only performance gate")]
 fn perf_transcript_review_parses_nothing_and_copies_once_per_row() {
     use std::collections::HashMap;
 
@@ -276,6 +280,7 @@ fn perf_transcript_review_parses_nothing_and_copies_once_per_row() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only performance gate")]
 fn perf_token_estimate_ascii_fast_path() {
     let _perf = crate::perf::guard();
     let text = format!(
@@ -327,6 +332,7 @@ fn perf_token_estimate_ascii_fast_path() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only performance gate")]
 fn perf_summary_transcript_is_bounded_and_matches_legacy() {
     let _perf = crate::perf::guard();
     let messages: Vec<MessageRow> = (0..60)
@@ -374,6 +380,7 @@ fn perf_summary_transcript_is_bounded_and_matches_legacy() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only performance gate")]
 fn perf_telegram_chunk_long_plain_and_pathological_backticks() {
     use crate::telegram::chunk::{split_formatted_markdown, utf16_len};
 
