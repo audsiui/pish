@@ -182,7 +182,7 @@ describe('Settings model / usage separation', () => {
     expect(screen.queryByText('模型计费')).toBeNull();
   });
 
-  it('shows usage stats, model config and quick pricing in the model pane', async () => {
+  it('switches between model config and usage tabs and jumps back to pricing from usage', async () => {
     const updateSettings = vi.fn(async () => SETTINGS);
     const backend = makeBackend({ updateSettings });
     render(
@@ -191,15 +191,23 @@ describe('Settings model / usage separation', () => {
       </AntdApp>,
     );
 
-    await screen.findByText('用量统计');
+    // Defaults to model config tab: form visible, usage card mounted but hidden.
     await screen.findByText('默认模型');
+    expect(document.querySelector('.settings-view')?.classList.contains('is-overview-only')).toBe(false);
     expect(screen.getByText('API Base URL')).toBeTruthy();
     expect(screen.getByText('上下文窗口（tokens）')).toBeTruthy();
     expect(screen.getAllByText('模型计费').length).toBeGreaterThan(0);
 
-    expect(screen.getByText('估算费用')).toBeTruthy();
+    fireEvent.click(screen.getByText('用量统计', { selector: '.ant-segmented-item-label' }));
+    await waitFor(() =>
+      expect(document.querySelector('.settings-view')?.classList.contains('is-overview-only')).toBe(true),
+    );
+
+    await waitFor(() => expect(screen.getByText('估算费用')).toBeTruthy());
     expect(screen.getAllByText('$0.0100').length).toBeGreaterThan(0);
     expect(screen.getByText(/1 个模型当前缺价/)).toBeTruthy();
+    // Header maintenance button is deduplicated while current unpriced notice is present.
+    expect(screen.queryByRole('button', { name: '维护模型价格' })).toBeNull();
     expect(document.querySelectorAll('.usage-breakdown-table').length).toBe(2);
     expect(document.querySelectorAll('.usage-breakdown-table thead th').length).toBeGreaterThan(8);
 
@@ -218,10 +226,14 @@ describe('Settings model / usage separation', () => {
     expect(modelRows.length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole('button', { name: '设置价格' }));
 
+    // Price shortcut switches back to the model config tab and focuses the pricing editor.
     await waitFor(() => expect(document.querySelectorAll('.pricing-card').length).toBe(2));
-    expect(screen.getByText(/1 项待保存/)).toBeTruthy();
+    await waitFor(() =>
+      expect(document.querySelector('.settings-view')?.classList.contains('is-overview-only')).toBe(false),
+    );
+    expect(screen.getAllByText(/1 项待保存/).length).toBeGreaterThan(0);
 
-    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    fireEvent.click(screen.getAllByRole('button', { name: /保存配置/ })[0]!);
 
     await waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1));
     expect(updateSettings).toHaveBeenCalledWith({
@@ -266,16 +278,22 @@ describe('Settings model / usage separation', () => {
     );
 
     await screen.findByText('人格预设');
-    expect(screen.getByText('被环境变量覆盖')).toBeTruthy();
+    // Old label tag removed; contextual hint now sits directly below the control.
+    expect(screen.queryByText('被环境变量覆盖')).toBeNull();
+    expect(screen.getByText(/环境变量 PISH_PRESET 当前优先生效/)).toBeTruthy();
     expect(screen.getByText('环境变量：PISH_PRESET')).toBeTruthy();
     expect(screen.getByText('默认：default')).toBeTruthy();
     expect(document.querySelectorAll('.settings-field-head').length).toBe(2);
     expect(document.querySelectorAll('.settings-field-control').length).toBe(2);
 
     const presetInput = document.getElementById('settings-field-preset') as HTMLInputElement;
-    fireEvent.click(screen.getByRole('button', { name: '恢复默认' }));
+    const resetBtn = document.querySelector(
+      '[data-settings-field="preset"] .settings-field-control-col .settings-reset-btn',
+    );
+    expect(resetBtn).not.toBeNull();
+    fireEvent.click(resetBtn!);
     expect(presetInput.value).toBe('default');
-    expect(screen.getByText(/1 项待保存/)).toBeTruthy();
+    expect(screen.getAllByText(/1 项待保存/).length).toBeGreaterThan(0);
 
     const secretInput = document.getElementById(
       'settings-field-telegram-bot_token',
@@ -283,9 +301,39 @@ describe('Settings model / usage separation', () => {
     expect(secretInput.placeholder).toBe('已设置（留空保持不变）');
     fireEvent.click(screen.getByRole('button', { name: '清除' }));
     expect(secretInput.placeholder).toBe('保存后将清空');
-    expect(screen.getByText(/2 项待保存/)).toBeTruthy();
+    expect(screen.getAllByText(/2 项待保存/).length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole('button', { name: '取消清空' }));
     expect(secretInput.placeholder).toBe('已设置（留空保持不变）');
-    expect(screen.getByText(/1 项待保存/)).toBeTruthy();
+    expect(screen.getAllByText(/1 项待保存/).length).toBeGreaterThan(0);
+  });
+
+  it('caps unused-key alert height and hides pending tag and field-count tags when clean', async () => {
+    const unusedSettings: SettingsSnapshot = {
+      ...SETTINGS,
+      unusedKeys: ['legacy.a', 'legacy.b', 'legacy.c', 'legacy.d', 'legacy.e'],
+    };
+    const backend = makeBackend({ getSettings: vi.fn(async () => unusedSettings) });
+    const { unmount } = render(
+      <AntdApp>
+        <SettingsConfigView backend={backend} onOpenRuntime={vi.fn()} />
+      </AntdApp>,
+    );
+    await screen.findByText('人格预设');
+    expect(screen.queryByText('0 项待保存')).toBeNull();
+    expect(screen.queryByText(/\d+ 项$/)).toBeNull();
+    const alert = document.querySelector('.settings-unused-alert');
+    expect(alert?.textContent).toContain('旧版本遗留，当前不再读取');
+    expect(alert?.textContent).toContain('legacy.c');
+    expect(alert?.textContent).not.toContain('legacy.d');
+    expect(alert?.textContent).toContain('+2');
+    unmount();
+
+    render(
+      <AntdApp>
+        <ModelUsageSettingsView backend={backend} active onOpenRuntime={vi.fn()} />
+      </AntdApp>,
+    );
+    await screen.findByText('默认模型');
+    expect(document.querySelector('.settings-unused-alert')).toBeNull();
   });
 });

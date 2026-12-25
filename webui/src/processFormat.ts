@@ -32,14 +32,14 @@ export function processStatusColor(
   return 'default';
 }
 
-export function processElapsedSeconds(startedAt: string): number {
+export function processElapsedSeconds(startedAt: string, nowMs: number = Date.now()): number {
   const start = Date.parse(startedAt);
   if (!Number.isFinite(start)) return 0;
-  return Math.max(0, (Date.now() - start) / 1000);
+  return Math.max(0, (nowMs - start) / 1000);
 }
 
-export function formatProcessRunningTime(startedAt: string): string {
-  return formatSubagentDuration(processElapsedSeconds(startedAt));
+export function formatProcessRunningTime(startedAt: string, nowMs?: number): string {
+  return formatSubagentDuration(processElapsedSeconds(startedAt, nowMs));
 }
 
 export function formatProcessStartedAt(iso: string): string {

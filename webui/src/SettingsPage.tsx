@@ -89,6 +89,7 @@ export function SettingsPage({
   const [visited, setVisited] = useState<Set<SettingsSection>>(() => new Set([section]));
   const [settingsRevision, setSettingsRevision] = useState(getSettingsRevision);
   const mainRef = useRef<HTMLDivElement | null>(null);
+  const scrollPositionsRef = useRef<Partial<Record<SettingsSection, number>>>({});
 
   useEffect(() => subscribeSettingsChanged(setSettingsRevision), []);
 
@@ -100,6 +101,7 @@ export function SettingsPage({
   );
 
   const selectSection = (next: SettingsSection) => {
+    if (mainRef.current) scrollPositionsRef.current[section] = mainRef.current.scrollTop;
     onSectionChange(next);
     setVisited((prev) => {
       if (prev.has(next)) return prev;
@@ -110,14 +112,16 @@ export function SettingsPage({
   };
 
   useLayoutEffect(() => {
-    const node = mainRef.current;
-    if (node) node.scrollTop = 0;
     // On narrow screens the category rail scrolls horizontally; keep the
     // active item visible when navigation changes programmatically.
+    // Run scrollIntoView before restoring scrollTop so its vertical 'nearest'
+    // alignment cannot pull the settings scroller back to the top.
     const activeRailItem = document.querySelector<HTMLElement>(
       '.settings-rail-item.is-active',
     );
     activeRailItem?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const node = mainRef.current;
+    if (node) node.scrollTop = scrollPositionsRef.current[section] ?? 0;
   }, [section]);
 
   const labelFor = (key: SettingsSection) =>

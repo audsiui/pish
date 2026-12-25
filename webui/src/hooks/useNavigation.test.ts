@@ -2,6 +2,11 @@ import { act, renderHook } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { useNavigation } from './useNavigation';
 import type { GatewayBackend } from '../gatewayBackend';
+import type { ConversationDetail } from '../types';
+
+vi.mock('../unsavedGuard', () => ({
+  hasUnsavedChanges: vi.fn(() => false),
+}));
 
 function meta(id: string) {
   return {
@@ -29,6 +34,7 @@ function createControllers() {
   const activeIdRef = { current: 'a' as string | null };
   const session = {
     activeId: 'a',
+    detail: null as ConversationDetail | null,
     activeIdRef,
     setActiveId,
     conversations: [meta('a'), meta('b')],
@@ -72,7 +78,12 @@ function createControllers() {
     open: false,
     setOpen: vi.fn(),
   };
-  const backend = { peekConversation: vi.fn(() => null), deleteConversation: vi.fn() } as unknown as GatewayBackend;
+  const backend = {
+    peekConversation: vi.fn(() => null),
+    deleteConversation: vi.fn(),
+    createConversation: vi.fn(async () => meta('new-c')),
+    renameConversation: vi.fn(async () => undefined),
+  } as unknown as GatewayBackend;
   const message = { success: vi.fn(), warning: vi.fn(), error: vi.fn() };
   const modal = { confirm: vi.fn() };
   const drawer = () => ({
@@ -95,6 +106,8 @@ function createControllers() {
   };
   return {
     options,
+    backend,
+    message,
     session,
     subagents,
     processes,
@@ -127,5 +140,71 @@ describe('useNavigation removal and sidebar behavior', () => {
       result.current.selectConversation('b');
     });
     expect(setSidebarOpen).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('useNavigation new conversation reuse and create lock', () => {
+  function blankDetail(): ConversationDetail {
+    return {
+      meta: meta('a'),
+      messages: [],
+      running: false,
+      paused: false,
+      queue: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+      contextUsage: { usedTokens: 0, maxTokens: 100000, ratio: 0 },
+      hasMore: false,
+    } as unknown as ConversationDetail;
+  }
+
+  it('reuses the current empty conversation instead of creating another one', async () => {
+    const { options, backend, session } = createControllers();
+    session.detail = blankDetail();
+    session.activeId = 'a';
+    options.session = { ...session, detail: session.detail, activeId: 'a' } as never;
+    const { result } = renderHook(() => useNavigation(options));
+
+    await act(async () => {
+      result.current.handleNewConversation();
+    });
+
+    expect(backend.createConversation).not.toHaveBeenCalled();
+    expect(session.setView).toHaveBeenCalledWith('chat');
+    expect(session.setActiveId).not.toHaveBeenCalledWith('new-c');
+  });
+
+  it('creates only once when handleNewConversation is called concurrently on a non-empty conversation', async () => {
+    const { options, backend, session, setActiveId } = createControllers();
+    session.detail = { ...blankDetail(), messages: [{ id: 'm1' }] } as unknown as ConversationDetail;
+    options.session = { ...session, detail: session.detail } as never;
+    let release: ((m: ReturnType<typeof meta>) => void) | undefined;
+    vi.mocked(backend.createConversation).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const { result } = renderHook(() => useNavigation(options));
+
+    await act(async () => {
+      result.current.handleNewConversation();
+      result.current.handleNewConversation();
+    });
+    expect(backend.createConversation).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      release?.(meta('new-c'));
+    });
+    expect(session.activeIdRef.current).toBe('new-c');
+    expect(setActiveId).toHaveBeenCalledWith('new-c');
+    expect(session.setSettingsOpen).toHaveBeenCalledWith(false);
+    expect(session.setSidebarOpen).toHaveBeenCalledWith(false);
+
+    // Lock is released afterwards so a later new conversation can be created.
+    vi.mocked(backend.createConversation).mockResolvedValueOnce(meta('newer-c'));
+    await act(async () => {
+      result.current.handleNewConversation();
+    });
+    expect(backend.createConversation).toHaveBeenCalledTimes(2);
   });
 });

@@ -39,8 +39,9 @@ export function subagentStatusColor(
 export function formatSubagentDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '0.0 秒';
   if (seconds < 60) return `${seconds.toFixed(1)} 秒`;
-  const minutes = Math.floor(seconds / 60);
-  const remainder = Math.round(seconds % 60);
+  const total = Math.floor(seconds);
+  const minutes = Math.floor(total / 60);
+  const remainder = total % 60;
   if (minutes >= 60) {
     const hours = Math.floor(minutes / 60);
     return `${hours} 小时 ${minutes % 60} 分`;

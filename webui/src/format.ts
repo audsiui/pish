@@ -14,7 +14,9 @@ export function formatTokens(value: number): string {
 }
 
 export function formatCost(usd: number): string {
-  return `$${usd.toFixed(4)}`;
+  if (!Number.isFinite(usd) || usd === 0) return '$0.00';
+  if (Math.abs(usd) < 1) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
 }
 
 export function cacheHitRate(cachedTokens: number, promptTokens: number): number {
@@ -43,7 +45,7 @@ export function formatCompactTokens(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '0';
   if (value >= 1_000_000) {
     const scaled = value / 1_000_000;
-    return `${scaled >= 10 ? Math.round(scaled) : Number(scaled.toFixed(1))}M`;
+    return `${Number(scaled.toFixed(scaled >= 10 ? 1 : 2))}M`;
   }
   if (value >= 1_000) {
     const scaled = value / 1_000;

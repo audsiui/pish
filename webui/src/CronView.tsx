@@ -1,8 +1,7 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { CronJobsPane } from './CronJobsPane';
 import { CronRunPane } from './CronRunPane';
 import { useCronData, type CronBackend } from './hooks/useCronData';
-import { useMediaQuery } from './hooks/useMediaQuery';
 import { focusWhenReady } from './utils/focus';
 
 export type { CronBackend };
@@ -15,6 +14,17 @@ interface CronViewProps {
   onRunUnavailable?: () => void;
   onOpenChat?: () => void;
   onError: (message: string) => void;
+}
+
+type MobileLevel = 'jobs' | 'runs' | 'run';
+
+const NARROW_CONTAINER_WIDTH = 760;
+
+function estimateViewportNarrow(): boolean {
+  if (typeof window === 'undefined') return false;
+  const viewport = window.innerWidth || 0;
+  const sidebarWidth = viewport >= 900 ? 304 : 0;
+  return viewport - sidebarWidth < NARROW_CONTAINER_WIDTH;
 }
 
 export function CronView({
@@ -34,37 +44,57 @@ export function CronView({
     onRunUnavailable,
     onError,
   });
-  const narrow = useMediaQuery('(max-width: 899px)');
-  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
-  // On phones the desktop two-pane layout becomes a single-column drill-down:
-  // job list -> job detail/runs -> run detail. A deep-linked run opens directly.
-  const deepLinkedDetail =
-    narrow &&
-    cron.selectedJobId !== null &&
-    (cron.runDetail !== null ||
-      cron.runDetailError !== null ||
-      cron.runUnavailable !== null);
-  const showMobileDetail = mobileDetailOpen || deepLinkedDetail;
-  const showJobs = !narrow || !showMobileDetail;
-  const showRunPane = !narrow || showMobileDetail;
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [narrow, setNarrow] = useState(estimateViewportNarrow);
+  const [mobileLevel, setMobileLevel] = useState<MobileLevel>(() => (openRunId ? 'run' : 'jobs'));
+  const wasNarrowRef = useRef(narrow);
+
+  useLayoutEffect(() => {
+    const element = rootRef.current;
+    if (!element) return;
+    const measure = () => {
+      const width = element.getBoundingClientRect().width;
+      const nextNarrow = width > 0 ? width < NARROW_CONTAINER_WIDTH : estimateViewportNarrow();
+      if (wasNarrowRef.current && !nextNarrow) setMobileLevel('runs');
+      wasNarrowRef.current = nextNarrow;
+      setNarrow(nextNarrow);
+    };
+    measure();
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    observer?.observe(element);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+
+  const effectiveLevel: MobileLevel =
+    mobileLevel === 'jobs' &&
+    (cron.runDetail || cron.runDetailError !== null || cron.runUnavailable !== null)
+      ? 'run'
+      : mobileLevel;
+  const showJobs = !narrow || effectiveLevel === 'jobs';
+  const showRunPane = !narrow || effectiveLevel !== 'jobs';
   const SELECTED_JOB_TITLE = '.cron-jobs-list .card-title-action[aria-current="true"]';
   const focusSelectedJob = () =>
     focusWhenReady(`${SELECTED_JOB_TITLE}, .cron-jobs-list .card-title-action`);
 
   return (
-    <div className={`cron-view${narrow ? ' is-narrow' : ''}`}>
+    <div ref={rootRef} className={`cron-view${narrow ? ' is-narrow' : ''}`}>
       {showJobs && (
         <CronJobsPane
           jobs={cron.jobs}
           jobsLoading={cron.jobsLoading}
           jobsError={cron.jobsError}
-          selectedJobId={cron.selectedJobId}
+          selectedJobId={narrow && mobileLevel === 'jobs' ? null : cron.selectedJobId}
           actionBusy={cron.actionBusy}
           onRefresh={() => void cron.refreshJobs()}
           onSelectJob={(jobId) => {
             cron.selectJob(jobId);
             if (narrow) {
-              setMobileDetailOpen(true);
+              setMobileLevel('runs');
               focusWhenReady('.cron-runs-pane button[aria-label="返回计划任务列表"]');
             }
           }}
@@ -96,12 +126,15 @@ export function CronView({
           runsError={cron.runsError}
           actionBusy={cron.actionBusy}
           paneLoading={cron.paneLoading}
+          compactLayout={narrow}
           onRetryRunDetail={(runId) => {
             void cron.loadRunDetail(runId);
+            setMobileLevel('run');
             focusWhenReady('.cron-runs-pane button[aria-label="返回运行列表"]');
           }}
           onLoadRunDetail={(runId) => {
             void cron.loadRunDetail(runId);
+            if (narrow) setMobileLevel('run');
             focusWhenReady('.cron-runs-pane button[aria-label="返回运行列表"]');
           }}
           onRefreshRuns={() => void cron.refreshRuns()}
@@ -111,20 +144,27 @@ export function CronView({
           onCloseRunDetail={() => {
             cron.closeRunDetail();
             if (narrow) {
-              setMobileDetailOpen(false);
-              focusSelectedJob();
+              setMobileLevel('runs');
+              focusWhenReady('.cron-runs-pane button[aria-label="返回计划任务列表"]');
             }
           }}
           onBackToJobs={
             narrow
               ? () => {
-                  setMobileDetailOpen(false);
+                  cron.closeRunDetail();
+                  setMobileLevel('jobs');
                   focusSelectedJob();
                 }
               : undefined
           }
-          onClearRunUnavailable={() => cron.setRunUnavailable(null)}
-          onClearRunDetailError={() => cron.setRunDetailError(null)}
+          onClearRunUnavailable={() => {
+            cron.closeRunDetail();
+            if (narrow) setMobileLevel('runs');
+          }}
+          onClearRunDetailError={() => {
+            cron.closeRunDetail();
+            if (narrow) setMobileLevel('runs');
+          }}
         />
       )}
     </div>

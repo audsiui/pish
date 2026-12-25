@@ -33,6 +33,7 @@
     "@uiw/react-codemirror": "^4.25.15",
     "antd": "^6.7.3",
     "docx-preview": "^0.4.1",
+    "highlight.js": "^11.13.0",
     "motion": "^15.0.3",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",

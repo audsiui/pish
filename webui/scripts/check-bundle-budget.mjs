@@ -32,7 +32,7 @@ let initialCss = 0;
 let initialOther = 0;
 const rows = [];
 const forbiddenInitial =
-  /(?:vendor-motion|vendor-markdown|preview-pdf|preview-xlsx|preview-docx|preview-zip|preview-json)/;
+  /(?:vendor-motion|vendor-markdown|vendor-highlight|preview-pdf|preview-xlsx|preview-docx|preview-zip|preview-json)/;
 const violations = [];
 
 for (const ref of refs) {

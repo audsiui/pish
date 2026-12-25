@@ -13,14 +13,31 @@ import {
 } from '@ant-design/icons';
 import { Avatar, Card, Flex, Image, Typography, theme } from 'antd';
 import { ErrorBoundary } from './ErrorBoundary';
+import { AttachmentPreviewFallback } from './AttachmentPreviewFallback';
 import { formatBytes } from './format';
 import type { AttachmentInfo, AttachmentPreviewKind } from './types';
 
 const AttachmentPreviewModal = lazy(() =>
-  import('./AttachmentPreviewModal').then((module) => ({
+  import('./AttachmentPreviewEntry').then((module) => ({
     default: module.AttachmentPreviewModal,
   })),
 );
+
+function attachmentTypeLabel(attachment: AttachmentInfo): string {
+  if (attachment.kind === 'image') return '图片';
+  const mime = (attachment.mime || '').toLowerCase();
+  if (mime === 'application/pdf') return 'PDF';
+  if (mime.includes('wordprocessingml') || mime === 'application/msword') return 'Word';
+  if (mime.includes('spreadsheetml') || mime.includes('excel') || mime.includes('sheet')) return 'Excel';
+  if (mime.includes('presentationml')) return 'PPT';
+  if (mime === 'text/plain' || mime === 'text/markdown' || mime.startsWith('text/')) return '文本';
+  if (mime.includes('json')) return 'JSON';
+  if (mime.includes('zip')) return '压缩包';
+  if (mime.startsWith('audio/')) return '音频';
+  if (mime.startsWith('video/')) return '视频';
+  const ext = attachment.name.includes('.') ? attachment.name.split('.').pop() : '';
+  return ext && ext.length <= 6 ? ext.toUpperCase() : '文件';
+}
 
 function previewKindOf(attachment: AttachmentInfo): AttachmentPreviewKind | undefined {
   return attachment.previewKind ?? (attachment.kind === 'image' ? 'image' : undefined);
@@ -91,14 +108,15 @@ function AttachmentGridContent({
                       src={attachment.url}
                       alt={attachment.name}
                       width={compact ? 98 : 150}
-                      height={compact ? 98 : 150}
+                      height={compact ? 74 : 113}
                       preview={false}
                       loading="lazy"
                       decoding="async"
                       fetchPriority="low"
                       style={{
                         width: '100%',
-                        aspectRatio: '1 / 1',
+                        height: 'auto',
+                        aspectRatio: '4 / 3',
                         borderRadius: token.borderRadius,
                         objectFit: 'cover',
                       }}
@@ -194,8 +212,13 @@ function AttachmentGridContent({
                       <Typography.Text ellipsis={{ tooltip: attachment.name }} style={{ fontSize: 13 }}>
                         {attachment.name}
                       </Typography.Text>
-                      <Typography.Text type="secondary" ellipsis className="ui-text-meta">
-                        {attachment.mime}
+                      <Typography.Text
+                        type="secondary"
+                        ellipsis
+                        className="ui-text-meta"
+                        title={attachment.mime}
+                      >
+                        {attachmentTypeLabel(attachment)}
                         {attachment.size > 0 ? ` · ${formatBytes(attachment.size)}` : ''}
                       </Typography.Text>
                     </Flex>
@@ -236,8 +259,13 @@ function AttachmentGridContent({
                     <Typography.Text ellipsis={{ tooltip: attachment.name }} style={{ fontSize: 13 }}>
                       {attachment.name}
                     </Typography.Text>
-                    <Typography.Text type="secondary" ellipsis className="ui-text-meta">
-                      {attachment.mime}
+                    <Typography.Text
+                      type="secondary"
+                      ellipsis
+                      className="ui-text-meta"
+                      title={attachment.mime}
+                    >
+                      {attachmentTypeLabel(attachment)}
                       {attachment.size > 0 ? ` · ${formatBytes(attachment.size)}` : ''}
                     </Typography.Text>
                   </Flex>
@@ -249,7 +277,7 @@ function AttachmentGridContent({
         })}
       </Flex>
       {preview && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<AttachmentPreviewFallback />}>
           <AttachmentPreviewModal
             attachment={preview}
             gallery={imageGallery}

@@ -246,3 +246,66 @@ describe('Attachment image preview', () => {
     20000,
   );
 });
+
+describe('Attachment non-image preview stage', () => {
+  it('keeps loading, content and error states inside a fixed stage with a close button in footer', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => 'hello preview text line',
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const rangeProto = Range.prototype as Range & {
+      getClientRects?: () => DOMRectList;
+    };
+    if (!rangeProto.getClientRects) {
+      rangeProto.getClientRects = () =>
+        ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] }) as unknown as DOMRectList;
+    }
+    const onClose = vi.fn();
+    try {
+      const textFile: AttachmentInfo = {
+        id: 'txt-1',
+        name: 'notes.txt',
+        mime: 'text/plain',
+        size: 128,
+        kind: 'file',
+        previewKind: 'text',
+        url: '/api/attachments/txt-1',
+      };
+      const { unmount } = render(
+        <AntdApp>
+          <AttachmentPreviewModal attachment={textFile} onClose={onClose} />
+        </AntdApp>,
+      );
+
+      const stage = document.querySelector('.attachment-preview-stage');
+      expect(stage).not.toBeNull();
+      expect(stage?.querySelector('.attachment-preview-loading')).not.toBeNull();
+      await waitFor(() => expect(stage?.querySelector('.attachment-text-viewer')).not.toBeNull());
+      expect(stage?.textContent).toContain('hello preview text line');
+
+      // Footer close button triggers onClose without touching download/open-in-tab links.
+      fireEvent.click(screen.getByRole('button', { name: /关\s*闭/ }));
+      expect(onClose).toHaveBeenCalledTimes(1);
+      unmount();
+
+      // Error state also stays inside the fixed stage.
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({ ok: false, status: 404, text: async () => 'not found' })),
+      );
+      render(
+        <AntdApp>
+          <AttachmentPreviewModal attachment={textFile} onClose={vi.fn()} />
+        </AntdApp>,
+      );
+      await waitFor(() => expect(screen.getByText('无法预览此文件')).toBeTruthy());
+      const stageAfter = document.querySelector('.attachment-preview-stage');
+      expect(stageAfter?.querySelector('.attachment-preview-error')).not.toBeNull();
+      expect(screen.queryByText('hello preview text line')).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

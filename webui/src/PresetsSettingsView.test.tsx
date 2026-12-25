@@ -3,6 +3,7 @@ import { App as AntdApp } from 'antd';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { PresetsSettingsView } from './PresetsSettingsView';
+import { notifySettingsChanged, subscribeSettingsChanged } from './settingsEvents';
 import type { GatewayBackend } from './gatewayBackend';
 
 vi.mock('./MotionFlex', () => ({
@@ -212,5 +213,65 @@ describe('PresetsSettingsView JSON import', () => {
         { role: 'assistant', content: '你好，我是 pish。', reasoning: '先问好' },
       ]),
     );
+  });
+});
+
+describe('PresetsSettingsView activation lock and settings sync', () => {
+  it('prevents concurrent activation, broadcasts once, and skips self reload while refreshing on external events', async () => {
+    const firstResult = {
+      active: 'beta',
+      restartRequired: false,
+      presets: [{ name: 'beta', active: true, chars: 10, messageCount: 2 }],
+    };
+    const gate = deferred<typeof firstResult>();
+    const activatePreset = vi.fn(() => gate.promise);
+    const listPresets = vi
+      .fn()
+      .mockResolvedValueOnce({
+        active: '',
+        restartRequired: false,
+        presets: [
+          { name: 'alpha', active: false, chars: 10, messageCount: 2 },
+          { name: 'beta', active: false, chars: 10, messageCount: 2 },
+        ],
+      })
+      .mockResolvedValue(firstResult);
+    const backend = {
+      listPresets,
+      getPreset: vi.fn(),
+      savePreset: vi.fn(),
+      activatePreset,
+      deletePreset: vi.fn(),
+    } as unknown as GatewayBackend;
+
+    const externalListener = vi.fn();
+    const unsubscribe = subscribeSettingsChanged(externalListener);
+    try {
+      render(
+        <AntdApp>
+          <PresetsSettingsView backend={backend} onOpenRuntime={vi.fn()} />
+        </AntdApp>,
+      );
+      await waitFor(() => expect(listPresets).toHaveBeenCalledTimes(1));
+      const activateButtons = await screen.findAllByRole('button', { name: '设为当前' });
+      fireEvent.click(activateButtons[0]!);
+      fireEvent.click(activateButtons[0]!);
+      expect(activatePreset).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        gate.resolve(firstResult);
+      });
+      expect(externalListener).toHaveBeenCalledTimes(1);
+      // Own broadcast is skipped locally -> no extra listPresets call.
+      expect(listPresets).toHaveBeenCalledTimes(1);
+
+      // External settings change silently reloads presets without closing anything.
+      act(() => {
+        notifySettingsChanged();
+      });
+      await waitFor(() => expect(listPresets).toHaveBeenCalledTimes(2));
+    } finally {
+      unsubscribe();
+    }
   });
 });

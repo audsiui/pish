@@ -253,14 +253,16 @@ export function ChatHeader({
           />
         </Badge>
         {view === 'chat' && detail && !viewingSubagent && (
-          <Button
-            className="icon-btn"
-            type="text"
-            shape="circle"
-            icon={<SettingOutlined />}
-            aria-label="会话设置"
-            onClick={onOpenSettings}
-          />
+          <Tooltip title="会话设置（仅当前会话）">
+            <Button
+              className="icon-btn"
+              type="text"
+              shape="circle"
+              icon={<SettingOutlined />}
+              aria-label="会话设置"
+              onClick={onOpenSettings}
+            />
+          </Tooltip>
         )}
       </Space>
     </Flex>

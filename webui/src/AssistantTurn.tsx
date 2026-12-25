@@ -13,6 +13,7 @@ import {
   Spin,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   theme,
 } from 'antd';
@@ -26,6 +27,7 @@ import {
   DeleteOutlined,
   EditOutlined,
   FileTextOutlined,
+  LineHeightOutlined,
   LoadingOutlined,
   PaperClipOutlined,
   QuestionCircleOutlined,
@@ -44,6 +46,7 @@ import {
   formatDurationMs,
   formatTokens,
 } from './format';
+import { useNow } from './hooks/useNow';
 import { describeError } from './utils/errors';
 import { LOCALE, TERMS, retryReasonLabel } from './messages';
 import type {
@@ -82,16 +85,6 @@ const TOOL_META: Record<string, { label: string; icon: ReactNode }> = {
   skill_manage: { label: '管理技能', icon: <EditOutlined /> },
   clarify: { label: '提问确认', icon: <QuestionCircleOutlined /> },
 };
-
-function useNow(active: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [active]);
-  return now;
-}
 
 const ActivityStatus = memo(function ActivityStatus({
   activity,
@@ -162,46 +155,86 @@ const ActivityStatus = memo(function ActivityStatus({
 const ReasoningBlock = memo(function ReasoningBlock({ part }: { part: ReasoningPart }) {
   const [expanded, setExpanded] = useState(part.streaming);
   const wasStreaming = useRef(part.streaming);
+  const userToggledRef = useRef(false);
+  const wrapperRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (wasStreaming.current && !part.streaming) {
+    if (wasStreaming.current && !part.streaming && !userToggledRef.current) {
       setExpanded(false);
     }
     wasStreaming.current = part.streaming;
   }, [part.streaming]);
+
+  useEffect(() => {
+    const trigger = wrapperRef.current?.querySelector<HTMLElement>(
+      '.ant-think-status-wrapper',
+    );
+    if (!trigger) return;
+    trigger.tabIndex = 0;
+    trigger.setAttribute('role', 'button');
+    trigger.setAttribute('aria-expanded', String(expanded));
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      trigger.click();
+    };
+    trigger.addEventListener('keydown', onKeyDown);
+    return () => trigger.removeEventListener('keydown', onKeyDown);
+  }, [expanded, part.streaming]);
+
   const title = part.streaming
     ? '正在思考…'
     : part.durationMs != null
       ? `已思考 ${formatDurationMs(part.durationMs)}`
       : '已思考';
   return (
-    <Think
-      className="reasoning-block"
-      title={title}
-      loading={part.streaming}
-      blink={part.streaming}
-      expanded={expanded}
-      onExpand={setExpanded}
-      destroyOnHidden={false}
-    >
-      <Typography.Paragraph
-        className="reasoning-text"
-        style={{ margin: 0, whiteSpace: 'pre-wrap', color: 'inherit' }}
+    <div ref={wrapperRef} className="reasoning-block-wrap">
+      <Think
+        className="reasoning-block"
+        title={title}
+        loading={part.streaming}
+        blink={part.streaming}
+        expanded={expanded}
+        onExpand={(next) => {
+          userToggledRef.current = true;
+          setExpanded(next);
+        }}
+        destroyOnHidden={false}
       >
-        {part.text || '…'}
-      </Typography.Paragraph>
-    </Think>
+        <Typography.Paragraph
+          className="reasoning-text"
+          style={{ margin: 0, whiteSpace: 'pre-wrap', color: 'inherit' }}
+        >
+          {part.text || '…'}
+        </Typography.Paragraph>
+      </Think>
+    </div>
   );
 });
+
+function hasToolInput(argumentsText: string): boolean {
+  const trimmed = argumentsText.trim();
+  if (!trimmed || trimmed === '{}') return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return Object.keys(parsed).length > 0;
+    }
+  } catch {
+    // Partial streaming arguments still count as input once non-empty.
+  }
+  return true;
+}
 
 /** Short human-readable hint extracted from tool arguments for the collapsed header. */
 function toolArgumentSummary(argumentsText: string): string {
   const trimmed = argumentsText.trim();
-  if (!trimmed) return '';
+  if (!trimmed || trimmed === '{}') return '';
   let summary = '';
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const record = parsed as Record<string, unknown>;
+      if (Object.keys(record).length === 0) return '';
       const preferredKeys = [
         'command',
         'cmd',
@@ -235,13 +268,15 @@ function toolArgumentSummary(argumentsText: string): string {
 const ToolOutputBox = memo(function ToolOutputBox({
   output,
   status,
+  wrap = true,
 }: {
   output: NonNullable<ToolPart['output']>;
   status: ToolPart['status'];
+  wrap?: boolean;
 }) {
   return (
     <div className={`tool-output-box${status === 'error' ? ' is-error' : ''}`}>
-      <pre className="tool-output-code" tabIndex={0}>
+      <pre className={`tool-output-code${wrap ? '' : ' is-pre'}`} tabIndex={0}>
         {output.text}
       </pre>
       {output.truncated && (
@@ -254,7 +289,13 @@ const ToolOutputBox = memo(function ToolOutputBox({
   );
 });
 
-const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
+const ToolCard = memo(function ToolCard({
+  part,
+  autoExpandOnError = false,
+}: {
+  part: ToolPart;
+  autoExpandOnError?: boolean;
+}) {
   const { token } = theme.useToken();
   const { message: toast } = AntdApp.useApp();
   // `null` = follow status defaults: failed tool calls open on the output tab
@@ -262,6 +303,7 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const [userTab, setUserTab] = useState<'input' | 'output' | null>(null);
   const [copied, setCopied] = useState(false);
+  const [wrapOutput, setWrapOutput] = useState(true);
   const meta = TOOL_META[part.name] ?? { label: part.name, icon: <ThunderboltOutlined /> };
   const statusLabel =
     part.status === 'running'
@@ -282,7 +324,7 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
   );
   const duration = part.durationMs != null ? formatDurationMs(part.durationMs) : '';
   const argumentsText = part.arguments ?? '';
-  const hasInput = argumentsText.trim().length > 0;
+  const hasInput = hasToolInput(argumentsText);
   const attachments = part.attachments ?? [];
   const hasAttachments = attachments.length > 0;
   const output = part.output && part.output.text.length > 0 ? part.output : undefined;
@@ -290,9 +332,8 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
   const hasOutputTab = hasOutput || hasAttachments;
   const hasDetail = hasInput || hasOutputTab;
   const isFailed = part.status === 'error';
-  // Failed tool calls open by default (once they have details to show), and
-  // prefer the output tab when an error output exists.
-  const open = userOpen ?? (isFailed && hasDetail);
+  // Only the latest failed tool call auto-opens; explicit user toggles win.
+  const open = userOpen ?? (isFailed && hasDetail && autoExpandOnError);
   const defaultTab: 'input' | 'output' =
     isFailed && hasOutput ? 'output' : hasInput ? 'input' : 'output';
   const effectiveTab: 'input' | 'output' =
@@ -315,6 +356,19 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
       <Typography.Text type="secondary" className="ui-text-meta">
         {output.totalChars.toLocaleString(LOCALE)} 字符
       </Typography.Text>
+      <Tooltip
+        title={wrapOutput ? '当前：自动换行，点击切换横向滚动' : '当前：横向滚动，点击切换自动换行'}
+      >
+        <Button
+          type="text"
+          size="small"
+          className="tool-output-copy tool-wrap-toggle"
+          icon={<LineHeightOutlined />}
+          aria-label="切换代码换行"
+          aria-pressed={wrapOutput}
+          onClick={() => setWrapOutput((value) => !value)}
+        />
+      </Tooltip>
       <Button
         type="text"
         size="small"
@@ -330,13 +384,13 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
 
   const outputPane = (
     <div className="tool-output-pane">
-      {output && <ToolOutputBox output={output} status={part.status} />}
+      {output && <ToolOutputBox output={output} status={part.status} wrap={wrapOutput} />}
       {hasAttachments && <AttachmentGrid attachments={attachments} />}
     </div>
   );
 
   const header = (
-    <Flex align="center" gap={8} style={{ minWidth: 0 }}>
+    <Flex align="center" gap={8} className="tool-card-header" style={{ minWidth: 0, width: '100%' }}>
       <Avatar
         shape="square"
         size={24}
@@ -347,15 +401,13 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
           color: token.colorTextSecondary,
         }}
       />
-      <Typography.Text strong style={{ fontSize: 13, flex: 'none' }}>
-        {part.status === 'running' ? `${meta.label}中…` : meta.label}
-      </Typography.Text>
       <Typography.Text
-        code
-        className="ui-text-meta"
-        style={{ flex: 'none' }}
+        strong
+        title={part.name}
+        className="tool-card-title"
+        style={{ fontSize: 13, flex: 'none' }}
       >
-        {part.name}
+        {part.status === 'running' ? `${meta.label}中…` : meta.label}
       </Typography.Text>
       {summary && summary !== part.name && (
         <Typography.Text
@@ -366,7 +418,7 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
           {summary}
         </Typography.Text>
       )}
-      <Flex align="center" gap={6} style={{ marginLeft: summary ? 0 : 'auto', flex: 'none' }}>
+      <Flex align="center" gap={6} style={{ marginLeft: 'auto', flex: 'none' }}>
         {duration && (
           <Typography.Text type="secondary" className="ui-text-meta">
             {duration}
@@ -432,7 +484,7 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
           </span>
           {outputExtras}
         </div>
-        {output && <ToolOutputBox output={output} status={part.status} />}
+        {output && <ToolOutputBox output={output} status={part.status} wrap={wrapOutput} />}
         {hasAttachments && <AttachmentGrid attachments={attachments} />}
       </div>
     );
@@ -910,6 +962,12 @@ export const AssistantTurn = memo(function AssistantTurn({
   onRetry?: () => void;
   readOnly?: boolean;
 }) {
+  let lastErrorToolCallId: string | undefined;
+  for (const part of message.parts) {
+    if (part.kind === 'tool' && part.status === 'error') {
+      lastErrorToolCallId = part.callId;
+    }
+  }
   return (
     <Flex vertical gap={8} className={`ai-turn ai-state-${message.state}`}>
       {message.parts.map((part, index) => {
@@ -917,7 +975,13 @@ export const AssistantTurn = memo(function AssistantTurn({
           return <ReasoningBlock key={`reasoning-${index}`} part={part} />;
         }
         if (part.kind === 'tool') {
-          return <ToolCard key={`tool-${part.callId}`} part={part} />;
+          return (
+            <ToolCard
+              key={`tool-${part.callId}`}
+              part={part}
+              autoExpandOnError={part.callId === lastErrorToolCallId}
+            />
+          );
         }
         if (part.kind === 'notice') {
           return (

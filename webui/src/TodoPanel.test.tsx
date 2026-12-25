@@ -88,3 +88,13 @@ describe('TodoPanel', () => {
     expect(container.querySelector('.todo-panel')).toBeNull();
   });
 });
+
+describe('TodoPanel header/list deduplication', () => {
+  it('shows active content once per state and drops the redundant trailing tag', () => {
+    renderPanel([todo('1', 'pending'), todo('2', 'in_progress')], false);
+    expect(screen.getAllByText('任务 2')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '展开任务清单' }));
+    expect(screen.getAllByText('任务 2')).toHaveLength(1);
+    expect(screen.queryByText('进行中', { selector: '.ant-tag' })).toBeNull();
+  });
+});

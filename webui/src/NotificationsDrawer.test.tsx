@@ -1,6 +1,5 @@
 import { App as AntdApp } from 'antd';
 import { fireEvent, render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi, type Mock } from 'vitest';
 import { NotificationsDrawer } from './NotificationsDrawer';
 import type { NotificationInfo } from './types';
@@ -49,22 +48,55 @@ function renderDrawer(
 }
 
 describe('NotificationsDrawer card interaction', () => {
-  it('opens once from the title button via keyboard without nested card handlers', async () => {
-    const user = userEvent.setup();
+  it('renders a non-interactive title inside the clickable card without nested buttons', async () => {
     const { onOpenNotification } = renderDrawer();
-    const titleButton = screen.getByRole('button', { name: 'Task finished' });
-    expect(titleButton.tagName).toBe('BUTTON');
-    const card = titleButton.closest('.ant-card');
+    const card = document.querySelector('.notifications-list .ant-card') as HTMLElement;
     expect(card).toBeTruthy();
-    expect(card?.getAttribute('role')).toBeNull();
-    expect(card?.getAttribute('tabindex')).toBeNull();
+    // No nested interactive title button: single click target on the card itself.
+    expect(card.querySelectorAll('button.card-title-action')).toHaveLength(0);
+    const title = screen.getByText('Task finished');
+    expect(title.tagName).not.toBe('BUTTON');
+    expect(title.closest('.notif-card-title')).not.toBeNull();
 
-    titleButton.focus();
-    await user.keyboard('{Enter}');
+    fireEvent.click(title);
     expect(onOpenNotification).toHaveBeenCalledTimes(1);
     expect(onOpenNotification.mock.calls[0]?.[0]).toMatchObject({ id: 'n1' });
-    await user.keyboard(' ');
-    expect(onOpenNotification).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: /查看运行/ }).classList.contains('ant-btn-link')).toBe(true);
+  });
+
+  it('places the browser notification permission bar in the drawer footer instead of a card', () => {
+    renderDrawer();
+    expect(document.querySelector('.notifications-foot')).toBeNull();
+    const footer = document.querySelector('.ant-drawer-footer .notif-permission-footer');
+    expect(footer).toBeTruthy();
+    expect(footer?.querySelector('.ant-card')).toBeNull();
+    // Load-more button (if shown) belongs to the scrolling region, not the footer.
+    expect(document.querySelector('.ant-drawer-footer button')?.textContent ?? '').not.toContain('加载更多');
+  });
+
+  it('renders an accent dot instead of a Badge for unread items only', () => {
+    const { unmount } = render(
+      <AntdApp>
+        <NotificationsDrawer
+          open
+          onClose={vi.fn()}
+          notifications={[notification({ id: 'u1', read: false })]}
+          unreadCount={1}
+          onRefresh={vi.fn()}
+          onMarkRead={vi.fn()}
+          onMarkAll={vi.fn()}
+          onOpenNotification={vi.fn()}
+        />
+      </AntdApp>,
+    );
+    expect(document.querySelector('.ant-badge-dot')).toBeNull();
+    expect(document.querySelectorAll('.notif-unread-dot')).toHaveLength(1);
+    expect(document.querySelector('.notif-card.is-unread')).toBeTruthy();
+    unmount();
+
+    renderDrawer({ read: true });
+    expect(document.querySelector('.notif-unread-dot')).toBeNull();
+    expect(document.querySelector('.notif-card.is-unread')).toBeNull();
   });
 
   it('clicking the card and action buttons triggers each action once', () => {

@@ -1,13 +1,13 @@
 import type { ReactNode } from 'react';
 import {
   Alert,
-  Avatar,
   Button,
   Card,
   Flex,
   Image,
   Layout,
   Popconfirm,
+  Segmented,
   Space,
   Spin,
   Tag,
@@ -241,17 +241,10 @@ export function ChatComposerDock({
               }
               styles={{ body: { padding: '6px 12px' } }}
             >
-              <Flex vertical gap={4} className="queue-list">
+              <Flex vertical gap={2} className="queue-list">
                 {steers.map((item, index) => (
                   <Flex align="center" gap={8} className="queue-item" key={item.id}>
-                    <Avatar
-                      size={20}
-                      shape="square"
-                      className="ui-text-meta"
-                      style={{ flex: 'none' }}
-                    >
-                      {index + 1}
-                    </Avatar>
+                    <span className="queue-index">{index + 1}</span>
                     {item.kind !== 'user' ? (
                       <Tag color="blue" style={{ margin: 0, flex: 'none' }}>
                         后台通知
@@ -261,7 +254,7 @@ export function ChatComposerDock({
                       ellipsis
                       className="queue-text"
                       title={item.text}
-                      style={{ flex: 1, minWidth: 0, fontSize: 12.5 }}
+                      style={{ flex: 1, minWidth: 0, fontSize: 12 }}
                     >
                       {item.text}
                     </Typography.Text>
@@ -306,22 +299,15 @@ export function ChatComposerDock({
               }
               styles={{ body: { padding: '6px 12px' } }}
             >
-              <Flex vertical gap={4} className="queue-list">
+              <Flex vertical gap={2} className="queue-list">
                 {detail.queue.map((item, index) => (
                   <Flex align="center" gap={8} className="queue-item" key={item.id}>
-                    <Avatar
-                      size={20}
-                      shape="square"
-                      className="ui-text-meta"
-                      style={{ flex: 'none' }}
-                    >
-                      {index + 1}
-                    </Avatar>
+                    <span className="queue-index">{index + 1}</span>
                     <Typography.Text
                       ellipsis
                       className="queue-text"
                       title={item.text}
-                      style={{ flex: 1, minWidth: 0, fontSize: 12.5 }}
+                      style={{ flex: 1, minWidth: 0, fontSize: 12 }}
                     >
                       {item.text}
                     </Typography.Text>
@@ -467,7 +453,6 @@ export function ChatComposerDock({
               : null
           }
           onPrefillConsumed={onPrefillConsumed}
-          onSteerDefaultChange={onSteerDefaultChange}
           onSend={onSend}
           onStop={onStop}
           stopping={stopping}
@@ -480,6 +465,18 @@ export function ChatComposerDock({
           >
             {hint}
           </Typography.Text>
+          {detail.running && !detail.pendingClarify && (
+            <Segmented
+              size="small"
+              className="steer-mode-toggle"
+              value={steerDefault ? 'steer' : 'queue'}
+              options={[
+                { label: '插话', value: 'steer' },
+                { label: '排队', value: 'queue' },
+              ]}
+              onChange={(value) => onSteerDefaultChange(value === 'steer')}
+            />
+          )}
           <ContextUsageMeter usage={detail.contextUsage} onClick={onOpenSettings} />
         </Flex>
       </div>

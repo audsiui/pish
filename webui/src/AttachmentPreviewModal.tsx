@@ -1,14 +1,9 @@
 import {
-  Children,
-  cloneElement,
-  isValidElement,
   useEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type ReactElement,
-  type ReactNode,
 } from 'react';
 import {
   AudioOutlined,
@@ -21,7 +16,7 @@ import {
   FileWordOutlined,
   VideoCameraOutlined,
 } from '@ant-design/icons';
-import { Alert, Button, Flex, Image, Modal, Spin, Tabs, Typography, theme } from 'antd';
+import { Alert, Button, Flex, Modal, Spin, Tabs, Typography, theme } from 'antd';
 import CodeMirror, { type Extension } from '@uiw/react-codemirror';
 import { LanguageDescription } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
@@ -29,6 +24,7 @@ import { JsonView, darkStyles, defaultStyles } from 'react-json-view-lite';
 import 'react-json-view-lite/dist/index.css';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { Markdown } from './Markdown';
+import { ImagePreviewModal } from './ImagePreviewModal';
 import { formatBytes } from './format';
 import { describeError } from './utils/errors';
 import type { AttachmentInfo, AttachmentPreviewKind } from './types';
@@ -40,8 +36,17 @@ type LoadState<T> =
   | ({ status: 'ready' } & T)
   | { status: 'error'; message: string };
 
-function isDarkTheme(): boolean {
-  return document.documentElement.dataset.theme === 'dark';
+function useIsDarkTheme(): boolean {
+  const [dark, setDark] = useState(() => document.documentElement.dataset.theme === 'dark');
+  useEffect(() => {
+    const root = document.documentElement;
+    const update = () => setDark(root.dataset.theme === 'dark');
+    update();
+    const observer = new MutationObserver(update);
+    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => observer.disconnect();
+  }, []);
+  return dark;
 }
 
 function previewIcon(kind: AttachmentPreviewKind | undefined) {
@@ -462,6 +467,7 @@ function CodePreview({
 }) {
   const [extensions, setExtensions] = useState<Extension[]>([]);
   const viewerRef = useRef<HTMLDivElement>(null);
+  const darkTheme = useIsDarkTheme();
   useEffect(() => {
     let active = true;
     const description = LanguageDescription.matchFilename(languages, filename);
@@ -523,8 +529,8 @@ function CodePreview({
         value={value}
         readOnly
         editable={false}
-        maxHeight="68vh"
-        theme={isDarkTheme() ? 'dark' : 'light'}
+        maxHeight="100%"
+        theme={darkTheme ? 'dark' : 'light'}
         extensions={extensions}
         basicSetup={{
           lineNumbers: true,
@@ -545,6 +551,7 @@ function expandJsonTopLevels(level: number): boolean {
 
 function TextPreview({ attachment }: { attachment: AttachmentInfo }) {
   const state = useAttachmentText(attachment);
+  const darkTheme = useIsDarkTheme();
   const name = attachment.name.toLowerCase();
   const isMarkdown = name.endsWith('.md') || name.endsWith('.markdown');
   const isJson = name.endsWith('.json') || attachment.mime === 'application/json';
@@ -583,7 +590,7 @@ function TextPreview({ attachment }: { attachment: AttachmentInfo }) {
       <div className="attachment-json-preview">
         <JsonView
           data={parsedJson.value}
-          style={isDarkTheme() ? darkStyles : defaultStyles}
+          style={darkTheme ? darkStyles : defaultStyles}
           shouldExpandNode={expandJsonTopLevels}
           clickToExpandNode
           aria-label="JSON 预览"
@@ -595,7 +602,7 @@ function TextPreview({ attachment }: { attachment: AttachmentInfo }) {
   }
 
   return (
-    <Flex vertical gap={8}>
+    <Flex vertical gap={8} className="attachment-text-stack">
       {content}
       {state.truncated && (
         <Typography.Text type="secondary" className="attachment-preview-note">
@@ -631,156 +638,6 @@ function previewKindOf(attachment: AttachmentInfo): AttachmentPreviewKind | unde
   return attachment.previewKind ?? (attachment.kind === 'image' ? 'image' : undefined);
 }
 
-function sameAttachment(a: AttachmentInfo, b: AttachmentInfo): boolean {
-  return a === b || (a.id === b.id && a.url === b.url);
-}
-
-function ImagePreviewModal({
-  attachment,
-  gallery,
-  onGalleryChange,
-  onClose,
-}: {
-  attachment: AttachmentInfo;
-  gallery?: AttachmentInfo[];
-  onGalleryChange?: (attachment: AttachmentInfo) => void;
-  onClose: () => void;
-}) {
-  const [open, setOpen] = useState(true);
-  const images = useMemo(() => {
-    const list = (gallery ?? []).filter(
-      (item) => previewKindOf(item) === 'image' && Boolean(item.url),
-    );
-    if (!list.some((item) => sameAttachment(item, attachment))) {
-      list.unshift(attachment);
-    }
-    return list;
-  }, [attachment, gallery]);
-  const attachmentIndex = Math.max(
-    0,
-    images.findIndex((item) => sameAttachment(item, attachment)),
-  );
-  // When a parent gallery controller is present it owns the active attachment.
-  // Without one, navigate locally so switching still works for standalone callers.
-  const [localIndex, setLocalIndex] = useState(attachmentIndex);
-  const currentIndex = onGalleryChange
-    ? attachmentIndex
-    : Math.min(Math.max(localIndex, 0), Math.max(0, images.length - 1));
-  const currentImage = images[currentIndex] ?? attachment;
-
-  const handleChange = (next: number) => {
-    setLocalIndex(next);
-    const nextImage = images[next];
-    if (nextImage && !sameAttachment(nextImage, attachment)) {
-      onGalleryChange?.(nextImage);
-    }
-  };
-
-  const renderFooter = (originalNode: ReactElement, current: number): ReactNode => {
-    const target = images[current] ?? currentImage;
-    const actionsNode = isValidElement<{ children?: ReactNode }>(originalNode)
-      ? cloneElement(
-          originalNode,
-          {},
-          ...Children.toArray(originalNode.props.children),
-          <a
-            key="download"
-            className="ant-image-preview-actions-action attachment-preview-download-action"
-            href={target.url}
-            download={target.name}
-            title={`下载 ${target.name}`}
-            aria-label={`下载 ${target.name}`}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <DownloadOutlined />
-          </a>,
-        )
-      : originalNode;
-    return (
-      <div className="attachment-image-preview-footer">
-        <div className="attachment-image-preview-meta">
-          <span className="attachment-image-preview-name" title={target.name}>
-            {target.name}
-          </span>
-          <span className="attachment-image-preview-info">
-            {target.mime}
-            {target.size > 0 ? ` · ${formatBytes(target.size)}` : ''}
-          </span>
-        </div>
-        <div className="attachment-image-preview-actions">{actionsNode}</div>
-      </div>
-    );
-  };
-
-  // Ant Design's image preview toolbar ships hard-coded English aria-labels
-  // (zoomIn, rotateLeft, ...) and leaves its close / prev-next buttons
-  // unlabeled. Localize them on the portal DOM as soon as the preview mounts.
-  useEffect(() => {
-    if (!open) return;
-    const TOOLBAR_LABELS: Record<string, string> = {
-      zoomIn: '放大',
-      zoomOut: '缩小',
-      rotateLeft: '向左旋转',
-      rotateRight: '向右旋转',
-      flipX: '水平翻转',
-      flipY: '垂直翻转',
-      prev: '上一张',
-      next: '下一张',
-    };
-    const apply = () => {
-      const scope = document.querySelector<HTMLElement>(
-        '.attachment-image-preview-overlay',
-      );
-      if (!scope) return;
-      scope
-        .querySelectorAll<HTMLElement>('.ant-image-preview-actions-action')
-        .forEach((element) => {
-          const label = element.getAttribute('aria-label') ?? '';
-          const localized = TOOLBAR_LABELS[label];
-          if (localized) element.setAttribute('aria-label', localized);
-        });
-      const close = scope.querySelector<HTMLElement>('.ant-image-preview-close');
-      if (close && !close.getAttribute('aria-label')) {
-        close.setAttribute('aria-label', '关闭图片预览');
-      }
-      const prev = scope.querySelector<HTMLElement>('.ant-image-preview-switch-prev');
-      if (prev && !prev.getAttribute('aria-label')) prev.setAttribute('aria-label', '上一张');
-      const next = scope.querySelector<HTMLElement>('.ant-image-preview-switch-next');
-      if (next && !next.getAttribute('aria-label')) next.setAttribute('aria-label', '下一张');
-    };
-    apply();
-    const observer = new MutationObserver(apply);
-    observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
-  }, [open]);
-
-  const previewConfig = {
-    open,
-    current: currentIndex,
-    alt: currentImage.name,
-    onOpenChange: (next: boolean) => {
-      setOpen(next);
-      if (!next) onClose();
-    },
-    onChange: handleChange,
-    countRender: (current: number, total: number) =>
-      total > 1 ? `${current} / ${total}` : null,
-    actionsRender: (originalNode: ReactElement, info: { current?: number }) =>
-      renderFooter(originalNode, info.current ?? currentIndex),
-  };
-
-  return (
-    <Image.PreviewGroup
-      items={images.map((item) => ({
-        src: item.url,
-        alt: item.name,
-      }))}
-      preview={previewConfig}
-      classNames={{ popup: { root: 'attachment-image-preview-overlay' } }}
-    />
-  );
-}
-
 function PreviewBody({ attachment }: { attachment: AttachmentInfo }) {
   const kind = previewKindOf(attachment);
   switch (kind) {
@@ -802,18 +659,20 @@ function PreviewBody({ attachment }: { attachment: AttachmentInfo }) {
   }
 }
 
-export function AttachmentPreviewModal({
-  attachment,
-  onClose,
-  gallery,
-  onGalleryChange,
-}: {
+export interface AttachmentPreviewModalProps {
   attachment: AttachmentInfo | null;
   onClose: () => void;
   /** Optional sibling images so the image preview can switch between them. */
   gallery?: AttachmentInfo[];
   onGalleryChange?: (attachment: AttachmentInfo) => void;
-}) {
+}
+
+export function AttachmentPreviewModal({
+  attachment,
+  onClose,
+  gallery,
+  onGalleryChange,
+}: AttachmentPreviewModalProps) {
   const { token } = theme.useToken();
   const kind = attachment ? previewKindOf(attachment) : undefined;
 
@@ -882,6 +741,7 @@ export function AttachmentPreviewModal({
               >
                 下载
               </Button>
+              <Button onClick={onClose}>关闭</Button>
             </Flex>
           </Flex>
         ) : null
@@ -893,7 +753,9 @@ export function AttachmentPreviewModal({
       onCancel={onClose}
       styles={{ body: { paddingTop: 4 } }}
     >
-      {attachment && <PreviewBody key={attachment.id} attachment={attachment} />}
+      <div className="attachment-preview-stage">
+        {attachment && <PreviewBody key={attachment.id} attachment={attachment} />}
+      </div>
     </Modal>
   );
 }

@@ -107,7 +107,9 @@ export const ContextUsageCard = memo(function ContextUsageCard({
         </div>
 
         <Typography.Text type="secondary" className="ui-text-meta" style={{ lineHeight: 1.6 }}>
-          {view.sourceLabel}。分项为粗估算，实际占用以模型返回的 token 用量为准。
+          {view.approximate
+            ? '分项为估算值，总占用以模型返回的 Token 用量为准。'
+            : '总占用基于模型返回的精确用量，分项按上下文构成拆分。'}
         </Typography.Text>
       </Flex>
     </Card>

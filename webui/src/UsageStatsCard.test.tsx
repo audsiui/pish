@@ -86,7 +86,7 @@ describe('UsageStatsCard edge states', () => {
       expect(document.querySelector('.usage-pricing-notice')).toBeNull();
       expect(document.querySelectorAll('.usage-breakdown-table')).toHaveLength(2);
       expect(document.querySelectorAll('.runtime-usage-row')).toHaveLength(0);
-      expect(screen.getAllByText('$0.0000').length).toBeGreaterThan(0);
+      expect(screen.getAllByText('$0.00').length).toBeGreaterThan(0);
     },
     20000,
   );

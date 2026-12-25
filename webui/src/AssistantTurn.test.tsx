@@ -2,7 +2,7 @@ import { App as AntdApp } from 'antd';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { AssistantTurn } from './AssistantTurn';
-import type { AssistantMessage, ClarifyPart } from './types';
+import type { AssistantMessage, ClarifyPart, ReasoningPart, ToolPart } from './types';
 
 vi.mock('./Markdown', () => ({
   Markdown: ({ text }: { text: string }) =>
@@ -24,7 +24,7 @@ function clarifyPart(overrides: Partial<ClarifyPart> = {}): ClarifyPart {
   };
 }
 
-function messageWith(part: ClarifyPart): AssistantMessage {
+function messageWith(part: AssistantMessage['parts'][number]): AssistantMessage {
   return {
     id: 'a1',
     role: 'assistant',
@@ -179,5 +179,115 @@ describe('ClarifyCard', () => {
     expect(screen.queryAllByRole('radio')).toHaveLength(0);
     expect(screen.queryByRole('button', { name: '提交所选' })).toBeNull();
     expect(screen.queryByRole('button', { name: '跳过' })).toBeNull();
+  });
+});
+
+function toolPart(callId: string, overrides: Partial<ToolPart> = {}): ToolPart {
+  return {
+    kind: 'tool',
+    callId,
+    name: 'terminal',
+    arguments: '{"command":"echo hi"}',
+    status: 'error',
+    index: 1,
+    total: 2,
+    output: { text: `failure from ${callId}`, truncated: false, totalChars: 20 },
+    ...overrides,
+  } as ToolPart;
+}
+
+describe('ToolCard expansion and header', () => {
+  it('auto-expands only the last failed tool while keeping manual toggles working', () => {
+    const message: AssistantMessage = {
+      ...messageWith(toolPart('t1')),
+      parts: [toolPart('t1'), toolPart('t2')],
+    };
+    const { container } = renderTurn(message);
+    const items = Array.from(container.querySelectorAll('.tool-card .ant-collapse-item'));
+    expect(items).toHaveLength(2);
+    expect(items[0]!.classList.contains('ant-collapse-item-active')).toBe(false);
+    expect(items[1]!.classList.contains('ant-collapse-item-active')).toBe(true);
+    expect(container.querySelector('.tool-card code.ui-text-meta')).toBeNull();
+
+    fireEvent.click(items[0]!.querySelector('.ant-collapse-header')!);
+    expect(items[0]!.classList.contains('ant-collapse-item-active')).toBe(true);
+    expect(items[1]!.classList.contains('ant-collapse-item-active')).toBe(true);
+
+    fireEvent.click(items[1]!.querySelector('.ant-collapse-header')!);
+    expect(items[1]!.classList.contains('ant-collapse-item-active')).toBe(false);
+  });
+});
+
+describe('ReasoningBlock', () => {
+  it('does not collapse after streaming finishes when the user toggled it', () => {
+    const reasoning = (streaming: boolean): ReasoningPart => ({
+      kind: 'reasoning',
+      text: 'step by step',
+      streaming,
+    });
+    const message = messageWith(reasoning(true));
+    const view = renderTurn(message);
+    const trigger = view.container.querySelector<HTMLElement>('.ant-think-status-wrapper')!;
+    expect(trigger.getAttribute('role')).toBe('button');
+    expect(trigger.getAttribute('tabindex')).toBe('0');
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    // Collapse then re-expand manually so the user intent flag is set.
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.keyDown(trigger, { key: 'Enter' });
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    view.rerender(
+      <AntdApp>
+        <AssistantTurn
+          message={{ ...message, state: 'completed', parts: [reasoning(false)] }}
+          onClarifyAnswer={vi.fn()}
+        />
+      </AntdApp>,
+    );
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+  });
+});
+
+describe('ToolCard empty input, line diff and wrap toggle', () => {
+  it('does not expose an input tab for empty {} arguments', () => {
+    const part = toolPart('empty', {
+      arguments: '{}',
+      status: 'ok',
+      output: { text: 'ok output', truncated: false, totalChars: 9 },
+    });
+    renderTurn({ ...messageWith(part), state: 'completed' });
+    fireEvent.click(document.querySelector('.ant-collapse-header')!);
+    expect(screen.queryByRole('tab', { name: '输入' })).toBeNull();
+    expect(document.querySelector('.tool-input-card')).toBeNull();
+  });
+
+  it('renders patch edits as a single line diff and toggles wrap on tool output', () => {
+    const patch = toolPart('p1', {
+      name: 'patch',
+      arguments: JSON.stringify({ path: 'src/a.ts', old: 'a\nb\nc', new: 'a\nB\nc' }),
+      status: 'ok',
+      output: undefined,
+    });
+    const view = renderTurn({ ...messageWith(patch), state: 'completed' });
+    fireEvent.click(view.container.querySelector('.ant-collapse-header')!);
+    expect(view.container.querySelectorAll('.tool-diff')).toHaveLength(1);
+    expect(view.container.querySelector('.diff-row.is-removed .diff-text')?.textContent).toBe('b');
+    expect(view.container.querySelector('.diff-row.is-added .diff-text')?.textContent).toBe('B');
+
+    const outputPart = toolPart('o1', {
+      arguments: '{}',
+      status: 'ok',
+      output: { text: 'line of output', truncated: false, totalChars: 13 },
+    });
+    const outView = renderTurn({ ...messageWith(outputPart), state: 'completed' });
+    fireEvent.click(outView.container.querySelector('.ant-collapse-header')!);
+    const toggle = outView.container.querySelector<HTMLButtonElement>('button[aria-label="切换代码换行"]')!;
+    expect(toggle).toBeTruthy();
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(outView.container.querySelector('.tool-output-code')?.classList.contains('is-pre')).toBe(false);
+    fireEvent.click(toggle);
+    expect(outView.container.querySelector('.tool-output-code')?.classList.contains('is-pre')).toBe(true);
   });
 });

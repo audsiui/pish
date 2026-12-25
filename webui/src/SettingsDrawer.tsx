@@ -5,15 +5,14 @@ import {
   AutoComplete,
   Button,
   Card,
+  Collapse,
   Drawer,
   Flex,
   Progress,
   Select,
-  Space,
   Tag,
   Tooltip,
   Typography,
-  theme,
 } from 'antd';
 import {
   ApartmentOutlined,
@@ -23,6 +22,7 @@ import {
   ReloadOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
+import { ErrorBoundary } from './ErrorBoundary';
 import { UiEmptyState } from './UiPrimitives';
 import { ContextUsageCard } from './ContextUsageCard';
 import { REASONING_FALLBACK_LABELS, REASONING_OPTIONS } from './constants';
@@ -47,6 +47,7 @@ interface SettingsDrawerProps {
   onReasoningChange: (level: ReasoningLevel) => Promise<boolean | void>;
   onCompact: () => Promise<void>;
   onDelete: () => void;
+  onOpenGlobalSettings?: (section?: 'config' | 'models') => void;
 }
 
 function UsageCard({
@@ -61,26 +62,20 @@ function UsageCard({
   children?: ReactNode;
 }) {
   return (
-    <Card
-      size="small"
-      style={{ flex: '1 1 30%', minWidth: 128 }}
-      styles={{ body: { padding: '10px 12px' } }}
-    >
-      <Flex vertical gap={4}>
+    <div className="session-metric-box">
+      <Typography.Text type="secondary" className="ui-text-meta">
+        {label}
+      </Typography.Text>
+      <Typography.Text strong className="session-metric-value" style={{ fontSize: 16, lineHeight: 1.35 }}>
+        {value}
+      </Typography.Text>
+      {sub ? (
         <Typography.Text type="secondary" className="ui-text-meta">
-          {label}
+          {sub}
         </Typography.Text>
-        <Typography.Text strong style={{ fontSize: 18, lineHeight: 1.3 }}>
-          {value}
-        </Typography.Text>
-        {sub ? (
-          <Typography.Text type="secondary" className="ui-text-meta">
-            {sub}
-          </Typography.Text>
-        ) : null}
-        {children}
-      </Flex>
-    </Card>
+      ) : null}
+      {children}
+    </div>
   );
 }
 
@@ -96,8 +91,8 @@ export function SettingsDrawer({
   onReasoningChange,
   onCompact,
   onDelete,
+  onOpenGlobalSettings,
 }: SettingsDrawerProps) {
-  const { token } = theme.useToken();
   const { message, modal } = AntdApp.useApp();
   const [compacting, setCompacting] = useState(false);
   const [modelPending, setModelPending] = useState(false);
@@ -207,9 +202,6 @@ export function SettingsDrawer({
   const hasSubagentUsage =
     (subagentUsage?.totalTokens ?? 0) > 0 || (subagentUsage?.promptTokens ?? 0) > 0;
   const subagentCached = subagentUsage?.cachedTokens ?? 0;
-  const subagentRate = subagentUsage
-    ? cacheHitRate(subagentCached, subagentUsage.promptTokens)
-    : 0;
   const subagentRateLabel = subagentUsage
     ? formatCacheHitRate(subagentCached, subagentUsage.promptTokens)
     : '0%';
@@ -230,6 +222,7 @@ export function SettingsDrawer({
       destroyOnHidden
       placement="right"
       size="min(94vw, 600px)"
+      closable={{ placement: 'end' }}
       rootClassName="settings-drawer"
       aria-label="会话设置"
       title={
@@ -240,86 +233,76 @@ export function SettingsDrawer({
       }
       styles={{ body: { padding: '14px 20px 28px' } }}
     >
-      {!detail ? (
-        <Flex align="center" justify="center" style={{ minHeight: 240 }}>
-          <UiEmptyState
-            compact
-            icon={<SettingOutlined />}
-            title="还没有选择会话"
-            description="在左侧会话列表中选择一个会话后，即可调整模型、思考等级与上下文。"
-          />
-        </Flex>
-      ) : (
-        <Flex vertical gap={14} className="settings-content">
-          <Card
-            size="small"
-            className="settings-section"
-            title={<Typography.Text strong>模型与推理</Typography.Text>}
-            styles={{ body: { padding: 16 } }}
-          >
-            <Flex vertical gap={14}>
-              <Flex vertical gap={8}>
-                <Flex align="center" gap={6}>
-                  <Typography.Text strong>模型</Typography.Text>
-                  <Tooltip
-                    title="支持搜索或直接输入任意模型名；只影响当前会话，不修改全局默认值。"
-                    trigger={['hover', 'focus', 'click']}
-                  >
-                    <button type="button" className="field-help-btn" aria-label="模型说明">
-                      <InfoCircleOutlined />
-                    </button>
-                  </Tooltip>
-                </Flex>
-                <AutoComplete
-                  className="settings-model-input"
-                  aria-label="模型"
-                  value={modelDraft}
-                  options={modelOptions}
-                  placeholder="选择或输入模型名"
-                  size="large"
-                  disabled={modelPending}
-                  style={{ width: '100%' }}
-                  classNames={{ popup: { root: 'settings-model-popup' } }}
-                  onChange={(value) => setModelDraft(String(value))}
-                  onSelect={(value) => {
-                    setModelDraft(String(value));
-                    void submitModel(String(value));
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
-                    // Let an open suggestion list handle Enter through onSelect.
-                    if (
-                      document.querySelector(
-                        '.settings-model-popup .ant-select-item-option-active',
-                      )
-                    ) {
-                      return;
-                    }
-                    event.preventDefault();
-                    commitModel();
-                  }}
-                />
-                <Flex align="center" justify="space-between" wrap="wrap" gap={8}>
-                  <Flex align="baseline" gap={6} flex={1} style={{ minWidth: 220 }}>
-                    <Typography.Text type="secondary" className="ui-text-meta" style={{ flex: 'none' }}>
-                      当前生效
-                    </Typography.Text>
-                    <Typography.Text
-                      code
-                      title={detail.meta.model}
-                      className="ui-text-meta"
-                      style={{
-                        minWidth: 0,
-                        whiteSpace: 'normal',
-                        overflowWrap: 'anywhere',
-                      }}
+      <ErrorBoundary
+        compact
+        title="面板内容渲染异常"
+        description="可重试或关闭抽屉后继续其他操作。"
+        resetKey={open}
+        onClose={requestCloseDrawer}
+      >
+        {!detail ? (
+          <Flex align="center" justify="center" style={{ minHeight: 240 }}>
+            <UiEmptyState
+              compact
+              icon={<SettingOutlined />}
+              title="还没有选择会话"
+              description="在左侧会话列表中选择一个会话后，即可调整模型、思考等级与上下文。"
+            />
+          </Flex>
+        ) : (
+          <Flex vertical gap={14} className="settings-content">
+            <Card
+              size="small"
+              className="settings-section"
+              title={<Typography.Text strong>模型与推理</Typography.Text>}
+              styles={{ body: { padding: 16 } }}
+            >
+              <Flex vertical gap={14}>
+                <Flex vertical gap={8}>
+                  <Flex align="center" gap={6}>
+                    <Typography.Text strong>模型</Typography.Text>
+                    <Tooltip
+                      title="支持搜索或直接输入任意模型名；只影响当前会话，不修改全局默认值。"
+                      trigger={['hover', 'focus', 'click']}
                     >
-                      {detail.meta.model}
-                    </Typography.Text>
+                      <button type="button" className="field-help-btn" aria-label="模型说明">
+                        <InfoCircleOutlined />
+                      </button>
+                    </Tooltip>
                   </Flex>
-                  <Space size={6} style={{ flex: 'none' }}>
+                  <Flex align="center" gap={8} wrap={false}>
+                    <AutoComplete
+                      className="settings-model-input"
+                      size="large"
+                      aria-label="模型"
+                      value={modelDraft}
+                      options={modelOptions}
+                      placeholder="选择或输入模型名"
+                      disabled={modelPending}
+                      style={{ flex: 1, minWidth: 0 }}
+                      classNames={{ popup: { root: 'settings-model-popup' } }}
+                      onChange={(value) => setModelDraft(String(value))}
+                      onSelect={(value) => {
+                        setModelDraft(String(value));
+                        void submitModel(String(value));
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                        // Let an open suggestion list handle Enter through onSelect.
+                        if (
+                          document.querySelector(
+                            '.settings-model-popup .ant-select-item-option-active',
+                          )
+                        ) {
+                          return;
+                        }
+                        event.preventDefault();
+                        commitModel();
+                      }}
+                    />
                     <Button
                       type="primary"
+                      style={{ flex: 'none' }}
                       loading={modelPending}
                       disabled={
                         !modelDraft.trim() ||
@@ -334,192 +317,223 @@ export function SettingsDrawer({
                       <Button
                         type="text"
                         shape="circle"
+                        style={{ flex: 'none' }}
                         icon={<ReloadOutlined />}
                         loading={modelsLoading}
                         aria-label="刷新模型列表"
                         onClick={() => void onRefreshModels(true)}
                       />
                     </Tooltip>
-                  </Space>
-                </Flex>
-                {modelsError && (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    title="模型列表获取失败"
-                    description={`已保留当前配置模型：${modelsError}`}
-                  />
-                )}
-              </Flex>
-              <Flex vertical gap={8}>
-                <Flex align="center" gap={6}>
-                  <Typography.Text strong>思考等级</Typography.Text>
-                  <Tooltip
-                    title="仅对支持 reasoning_effort 的模型生效；此处调整当前会话的思考强度。"
-                    trigger={['hover', 'focus', 'click']}
-                  >
-                    <button
-                      type="button"
-                      className="field-help-btn"
-                      aria-label="思考等级说明"
-                    >
-                      <InfoCircleOutlined />
-                    </button>
-                  </Tooltip>
-                </Flex>
-                <Select
-                  aria-label="思考等级"
-                  value={reasoningValue}
-                  options={REASONING_OPTIONS}
-                  placeholder={reasoningPlaceholder}
-                  size="large"
-                  loading={reasoningPending}
-                  disabled={reasoningPending}
-                  style={{ width: '100%' }}
-                  onChange={(value) => void submitReasoning(value as ReasoningLevel)}
-                />
-              </Flex>
-            </Flex>
-          </Card>
-
-          <ContextUsageCard usage={detail.contextUsage} />
-
-          <Card
-            size="small"
-            className="settings-section"
-            title={
-              <Flex align="center" gap={8}>
-                <Typography.Text strong>会话用量</Typography.Text>
-                {hasSubagentUsage && (
-                  <Tag color="processing" style={{ margin: 0 }}>
-                    含子代理
-                  </Tag>
-                )}
-              </Flex>
-            }
-            styles={{ body: { padding: 16 } }}
-          >
-            <Flex vertical gap={12}>
-              <Flex wrap="wrap" gap={10}>
-                <UsageCard
-                  label="输入 tokens"
-                  value={formatTokens(combinedUsage?.promptTokens ?? 0)}
-                />
-                <UsageCard
-                  label="输出 tokens"
-                  value={formatTokens(combinedUsage?.completionTokens ?? 0)}
-                />
-                <UsageCard
-                  label="合计 tokens"
-                  value={formatTokens(combinedUsage?.totalTokens ?? 0)}
-                />
-                <UsageCard
-                  label="缓存命中"
-                  value={formatTokens(cachedTokens)}
-                  sub="tokens"
-                />
-                <UsageCard label="缓存命中率" value={cacheRateLabel}>
-                  <Progress
-                    percent={Number(cacheRate.toFixed(1))}
-                    showInfo={false}
-                    size="small"
-                    style={{ margin: 0 }}
-                  />
-                </UsageCard>
-                <UsageCard
-                  label="估算费用"
-                  value={formatCost(combinedUsage?.costUsd ?? 0)}
-                />
-              </Flex>
-              {hasSubagentUsage && subagentUsage && (
-                <Card
-                  size="small"
-                  type="inner"
-                  title={
-                    <Flex align="center" gap={6}>
-                      <ApartmentOutlined style={{ color: token.colorPrimary }} />
-                      <Typography.Text strong>其中：子代理用量</Typography.Text>
-                    </Flex>
-                  }
-                  styles={{ body: { padding: 12 } }}
-                >
-                  <Flex wrap="wrap" gap={10}>
-                    <UsageCard
-                      label="子代理输入"
-                      value={formatTokens(subagentUsage.promptTokens)}
-                    />
-                    <UsageCard
-                      label="子代理输出"
-                      value={formatTokens(subagentUsage.completionTokens)}
-                    />
-                    <UsageCard
-                      label="子代理合计"
-                      value={formatTokens(subagentUsage.totalTokens)}
-                    />
-                    <UsageCard
-                      label="子代理缓存命中"
-                      value={formatTokens(subagentCached)}
-                      sub={`命中率 ${subagentRateLabel}`}
-                    >
-                      <Progress
-                        percent={Number(subagentRate.toFixed(1))}
-                        showInfo={false}
-                        size="small"
-                        style={{ margin: 0 }}
-                      />
-                    </UsageCard>
-                    <UsageCard
-                      label="子代理费用"
-                      value={formatCost(subagentUsage.costUsd)}
-                    />
                   </Flex>
-                </Card>
-              )}
-            </Flex>
-          </Card>
-
-          <Card
-            size="small"
-            className="settings-section"
-            title={<Typography.Text strong>会话操作</Typography.Text>}
-            styles={{ body: { padding: 16 } }}
-          >
-            <Flex vertical gap={10}>
-              <Button
-                block
-                size="large"
-                icon={<CompressOutlined />}
-                loading={compacting}
-                onClick={() => void handleCompact()}
-              >
-                压缩上下文
-              </Button>
-              <Button
-                block
-                size="large"
-                danger
-                icon={<DeleteOutlined />}
-                onClick={onDelete}
-              >
-                删除会话
-              </Button>
-              <Flex align="center" gap={8} style={{ minWidth: 0 }}>
-                <Typography.Text type="secondary" className="ui-text-meta" style={{ flex: 'none' }}>
-                  会话 ID
-                </Typography.Text>
-                <Typography.Text
-                  code
-                  className="ui-text-meta"
-                  style={{ overflowWrap: 'anywhere', minWidth: 0 }}
-                >
-                  {detail.meta.id}
-                </Typography.Text>
+                  <Typography.Text type="secondary" className="session-model-caption">
+                    当前生效 <code title={detail.meta.model}>{detail.meta.model}</code>
+                  </Typography.Text>
+                  {modelsError && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      title="模型列表获取失败"
+                      description={`已保留当前配置模型：${modelsError}`}
+                    />
+                  )}
+                </Flex>
+                <Flex vertical gap={8}>
+                  <Flex align="center" gap={6}>
+                    <Typography.Text strong>思考等级</Typography.Text>
+                    <Tooltip
+                      title="仅对支持 reasoning_effort 的模型生效；此处调整当前会话的思考强度。"
+                      trigger={['hover', 'focus', 'click']}
+                    >
+                      <button
+                        type="button"
+                        className="field-help-btn"
+                        aria-label="思考等级说明"
+                      >
+                        <InfoCircleOutlined />
+                      </button>
+                    </Tooltip>
+                  </Flex>
+                  <Select
+                    aria-label="思考等级"
+                    size="large"
+                    value={reasoningValue}
+                    options={REASONING_OPTIONS.map((option) => ({
+                      value: option.value,
+                      label: `${option.label}（${option.value}）`,
+                    }))}
+                    placeholder={reasoningPlaceholder}
+                    loading={reasoningPending}
+                    disabled={reasoningPending}
+                    style={{ width: '100%' }}
+                    onChange={(value) => void submitReasoning(value as ReasoningLevel)}
+                  />
+                </Flex>
+                {onOpenGlobalSettings && (
+                  <Button
+                    type="link"
+                    size="small"
+                    className="session-settings-jump"
+                    onClick={() => onOpenGlobalSettings('models')}
+                  >
+                    修改全局默认模型与价格 →
+                  </Button>
+                )}
               </Flex>
-            </Flex>
-          </Card>
+            </Card>
 
-        </Flex>
-      )}
+            <ContextUsageCard usage={detail.contextUsage} />
+            {onOpenGlobalSettings && (
+              <Button
+                type="link"
+                size="small"
+                className="session-settings-jump session-context-jump"
+                onClick={() => onOpenGlobalSettings('config')}
+              >
+                调整全局压缩与上下文阈值 →
+              </Button>
+            )}
+
+            <Card
+              size="small"
+              className="settings-section session-usage-card"
+              title={
+                <Flex align="center" gap={8}>
+                  <Typography.Text strong>会话用量</Typography.Text>
+                  {hasSubagentUsage && (
+                    <Tag variant="filled" style={{ margin: 0 }}>
+                      含子代理
+                    </Tag>
+                  )}
+                </Flex>
+              }
+              styles={{ body: { padding: 16 } }}
+            >
+              <Flex vertical gap={12}>
+                <div className="session-metric-grid">
+                  <UsageCard
+                    label="输入 tokens"
+                    value={formatTokens(combinedUsage?.promptTokens ?? 0)}
+                  />
+                  <UsageCard
+                    label="输出 tokens"
+                    value={formatTokens(combinedUsage?.completionTokens ?? 0)}
+                  />
+                  <UsageCard
+                    label="合计 tokens"
+                    value={formatTokens(combinedUsage?.totalTokens ?? 0)}
+                  />
+                  <UsageCard
+                    label="缓存 tokens"
+                    value={formatTokens(cachedTokens)}
+                  />
+                  <UsageCard label="缓存命中率" value={cacheRateLabel}>
+                    <Progress
+                      percent={Number(cacheRate.toFixed(1))}
+                      showInfo={false}
+                      size="small"
+                      style={{ margin: 0 }}
+                    />
+                  </UsageCard>
+                  <UsageCard
+                    label="估算费用"
+                    value={formatCost(combinedUsage?.costUsd ?? 0)}
+                  />
+                </div>
+                {hasSubagentUsage && subagentUsage && (
+                  <Collapse
+                    size="small"
+                    className="session-subagent-collapse"
+                    items={[
+                      {
+                        key: 'subagent-usage',
+                        label: (
+                          <Flex align="center" gap={6} wrap>
+                            <ApartmentOutlined aria-hidden="true" />
+                            <span>子代理用量</span>
+                            <Typography.Text type="secondary" className="ui-text-meta">
+                              {formatTokens(subagentUsage.totalTokens)} tokens ·{' '}
+                              {formatCost(subagentUsage.costUsd)}
+                            </Typography.Text>
+                          </Flex>
+                        ),
+                        children: (
+                          <div className="session-metric-grid">
+                            <UsageCard
+                              label="输入 tokens"
+                              value={formatTokens(subagentUsage.promptTokens)}
+                            />
+                            <UsageCard
+                              label="输出 tokens"
+                              value={formatTokens(subagentUsage.completionTokens)}
+                            />
+                            <UsageCard
+                              label="合计 tokens"
+                              value={formatTokens(subagentUsage.totalTokens)}
+                            />
+                            <UsageCard
+                              label="缓存 tokens"
+                              value={formatTokens(subagentCached)}
+                              sub={`命中率 ${subagentRateLabel}`}
+                            />
+                            <UsageCard
+                              label="估算费用"
+                              value={formatCost(subagentUsage.costUsd)}
+                            />
+                          </div>
+                        ),
+                      },
+                    ]}
+                  />
+                )}
+              </Flex>
+            </Card>
+
+            <Card
+              size="small"
+              className="settings-section"
+              title={<Typography.Text strong>会话操作</Typography.Text>}
+              styles={{ body: { padding: 16 } }}
+            >
+              <Flex vertical gap={10}>
+                <Button
+                  block
+                  icon={<CompressOutlined />}
+                  loading={compacting}
+                  onClick={() => void handleCompact()}
+                >
+                  压缩上下文
+                </Button>
+                <div className="session-danger-separator">
+                  <Flex vertical gap={10}>
+                    <Button
+                      block
+                      danger
+                      icon={<DeleteOutlined />}
+                      onClick={onDelete}
+                    >
+                      删除会话
+                    </Button>
+                    <Flex align="center" gap={8} style={{ minWidth: 0 }}>
+                      <Typography.Text type="secondary" className="ui-text-meta" style={{ flex: 'none' }}>
+                        会话 ID
+                      </Typography.Text>
+                      <Typography.Text
+                        code
+                        copyable={{ text: detail.meta.id }}
+                        className="ui-text-meta"
+                        style={{ overflowWrap: 'anywhere', minWidth: 0 }}
+                      >
+                        {detail.meta.id}
+                      </Typography.Text>
+                    </Flex>
+                  </Flex>
+                </div>
+              </Flex>
+            </Card>
+
+          </Flex>
+        )}
+      </ErrorBoundary>
     </Drawer>
   );
 }

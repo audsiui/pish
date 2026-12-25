@@ -324,7 +324,7 @@ export function SettingsRuntimeView({
           <Typography.Title level={2} className="settings-view-title">
             运行与维护
           </Typography.Title>
-          <Typography.Text type="secondary">
+          <Typography.Text type="secondary" className="settings-view-desc">
             查看 daemon 运行状态、执行更新或重启，并检查运行日志。
           </Typography.Text>
         </div>

@@ -24,6 +24,7 @@ import { BrandMark } from './BrandMark';
 import { ChatComposerDock } from './ChatComposerDock';
 import { ChatContent } from './ChatContent';
 import { ChatDropOverlay } from './ChatDropOverlay';
+import { AttachmentPreviewFallback } from './AttachmentPreviewFallback';
 import { ChatHeader } from './ChatHeader';
 import { focusComposerInput } from './utils/dom';
 import { ConversationSidebar } from './ConversationSidebar';
@@ -40,6 +41,7 @@ import { useConversationActions } from './hooks/useConversationActions';
 import { useConversationPolling } from './hooks/useConversationPolling';
 import { useConversationSync } from './hooks/useConversationSync';
 import { useDrawerAction } from './hooks/useDrawerAction';
+import { useMediaQuery } from './hooks/useMediaQuery';
 import { useModels } from './hooks/useModels';
 import { useNavigation } from './hooks/useNavigation';
 import { useNotifications } from './hooks/useNotifications';
@@ -82,6 +84,10 @@ function syncBubbleDockLayout(
   if (container.style.getPropertyValue('--pish-bubble-dock-inset') !== inset) {
     container.style.setProperty('--pish-bubble-dock-inset', inset);
   }
+  const shell = container.closest<HTMLElement>('.chat-bubbles-shell');
+  if (shell && shell.style.getPropertyValue('--pish-bubble-dock-inset') !== inset) {
+    shell.style.setProperty('--pish-bubble-dock-inset', inset);
+  }
   const visibleBottom =
     dockHeight > 0 && dockRect ? Math.min(containerRect.bottom, dockRect.top) : containerRect.bottom;
   const visibleHeight = Math.max(0, visibleBottom - containerRect.top);
@@ -97,7 +103,7 @@ function syncBubbleDockLayout(
 }
 
 const AttachmentPreviewModal = lazy(() =>
-  import('./AttachmentPreviewModal').then((module) => ({
+  import('./AttachmentPreviewEntry').then((module) => ({
     default: module.AttachmentPreviewModal,
   })),
 );
@@ -123,7 +129,8 @@ export default function App() {
     saveThemeMode(themeMode);
   }, [themeMode]);
 
-  const themeConfig = useMemo(() => buildThemeConfig(dark), [dark]);
+  const reduceMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
+  const themeConfig = useMemo(() => buildThemeConfig(dark, reduceMotion), [dark, reduceMotion]);
 
   const changeThemeMode = (next: ThemeMode) => {
     applyTheme(resolveDark(next, systemDark));
@@ -632,7 +639,7 @@ function PishApp({
               notifications.setOpen(true);
               void notifications.refresh();
             }}
-            onOpenSettings={navigation.handleOpenSettings}
+            onOpenSettings={navigation.handleOpenSessionSettings}
           />
         </Layout.Header>
 
@@ -667,7 +674,18 @@ function PishApp({
               session.setDetailRetryToken((value) => value + 1);
             }}
             onNewConversation={() => navigation.handleNewConversation()}
-            onSendPrompt={(prompt) => void actions.sendText(prompt, true)}
+            onSendPrompt={(prompt) => {
+              const conversationId = detail?.meta.id ?? activeId;
+              if (!conversationId) {
+                void actions.sendText(prompt, true);
+                return;
+              }
+              session.setComposerPrefill({
+                conversationId,
+                text: prompt,
+                seq: Date.now(),
+              });
+            }}
             bubbleRole={bubbleRole}
             onClarifyAnswer={actions.handleClarifyAnswer}
             canMutateMessages={canMutateMessages}
@@ -716,7 +734,7 @@ function PishApp({
             onPrefillConsumed={actions.clearComposerPrefill}
             onSend={actions.sendText}
             onFiles={attachments.handleFiles}
-            onOpenSettings={navigation.handleOpenSettings}
+            onOpenSettings={navigation.handleOpenSessionSettings}
           />
         )}
 
@@ -737,9 +755,14 @@ function PishApp({
               navigation.confirmDelete(detail.meta);
             }
           }}
+          onOpenGlobalSettings={(section = 'config') => {
+            setSettingsSection(section);
+            navigation.handleSelectView('settings');
+            setSettingsOpen(false);
+          }}
         />
         {stagedPreview && (
-          <Suspense fallback={null}>
+          <Suspense fallback={<AttachmentPreviewFallback />}>
             <ErrorBoundary
               compact
               scope="attachment-preview"
@@ -813,11 +836,13 @@ function PishApp({
         cancelText="取消"
         centered
         destroyOnHidden
+        confirmLoading={navigation.renaming}
         onOk={() => void navigation.submitRename()}
         onCancel={() => setRenameTarget(null)}
       >
         <Input
           value={renameValue}
+          disabled={navigation.renaming}
           aria-label="会话标题"
           onChange={(event) => setRenameValue(event.target.value)}
           maxLength={60}

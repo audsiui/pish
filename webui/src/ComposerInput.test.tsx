@@ -39,7 +39,6 @@ function renderComposer(
         steerDefault
         prefill={null}
         onPrefillConsumed={vi.fn()}
-        onSteerDefaultChange={vi.fn()}
         onSend={onSend}
         onStop={overrides.onStop}
         stopping={overrides.stopping}

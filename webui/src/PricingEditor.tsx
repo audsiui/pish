@@ -1,5 +1,12 @@
+import { useState } from 'react';
 import { AutoComplete, Button, Flex, Input, Typography } from 'antd';
 import type { SettingsPricingEntry } from './types';
+
+let pricingRowSeq = 0;
+const createRowId = () => {
+  pricingRowSeq += 1;
+  return `pricing-row-${pricingRowSeq}`;
+};
 
 export function PricingEditor({
   entries,
@@ -16,6 +23,12 @@ export function PricingEditor({
   invalid?: boolean;
   errorId?: string;
 }) {
+  const [rowIds, setRowIds] = useState<string[]>(() => entries.map(createRowId));
+  if (rowIds.length !== entries.length) {
+    const next = rowIds.slice(0, entries.length);
+    while (next.length < entries.length) next.push(createRowId());
+    setRowIds(next);
+  }
   const modelOptions = Array.from(
     new Set([...suggestions, ...entries.map((entry) => entry.model.trim())].filter(Boolean)),
   ).map((model) => ({ value: model, label: model }));
@@ -25,7 +38,21 @@ export function PricingEditor({
   };
   const removeEntry = (index: number) => {
     if (disabled) return;
+    setRowIds((ids) => ids.filter((_, current) => current !== index));
     onChange(entries.filter((_, current) => current !== index));
+  };
+  const addEntry = () => {
+    if (disabled) return;
+    setRowIds((ids) => [...ids, createRowId()]);
+    onChange([
+      ...entries,
+      {
+        model: '',
+        inputPerMillion: '0',
+        outputPerMillion: '0',
+        cachedInputPerMillion: '0',
+      },
+    ]);
   };
   const describedBy = invalid && errorId ? errorId : undefined;
   return (
@@ -36,14 +63,17 @@ export function PricingEditor({
         </Typography.Text>
       )}
       {entries.map((entry, index) => (
-        <Flex key={`${entry.model}-${index}`} vertical gap={6} className="pricing-card">
+        <Flex key={rowIds[index]} vertical gap={6} className="pricing-card">
           <Flex align="center" justify="space-between" gap={8} wrap="wrap">
-            <Typography.Text strong>模型 {index + 1}</Typography.Text>
+            <Typography.Text strong style={{ overflowWrap: 'anywhere' }}>
+              {entry.model.trim() ? entry.model : `未命名模型 ${index + 1}`}
+            </Typography.Text>
             <Button
               type="link"
               size="small"
               danger
               disabled={disabled}
+              aria-label={`删除模型 ${entry.model || index + 1}`}
               style={{ padding: 0 }}
               onClick={() => removeEntry(index)}
             >
@@ -76,6 +106,7 @@ export function PricingEditor({
                 输入价格 / 百万 token
               </Typography.Text>
               <Input
+                inputMode="decimal"
                 value={entry.inputPerMillion}
                 aria-invalid={invalid || undefined}
                 aria-describedby={describedBy}
@@ -88,6 +119,7 @@ export function PricingEditor({
                 输出价格 / 百万 token
               </Typography.Text>
               <Input
+                inputMode="decimal"
                 value={entry.outputPerMillion}
                 aria-invalid={invalid || undefined}
                 aria-describedby={describedBy}
@@ -100,6 +132,7 @@ export function PricingEditor({
                 缓存输入价格 / 百万 token
               </Typography.Text>
               <Input
+                inputMode="decimal"
                 value={entry.cachedInputPerMillion}
                 aria-invalid={invalid || undefined}
                 aria-describedby={describedBy}
@@ -116,17 +149,7 @@ export function PricingEditor({
         <Button
           size="small"
           disabled={disabled}
-          onClick={() =>
-            onChange([
-              ...entries,
-              {
-                model: '',
-                inputPerMillion: '0',
-                outputPerMillion: '0',
-                cachedInputPerMillion: '0',
-              },
-            ])
-          }
+          onClick={addEntry}
         >
           添加模型价格
         </Button>

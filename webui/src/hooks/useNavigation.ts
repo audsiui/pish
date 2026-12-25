@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GatewayBackend } from '../gatewayBackend';
 import { removeDraft } from '../draftStore';
 import { hasUnsavedChanges } from '../unsavedGuard';
 import { describeError } from '../utils/errors';
+import { focusComposerInput } from '../utils/dom';
 import type {
   ConversationDetail,
   ConversationMeta,
@@ -196,9 +197,25 @@ export function useNavigation({
     ],
   );
 
+  const creatingConversationRef = useRef(false);
   const handleNewConversation = useCallback(() => {
     const createAndSwitch = async () => {
+      if (creatingConversationRef.current) return;
+      creatingConversationRef.current = true;
       try {
+        const current = session.detail;
+        if (
+          current &&
+          current.meta.id === activeId &&
+          current.messages.length === 0 &&
+          !current.running &&
+          (current.queue?.length ?? 0) === 0
+        ) {
+          setView('chat');
+          closeNavigationPanels({ lists: true });
+          focusComposerInput();
+          return;
+        }
         const meta = await backend.createConversation();
         setView('chat');
         closeNavigationPanels({ lists: true });
@@ -207,6 +224,8 @@ export function useNavigation({
         setBooted(true);
       } catch (error) {
         message.error(describeError(error));
+      } finally {
+        creatingConversationRef.current = false;
       }
     };
     confirmDiscard(() =>
@@ -215,10 +234,12 @@ export function useNavigation({
       }),
     );
   }, [
+    activeId,
     backend,
     closeNavigationPanels,
     confirmDiscard,
     message,
+    session.detail,
     setBooted,
     setPendingFocus,
     setSidebarOpen,
@@ -319,18 +340,25 @@ export function useNavigation({
     [confirmDelete, setRenameTarget, setRenameValue, setSidebarOpen],
   );
 
+  const [renaming, setRenaming] = useState(false);
+  const renameSubmittingRef = useRef(false);
   const submitRename = useCallback(async () => {
-    if (!renameTarget) return;
+    if (!renameTarget || renameSubmittingRef.current) return;
     const title = renameValue.trim();
     if (!title) {
       message.warning('标题不能为空');
       return;
     }
+    renameSubmittingRef.current = true;
+    setRenaming(true);
     try {
       await backend.renameConversation(renameTarget.id, title);
       setRenameTarget(null);
     } catch (error) {
       message.error(describeError(error));
+    } finally {
+      renameSubmittingRef.current = false;
+      setRenaming(false);
     }
   }, [backend, message, renameTarget, renameValue, setRenameTarget]);
 
@@ -431,7 +459,7 @@ export function useNavigation({
     processes.openDrawer();
   }, [processes]);
 
-  const handleOpenSettings = useCallback(() => {
+  const handleOpenSessionSettings = useCallback(() => {
     // The live subscription already keeps detail, usage and settings current;
     // re-subscribing here would replace loaded history with the latest page.
     setSettingsOpen(true);
@@ -494,12 +522,13 @@ export function useNavigation({
     confirmDelete,
     handleMenu,
     submitRename,
+    renaming,
     handleNotificationOpen,
     openNotificationRef,
     handleSelectView,
     handleOpenSubagents,
     handleOpenProcesses,
-    handleOpenSettings,
+    handleOpenSessionSettings,
     handleSelectProcessFromStrip,
     handleSelectSubagent,
     handleBackToParent,

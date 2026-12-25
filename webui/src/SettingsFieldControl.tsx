@@ -38,6 +38,7 @@ function ModelControl({
   modelsError,
   restartLocked,
   invalid,
+  hasError,
   onChange,
   onRefreshModels,
 }: Pick<
@@ -51,11 +52,15 @@ function ModelControl({
   | 'invalid'
   | 'onChange'
   | 'onRefreshModels'
->) {
+> & { hasError: boolean }) {
   const controlId = settingsFieldId(field.key);
   const statusId = `${controlId}-models`;
-  const describedBy =
-    field.key === 'model' ? `${controlId}-desc ${statusId}` : `${controlId}-desc`;
+  const describedBy = [
+    field.key === 'model' ? `${controlId}-desc ${statusId}` : `${controlId}-desc`,
+    invalid ? `${controlId}-error` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   const options = models.map((model) => ({ value: model, label: model }));
   if (current && !models.includes(current)) {
     options.unshift({
@@ -78,7 +83,8 @@ function ModelControl({
           id={controlId}
           aria-label={field.label}
           aria-describedby={describedBy}
-          aria-invalid={invalid || undefined}
+          aria-invalid={hasError || undefined}
+          status={hasError ? 'error' : undefined}
           value={current || undefined}
           options={options}
           placeholder={placeholder}
@@ -134,6 +140,22 @@ export function SettingsFieldControl({
   onClearSecret,
   onCancelClearSecret,
 }: SettingsFieldControlProps) {
+  const controlId = settingsFieldId(field.key);
+  const issue =
+    field.kind === 'int' || field.kind === 'float'
+      ? convertScalar(field, current).error
+      : undefined;
+  const showIssue = Boolean(issue && dirty);
+  const issueId = `${controlId}-issue`;
+  const hasError = Boolean(invalid || showIssue);
+  const describedBy = [
+    `${controlId}-desc`,
+    invalid ? `${controlId}-error` : '',
+    showIssue ? issueId : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   if (
     field.key === 'model' ||
     field.key === 'vision_model' ||
@@ -148,16 +170,15 @@ export function SettingsFieldControl({
         modelsError={modelsError}
         restartLocked={restartLocked}
         invalid={invalid}
+        hasError={hasError}
         onChange={onChange}
         onRefreshModels={onRefreshModels}
       />
     );
   }
-  const controlId = settingsFieldId(field.key);
-  const describedBy = `${controlId}-desc`;
   if (field.kind === 'bool') {
     return (
-      <Flex align="center" gap={8} className="settings-control-bool">
+      <Flex align="center" className="settings-control-bool">
         <Switch
           id={controlId}
           checked={current === 'true'}
@@ -166,9 +187,6 @@ export function SettingsFieldControl({
           disabled={restartLocked}
           onChange={(checked) => onChange(field, checked ? 'true' : 'false')}
         />
-        <Typography.Text type="secondary" className="ui-text-meta">
-          {current === 'true' ? '开启' : '关闭'}
-        </Typography.Text>
       </Flex>
     );
   }
@@ -179,7 +197,8 @@ export function SettingsFieldControl({
         value={current}
         aria-label={field.label}
         aria-describedby={describedBy}
-        aria-invalid={invalid || undefined}
+        aria-invalid={hasError || undefined}
+        status={hasError ? 'error' : undefined}
         disabled={restartLocked}
         style={{ width: '100%' }}
         options={(field.options ?? []).map((option) => ({
@@ -199,7 +218,8 @@ export function SettingsFieldControl({
           value={pendingClear ? '' : value}
           aria-label={field.label}
           aria-describedby={describedBy}
-          aria-invalid={invalid || undefined}
+          aria-invalid={hasError || undefined}
+          status={hasError ? 'error' : undefined}
           disabled={restartLocked}
           placeholder={
             pendingClear
@@ -248,31 +268,22 @@ export function SettingsFieldControl({
       </Flex>
     );
   }
-  const issue =
-    field.kind === 'int' || field.kind === 'float'
-      ? convertScalar(field, current).error
-      : undefined;
-  const issueId = `${controlId}-issue`;
   return (
     <Flex vertical gap={4} className="settings-control-stack">
       <Input
         id={controlId}
         value={current}
         aria-label={field.label}
-        aria-describedby={
-          issue && dirty
-            ? `${describedBy} ${issueId}`
-            : `${describedBy}${invalid ? ` ${controlId}-error` : ''}`
-        }
-        aria-invalid={Boolean(issue && dirty) || invalid || undefined}
+        aria-describedby={describedBy}
+        aria-invalid={hasError || undefined}
+        status={hasError ? 'error' : undefined}
         disabled={restartLocked}
         inputMode={field.kind === 'int' || field.kind === 'float' ? 'decimal' : undefined}
         placeholder={field.kind === 'list' ? '用逗号分隔' : undefined}
-        status={issue && dirty ? 'error' : undefined}
         style={{ width: '100%' }}
         onChange={(event) => onChange(field, event.target.value)}
       />
-      {issue && dirty && (
+      {showIssue && (
         <Typography.Text id={issueId} type="danger" className="ui-text-meta">
           {issue}
         </Typography.Text>

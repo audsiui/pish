@@ -10,6 +10,8 @@ interface ErrorBoundaryProps {
   compact?: boolean;
   resetKey?: unknown;
   onReset?: () => void;
+  onClose?: () => void;
+  closeLabel?: string;
 }
 
 interface ErrorBoundaryState {
@@ -49,6 +51,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     this.props.onReset?.();
   };
 
+  private handleClose = () => {
+    this.setState({ error: null });
+    this.props.onClose?.();
+  };
+
   private handleReload = () => {
     window.location.reload();
   };
@@ -65,6 +72,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     const detail = error.message && error.message !== description ? error.message : '';
 
     if (compact) {
+      const shortDetail = detail.length > 120 ? `${detail.slice(0, 120)}…` : detail;
       return (
         <Alert
           type="error"
@@ -73,8 +81,8 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           title={title}
           description={
             detail ? (
-              <span>
-                {description}（{detail}）
+              <span title={detail} style={{ overflowWrap: 'anywhere' }}>
+                {description}（{shortDetail}）
               </span>
             ) : (
               description
@@ -85,6 +93,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               <Button size="small" icon={<ReloadOutlined />} onClick={this.handleRetry}>
                 重试
               </Button>
+              {this.props.onClose && (
+                <Button size="small" type="link" onClick={this.handleClose}>
+                  {this.props.closeLabel ?? '关闭'}
+                </Button>
+              )}
             </Space>
           }
         />
@@ -97,7 +110,17 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           <Result
             status="error"
             title={title}
-            subTitle={detail ? `${description}（${detail}）` : description}
+            subTitle={
+              <div>
+                <div>{description}</div>
+                {detail && (
+                  <details className="error-boundary-details">
+                    <summary>查看错误详情</summary>
+                    <pre>{detail}</pre>
+                  </details>
+                )}
+              </div>
+            }
             extra={[
               <Button
                 key="retry"

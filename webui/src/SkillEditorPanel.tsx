@@ -8,6 +8,7 @@ import {
   Input,
   Segmented,
   Space,
+  Spin,
   Switch,
   Tag,
   Tooltip,
@@ -35,6 +36,7 @@ import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiPrimitives';
 import { validateSkillName } from './utils/validation';
 import {
   DEFAULT_MD_PREVIEW,
+  SKILL_MD_CHAR_LIMIT,
   charCount,
   composeSkillMd,
   fileLanguage,
@@ -166,6 +168,39 @@ export function SkillEditorPanel({
   onCreateErrorChange,
   onCreateErrorKindChange,
 }: SkillEditorPanelProps) {
+  const overLimitForDetail = editing ? charCount(editing.draft) > SKILL_MD_CHAR_LIMIT : false;
+  const createBodyOverLimit = creating ? charCount(creating.body) > SKILL_MD_CHAR_LIMIT : false;
+  // Keep the previously rendered file visible while another file loads so
+  // switching tabs never collapses page height and resets the outer scroll.
+  // Adjusting state during render converges immediately once the snapshot
+  // matches the currently displayed file (no effect-driven extra render).
+  const [lastShownFile, setLastShownFile] = useState<{
+    skillKey: string;
+    path: string;
+    content: string;
+    binary: boolean;
+  } | null>(null);
+  const shownBinary = Boolean(activeFile?.binary);
+  if (
+    detail &&
+    !detailLoading &&
+    !detailError &&
+    !editing &&
+    !currentFileLoading &&
+    !currentFileError &&
+    (lastShownFile === null ||
+      lastShownFile.skillKey !== detail.key ||
+      lastShownFile.path !== fileSelection ||
+      lastShownFile.content !== currentFileContent ||
+      lastShownFile.binary !== shownBinary)
+  ) {
+    setLastShownFile({
+      skillKey: detail.key,
+      path: fileSelection,
+      content: currentFileContent,
+      binary: shownBinary,
+    });
+  }
   const renderFileContent = (content: string, path: string, skillMd: boolean) => {
     if (isMarkdownPath(path)) {
       if (skillMd) {
@@ -192,7 +227,9 @@ export function SkillEditorPanel({
 
   const renderEditBody = () => {
     if (!editing) return null;
-    const count = charCount(editing.draft).toLocaleString(LOCALE);
+    const countNumber = charCount(editing.draft);
+    const count = countNumber.toLocaleString(LOCALE);
+    const overLimit = countNumber > SKILL_MD_CHAR_LIMIT;
     return (
       <div className="skill-edit-area">
         <div className="skill-edit-toolbar">
@@ -210,7 +247,7 @@ export function SkillEditorPanel({
               )
             }
           />
-          <Typography.Text type="secondary" className="ui-text-meta">
+          <Typography.Text type={overLimit ? 'danger' : 'secondary'} className="ui-text-meta">
             {editing.filePath === 'SKILL.md'
               ? `${count} / 100,000 字符 · frontmatter 的 name 必须等于技能名，description 不能为空`
               : `${count} 字符`}
@@ -262,6 +299,13 @@ export function SkillEditorPanel({
 
   const renderDetailBody = () => {
     if (!detail) return null;
+    const loadingPrevious =
+      currentFileLoading &&
+      lastShownFile &&
+      lastShownFile.skillKey === detail.key &&
+      lastShownFile.path !== fileSelection
+        ? lastShownFile
+        : null;
     return (
       <>
         <div className="skill-detail-head">
@@ -291,13 +335,13 @@ export function SkillEditorPanel({
                   </Tag>
                 )}
               </Flex>
-              <Typography.Text type="secondary" style={{ fontSize: 12.5, lineHeight: 1.5 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 13, lineHeight: 1.5 }}>
                 {detail.description || '（无描述）'}
               </Typography.Text>
               <Typography.Text
                 code
                 copyable
-                style={{ fontSize: 11.5, wordBreak: 'break-all', alignSelf: 'flex-start' }}
+                style={{ fontSize: 12, wordBreak: 'break-all', alignSelf: 'flex-start' }}
               >
                 {detail.path}
               </Typography.Text>
@@ -316,7 +360,7 @@ export function SkillEditorPanel({
                   type="primary"
                   icon={<SaveOutlined />}
                   loading={savingEdit}
-                  disabled={!editDirty}
+                  disabled={!editDirty || overLimitForDetail}
                   onClick={onSaveEdit}
                 >
                   保存
@@ -448,18 +492,40 @@ export function SkillEditorPanel({
           renderEditBody()
         ) : (
           <div
-            key={`${detail.key}:${fileSelection}`}
+            key={detail.key}
             className="skill-file-body"
             role="region"
             aria-label={`技能文件内容：${fileSelection}`}
           >
               {currentFileLoading ? (
-                <div className="skill-file-skeleton" aria-hidden="true">
-                  <UiSkeleton width="32%" height={16} />
-                  <UiSkeleton width="88%" height={12} />
-                  <UiSkeleton width="76%" height={12} />
-                  <UiSkeleton width="58%" height={12} />
-                </div>
+                loadingPrevious ? (
+                  <div className="skill-file-loading-preserve" aria-busy="true">
+                    <div className="skill-file-loading-note" role="status">
+                      <Spin size="small" />
+                      <span>正在加载 {fileSelection}…</span>
+                    </div>
+                    <div className="skill-file-previous" aria-hidden="true" inert>
+                      {loadingPrevious.binary ? (
+                        <Typography.Text type="secondary">
+                          （上一个文件为二进制预览）
+                        </Typography.Text>
+                      ) : (
+                        renderFileContent(
+                          loadingPrevious.content,
+                          loadingPrevious.path,
+                          loadingPrevious.path === 'SKILL.md',
+                        )
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="skill-file-skeleton" aria-hidden="true">
+                    <UiSkeleton width="32%" height={16} />
+                    <UiSkeleton width="88%" height={12} />
+                    <UiSkeleton width="76%" height={12} />
+                    <UiSkeleton width="58%" height={12} />
+                  </div>
+                )
               ) : currentFileError ? (
                 <UiEmptyState
                   compact
@@ -537,6 +603,7 @@ export function SkillEditorPanel({
                 type="primary"
                 icon={<SaveOutlined />}
                 loading={creatingSaving}
+                disabled={createBodyOverLimit}
                 onClick={onSaveCreate}
               >
                 创建技能
@@ -627,8 +694,11 @@ export function SkillEditorPanel({
                 )
               }
             />
-            <Typography.Text type="secondary" className="ui-text-meta">
-              {charCount(creating.body).toLocaleString(LOCALE)} 字符
+            <Typography.Text
+              type={createBodyOverLimit ? 'danger' : 'secondary'}
+              className="ui-text-meta"
+            >
+              {charCount(creating.body).toLocaleString(LOCALE)} / 100,000 字符
             </Typography.Text>
           </div>
           {creating.tab === 'edit' ? (

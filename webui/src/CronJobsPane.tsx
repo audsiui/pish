@@ -1,4 +1,5 @@
 import {
+  App as AntdApp,
   Button,
   Card,
   Dropdown,
@@ -30,12 +31,15 @@ import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { PaneHeader, PaneState } from './CronPrimitives';
 import {
   deliveryTargetLabel,
+  formatShortTime,
   formatTime,
   jobStateLabel,
   jobStatusColor,
 } from './cronFormat';
 import { TERMS } from './messages';
 import type { CronJobInfo } from './types';
+
+const EXAMPLE_CRON_PROMPT = '创建每天 9 点总结待办的计划任务';
 
 interface CronJobsPaneProps {
   jobs: CronJobInfo[];
@@ -69,6 +73,16 @@ export function CronJobsPane({
   onOpenChat,
 }: CronJobsPaneProps) {
   const { token } = theme.useToken();
+  const { message } = AntdApp.useApp();
+  const handleCopyExample = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(EXAMPLE_CRON_PROMPT);
+      message.success('已复制示例指令，到会话中粘贴发送即可');
+    } catch {
+      message.info(EXAMPLE_CRON_PROMPT);
+    }
+  };
   return (
     <Card
       className="cron-pane cron-jobs-pane"
@@ -137,7 +151,12 @@ export function CronJobsPane({
                   >
                     试试对它说
                   </Typography.Text>
-                  <Typography.Text code>创建每天 9 点总结待办的计划任务</Typography.Text>
+                  <Flex align="center" gap={8} wrap="wrap">
+                    <Typography.Text code>{EXAMPLE_CRON_PROMPT}</Typography.Text>
+                    <Button size="small" onClick={() => void handleCopyExample()}>
+                      复制示例指令
+                    </Button>
+                  </Flex>
                 </Flex>
               </Card>
             }
@@ -222,8 +241,12 @@ export function CronJobsPane({
                         </Space>
                         <Space size={4}>
                           <CalendarOutlined style={{ color: token.colorTextTertiary }} />
-                          <Typography.Text type="secondary" className="ui-text-meta">
-                            下次 {job.nextRunAt ? formatTime(job.nextRunAt) : '—'}
+                          <Typography.Text
+                            type="secondary"
+                            className="ui-text-meta"
+                            title={job.nextRunAt ? formatTime(job.nextRunAt) : undefined}
+                          >
+                            下次 {job.nextRunAt ? formatShortTime(job.nextRunAt) : '—'}
                           </Typography.Text>
                         </Space>
                       </Flex>
@@ -243,21 +266,27 @@ export function CronJobsPane({
                         </Typography.Paragraph>
                       )}
                       {job.lastError && (
-                        <Flex align="flex-start" gap={4}>
-                          <WarningOutlined style={{ color: token.colorError, marginTop: 3 }} />
-                          <Typography.Text
-                          type="danger"
-                          className="ui-text-meta"
-                          style={{ whiteSpace: 'pre-wrap' }}
+                        <Flex
+                          align="flex-start"
+                          gap={4}
+                          style={{ flex: 1, minWidth: 0 }}
+                          onClick={(event) => event.stopPropagation()}
                         >
+                          <WarningOutlined style={{ color: token.colorError, marginTop: 3, flex: 'none' }} />
+                          <Typography.Paragraph
+                            type="danger"
+                            className="ui-text-meta"
+                            ellipsis={{ rows: 2, expandable: true, symbol: '展开' }}
+                            style={{ flex: 1, minWidth: 0, margin: 0 }}
+                          >
                             {job.lastError}
-                          </Typography.Text>
+                          </Typography.Paragraph>
                         </Flex>
                       )}
                       <Flex
                         align="center"
                         justify="flex-end"
-                        gap={4}
+                        gap={6}
                         className="cron-card-actions"
                         onClick={(event) => event.stopPropagation()}
                       >

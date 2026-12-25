@@ -621,7 +621,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
     return (
       <Flex vertical gap={12}>
         <Flex vertical gap={4}>
-          <Typography.Text style={{ fontSize: 13.5, lineHeight: 1.6 }}>
+          <Typography.Text style={{ fontSize: 13, lineHeight: 1.6 }}>
             {detail.description || '（无描述）'}
           </Typography.Text>
           <Flex wrap gap={6} align="center">
@@ -771,11 +771,11 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
       <Flex vertical gap={1}>
         <Typography.Text
           type="secondary"
-          style={{ fontSize: 11.5, lineHeight: 1.3, fontWeight: 400 }}
+          style={{ fontSize: 12, lineHeight: 1.3, fontWeight: 400 }}
         >
           记忆库条目
         </Typography.Text>
-        <Typography.Text strong style={{ fontSize: 15.5, lineHeight: 1.35 }} ellipsis>
+        <Typography.Text strong style={{ fontSize: 15, lineHeight: 1.35 }} ellipsis>
           {entryDetail.name}
         </Typography.Text>
       </Flex>
@@ -803,7 +803,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           <Typography.Title level={2} className="settings-view-title">
             记忆管理
           </Typography.Title>
-          <Typography.Text type="secondary">
+          <Typography.Text type="secondary" className="settings-view-desc">
             查看和编辑核心记忆 MEMORY.md、用户画像 USER.md，以及记忆库条目；默认只读渲染，点「编辑」进入修改。
           </Typography.Text>
         </div>
@@ -847,12 +847,26 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
             items={[
               {
                 key: 'memory',
-                label: '核心记忆',
+                label: (
+                  <span>
+                    核心记忆
+                    {isFileDraftDirty('memory') && (
+                      <span className="tab-dirty-dot" aria-label="有未保存修改" />
+                    )}
+                  </span>
+                ),
                 children: renderFilePanel('memory'),
               },
               {
                 key: 'user',
-                label: '用户画像',
+                label: (
+                  <span>
+                    用户画像
+                    {isFileDraftDirty('user') && (
+                      <span className="tab-dirty-dot" aria-label="有未保存修改" />
+                    )}
+                  </span>
+                ),
                 children: renderFilePanel('user'),
               },
               {

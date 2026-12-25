@@ -51,6 +51,8 @@ export function useProcesses({ backend, activeIdRef }: UseProcessesOptions) {
   }, []);
 
   const openDrawer = useCallback(() => {
+    // Open into the roster list; strip clicks use selectFromStrip for direct detail.
+    setSelectedId(null);
     setOpen(true);
     void refresh();
   }, [refresh]);

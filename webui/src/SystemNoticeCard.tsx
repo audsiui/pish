@@ -71,7 +71,7 @@ export function SystemNoticeCard({
       showIcon
       icon={parsed.icon}
       title={
-        <Typography.Text strong style={{ fontSize: 13.5 }}>
+        <Typography.Text strong style={{ fontSize: 14 }}>
           {parsed.title}
         </Typography.Text>
       }

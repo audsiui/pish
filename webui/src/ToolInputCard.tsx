@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
+import { computeLineDiff } from './lineDiff';
 import {
   CheckCircleFilled,
   CloseCircleFilled,
@@ -236,7 +237,7 @@ function renderPrimitive(key: string, value: string | number | boolean | null): 
   if (value === null) return <span className="tool-input-muted">—</span>;
   if (typeof value === 'boolean') {
     return (
-      <span className={`tool-input-bool ${value ? 'is-true' : 'is-false'}`}>
+      <span className="tool-input-bool">
         {value ? '是' : '否'}
       </span>
     );
@@ -432,6 +433,45 @@ function TerminalInput({ args }: { args: JsonObject }) {
   );
 }
 
+function LineDiffView({ oldText, newText }: { oldText: string; newText: string }) {
+  const [expandAll, setExpandAll] = useState(false);
+  const rows = useMemo(
+    () => computeLineDiff(oldText, newText, expandAll ? 1_000_000 : 2),
+    [oldText, newText, expandAll],
+  );
+  return (
+    <div className="tool-diff" role="group" aria-label="文本差异对比">
+      {rows.length === 0 && (
+        <div className="diff-row">
+          <span className="diff-gutter"> </span>
+          <code className="diff-text">（空）</code>
+        </div>
+      )}
+      {rows.map((row) => {
+        if (row.type === "fold") {
+          return (
+            <button
+              key={row.id}
+              type="button"
+              className="diff-fold"
+              onClick={() => setExpandAll(true)}
+            >
+              ⋯ 省略 {row.count ?? 0} 行未更改内容（点击展开全部）
+            </button>
+          );
+        }
+        const sign = row.type === "added" ? "+" : row.type === "removed" ? "-" : " ";
+        return (
+          <div key={row.id} className={`diff-row is-${row.type}`}>
+            <span className="diff-gutter">{sign}</span>
+            <code className="diff-text">{row.text || " "}</code>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function PatchInput({ args }: { args: JsonObject }) {
   const path = typeof args.path === 'string' ? args.path : '';
   const oldText = typeof args.old === 'string' ? args.old : '';
@@ -449,16 +489,7 @@ function PatchInput({ args }: { args: JsonObject }) {
           <code className="tool-input-path">{path || '（未指定）'}</code>
         </div>
       )}
-      <div className="tool-input-diff">
-        <div className="tool-input-diff-block is-removed">
-          <span className="tool-input-diff-label">原文本</span>
-          <pre className="tool-input-code">{oldText || '（空）'}</pre>
-        </div>
-        <div className="tool-input-diff-block is-added">
-          <span className="tool-input-diff-label">替换为</span>
-          <pre className="tool-input-code">{newText || '（空）'}</pre>
-        </div>
-      </div>
+      <LineDiffView oldText={oldText} newText={newText} />
       {Object.keys(meta).length > 0 && <FieldGrid value={meta} toolName="patch" />}
     </>
   );

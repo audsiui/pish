@@ -85,11 +85,15 @@ export function SettingsConfigView({
   onOpenRuntime,
   mode = 'general',
   renderOverview,
+  headerExtra,
+  overviewOnly = false,
 }: {
   backend: GatewayBackend;
   onOpenRuntime: () => void;
   mode?: SettingsConfigMode;
   renderOverview?: (actions: SettingsOverviewActions) => ReactNode;
+  headerExtra?: ReactNode;
+  overviewOnly?: boolean;
 }) {
   const { message, modal } = AntdApp.useApp();
   const isModelMode = mode === 'model';
@@ -354,8 +358,13 @@ export function SettingsConfigView({
       }
       const scrollerTop = scroller.getBoundingClientRect().top;
       const styleRoot = sectionsRef.current ?? scroller;
-      const toolbarOffset =
-        parseFloat(getComputedStyle(styleRoot).getPropertyValue('--settings-toolbar-offset')) || 64;
+      const toolbarSticky = toolbarRef.current
+        ? getComputedStyle(toolbarRef.current).position === 'sticky'
+        : true;
+      const toolbarOffset = toolbarSticky
+        ? parseFloat(getComputedStyle(styleRoot).getPropertyValue('--settings-toolbar-offset')) ||
+          64
+        : 0;
       const threshold = toolbarOffset + 40;
       let current = sectionEls[0].id;
       for (const section of sectionEls) {
@@ -741,7 +750,7 @@ export function SettingsConfigView({
     <MotionFlex
       vertical
       gap={14}
-      className="settings-view"
+      className={`settings-view${overviewOnly ? ' is-overview-only' : ''}`}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={FADE_IN_TRANSITION}
@@ -751,12 +760,13 @@ export function SettingsConfigView({
           <Typography.Title level={2} className="settings-view-title">
             {isModelMode ? '模型与用量' : '通用设置'}
           </Typography.Title>
-          <Typography.Text type="secondary">
+          <Typography.Text type="secondary" className="settings-view-desc">
             {isModelMode
               ? '配置默认模型、上下文参数与模型计费，并查看全局用量统计；保存后需重启 daemon 生效。'
               : '编辑 config.json 中的全局配置；环境变量优先于配置文件，保存后需重启 daemon。'}
           </Typography.Text>
         </div>
+        {headerExtra && <div className="settings-view-header-extra">{headerExtra}</div>}
       </div>
 
       {settings?.restartRequired && (
@@ -827,24 +837,28 @@ export function SettingsConfigView({
         />
       )}
 
-      {settings && settings.unusedKeys.length > 0 && (
+      {settings && !isModelMode && settings.unusedKeys.length > 0 && (
         <Alert
           type="warning"
           showIcon
+          className="settings-unused-alert"
           title={`发现 ${settings.unusedKeys.length} 个无用配置项`}
           description={
-            <Flex vertical gap={6}>
-              <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-                这些配置项来自旧版本，当前版本已不再读取；清理后会从 config.json 中删除。
-              </Typography.Text>
-              <div className="settings-unused-list">
-                {settings.unusedKeys.map((key) => (
+            <span className="settings-unused-summary">
+              <span className="settings-unused-note">旧版本遗留，当前不再读取。</span>
+              <span className="settings-unused-keys">
+                {settings.unusedKeys.slice(0, 3).map((key) => (
                   <Typography.Text key={key} code className="ui-text-meta">
                     {key}
                   </Typography.Text>
                 ))}
-              </div>
-            </Flex>
+                {settings.unusedKeys.length > 3 && (
+                  <Typography.Text type="secondary" className="ui-text-meta">
+                    +{settings.unusedKeys.length - 3}
+                  </Typography.Text>
+                )}
+              </span>
+            </span>
           }
           action={
             <Button
@@ -862,6 +876,7 @@ export function SettingsConfigView({
 
       {overview}
 
+      <div className="settings-form-region">
       {!settings && settingsError ? (
         <UiEmptyState
           tone="danger"
@@ -913,10 +928,12 @@ export function SettingsConfigView({
                 onChange={(event) => setSearch(event.target.value)}
                 style={{ flex: '1 1 240px', maxWidth: 420 }}
               />
-              <Space size={8} wrap>
-                <Tag color={pendingCount > 0 ? 'blue' : 'default'} style={{ margin: 0 }}>
-                  {pendingCount} 项待保存
-                </Tag>
+              <Space size={8} wrap className="settings-toolbar-actions">
+                {pendingCount > 0 && (
+                  <Tag color="blue" style={{ margin: 0 }}>
+                    {pendingCount} 项待保存
+                  </Tag>
+                )}
                 <Tooltip title="重新读取配置并从 /models 刷新模型列表">
                   <Button
                     icon={<ReloadOutlined />}
@@ -926,22 +943,24 @@ export function SettingsConfigView({
                     onClick={requestReloadAll}
                   />
                 </Tooltip>
-                <Button
-                  icon={<RollbackOutlined />}
-                  disabled={pendingCount === 0 || saving || restartLocked}
-                  onClick={requestResetDraft}
-                >
-                  放弃更改
-                </Button>
-                <Button
-                  type="primary"
-                  icon={<SaveOutlined />}
-                  loading={saving}
-                  disabled={pendingCount === 0 || restartLocked}
-                  onClick={() => void handleSave()}
-                >
-                  保存配置
-                </Button>
+                <Space className="settings-save-actions" size={6}>
+                  <Button
+                    icon={<RollbackOutlined />}
+                    disabled={pendingCount === 0 || saving || restartLocked}
+                    onClick={requestResetDraft}
+                  >
+                    放弃更改
+                  </Button>
+                  <Button
+                    type="primary"
+                    icon={<SaveOutlined />}
+                    loading={saving}
+                    disabled={pendingCount === 0 || restartLocked}
+                    onClick={() => void handleSave()}
+                  >
+                    保存配置
+                  </Button>
+                </Space>
               </Space>
             </Flex>
             {!isModelMode && (
@@ -989,7 +1008,7 @@ export function SettingsConfigView({
             <Typography.Text code copyable className="ui-text-meta">
               {settings.configPath}
             </Typography.Text>
-            。标记“被环境变量覆盖”的项修改后不会立即生效。
+            。标注环境变量优先的项需移除环境变量并重启后修改才生效。
           </Typography.Text>
           {visibleGroups.length === 0 ? (
             <UiEmptyState
@@ -1047,7 +1066,6 @@ export function SettingsConfigView({
                           </Typography.Text>
                         </Flex>
                       }
-                      extra={<Tag style={{ margin: 0 }}>{fields.length} 项</Tag>}
                     >
                       <div className="settings-fields">
                         {fields.map((field) => {
@@ -1109,15 +1127,6 @@ export function SettingsConfigView({
                                         待保存
                                       </Tag>
                                     )}
-                                    {field.envOverridden && (
-                                      <Tag
-                                        color="warning"
-                                        className="settings-field-tag"
-                                        style={{ margin: 0 }}
-                                      >
-                                        被环境变量覆盖
-                                      </Tag>
-                                    )}
                                   </div>
                                   <Typography.Text
                                     id={`${controlId}-desc`}
@@ -1135,7 +1144,7 @@ export function SettingsConfigView({
                                       {invalidField.message}
                                     </Typography.Text>
                                   )}
-                                  {(hasMeta || defaultResettable) && (
+                                  {hasMeta && (
                                     <div className="settings-field-meta-row">
                                       <div className="settings-field-meta-list">
                                         {(field.envVars?.length ?? 0) > 0 && (
@@ -1162,52 +1171,65 @@ export function SettingsConfigView({
                                           </Typography.Text>
                                         )}
                                       </div>
-                                      {defaultResettable && (
-                                        <Button
-                                          type="link"
-                                          size="small"
-                                          className="settings-reset-btn"
-                                          disabled={restartLocked}
-                                          onClick={() => resetToDefault(field)}
-                                        >
-                                          恢复默认
-                                        </Button>
-                                      )}
                                     </div>
                                   )}
                                 </div>
                                 {!isPricing && (
                                   <div className="settings-field-control">
-                                    <SettingsFieldControl
-                                      field={field}
-                                      current={currentValue}
-                                      dirty={field.key in draft}
-                                      models={models}
-                                      modelsLoading={modelsLoading}
-                                      modelsError={modelsError}
-                                      restartLocked={restartLocked}
-                                      invalid={invalidField?.key === field.key}
-                                      pendingClear={clearSecrets.includes(field.key)}
-                                      onChange={setFieldValue}
-                                      onRefreshModels={() => void refreshModels(true, true)}
-                                      onClearSecret={(key) => {
-                                        if (restartAction !== null) return;
-                                        setDraft((prev) => {
-                                          const next = { ...prev };
-                                          delete next[key];
-                                          return next;
-                                        });
-                                        setClearSecrets((prev) =>
-                                          prev.includes(key) ? prev : [...prev, key],
-                                        );
-                                      }}
-                                      onCancelClearSecret={(key) => {
-                                        if (restartAction !== null) return;
-                                        setClearSecrets((prev) =>
-                                          prev.filter((item) => item !== key),
-                                        );
-                                      }}
-                                    />
+                                    <div className="settings-field-control-col">
+                                      <SettingsFieldControl
+                                        field={field}
+                                        current={currentValue}
+                                        dirty={field.key in draft}
+                                        models={models}
+                                        modelsLoading={modelsLoading}
+                                        modelsError={modelsError}
+                                        restartLocked={restartLocked}
+                                        invalid={invalidField?.key === field.key}
+                                        pendingClear={clearSecrets.includes(field.key)}
+                                        onChange={setFieldValue}
+                                        onRefreshModels={() => void refreshModels(true, true)}
+                                        onClearSecret={(key) => {
+                                          if (restartAction !== null) return;
+                                          setDraft((prev) => {
+                                            const next = { ...prev };
+                                            delete next[key];
+                                            return next;
+                                          });
+                                          setClearSecrets((prev) =>
+                                            prev.includes(key) ? prev : [...prev, key],
+                                          );
+                                        }}
+                                        onCancelClearSecret={(key) => {
+                                          if (restartAction !== null) return;
+                                          setClearSecrets((prev) =>
+                                            prev.filter((item) => item !== key),
+                                          );
+                                        }}
+                                      />
+                                      {defaultResettable && (
+                                        <div className="settings-control-subrow">
+                                          <Button
+                                            type="link"
+                                            size="small"
+                                            className="settings-reset-btn"
+                                            disabled={restartLocked}
+                                            onClick={() => resetToDefault(field)}
+                                          >
+                                            恢复默认
+                                          </Button>
+                                        </div>
+                                      )}
+                                      {field.envOverridden && (
+                                        <div className="settings-field-env-hint">
+                                          环境变量{' '}
+                                          {field.envVars?.length
+                                            ? field.envVars.join('、')
+                                            : '环境变量'}{' '}
+                                          当前优先生效；修改此处需移除环境变量并重启后生效
+                                        </div>
+                                      )}
+                                    </div>
                                   </div>
                                 )}
                               </div>
@@ -1271,6 +1293,33 @@ export function SettingsConfigView({
           description="请检查配置文件是否存在，或点击上方重试。"
         />
       )}
+      {settings && (
+        <div className="settings-savebar">
+          <span className="settings-savebar-status">
+            {pendingCount > 0 ? `${pendingCount} 项待保存` : '所有更改已保存'}
+            {hiddenPending > 0 && pendingCount > 0 ? `（含其他范围 ${hiddenPending} 项）` : ''}
+          </span>
+          <Space size={6}>
+            <Button
+              icon={<RollbackOutlined />}
+              disabled={pendingCount === 0 || saving || restartLocked}
+              onClick={requestResetDraft}
+            >
+              放弃更改
+            </Button>
+            <Button
+              type="primary"
+              icon={<SaveOutlined />}
+              loading={saving}
+              disabled={pendingCount === 0 || restartLocked}
+              onClick={() => void handleSave()}
+            >
+              保存配置
+            </Button>
+          </Space>
+        </div>
+      )}
+      </div>
     </MotionFlex>
   );
 }

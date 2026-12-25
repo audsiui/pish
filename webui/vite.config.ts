@@ -143,6 +143,11 @@ export default defineConfig({
               priority: 30,
             },
             {
+              name: 'vendor-highlight',
+              test: /[\\/]node_modules[\\/]highlight\.js[\\/]/,
+              priority: 28,
+            },
+            {
               name: 'vendor-antdx',
               test: /[\\/]node_modules[\\/]@ant-design[\\/]x[\\/]/,
               priority: 25,

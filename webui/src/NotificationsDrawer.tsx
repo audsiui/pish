@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import {
   Alert,
   Avatar,
-  Badge,
   Button,
   Card,
   Drawer,
@@ -20,10 +19,10 @@ import {
   CheckOutlined,
   CloseCircleOutlined,
   MessageOutlined,
-  NotificationOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
 } from '@ant-design/icons';
+import { ErrorBoundary } from './ErrorBoundary';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { formatRelativeTime } from './format';
 import { UI_TEXT, notificationKindLabel } from './messages';
@@ -156,6 +155,13 @@ export function NotificationsDrawer({
     </Space>
   );
 
+  const permissionHint =
+    permission === 'unsupported'
+      ? '当前浏览器不支持系统通知，可在收件箱查看'
+      : permission === 'granted'
+        ? '浏览器通知已开启，后台时弹出系统提醒'
+        : '页面打开时实时提醒；关闭页面可在收件箱查看';
+
   return (
     <Drawer
       open={open}
@@ -163,7 +169,8 @@ export function NotificationsDrawer({
       afterOpenChange={afterOpenChange}
       destroyOnHidden
       placement="right"
-      size="min(92vw, 420px)"
+      size="min(94vw, 440px)"
+      closable={{ placement: 'end' }}
       rootClassName="notifications-drawer"
       title={
         <Flex align="center" gap={8}>
@@ -177,228 +184,216 @@ export function NotificationsDrawer({
         </Flex>
       }
       extra={extra}
-      styles={{ body: { padding: '12px 16px 20px', display: 'flex', flexDirection: 'column', gap: 12 } }}
+      styles={{ body: { display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: '12px 16px 8px', gap: 10 } }}
+      footer={
+        <div className="notif-permission-footer">
+          <Typography.Text type="secondary" className="notif-permission-hint">
+            {permissionHint}
+          </Typography.Text>
+          {(permission === 'default' || permission === 'denied') && (
+            <Button
+              size="small"
+              onClick={() => void requestPermission()}
+              disabled={permission === 'denied'}
+            >
+              {permission === 'denied' ? '权限已拒绝' : '开启通知'}
+            </Button>
+          )}
+          {permission === 'granted' && (
+            <Tag color="success" style={{ margin: 0 }}>
+              已开启
+            </Tag>
+          )}
+        </div>
+      }
     >
-      {loading && notifications.length === 0 ? (
-        <Flex align="center" justify="center" flex={1}>
-          <UiCardsSkeleton cards={3} rows={2} />
-        </Flex>
-      ) : error && notifications.length === 0 ? (
-        <Flex align="center" justify="center" flex={1}>
-          <UiEmptyState
-            compact
-            tone="danger"
-            icon={<CloseCircleOutlined />}
-            title="加载通知失败"
-            description={error}
-            actions={
-              <Button
-                icon={<ReloadOutlined />}
-                loading={refreshing}
-                onClick={() => void handleRefresh()}
-              >
-                {UI_TEXT.retry}
-              </Button>
-            }
-          />
-        </Flex>
-      ) : notifications.length === 0 ? (
-        <Flex align="center" justify="center" flex={1}>
-          <UiEmptyState
-            compact
-            icon={<BellOutlined />}
-            title="暂时没有通知"
-            description="计划任务的结果、失败信息和产出文件会汇总到这里，页面打开时实时提醒。"
-            actions={
-              <Button
-                icon={<ReloadOutlined />}
-                loading={refreshing}
-                onClick={() => void handleRefresh()}
-              >
-                {UI_TEXT.refresh}通知
-              </Button>
-            }
-          />
-        </Flex>
-      ) : (
-        <>
-        {error && (
-          <Alert
-            type="error"
-            showIcon
-            title="刷新通知失败"
-            description={error}
-            action={
-              <Button
-                size="small"
-                loading={refreshing}
-                onClick={() => void handleRefresh()}
-              >
-                {UI_TEXT.retry}
-              </Button>
-            }
-          />
-        )}
-        <List
-          className="notifications-list"
-          dataSource={notifications}
-          split={false}
-          style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}
-          renderItem={(notification) => {
-            const preview =
-              notification.body.length > 240
-                ? `${notification.body.slice(0, 240)}…`
-                : notification.body;
-            const attachmentCount = notification.attachments?.length ?? 0;
-            const failed = isFailureKind(notification.kind);
-            return (
-              <List.Item key={notification.id} style={{ padding: '5px 0', border: 0 }}>
-                <Badge dot={!notification.read} offset={[4, 4]} style={{ width: '100%' }}>
-                  <Card
+      <ErrorBoundary
+        compact
+        title="面板内容渲染异常"
+        description="可重试或关闭抽屉后继续其他操作。"
+        resetKey={open}
+        onClose={onClose}
+      >
+        {loading && notifications.length === 0 ? (
+          <Flex vertical justify="center" flex={1} style={{ width: '100%' }}>
+            <UiCardsSkeleton cards={3} rows={2} />
+          </Flex>
+        ) : error && notifications.length === 0 ? (
+          <Flex vertical align="center" justify="center" flex={1} style={{ width: '100%' }}>
+            <UiEmptyState
+              compact
+              tone="danger"
+              icon={<CloseCircleOutlined />}
+              title="加载通知失败"
+              description={error}
+              actions={
+                <Button
+                  icon={<ReloadOutlined />}
+                  loading={refreshing}
+                  onClick={() => void handleRefresh()}
+                >
+                  {UI_TEXT.retry}
+                </Button>
+              }
+            />
+          </Flex>
+        ) : notifications.length === 0 ? (
+          <Flex vertical align="center" justify="center" flex={1} style={{ width: '100%' }}>
+            <UiEmptyState
+              compact
+              icon={<BellOutlined />}
+              title="暂时没有通知"
+              description="计划任务的结果、失败信息和产出文件会汇总到这里，页面打开时实时提醒。"
+              actions={
+                <Button
+                  icon={<ReloadOutlined />}
+                  loading={refreshing}
+                  onClick={() => void handleRefresh()}
+                >
+                  {UI_TEXT.refresh}通知
+                </Button>
+              }
+            />
+          </Flex>
+        ) : (
+          <>
+            {error && (
+              <Alert
+                type="error"
+                showIcon
+                title="刷新通知失败"
+                description={error}
+                action={
+                  <Button
                     size="small"
-                    hoverable
-                    style={{ width: '100%' }}
-                    styles={{ body: { padding: 12 } }}
-                    onClick={() => void onOpenNotification(notification)}
+                    loading={refreshing}
+                    onClick={() => void handleRefresh()}
                   >
-                    <Flex align="flex-start" gap={12}>
-                      <Avatar
-                        shape="square"
-                        size={36}
-                        icon={failed ? <CloseCircleOutlined /> : <CheckCircleOutlined />}
-                        style={{
-                          flex: 'none',
-                          background: failed ? token.colorErrorBg : token.colorSuccessBg,
-                          color: failed ? token.colorError : token.colorSuccess,
-                        }}
-                      />
-                      <Flex vertical gap={6} flex={1} style={{ minWidth: 0 }}>
-                        <Flex align="center" gap={6} wrap="wrap">
-                          <Tag
-                            color={failed ? 'error' : 'processing'}
-                            variant="filled"
-                            style={{ margin: 0 }}
-                          >
-                            {kindLabel(notification.kind)}
-                          </Tag>
-                          <Typography.Text type="secondary" className="ui-text-meta">
-                            {formatRelativeTime(notification.createdAt)}
-                          </Typography.Text>
-                        </Flex>
-                        <button
-                          type="button"
-                          className="card-title-action"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void onOpenNotification(notification);
+                    {UI_TEXT.retry}
+                  </Button>
+                }
+              />
+            )}
+            <div className="notifications-scroll-region">
+            <List
+              className="notifications-list"
+              dataSource={notifications}
+              split={false}
+              style={{ width: '100%' }}
+              renderItem={(notification) => {
+                const preview =
+                  notification.body.length > 240
+                    ? `${notification.body.slice(0, 240)}…`
+                    : notification.body;
+                const attachmentCount = notification.attachments?.length ?? 0;
+                const failed = isFailureKind(notification.kind);
+                return (
+                  <List.Item key={notification.id} style={{ padding: '5px 0', border: 0 }}>
+                    <Card
+                      size="small"
+                      hoverable
+                      className={`notif-card${notification.read ? '' : ' is-unread'}`}
+                      style={{ width: '100%' }}
+                      styles={{ body: { padding: 12 } }}
+                      onClick={() => void onOpenNotification(notification)}
+                    >
+                      <Flex align="flex-start" gap={12}>
+                        <Avatar
+                          shape="square"
+                          size={36}
+                          icon={failed ? <CloseCircleOutlined /> : <CheckCircleOutlined />}
+                          style={{
+                            flex: 'none',
+                            background: failed ? token.colorErrorBg : token.colorSuccessBg,
+                            color: failed ? token.colorError : token.colorSuccess,
                           }}
-                          style={{ fontSize: 15, whiteSpace: 'normal', overflow: 'visible' }}
-                        >
-                          {notification.title}
-                        </button>
-                        <Typography.Paragraph
-                          type="secondary"
-                          ellipsis={{ rows: 3 }}
-                          style={{ margin: 0, fontSize: 13 }}
-                        >
-                          {preview}
-                        </Typography.Paragraph>
-                        <Flex align="center" justify="space-between" gap={8} wrap="wrap">
-                          <Typography.Text type="secondary" className="ui-text-meta">
-                            {attachmentCount > 0 ? `${attachmentCount} 个产出附件` : ''}
-                          </Typography.Text>
-                          <Space size={4}>
+                        />
+                        <Flex vertical gap={6} flex={1} style={{ minWidth: 0 }}>
+                          <Flex align="center" gap={6} wrap="wrap">
                             {!notification.read && (
-                              <Button
-                                type="text"
-                                size="small"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  void onMarkRead(notification);
-                                }}
-                              >
-                                标为已读
-                              </Button>
+                              <span className="notif-unread-dot" aria-hidden="true" />
                             )}
-                            {notification.sourceRunId ? (
-                              <Button
-                                size="small"
-                                type="primary"
-                                icon={<PlayCircleOutlined />}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  void onOpenNotification(notification);
-                                }}
-                              >
-                                查看运行
-                              </Button>
-                            ) : notification.sourceSessionId ? (
-                              <Button
-                                size="small"
-                                icon={<MessageOutlined />}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  void onOpenNotification(notification);
-                                }}
-                              >
-                                打开会话
-                              </Button>
-                            ) : null}
-                          </Space>
+                            <Tag
+                              color={failed ? 'error' : 'processing'}
+                              variant="filled"
+                              style={{ margin: 0 }}
+                            >
+                              {kindLabel(notification.kind)}
+                            </Tag>
+                            <Typography.Text type="secondary" className="ui-text-meta">
+                              {formatRelativeTime(notification.createdAt)}
+                            </Typography.Text>
+                          </Flex>
+                          <Typography.Text strong className="notif-card-title">
+                            {notification.title}
+                          </Typography.Text>
+                          <Typography.Paragraph
+                            type="secondary"
+                            ellipsis={{ rows: 3 }}
+                            style={{ margin: 0, fontSize: 13 }}
+                          >
+                            {preview}
+                          </Typography.Paragraph>
+                          <Flex align="center" justify="space-between" gap={8} wrap="wrap">
+                            <Typography.Text type="secondary" className="ui-text-meta">
+                              {attachmentCount > 0 ? `${attachmentCount} 个产出附件` : ''}
+                            </Typography.Text>
+                            <Space size={4}>
+                              {!notification.read && (
+                                <Button
+                                  type="text"
+                                  size="small"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    void onMarkRead(notification);
+                                  }}
+                                >
+                                  标为已读
+                                </Button>
+                              )}
+                              {notification.sourceRunId ? (
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  icon={<PlayCircleOutlined />}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    void onOpenNotification(notification);
+                                  }}
+                                >
+                                  查看运行
+                                </Button>
+                              ) : notification.sourceSessionId ? (
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  icon={<MessageOutlined />}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    void onOpenNotification(notification);
+                                  }}
+                                >
+                                  打开会话
+                                </Button>
+                              ) : null}
+                            </Space>
+                          </Flex>
                         </Flex>
                       </Flex>
-                    </Flex>
-                  </Card>
-                </Badge>
-              </List.Item>
-            );
-          }}
-        />
-        </>
-      )}
-
-      {notifications.length > 0 && hasMore && onLoadMore && (
-        <Button block loading={loadingMore} onClick={() => void onLoadMore()}>
-          加载更多通知
-        </Button>
-      )}
-
-      <Card
-        size="small"
-        className="notifications-foot"
-        title={
-          <Space size={6}>
-            <NotificationOutlined />
-            <span>浏览器通知</span>
-          </Space>
-        }
-        styles={{ body: { padding: 12 } }}
-      >
-        <Flex vertical gap={8}>
-          {permission === 'unsupported' ? (
-            <Typography.Text type="secondary" className="ui-text-meta">
-              当前浏览器不支持系统通知，页面内提醒仍会正常展示。
-            </Typography.Text>
-          ) : permission === 'granted' ? (
-            <Typography.Text type="secondary" className="ui-text-meta">
-              浏览器通知已开启，页面在后台时会弹出系统提醒。
-            </Typography.Text>
-          ) : (
-            <>
-              <Typography.Text type="secondary" className="ui-text-meta">
-                页面打开时实时提醒；关闭页面后未读保留在收件箱（不启用 Web Push）。
-              </Typography.Text>
-              <Button
-                size="small"
-                onClick={() => void requestPermission()}
-                disabled={permission === 'denied'}
-              >
-                {permission === 'denied' ? '浏览器通知权限已拒绝' : '开启浏览器通知'}
+                    </Card>
+                  </List.Item>
+                );
+              }}
+            />
+            {hasMore && onLoadMore && (
+              <Button block loading={loadingMore} onClick={() => void onLoadMore()}>
+                加载更多通知
               </Button>
-            </>
-          )}
-        </Flex>
-      </Card>
+            )}
+            </div>
+          </>
+        )}
+      </ErrorBoundary>
     </Drawer>
   );
 }

@@ -48,10 +48,12 @@ export function PaneHeader({
     <Flex
       align="center"
       justify="space-between"
-      gap={12}
-      style={{ padding: '14px 16px 10px', flex: 'none' }}
+      gap={8}
+      wrap="wrap"
+      className="cron-pane-header"
+      style={{ padding: '12px 16px 10px', flex: 'none' }}
     >
-      <Flex align="center" gap={10} style={{ minWidth: 0 }}>
+      <Flex align="center" gap={10} style={{ flex: '1 1 160px', minWidth: 0 }}>
         {leading}
         <Avatar
           shape="square"
@@ -76,7 +78,7 @@ export function PaneHeader({
           )}
         </Flex>
       </Flex>
-      {action}
+      {action && <div className="pane-header-actions">{action}</div>}
     </Flex>
   );
 }
@@ -94,7 +96,13 @@ export function PaneState({ children }: { children: ReactNode }) {
   );
 }
 
-export function JobDetailCard({ job }: { job: CronJobInfo }) {
+export function JobDetailCard({
+  job,
+  compactLayout = false,
+}: {
+  job: CronJobInfo;
+  compactLayout?: boolean;
+}) {
   const items = [
     { key: 'schedule', label: '调度', children: job.schedule || '—' },
     {
@@ -136,7 +144,7 @@ export function JobDetailCard({ job }: { job: CronJobInfo }) {
       styles={{ body: { padding: 16 } }}
     >
       <Flex vertical gap={12}>
-        <Descriptions size="small" column={{ xs: 1, sm: 2 }} colon={false} items={items} />
+        <Descriptions size="small" column={compactLayout ? 1 : 2} colon={false} items={items} />
         <Flex vertical gap={6}>
           <Typography.Text type="secondary" className="ui-text-meta" style={{ fontWeight: 600 }}>
             完整请求

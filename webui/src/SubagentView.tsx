@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react';
 import {
   Alert,
   Avatar,
@@ -18,7 +19,6 @@ import {
   ClockCircleOutlined,
   HistoryOutlined,
   ReloadOutlined,
-  UserOutlined,
 } from '@ant-design/icons';
 import { AssistantTurn } from './AssistantTurn';
 import { AttachmentGrid } from './AttachmentGrid';
@@ -67,6 +67,42 @@ export function SubagentView({
   loadingOlder,
 }: SubagentViewProps) {
   const { token } = theme.useToken();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const olderAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const prevMessagesRef = useRef<{ count: number; firstId: string | null }>({
+    count: 0,
+    firstId: null,
+  });
+  const messages = detail?.messages;
+
+  useLayoutEffect(() => {
+    const list = messages ?? [];
+    const firstId = list[0]?.id ?? null;
+    const prev = prevMessagesRef.current;
+    const el = scrollRef.current;
+    if (
+      el &&
+      olderAnchorRef.current &&
+      list.length > prev.count &&
+      firstId !== prev.firstId
+    ) {
+      el.scrollTop =
+        el.scrollHeight - olderAnchorRef.current.scrollHeight + olderAnchorRef.current.scrollTop;
+    }
+    if (list.length !== prev.count || firstId !== prev.firstId) {
+      olderAnchorRef.current = null;
+    }
+    prevMessagesRef.current = { count: list.length, firstId };
+  }, [messages]);
+
+  const handleLoadOlder = () => {
+    if (loadingOlder) return;
+    const el = scrollRef.current;
+    if (el) {
+      olderAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+    }
+    void onLoadOlder();
+  };
 
   if (!detail) {
     if (error) {
@@ -89,7 +125,7 @@ export function SubagentView({
                 <Button icon={<ArrowLeftOutlined />} onClick={onBack}>
                   返回父会话
                 </Button>
-                <Button icon={<ReloadOutlined />} onClick={onOpenList}>
+                <Button icon={<ApartmentOutlined />} onClick={onOpenList}>
                   查看子代理列表
                 </Button>
               </Space>
@@ -146,7 +182,37 @@ export function SubagentView({
       animate={{ opacity: 1 }}
       transition={FADE_IN_TRANSITION}
     >
-      <div className="subagent-view-scroll">
+      <Flex
+        align="center"
+        justify="space-between"
+        gap={8}
+        wrap
+        className="subagent-transcript-toolbar"
+      >
+        <Flex align="center" gap={8} wrap={false}>
+          <Button type="text" size="small" icon={<ArrowLeftOutlined />} onClick={onBack}>
+            返回父会话
+          </Button>
+          <Typography.Text strong>对话记录</Typography.Text>
+        </Flex>
+        <Space size={6} wrap>
+          {detail.hasMore && (
+            <Button
+              size="small"
+              icon={<HistoryOutlined />}
+              loading={loadingOlder}
+              onClick={handleLoadOlder}
+            >
+              加载更早
+            </Button>
+          )}
+          <Button size="small" onClick={onOpenList}>
+            切换子代理
+          </Button>
+        </Space>
+      </Flex>
+
+      <div className="subagent-view-scroll" ref={scrollRef}>
         <Flex vertical gap={12} className="subagent-view-inner">
           <Card size="small" className="subagent-status-card">
             <Flex vertical gap={12}>
@@ -303,7 +369,7 @@ export function SubagentView({
                       <Typography.Paragraph
                         style={{
                           margin: '4px 0 0',
-                          fontSize: 12.5,
+                          fontSize: 12,
                           lineHeight: 1.55,
                           whiteSpace: 'pre-wrap',
                           wordBreak: 'break-word',
@@ -375,58 +441,16 @@ export function SubagentView({
             </Flex>
           </Card>
 
-          <Flex
-            align="center"
-            justify="space-between"
-            gap={8}
-            wrap
-            className="subagent-transcript-head"
-          >
-            <Typography.Text strong>对话记录</Typography.Text>
-            <Space size={6} wrap>
-              {detail.hasMore && (
-                <Button
-                  size="small"
-                  icon={<HistoryOutlined />}
-                  loading={loadingOlder}
-                  onClick={() => void onLoadOlder()}
-                >
-                  加载更早
-                </Button>
-              )}
-              <Button size="small" onClick={onOpenList}>
-                切换子代理
-              </Button>
-            </Space>
-          </Flex>
-
           {detail.messages.length > 0 ? (
-            <Flex vertical gap={12} className="subagent-message-list">
+            <Flex vertical gap={16} className="subagent-message-list">
               {detail.messages.map((message) => {
                 if (message.role === 'user') {
                   return (
-                    <Card
-                      key={message.id}
-                      size="small"
-                      className="subagent-message-card"
-                      styles={{ body: { padding: 12 } }}
-                    >
+                    <div key={message.id} className="subagent-user-message">
                       <Flex vertical gap={8}>
-                        <Space size={6}>
-                          <Avatar
-                            shape="square"
-                            size={20}
-                            icon={<UserOutlined />}
-                            style={{
-                              background: token.colorFillTertiary,
-                              color: token.colorTextSecondary,
-                              borderRadius: token.borderRadiusSM,
-                            }}
-                          />
-                          <Typography.Text type="secondary" className="ui-text-meta">
-                            任务输入
-                          </Typography.Text>
-                        </Space>
+                        <Typography.Text type="secondary" className="ui-text-meta subagent-user-label">
+                          任务输入
+                        </Typography.Text>
                         <Typography.Paragraph
                           style={{
                             margin: 0,
@@ -438,42 +462,20 @@ export function SubagentView({
                         </Typography.Paragraph>
                         <AttachmentGrid attachments={message.attachments} compact />
                       </Flex>
-                    </Card>
+                    </div>
                   );
                 }
                 if (message.role === 'system') {
                   return <SystemNoticeCard key={message.id} text={message.text} tone={message.tone} />;
                 }
                 return (
-                  <Card
-                    key={message.id}
-                    size="small"
-                    className="subagent-message-card"
-                    styles={{ body: { padding: 12 } }}
-                  >
-                    <Flex vertical gap={8}>
-                      <Space size={6}>
-                        <Avatar
-                          shape="square"
-                          size={20}
-                          icon={<ApartmentOutlined />}
-                          style={{
-                            background: token.colorPrimaryBg,
-                            color: token.colorPrimary,
-                            borderRadius: token.borderRadiusSM,
-                          }}
-                        />
-                        <Typography.Text type="secondary" className="ui-text-meta">
-                          子代理
-                        </Typography.Text>
-                      </Space>
-                      <AssistantTurn
-                        message={message}
-                        onClarifyAnswer={noopClarifyAnswer}
-                        readOnly
-                      />
-                    </Flex>
-                  </Card>
+                  <div key={message.id} className="subagent-assistant-message">
+                    <AssistantTurn
+                      message={message}
+                      onClarifyAnswer={noopClarifyAnswer}
+                      readOnly
+                    />
+                  </div>
                 );
               })}
             </Flex>

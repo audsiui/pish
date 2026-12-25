@@ -7,7 +7,6 @@ import {
   Descriptions,
   Flex,
   List,
-  Space,
   Tag,
   Tooltip,
   Typography,
@@ -26,6 +25,7 @@ import {
   UnorderedListOutlined,
 } from '@ant-design/icons';
 import { AttachmentGrid } from './AttachmentGrid';
+import { useNow } from './hooks/useNow';
 import { FADE_IN_TRANSITION } from './motionUi';
 import { MotionFlex } from './MotionFlex';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
@@ -69,6 +69,7 @@ interface CronRunPaneProps {
   onCancelJob: (job: CronJobInfo) => void;
   onRunJob: (job: CronJobInfo) => void;
   onCloseRunDetail: () => void;
+  compactLayout?: boolean;
   /** Narrow-screen drill-down: return from job detail to the job list. */
   onBackToJobs?: () => void;
   onClearRunUnavailable: () => void;
@@ -101,11 +102,17 @@ export function CronRunPane({
   onCancelJob,
   onRunJob,
   onCloseRunDetail,
+  compactLayout = false,
   onBackToJobs,
   onClearRunUnavailable,
   onClearRunDetailError,
 }: CronRunPaneProps) {
   const { token } = theme.useToken();
+  const detailRun = runDetail?.run;
+  const detailRunning = Boolean(
+    detailRun && !detailRun.finishedAt && (detailRun.status === 'running' || detailRun.status === 'claimed'),
+  );
+  const nowMs = useNow(detailRunning);
   return (
     <Card
       className="cron-pane cron-runs-pane"
@@ -272,7 +279,7 @@ export function CronRunPane({
                 </Flex>
                 <Descriptions
                   size="small"
-                  column={{ xs: 1, sm: 2 }}
+                  column={compactLayout ? 1 : 2}
                   colon={false}
                   items={[
                     {
@@ -302,7 +309,7 @@ export function CronRunPane({
                     {
                       key: 'duration',
                       label: '耗时',
-                      children: runDuration(runDetail.run) || '—',
+                      children: runDuration(runDetail.run, nowMs) || '—',
                     },
                     {
                       key: 'delivery',
@@ -401,7 +408,7 @@ export function CronRunPane({
             title={selectedJob?.name ?? '运行记录'}
             subtitle={selectedJob ? undefined : '选择左侧任务查看运行记录'}
             action={
-              <Space size={4} wrap>
+              <Flex align="center" gap={6} style={{ flex: 'none' }}>
                 {selectedJob?.running && (
                   <Button
                     size="small"
@@ -429,6 +436,7 @@ export function CronRunPane({
                 )}
                 <Tooltip title="刷新运行记录">
                   <Button
+                    size="small"
                     type="text"
                     shape="circle"
                     icon={<ReloadOutlined spin={runsLoading} />}
@@ -438,7 +446,7 @@ export function CronRunPane({
                     onClick={onRefreshRuns}
                   />
                 </Tooltip>
-              </Space>
+              </Flex>
             }
           />
           {paneLoading ? (
@@ -515,7 +523,7 @@ export function CronRunPane({
               animate={{ opacity: 1 }}
               transition={FADE_IN_TRANSITION}
             >
-              {selectedJob && <JobDetailCard job={selectedJob} />}
+              {selectedJob && <JobDetailCard job={selectedJob} compactLayout={compactLayout} />}
               <Flex align="center" justify="space-between" gap={8}>
                 <Typography.Text strong>运行记录</Typography.Text>
                 {visibleRuns.length > 0 && (
@@ -603,12 +611,17 @@ export function CronRunPane({
                               {formatTime(run.startedAt ?? run.claimedAt)}
                               {runDuration(run) ? ` · ${runDuration(run)}` : ''}
                             </Typography.Text>
-                            <Typography.Text type="secondary" className="ui-text-meta">
+                            <Typography.Paragraph
+                              type="secondary"
+                              ellipsis={{ rows: 2 }}
+                              className="ui-text-meta"
+                              style={{ margin: 0 }}
+                            >
                               交付：{deliveryLabel(run.deliveryOutcome)}
                               {run.error && run.status !== 'cancelled'
                                 ? ` · ${run.error}`
                                 : ''}
-                            </Typography.Text>
+                            </Typography.Paragraph>
                           </Flex>
                         </Card>
                       </div>

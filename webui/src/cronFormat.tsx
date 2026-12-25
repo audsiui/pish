@@ -6,12 +6,13 @@ import {
   PauseCircleOutlined,
 } from '@ant-design/icons';
 import { LOCALE } from './messages';
+import { formatSubagentDuration } from './subagentFormat';
 import type { CronRunInfo } from './types';
 
 export function jobStatusColor(state: string): string {
   switch (state) {
     case 'scheduled':
-      return 'processing';
+      return 'default';
     case 'paused':
       return 'warning';
     case 'completed':
@@ -32,8 +33,8 @@ export function runStatusColor(status: string): string {
       return 'processing';
     case 'failed':
     case 'interrupted':
-    case 'unknown':
       return 'error';
+    case 'unknown':
     case 'cancelled':
     case 'missed':
       return 'warning';
@@ -77,7 +78,7 @@ export function runStatusIcon(status: string): ReactNode {
 export function jobStateLabel(state: string): string {
   switch (state) {
     case 'scheduled':
-      return '等待运行';
+      return '定时中';
     case 'paused':
       return '已暂停';
     case 'completed':
@@ -165,12 +166,29 @@ export function formatTime(iso?: string | null): string {
   return date.toLocaleString(LOCALE, { hour12: false });
 }
 
-export function runDuration(run: CronRunInfo): string {
+export function formatShortTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const now = new Date();
+  const hhmm = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const dayDiff = Math.floor((new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime() - startOfDay) / 86_400_000);
+  if (dayDiff === 0) return `今天 ${hhmm}`;
+  if (dayDiff === 1) return `明天 ${hhmm}`;
+  if (date.getFullYear() === now.getFullYear()) return `${date.getMonth() + 1}/${date.getDate()} ${hhmm}`;
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+export function runDuration(run: CronRunInfo, nowMs = Date.now()): string {
   const start = run.startedAt ?? run.claimedAt;
-  const end = run.finishedAt;
-  if (!start || !end) return '';
-  const ms = new Date(end).getTime() - new Date(start).getTime();
-  if (!Number.isFinite(ms) || ms < 0) return '';
-  if (ms < 1000) return `${ms} ms`;
-  return `${(ms / 1000).toFixed(1)} 秒`;
+  if (!start) return '';
+  const live = (run.status === 'running' || run.status === 'claimed') && !run.finishedAt;
+  const startMs = new Date(start).getTime();
+  const endMs = run.finishedAt ? new Date(run.finishedAt).getTime() : live ? nowMs : NaN;
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return '';
+  const ms = endMs - startMs;
+  if (ms < 0) return '';
+  if (!live && ms < 1000) return `${ms} ms`;
+  return formatSubagentDuration(ms / 1000);
 }

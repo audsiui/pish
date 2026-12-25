@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   App as AntdApp,
@@ -27,6 +27,7 @@ import { MotionFlex } from './MotionFlex';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { useResource } from './hooks/useResource';
 import { useUnsavedChangesGuard } from './unsavedGuard';
+import { notifySettingsChanged, subscribeSettingsChanged } from './settingsEvents';
 import { describeError, prefixedError } from './utils/errors';
 import { parsePresetJson, presetNameFromFileName } from './utils/presetImport';
 import { validatePresetName } from './utils/validation';
@@ -96,12 +97,15 @@ export function PresetsSettingsView({
   } | null>(null);
   const [editorLoading, setEditorLoading] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
+  const [activatingTarget, setActivatingTarget] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [editorError, setEditorError] = useState<{
     kind: 'validation' | 'load' | 'save' | 'import';
     message: string;
   } | null>(null);
   const editorRequestRef = useRef(0);
+  const activatingRef = useRef(false);
+  const skipNextSettingsEventRef = useRef(false);
   const editorTargetRef = useRef<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -244,6 +248,8 @@ export function PresetsSettingsView({
       if (isDisposed()) return;
       setData(next);
       closeEditor();
+      skipNextSettingsEventRef.current = true;
+      notifySettingsChanged();
       message.success('预设已保存');
     } catch (err) {
       if (!isDisposed()) {
@@ -255,14 +261,22 @@ export function PresetsSettingsView({
   };
 
   const handleActivate = async (name: string) => {
+    if (activatingRef.current || activatingTarget !== null) return;
+    activatingRef.current = true;
+    setActivatingTarget(name || '__deactivate__');
     try {
       const next = await backend.activatePreset(name);
       if (isDisposed()) return;
       setData(next);
+      skipNextSettingsEventRef.current = true;
+      notifySettingsChanged();
       const label = name ? `已设为当前预设：${name}` : '已停用预设';
       message.success(next.restartRequired ? `${label}；重启 daemon 后生效` : label);
     } catch (err) {
       message.error(prefixedError('切换预设失败', err));
+    } finally {
+      activatingRef.current = false;
+      if (!isDisposed()) setActivatingTarget(null);
     }
   };
 
@@ -279,6 +293,8 @@ export function PresetsSettingsView({
           const next = await backend.deletePreset(name);
           if (isDisposed()) return;
           setData(next);
+          skipNextSettingsEventRef.current = true;
+          notifySettingsChanged();
           message.success('预设已删除');
         } catch (err) {
           message.error(prefixedError('删除失败', err));
@@ -300,6 +316,27 @@ export function PresetsSettingsView({
     (nameDraft !== editorBaseline.name || pairsSignature(pairs) !== editorBaseline.pairs);
 
   useUnsavedChangesGuard(editorDirty);
+
+  const editorDirtyRef = useRef(editorDirty);
+  useEffect(() => {
+    editorDirtyRef.current = editorDirty;
+  }, [editorDirty]);
+
+  useEffect(
+    () =>
+      subscribeSettingsChanged(() => {
+        if (skipNextSettingsEventRef.current) {
+          skipNextSettingsEventRef.current = false;
+          return;
+        }
+        // Silently refresh the preset list on external changes; useResource reload
+        // never touches editor draft state, but stay conservative while dirty.
+        if (!editorDirtyRef.current && !isDisposed()) {
+          void loadPresets({ quiet: true });
+        }
+      }),
+    [isDisposed, loadPresets],
+  );
 
   const confirmReplaceEditor = (proceed: () => void) => {
     if (editorSaving) return;
@@ -335,7 +372,7 @@ export function PresetsSettingsView({
           <Typography.Title level={2} className="settings-view-title">
             人格预设
           </Typography.Title>
-          <Typography.Text type="secondary">
+          <Typography.Text type="secondary" className="settings-view-desc">
             预设是注入到新会话开头的示例对话，决定人格与说话方式；新建会话时生效。
           </Typography.Text>
         </div>
@@ -425,7 +462,15 @@ export function PresetsSettingsView({
               <Flex align="center" gap={8} wrap="wrap">
                 <Typography.Text strong>当前启用的预设</Typography.Text>
                 {data.active ? (
-                  <Tag color="processing" style={{ margin: 0 }}>
+                  <Tag
+                    variant="filled"
+                    style={{
+                      margin: 0,
+                      background: 'var(--accent-soft)',
+                      color: 'var(--accent-text)',
+                      borderColor: 'transparent',
+                    }}
+                  >
                     {data.active}
                   </Tag>
                 ) : (
@@ -436,7 +481,12 @@ export function PresetsSettingsView({
                 </Typography.Text>
               </Flex>
               {data.active && (
-                <Button size="small" onClick={() => void handleActivate('')}>
+                <Button
+                  size="small"
+                  loading={activatingTarget === '__deactivate__'}
+                  disabled={activatingTarget !== null}
+                  onClick={() => void handleActivate('')}
+                >
                   停用预设
                 </Button>
               )}
@@ -472,7 +522,15 @@ export function PresetsSettingsView({
                       <Flex align="center" gap={8} wrap="wrap">
                         <Typography.Text strong>{preset.name}</Typography.Text>
                         {preset.active && (
-                          <Tag color="processing" style={{ margin: 0 }}>
+                          <Tag
+                            variant="filled"
+                            style={{
+                              margin: 0,
+                              background: 'var(--accent-soft)',
+                              color: 'var(--accent-text)',
+                              borderColor: 'transparent',
+                            }}
+                          >
                             当前
                           </Tag>
                         )}
@@ -498,6 +556,8 @@ export function PresetsSettingsView({
                           size="small"
                           type="primary"
                           ghost
+                          loading={activatingTarget === preset.name}
+                          disabled={activatingTarget !== null}
                           onClick={() => void handleActivate(preset.name)}
                         >
                           设为当前
@@ -547,7 +607,7 @@ export function PresetsSettingsView({
             <Button
               type="primary"
               loading={editorSaving}
-              disabled={editorLoading || importing}
+              disabled={editorLoading || importing || !editorDirty}
               onClick={() => void handleSaveEditor()}
             >
               保存

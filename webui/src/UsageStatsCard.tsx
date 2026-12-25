@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
   Button,
@@ -20,6 +20,7 @@ import {
 import type { GatewayBackend } from './gatewayBackend';
 import { formatCompactTokens, formatCost, formatTokens } from './format';
 import { usePolling } from './usePolling';
+import { subscribeSettingsChanged } from './settingsEvents';
 import { useResource } from './hooks/useResource';
 import { UiCardsSkeleton } from './UiPrimitives';
 import type {
@@ -40,11 +41,11 @@ const TOKEN_COLUMNS: Array<{
   title: string;
   width: number;
 }> = [
-  { key: 'promptTokens', title: '输入', width: 88 },
-  { key: 'completionTokens', title: '输出', width: 88 },
-  { key: 'totalTokens', title: '合计', width: 88 },
-  { key: 'cachedTokens', title: '缓存', width: 88 },
-  { key: 'reasoningTokens', title: '思考', width: 88 },
+  { key: 'promptTokens', title: '输入', width: 96 },
+  { key: 'completionTokens', title: '输出', width: 96 },
+  { key: 'totalTokens', title: '合计', width: 96 },
+  { key: 'cachedTokens', title: '缓存', width: 96 },
+  { key: 'reasoningTokens', title: '思考', width: 96 },
 ];
 
 function sourceKindLabel(name: string): string {
@@ -57,11 +58,10 @@ function modelLabel(name: string): string {
 
 function TokenValue({ label, value }: { label: string; value: number }) {
   const full = formatTokens(value);
-  const compact = formatCompactTokens(value);
   return (
     <Tooltip title={`${full} tokens`}>
       <span className="usage-num" aria-label={`${label} tokens：${full}`}>
-        {compact}
+        {full}
       </span>
     </Tooltip>
   );
@@ -328,6 +328,18 @@ export function UsageStatsCard({
     },
   });
 
+  const reloadRef = useRef(reload);
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
+
+  useEffect(() => {
+    if (!active) return;
+    return subscribeSettingsChanged(() => {
+      void reloadRef.current({ quiet: true, keepError: true });
+    });
+  }, [active]);
+
   usePolling(
     async () => {
       if (!hasLoadedRef.current) return 15000;
@@ -365,6 +377,12 @@ export function UsageStatsCard({
   const summary = status.usageSummary ?? null;
   const unpricedNow = new Set(summary?.currentlyUnpricedModels ?? []);
   if (summary && !summary.currentModelPriced && status.model) unpricedNow.add(status.model);
+  const hasPricingWarning = Boolean(
+    summary &&
+      (!summary.pricingConfigured ||
+        (summary.unpricedModels?.length ?? 0) > 0 ||
+        unpricedNow.size > 0),
+  );
 
   const tokenItems: Array<{ key: string; label: string; value: number }> = summary
     ? [
@@ -383,7 +401,7 @@ export function UsageStatsCard({
       title={cardTitle}
       extra={
         <Space size={8} wrap>
-          {onOpenPricing && (
+          {onOpenPricing && !hasPricingWarning && (
             <Button size="small" disabled={pricingDisabled} onClick={onOpenPricing}>
               维护模型价格
             </Button>
@@ -423,7 +441,7 @@ export function UsageStatsCard({
                 <span className="usage-kpi-label">估算费用</span>
                 <Tooltip title={`估算费用 ${formatCost(summary.totals.estimatedCostUsd)}`}>
                   <span
-                    className="usage-kpi-value usage-kpi-cost-value usage-num"
+                    className="usage-kpi-value usage-kpi-cost-value"
                     aria-label={`估算费用：${formatCost(summary.totals.estimatedCostUsd)}`}
                   >
                     {formatCost(summary.totals.estimatedCostUsd)}
@@ -438,7 +456,7 @@ export function UsageStatsCard({
                     <span className="usage-kpi-label">{item.label}</span>
                     <Tooltip title={`${full} tokens`}>
                       <span
-                        className="usage-kpi-value usage-num"
+                        className="usage-kpi-value"
                         aria-label={`${item.label}：${full}`}
                       >
                         {formatCompactTokens(item.value)}
@@ -470,7 +488,7 @@ export function UsageStatsCard({
                 rows={summary.byModel}
                 labelFor={modelLabel}
                 actionFor={
-                  onEditPricingModel
+                  onEditPricingModel && summary.byModel.some((row) => unpricedNow.has(row.name))
                     ? (name) =>
                         unpricedNow.has(name) ? (
                           <Button

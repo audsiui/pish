@@ -64,7 +64,7 @@ export function SubagentStrip({
             <Typography.Text
               strong
               ellipsis
-              style={{ flex: 1, fontSize: 12.5, minWidth: 0 }}
+              style={{ flex: 1, fontSize: 12, minWidth: 0 }}
             >
               子代理运行中
             </Typography.Text>
@@ -135,7 +135,7 @@ export function SubagentStrip({
                     <Typography.Text
                       strong
                       ellipsis={{ tooltip: item.goal }}
-                      style={{ flex: 1, minWidth: 0, fontSize: 12.5 }}
+                      style={{ flex: 1, minWidth: 0, fontSize: 12 }}
                     >
                       {item.goal}
                     </Typography.Text>

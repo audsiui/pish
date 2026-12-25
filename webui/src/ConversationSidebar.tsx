@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
   Alert,
   Avatar,
@@ -7,13 +8,9 @@ import {
   Dropdown,
   Flex,
   Input,
-  Segmented,
-  Space,
   Spin,
   Tag,
-  Tooltip,
   Typography,
-  theme,
 } from 'antd';
 import {
   ClockCircleOutlined,
@@ -85,7 +82,6 @@ export function ConversationSidebar({
   loadingMore,
   onLoadMore,
 }: ConversationSidebarProps) {
-  const { token } = theme.useToken();
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
@@ -152,7 +148,35 @@ export function ConversationSidebar({
     itemRefs.current.get(target.id)?.focus();
   };
 
-  const hasActiveInList = conversations.some((conversation) => conversation.id === activeId);
+  const clearSearch = () => {
+    searchSeqRef.current += 1;
+    setQuery('');
+    setHits([]);
+    setSearchError(null);
+    setSearching(false);
+  };
+
+  const themeMeta: Record<ThemeMode, { label: string; next: ThemeMode; icon: ReactNode }> = {
+    light: {
+      label: '主题：浅色（点击切换）',
+      next: 'dark',
+      icon: <SunOutlined aria-hidden="true" />,
+    },
+    dark: {
+      label: '主题：深色（点击切换）',
+      next: 'system',
+      icon: <MoonOutlined aria-hidden="true" />,
+    },
+    system: {
+      label: '主题：跟随系统（点击切换）',
+      next: 'light',
+      icon: <DesktopOutlined aria-hidden="true" />,
+    },
+  };
+  const currentTheme = themeMeta[themeMode] ?? themeMeta.system;
+
+  const hasActiveInList =
+    view === 'chat' && conversations.some((conversation) => conversation.id === activeId);
   // If the remembered row disappears (deleted/filtered), fall back to the
   // active row so the list never ends up with zero keyboard tab stops.
   const activeFocusedId =
@@ -175,94 +199,62 @@ export function ConversationSidebar({
             pish
           </Typography.Text>
         </Flex>
-        <Flex align="center" gap={2} style={{ flex: 'none' }}>
-          <div className="theme-mode-group" role="group" aria-label="主题模式">
-            <Tooltip title="浅色主题">
-              <Button
-                type="text"
-                size="small"
-                shape="circle"
-                className="theme-mode-btn"
-                icon={<SunOutlined aria-hidden="true" />}
-                aria-label="浅色主题"
-                aria-pressed={themeMode === 'light'}
-                onClick={() => onThemeModeChange('light')}
-              />
-            </Tooltip>
-            <Tooltip title="深色主题">
-              <Button
-                type="text"
-                size="small"
-                shape="circle"
-                className="theme-mode-btn"
-                icon={<MoonOutlined aria-hidden="true" />}
-                aria-label="深色主题"
-                aria-pressed={themeMode === 'dark'}
-                onClick={() => onThemeModeChange('dark')}
-              />
-            </Tooltip>
-            <Tooltip title="跟随系统">
-              <Button
-                type="text"
-                size="small"
-                shape="circle"
-                className="theme-mode-btn"
-                icon={<DesktopOutlined aria-hidden="true" />}
-                aria-label="跟随系统主题"
-                aria-pressed={themeMode === 'system'}
-                onClick={() => onThemeModeChange('system')}
-              />
-            </Tooltip>
-          </div>
-          {onClose && (
-            <Button
-              type="text"
-              shape="circle"
-              className="icon-btn"
-              icon={<CloseOutlined aria-hidden="true" />}
-              aria-label="关闭会话列表"
-              onClick={onClose}
-            />
-          )}
-        </Flex>
+        {onClose && (
+          <Button
+            type="text"
+            shape="circle"
+            className="icon-btn"
+            icon={<CloseOutlined aria-hidden="true" />}
+            aria-label="关闭会话列表"
+            onClick={onClose}
+          />
+        )}
       </Flex>
 
-      <div style={{ padding: '6px 12px 8px' }}>
-        <Segmented
-          block
-          value={view === 'settings' ? undefined : view}
-          aria-label="会话空间"
-          options={[
-            {
-              value: 'chat',
-              label: (
-                <Space size={5}>
-                  <MessageOutlined aria-hidden="true" />
-                  <span>会话</span>
-                </Space>
-              ),
-            },
-            {
-              value: 'cron',
-              label: (
-                <Space size={5}>
-                  <ClockCircleOutlined aria-hidden="true" />
-                  <span>{TERMS.cron}</span>
-                </Space>
-              ),
-            },
-          ]}
-          onChange={(value) => {
-            onSelectView(value === 'cron' ? 'cron' : 'chat');
+      <div className="sidebar-nav" role="group" aria-label="空间切换">
+        <button
+          type="button"
+          className={`sidebar-nav-item${view === 'chat' ? ' is-active' : ''}`}
+          aria-current={view === 'chat' ? 'page' : undefined}
+          onClick={() => {
+            onSelectView('chat');
             onClose?.();
           }}
-        />
+        >
+          <MessageOutlined aria-hidden="true" />
+          <span>会话</span>
+        </button>
+        <button
+          type="button"
+          className={`sidebar-nav-item${view === 'cron' ? ' is-active' : ''}`}
+          aria-current={view === 'cron' ? 'page' : undefined}
+          onClick={() => {
+            onSelectView('cron');
+            onClose?.();
+          }}
+        >
+          <ClockCircleOutlined aria-hidden="true" />
+          <span>{TERMS.cron}</span>
+        </button>
+        <button
+          type="button"
+          className={`sidebar-nav-item${view === 'settings' ? ' is-active' : ''}`}
+          aria-current={view === 'settings' ? 'page' : undefined}
+          onClick={() => {
+            onSelectView('settings');
+            onClose?.();
+          }}
+        >
+          <SettingOutlined aria-hidden="true" />
+          <span>设置</span>
+        </button>
       </div>
 
       <div style={{ padding: '0 12px 8px' }}>
         <Input
           allowClear
           prefix={<SearchOutlined aria-hidden="true" />}
+          suffix={searching ? <Spin size="small" aria-label="搜索中" /> : undefined}
           placeholder="搜索会话与消息…"
           value={query}
           onChange={(event) => {
@@ -275,8 +267,22 @@ export function ConversationSidebar({
               setSearching(false);
             }
           }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && query) {
+              event.preventDefault();
+              event.stopPropagation();
+              clearSearch();
+            }
+          }}
           aria-label="搜索会话与消息"
         />
+      </div>
+
+      <div className="conv-create-wrap">
+        <button type="button" className="conv-create-btn" onClick={onNew}>
+          <PlusOutlined aria-hidden="true" />
+          <span>新建会话</span>
+        </button>
       </div>
 
       <Flex
@@ -286,8 +292,13 @@ export function ConversationSidebar({
         style={{ minHeight: 0, overflow: 'hidden' }}
       >
         {query.trim() ? (
-          <Flex vertical gap={6} className="search-results" style={{ padding: '0 10px 10px', overflowY: 'auto' }}>
-            {searching && (
+          <Flex
+            vertical
+            gap={6}
+            className={`search-results${searching && hits.length > 0 ? ' is-refreshing' : ''}`}
+            style={{ padding: '0 10px 10px', overflowY: 'auto' }}
+          >
+            {searching && hits.length === 0 && (
               <Flex align="center" gap={8} style={{ padding: '8px 4px' }}>
                 <Spin size="small" />
                 <Typography.Text type="secondary">搜索中…</Typography.Text>
@@ -320,18 +331,14 @@ export function ConversationSidebar({
                 actions={
                   <Button
                     size="small"
-                    onClick={() => {
-                      setQuery('');
-                      setHits([]);
-                      setSearchError(null);
-                    }}
+                    onClick={clearSearch}
                   >
                     清空搜索
                   </Button>
                 }
               />
             )}
-            {!searching && !searchError && hits.length > 0 && (
+            {!searchError && hits.length > 0 && (
               <ul className="search-results-list" aria-label="搜索结果">
                 {hits.map((hit) => (
                   <li key={`${hit.sessionId}-${hit.messageId}`}>
@@ -340,7 +347,6 @@ export function ConversationSidebar({
                       className="search-hit-btn"
                       onClick={() => {
                         onSelectSearchHit(hit);
-                        setQuery('');
                       }}
                     >
                       <span className="search-hit-head">
@@ -384,10 +390,6 @@ export function ConversationSidebar({
               </Flex>
             ) : (
             <div className="conv-list-wrap">
-              <button type="button" className="conv-create-btn" onClick={onNew}>
-                <PlusOutlined aria-hidden="true" />
-                <span>新建会话</span>
-              </button>
               {error && conversations.length > 0 && (
                 <Alert
                   type="error"
@@ -415,7 +417,7 @@ export function ConversationSidebar({
                 >
                   {conversations.map((conversation, index) => {
                     const hasDraft = draftConversationIds.has(conversation.id);
-                    const isActive = conversation.id === activeId;
+                    const isActive = view === 'chat' && conversation.id === activeId;
                     const isTabStop = activeFocusedId
                       ? activeFocusedId === conversation.id
                       : isActive || (!hasActiveInList && index === 0);
@@ -527,22 +529,11 @@ export function ConversationSidebar({
                 </ul>
               )}
               {conversations.length === 0 && (
-                <Flex
-                  align="center"
-                  gap={10}
-                  className="sidebar-empty-note"
-                  style={{
-                    margin: '8px 2px',
-                    padding: '10px 12px',
-                    border: `1px solid ${token.colorBorderSecondary}`,
-                    borderRadius: token.borderRadiusLG,
-                    background: token.colorFillQuaternary,
-                  }}
-                >
+                <Flex align="center" gap={10} className="sidebar-empty-note">
                   <Avatar
                     shape="square"
                     icon={<MessageOutlined aria-hidden="true" />}
-                    style={{ background: token.colorFillTertiary, color: token.colorTextSecondary, flex: 'none' }}
+                    className="sidebar-empty-avatar"
                   />
                   <Flex vertical gap={2}>
                     <Typography.Text strong style={{ fontSize: 13 }}>
@@ -560,27 +551,11 @@ export function ConversationSidebar({
         )}
       </Flex>
 
-      <Flex
-        vertical
-        gap={8}
-        className="sidebar-foot"
-        style={{ padding: '10px 12px 12px', borderTop: `1px solid ${token.colorBorderSecondary}` }}
-      >
+      <Flex align="center" justify="space-between" className="sidebar-foot">
         <Button
-          block
-          size="middle"
-          icon={<SettingOutlined aria-hidden="true" />}
-          type={view === 'settings' ? 'primary' : 'default'}
-          onClick={() => {
-            onSelectView('settings');
-            onClose?.();
-          }}
-        >
-          设置
-        </Button>
-        <Button
-          block
-          size="middle"
+          type="text"
+          size="small"
+          className="sidebar-logout-btn"
           icon={<LogoutOutlined aria-hidden="true" />}
           onClick={() => {
             onLogout();
@@ -589,6 +564,16 @@ export function ConversationSidebar({
         >
           退出登录
         </Button>
+        <Button
+          type="text"
+          size="small"
+          shape="circle"
+          className="theme-cycle-btn"
+          icon={currentTheme.icon}
+          aria-label={currentTheme.label}
+          title={currentTheme.label}
+          onClick={() => onThemeModeChange(currentTheme.next)}
+        />
       </Flex>
     </Flex>
   );

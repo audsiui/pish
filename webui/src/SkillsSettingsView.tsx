@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Alert, App as AntdApp, Button, Flex, Space, Typography } from 'antd';
 import {
   CloseCircleOutlined,
@@ -14,7 +14,9 @@ import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { SkillEditorPanel } from './SkillEditorPanel';
 import { SkillsCatalog } from './SkillsCatalog';
 import { useResource } from './hooks/useResource';
+import { useMediaQuery } from './hooks/useMediaQuery';
 import { useUnsavedChangesGuard } from './unsavedGuard';
+import { subscribeSettingsChanged } from './settingsEvents';
 import { describeError, prefixedError } from './utils/errors';
 import { focusWhenReady } from './utils/focus';
 import { validateSkillName } from './utils/validation';
@@ -24,6 +26,7 @@ import {
   SKILL_MD_CHAR_LIMIT,
   buildCategoryGroups,
   categoryLabel,
+  charCount,
   composeSkillMd,
   createFormDirty,
   orderCatalog,
@@ -46,9 +49,8 @@ export function SkillsSettingsView({
 }) {
   const { message, modal } = AntdApp.useApp();
   const reduceMotion = useReducedMotion();
-  const narrowRef = useRef(
-    typeof window !== 'undefined' && window.matchMedia('(max-width: 899px)').matches,
-  );
+  const isNarrow = useMediaQuery('(max-width: 899.98px)');
+  const skipNextSettingsEventRef = useRef(false);
   const {
     data: catalog,
     setData: setCatalog,
@@ -95,6 +97,7 @@ export function SkillsSettingsView({
   const [autoLoadSaving, setAutoLoadSaving] = useState(false);
   const [restartRequired, setRestartRequired] = useState(false);
   const fileSeqRef = useRef(0);
+  const fileScrollRestoreRef = useRef<{ main: HTMLElement; top: number } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const detailPanelRef = useRef<HTMLElement | null>(null);
   const creatingOpen = creating !== null;
@@ -111,39 +114,63 @@ export function SkillsSettingsView({
     );
     setSelectedKey((current) => {
       if (current && catalog.some((entry) => entry.key === current)) return current;
-      if (narrowRef.current) return null;
+      if (isNarrow || creatingOpen) return null;
       return catalog[0]?.key ?? null;
     });
-  }, [catalog]);
+  }, [catalog, isNarrow, creatingOpen]);
 
+  // Switching files must not jump the outer settings page back to the top;
+  // only switching skills or entering/leaving create mode resets scroll.
   useEffect(() => {
     if (detailPanelRef.current) detailPanelRef.current.scrollTop = 0;
-    if (narrowRef.current) {
+    if (isNarrow) {
       const main = rootRef.current?.closest('.settings-main');
       if (main) main.scrollTop = 0;
     }
-  }, [selectedKey, creatingOpen, fileSelection]);
+  }, [selectedKey, creatingOpen, isNarrow]);
 
-  useEffect(() => {
-    const media = window.matchMedia('(max-width: 899px)');
-    const update = () => {
-      narrowRef.current = media.matches;
-    };
-    media.addEventListener('change', update);
-    return () => media.removeEventListener('change', update);
-  }, []);
+  // Fallback anchor restore after a file switch finishes loading: browsers
+  // clamp scrollTop to 0 if the loading state momentarily shrinks the page.
+  useLayoutEffect(() => {
+    if (fileLoading) return;
+    const pending = fileScrollRestoreRef.current;
+    if (!pending) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (fileScrollRestoreRef.current === pending) {
+        fileScrollRestoreRef.current = null;
+      }
+      if (!pending.main.isConnected) return;
+      const maxScroll = Math.max(0, pending.main.scrollHeight - pending.main.clientHeight);
+      pending.main.scrollTop = Math.min(pending.top, maxScroll);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [fileLoading, fileSelection]);
+
+  useEffect(
+    () =>
+      subscribeSettingsChanged(() => {
+        if (skipNextSettingsEventRef.current) {
+          skipNextSettingsEventRef.current = false;
+          return;
+        }
+        // Silent refresh keeps local editing/file draft state intact.
+        void reloadCatalog({ quiet: true });
+        if (selectedKey !== null) void reloadDetail({ quiet: true });
+      }),
+    [reloadCatalog, reloadDetail, selectedKey],
+  );
 
   // The loading skeleton has its own back button; when the real detail view
   // replaces it, the focused button is removed. On narrow screens restore
   // focus to the back button if it fell back to <body>.
   useEffect(() => {
-    if (!narrowRef.current || detailLoading) return;
+    if (!isNarrow || detailLoading) return;
     if (selectedKey === null && creating === null) return;
     const active = document.activeElement;
     if (active === document.body || active === null) {
       focusWhenReady('.skills-detail-panel .skills-detail-back');
     }
-  }, [selectedKey, creating, detailLoading, detail]);
+  }, [selectedKey, creating, detailLoading, detail, isNarrow]);
 
   const loadFile = async (path: string, key: string) => {
     const seq = ++fileSeqRef.current;
@@ -241,7 +268,7 @@ export function SkillsSettingsView({
 
   const applySelectSkill = (key: string) => {
     if (key !== selectedKey) setSelectedKey(key);
-    if (narrowRef.current) {
+    if (isNarrow) {
       // The tapped list item is hidden after switching; land focus on the
       // detail panel's back button so keyboard users are not dropped to <body>.
       focusWhenReady('.skills-detail-panel .skills-detail-back');
@@ -249,7 +276,7 @@ export function SkillsSettingsView({
   };
 
   const focusSkillList = (key?: string | null) => {
-    if (!narrowRef.current) return;
+    if (!isNarrow) return;
     focusWhenReady(
       key
         ? `.skill-list-item[data-skill-key="${CSS.escape(key)}"]`
@@ -278,6 +305,10 @@ export function SkillsSettingsView({
   const selectFile = (path: string) => {
     if (path === fileSelection && !editing) return;
     const apply = () => {
+      const main = rootRef.current?.closest<HTMLElement>('.settings-main');
+      if (main) {
+        fileScrollRestoreRef.current = { main, top: main.scrollTop };
+      }
       setFileState((prev) => ({
         ...prev,
         editing: null,
@@ -328,6 +359,10 @@ export function SkillsSettingsView({
     if (!detail || !editing || savingEditState || !editDirty) return;
     const targetPath = editing.filePath;
     const draft = editing.draft;
+    if (charCount(draft) > SKILL_MD_CHAR_LIMIT) {
+      setEditError(`内容超过 ${SKILL_MD_CHAR_LIMIT.toLocaleString(LOCALE)} 字符上限`);
+      return;
+    }
     setSavingEdit(true);
     setEditError(null);
     try {
@@ -378,7 +413,7 @@ export function SkillsSettingsView({
     const startCreate = () => {
       setCreateError(null);
       setCreating(fresh);
-      if (narrowRef.current) {
+      if (isNarrow) {
         focusWhenReady('.skills-detail-panel .skills-detail-back');
       }
     };
@@ -401,7 +436,7 @@ export function SkillsSettingsView({
     discardCreate(() => {
       setCreating(null);
       setCreateError(null);
-      if (narrowRef.current) focusWhenReady('.skill-list-item');
+      if (isNarrow) focusWhenReady('.skill-list-item');
     });
   };
 
@@ -437,6 +472,12 @@ export function SkillsSettingsView({
       setCreateErrorKind('validation');
       setCreateError('请填写技能描述');
       focusCreateField('description');
+      return;
+    }
+    if (charCount(creating.body) > SKILL_MD_CHAR_LIMIT) {
+      setCreateErrorKind('validation');
+      setCreateError(`技能正文不能超过 ${SKILL_MD_CHAR_LIMIT.toLocaleString(LOCALE)} 字符`);
+      focusCreateField('body');
       return;
     }
     if (!creating.body.trim()) {
@@ -502,7 +543,9 @@ export function SkillsSettingsView({
       message.success(
         snapshot.restartRequired ? '已更新自动加载配置；重启 daemon 后生效' : '已更新自动加载配置',
       );
+      skipNextSettingsEventRef.current = true;
       onAutoLoadChanged?.();
+      skipNextSettingsEventRef.current = false;
     } catch (error) {
       message.error(prefixedError('更新自动加载失败', error));
     } finally {
@@ -547,12 +590,16 @@ export function SkillsSettingsView({
         const prefer =
           neighbor && remaining.some((entry) => entry.key === neighbor)
             ? neighbor
-            : narrowRef.current
+            : isNarrow
               ? null
               : (remaining[0]?.key ?? null);
         setSelectedKey(prefer);
         message.success(`已删除技能 ${target.name}`);
-        if (wasAutoLoad) onAutoLoadChanged?.();
+        if (wasAutoLoad) {
+          skipNextSettingsEventRef.current = true;
+          onAutoLoadChanged?.();
+          skipNextSettingsEventRef.current = false;
+        }
         onSkillsChanged?.();
         const result = await reloadCatalog();
         if (result.status === 'error' && !isDisposed()) {
@@ -590,14 +637,14 @@ export function SkillsSettingsView({
     }
     if (editing) {
       discardEditing(() => {
-        if (narrowRef.current) {
+        if (isNarrow) {
           setSelectedKey(null);
           focusSkillList(selectedKey);
         }
       });
       return;
     }
-    if (narrowRef.current) {
+    if (isNarrow) {
       setSelectedKey(null);
       focusSkillList(selectedKey);
     }
@@ -686,7 +733,7 @@ export function SkillsSettingsView({
           <Typography.Title level={2} className="settings-view-title">
             技能管理
           </Typography.Title>
-          <Typography.Text type="secondary">
+          <Typography.Text type="secondary" className="settings-view-desc">
             查看技能库、SKILL.md 与引用文件，管理自动加载；编辑仅在点「编辑」后进入。
           </Typography.Text>
         </div>

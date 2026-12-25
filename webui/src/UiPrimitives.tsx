@@ -62,7 +62,7 @@ export function UiEmptyState({
           gap={4}
           style={{ width: '100%', maxWidth: 420, margin: '0 auto' }}
         >
-          <Typography.Text strong style={{ fontSize: compact ? 13.5 : 15 }}>
+          <Typography.Text strong style={{ fontSize: compact ? 13 : 15 }}>
             {title}
           </Typography.Text>
           {description ? (

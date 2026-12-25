@@ -1,6 +1,6 @@
 import { forwardRef, memo, useEffect, useRef, useState, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
-import { Button, Input, Segmented } from 'antd';
+import { Button, Input } from 'antd';
 import { Sender } from '@ant-design/x';
 import { PaperClipOutlined, SendOutlined, StopOutlined } from '@ant-design/icons';
 import { getDraft, setDraft, subscribeDraft } from './draftStore';
@@ -14,7 +14,6 @@ interface ComposerInputProps {
   steerDefault: boolean;
   prefill: { text: string; seq: number } | null;
   onPrefillConsumed: () => void;
-  onSteerDefaultChange: (steer: boolean) => void;
   onSend: (
     raw: string,
     clearAfter?: boolean,
@@ -49,7 +48,6 @@ export const ComposerInput = memo(function ComposerInput({
   steerDefault,
   prefill,
   onPrefillConsumed,
-  onSteerDefaultChange,
   onSend,
   onStop,
   stopping = false,
@@ -233,18 +231,6 @@ export const ComposerInput = memo(function ComposerInput({
             const showStop = running && Boolean(onStop);
             return (
               <>
-                {running ? (
-                  <Segmented
-                    className="steer-mode-toggle"
-                    size="small"
-                    value={steerDefault ? 'steer' : 'queue'}
-                    options={[
-                      { label: '插话', value: 'steer' },
-                      { label: '排队', value: 'queue' },
-                    ]}
-                    onChange={(value) => onSteerDefaultChange(value === 'steer')}
-                  />
-                ) : null}
                 {showStop ? (
                   <Button
                     className="composer-stop-btn"

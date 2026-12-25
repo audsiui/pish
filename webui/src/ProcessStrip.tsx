@@ -8,6 +8,7 @@ import {
   UpOutlined,
 } from '@ant-design/icons';
 import { useDockStripState } from './hooks/useDockStripState';
+import { useNow } from './hooks/useNow';
 import {
   formatProcessRunningTime,
   isProcessRunning,
@@ -38,6 +39,7 @@ export function ProcessStrip({
   );
   const runningIds = useMemo(() => running.map((item) => item.id), [running]);
   const strip = useDockStripState('process', conversationId, runningIds);
+  const now = useNow(running.length > 0 && !strip.dismissed);
   if (running.length === 0 || strip.dismissed) return null;
   const expanded = !strip.collapsed;
   const shown = expanded ? running.slice(0, MAX_STRIP_ROWS) : [];
@@ -62,7 +64,7 @@ export function ProcessStrip({
             <Typography.Text
               strong
               ellipsis
-              style={{ flex: 1, fontSize: 12.5, minWidth: 0 }}
+              style={{ flex: 1, fontSize: 12, minWidth: 0 }}
             >
               后台终端运行中
             </Typography.Text>
@@ -118,7 +120,7 @@ export function ProcessStrip({
                     style={{
                       flex: 1,
                       minWidth: 0,
-                      fontSize: 12.5,
+                      fontSize: 12,
                       fontFamily: 'var(--font-mono)',
                     }}
                   >
@@ -131,8 +133,12 @@ export function ProcessStrip({
                   >
                     {processStatusLabel(item.status)}
                   </Tag>
-                  <Typography.Text type="secondary" className="ui-text-meta" style={{ flex: 'none' }}>
-                    {formatProcessRunningTime(item.startedAt)}
+                  <Typography.Text
+                    type="secondary"
+                    className="ui-text-meta"
+                    style={{ flex: 'none', fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    {formatProcessRunningTime(item.startedAt, now)}
                   </Typography.Text>
                 </Flex>
                 <Flex align="center" gap={6} style={{ minWidth: 0, paddingInlineStart: 22 }}>

@@ -20,23 +20,23 @@ interface PromptAction {
 
 const PROMPT_ACTIONS: PromptAction[] = [
   {
-    key: 'clarify',
-    label: '帮我选一个下一步方案',
-    description: '给出几个可选方案并说明推荐理由',
+    key: 'structure',
+    label: '梳理一下当前项目的结构',
+    description: '阅读目录与入口文件，说明各模块的职责',
     icon: <BulbOutlined />,
-    prompt: '帮我选一个下一步方案',
+    prompt: '梳理一下当前项目的结构',
   },
   {
-    key: 'queue',
-    label: '总结一下 daemon 的队列设计',
-    description: '阅读代码并梳理队列与调度逻辑',
+    key: 'review',
+    label: '审查最近的代码改动',
+    description: '检查未提交或近期的变更，找出潜在 bug 与风险',
     icon: <ThunderboltOutlined />,
-    prompt: '总结一下 daemon 的队列设计',
+    prompt: '审查最近的代码改动',
   },
   {
     key: 'weekly',
     label: '把最近的改动整理成周报',
-    description: '整理近期提交与变更，输出周报草稿',
+    description: '汇总近期提交与变更，输出结构清晰的中文周报',
     icon: <FileTextOutlined />,
     prompt: '把最近的改动整理成周报',
   },
@@ -59,7 +59,7 @@ export function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void })
       />
       <Prompts
         className="empty-prompts"
-        title="试试这些"
+        title="试试这些（点击填入输入框，可修改后发送）"
         items={items}
         onItemClick={({ data }) => {
           const action = PROMPT_ACTIONS.find((item) => item.key === data.key);

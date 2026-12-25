@@ -251,7 +251,7 @@ export function applyTheme(dark: boolean): void {
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', palette.appBg);
 }
 
-export function buildThemeConfig(dark: boolean): ThemeConfig {
+export function buildThemeConfig(dark: boolean, reduceMotion = false): ThemeConfig {
   const palette = paletteFor(dark);
   return {
     algorithm: dark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
@@ -276,10 +276,11 @@ export function buildThemeConfig(dark: boolean): ThemeConfig {
       colorBgElevated: palette.surface,
       colorBorder: palette.border,
       colorBorderSecondary: palette.border,
-      borderRadius: 14,
-      borderRadiusLG: 12,
-      borderRadiusSM: 8,
-      borderRadiusXS: 6,
+      motion: !reduceMotion,
+      borderRadius: 10,
+      borderRadiusLG: 14,
+      borderRadiusSM: 6,
+      borderRadiusXS: 4,
       fontFamily: FONT_FAMILY,
       fontSize: 15,
     },

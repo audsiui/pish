@@ -71,7 +71,6 @@ export function TodoPanel({
       className="todo-panel"
       styles={{ body: { padding: '8px 12px' } }}
       style={{
-        margin: '0 0 10px',
         border: `1px solid ${token.colorBorderSecondary}`,
         borderRadius: token.borderRadiusLG,
         background: token.colorFillQuaternary,
@@ -101,7 +100,7 @@ export function TodoPanel({
               执行中
             </Tag>
           )}
-          {inProgress && (
+          {!expanded && inProgress && (
             <Typography.Text
               type="secondary"
               ellipsis
@@ -151,15 +150,10 @@ export function TodoPanel({
                     strong={active}
                     type={completedItem ? 'secondary' : undefined}
                     delete={completedItem}
-                    style={{ fontSize: 12.5, flex: 1, minWidth: 0 }}
+                    style={{ fontSize: 13, flex: 1, minWidth: 0 }}
                   >
                     {todo.content}
                   </Typography.Text>
-                  {active && (
-                    <Tag color="processing" style={{ margin: 0, flex: 'none' }}>
-                      进行中
-                    </Tag>
-                  )}
                 </Flex>
               );
             })}
