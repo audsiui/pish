@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Button, Card, Flex, Progress, Tag, Tooltip, Typography, theme } from 'antd';
 import {
   CheckCircleFilled,
@@ -43,15 +43,24 @@ export function TodoPanel({
   running: boolean;
 }) {
   const { token } = theme.useToken();
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(running);
+  useEffect(() => {
+    // Running turns open the checklist; idle history starts collapsed so a
+    // leftover checklist from an older turn does not occupy the chat.
+    // eslint-disable-next-line react/set-state-in-effect
+    setExpanded(running);
+  }, [running]);
   const visible = useMemo(
     () => (todos ?? []).filter((todo) => todo.status !== 'cancelled'),
     [todos],
   );
   const depths = useMemo(() => depthsFor(visible), [visible]);
-  if (visible.length === 0) return null;
-
   const completed = visible.filter((todo) => todo.status === 'completed').length;
+  const allCompleted = visible.length > 0 && completed === visible.length;
+  if (visible.length === 0) return null;
+  // A finished checklist is history now; persisted todos stay hidden even if
+  // a new turn is running, so old completed items never reappear above chat.
+  if (allCompleted) return null;
   const inProgress = visible.find((todo) => todo.status === 'in_progress');
   const percent = Math.round((completed / visible.length) * 100);
 

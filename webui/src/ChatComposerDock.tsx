@@ -111,12 +111,32 @@ export function ChatComposerDock({
   onOpenSettings,
 }: ChatComposerDockProps) {
   const steers = detail.steers ?? [];
+  const hint = detail.pendingClarify
+    ? '请先在上方卡片中回答或跳过'
+    : activeUploading > 0
+      ? '附件上传中…'
+      : detail.paused
+        ? '上一回合被中断 · 请在横幅中重试上一轮或丢弃未知回合'
+        : detail.running
+          ? steerDefault
+            ? '回合运行中 · Enter 插话 · Ctrl/Cmd+Enter 排队'
+            : '回合运行中 · Enter 排队 · Ctrl/Cmd+Enter 插话'
+          : touchInput
+            ? '点回形针添加图片/文件，支持粘贴'
+            : 'Enter 发送 · Shift+Enter 换行 · Ctrl+/ 聚焦输入框 · 支持拖拽/粘贴图片和文件';
+  const hintCritical = Boolean(
+    detail.pendingClarify ||
+      activeUploading > 0 ||
+      detail.paused ||
+      (!detail.running && touchInput),
+  );
   return (
     <Layout.Footer className="composer-area">
       <div className="composer-dock">
         {runningSubagentCount > 0 && (
-          <DockItem key="subagent-strip">
+          <DockItem key={`subagent-strip:${activeId ?? 'none'}`}>
             <SubagentStrip
+              conversationId={activeId}
               subagents={subagents}
               onOpenAll={onOpenSubagents}
               onSelect={onSelectSubagent}
@@ -124,8 +144,9 @@ export function ChatComposerDock({
           </DockItem>
         )}
         {runningProcessCount > 0 && (
-          <DockItem key="process-strip">
+          <DockItem key={`process-strip:${activeId ?? 'none'}`}>
             <ProcessStrip
+              conversationId={activeId}
               processes={processes}
               onOpenAll={onOpenProcesses}
               onSelect={onSelectProcess}
@@ -407,20 +428,11 @@ export function ChatComposerDock({
           onFiles={onFiles}
         />
         <Flex align="center" gap={10} wrap className="composer-meta">
-          <Typography.Text type="secondary" className="composer-hint">
-            {detail.pendingClarify
-              ? '请先在上方卡片中回答或跳过'
-              : activeUploading > 0
-                ? '附件上传中…'
-                : detail.paused
-                  ? '上一回合被中断 · 请在横幅中重试上一轮或丢弃未知回合'
-                  : detail.running
-                    ? steerDefault
-                      ? '回合运行中 · Enter 插话 · Ctrl/Cmd+Enter 排队'
-                      : '回合运行中 · Enter 排队 · Ctrl/Cmd+Enter 插话'
-                    : touchInput
-                      ? '点回形针添加图片/文件，支持粘贴'
-                      : 'Enter 发送 · Shift+Enter 换行 · Ctrl+/ 聚焦输入框 · 支持拖拽/粘贴图片和文件'}
+          <Typography.Text
+            type="secondary"
+            className={`composer-hint${hintCritical ? ' is-critical' : ''}`}
+          >
+            {hint}
           </Typography.Text>
           <ContextUsageMeter usage={detail.contextUsage} onClick={onOpenSettings} />
         </Flex>

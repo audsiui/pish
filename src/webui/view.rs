@@ -267,6 +267,14 @@ pub fn subagent_info(
     } else {
         row.status.clone()
     };
+    // Active rows (running or stopping) may expose live progress; stale
+    // registry snapshots must never make a terminal subagent look active or
+    // leak their model into a finished row.
+    let live_info = if status == "running" || status == "stopping" {
+        live_info
+    } else {
+        None
+    };
     let model = live_info
         .as_ref()
         .map(|live| live.model.clone())
@@ -1410,5 +1418,97 @@ pub fn system_message(
         text: text.into(),
         tone: Some(tone),
         at: chrono::Local::now().to_rfc3339(),
+    }
+}
+#[cfg(test)]
+mod subagent_info_tests {
+    use super::*;
+
+    fn delegation_row() -> SubagentDelegationRow {
+        SubagentDelegationRow {
+            delegation_id: "delegation-1".to_string(),
+            parent_session_id: "parent-1".to_string(),
+            origin: Some("webui".to_string()),
+            status: "running".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            delivered_at: None,
+        }
+    }
+
+    fn run_row(status: &str) -> SubagentRunRow {
+        SubagentRunRow {
+            subagent_id: "subagent-1".to_string(),
+            delegation_id: "delegation-1".to_string(),
+            child_session_id: "child-1".to_string(),
+            task_index: 0,
+            goal: "goal".to_string(),
+            status: status.to_string(),
+            result_json: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            delivered_at: None,
+        }
+    }
+
+    fn snapshot(status: &str) -> SubagentSnapshot {
+        SubagentSnapshot {
+            subagent_id: "subagent-1".to_string(),
+            delegation_id: "delegation-1".to_string(),
+            parent_session_id: "parent-1".to_string(),
+            child_session_id: "child-1".to_string(),
+            goal: "goal".to_string(),
+            status: status.to_string(),
+            running_seconds: 3,
+            tool_count: 0,
+            last_tool: String::new(),
+            requests: 0,
+            iteration: 0,
+            max_iterations: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            estimated_cost_usd: 0.0,
+            context_tokens: 0,
+            last_tool_preview: String::new(),
+            last_text: String::new(),
+            model: "stale-snapshot-model".to_string(),
+            retry: None,
+        }
+    }
+
+    #[test]
+    fn active_subagents_expose_live_info_and_terminal_rows_drop_stale_snapshot() {
+        let delegation = delegation_row();
+
+        let done = subagent_info(
+            &run_row("completed"),
+            &delegation,
+            Some(&snapshot("running")),
+            0,
+        );
+        assert_eq!(done.status, "completed");
+        assert!(done.live.is_none());
+        assert_eq!(done.model, "");
+
+        let running = subagent_info(
+            &run_row("running"),
+            &delegation,
+            Some(&snapshot("running")),
+            0,
+        );
+        assert_eq!(running.status, "running");
+        assert!(running.live.is_some());
+        assert_eq!(running.model, "stale-snapshot-model");
+
+        let stopping = subagent_info(
+            &run_row("running"),
+            &delegation,
+            Some(&snapshot("stopping")),
+            0,
+        );
+        assert_eq!(stopping.status, "stopping");
+        assert!(stopping.live.is_some());
+        assert_eq!(stopping.model, "stale-snapshot-model");
     }
 }

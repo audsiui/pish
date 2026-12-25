@@ -159,9 +159,10 @@ export function ChatHeader({
             danger
             size="small"
             icon={<StopOutlined />}
+            aria-label="停止"
             onClick={onStop}
           >
-            停止
+            <span className="header-entry-label">停止</span>
           </Button>
         )}
         {view === 'chat' && activeId && (

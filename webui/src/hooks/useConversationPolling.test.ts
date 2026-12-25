@@ -160,7 +160,7 @@ describe('useConversationPolling', () => {
     await flush();
     expect(listSubagents).toHaveBeenCalledTimes(4);
 
-    // Stopping polling when detail is idle and no work is active.
+    // Idle conversations fall back to the slow cadence instead of stopping.
     listSubagents.mockResolvedValue({ subagents: [sub], runningCount: 0 });
     listProcesses.mockResolvedValue({ processes: [proc], runningCount: 0 });
     rerender({ ...props, detailRunning: false });
@@ -262,6 +262,41 @@ describe('useConversationPolling', () => {
     const other = detailUpdater(subagentDetail('s2', []));
     expect(other?.subagent.subagentId).toBe('s1');
     expect(other?.messages.map((message) => message.id)).toEqual(['m2']);
+  });
+
+  it('ignores stale live on terminal rows and falls back to slow idle polling', async () => {
+    const listSubagents = vi.fn();
+    const listProcesses = vi.fn();
+    const backend = { listSubagents, listProcesses, getSubagent: vi.fn() };
+    const staleDone = subagent('s1', {
+      status: 'completed',
+      live: { runningSeconds: 5 } as never,
+    });
+    const exited = processInfo('p1', 'exited');
+    listSubagents.mockResolvedValue({ subagents: [staleDone], runningCount: 0 });
+    listProcesses.mockResolvedValue({ processes: [exited], runningCount: 0 });
+
+    const { props } = makeHookProps(backend, { detailRunning: false });
+    renderHook((p) => useConversationPolling(p), { initialProps: props });
+    await flush();
+    expect(listSubagents).toHaveBeenCalledTimes(1);
+    expect(listProcesses).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await flush();
+    // Terminal rows with leftover live data do not trigger the 1s active cadence.
+    expect(listSubagents).toHaveBeenCalledTimes(1);
+    expect(listProcesses).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29_000);
+    });
+    await flush();
+    // A slow fallback still refreshes intentionally idle conversations.
+    expect(listSubagents).toHaveBeenCalledTimes(2);
+    expect(listProcesses).toHaveBeenCalledTimes(2);
   });
 
   it('does nothing when auth is not ready or there is no active conversation', async () => {

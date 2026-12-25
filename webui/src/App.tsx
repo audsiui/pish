@@ -47,6 +47,8 @@ import { useProcesses } from './hooks/useProcesses';
 import { useSessionReset } from './hooks/useSessionReset';
 import { useSubagents } from './hooks/useSubagents';
 import { GatewayBackend } from './gatewayBackend';
+import { isProcessRunning } from './processFormat';
+import { isSubagentActive } from './subagentFormat';
 import { hasUnsavedChanges } from './unsavedGuard';
 import {
   applyTheme,
@@ -58,8 +60,41 @@ import {
   type ThemeMode,
 } from './theme';
 import type { AttachmentInfo } from './types';
+import { computeClarifyScrollTarget } from './utils/clarifyScroll';
 
 const backend = new GatewayBackend();
+const MAX_NOTIFICATION_TOASTS = 2;
+
+/**
+ * Keep the bubble scroll box aware of the floating composer dock: reserve
+ * bottom padding so the last message/card can sit above the dock, and publish
+ * the usable clarify card height for the pending clarify layout.
+ */
+function syncBubbleDockLayout(
+  container: HTMLElement,
+  dock: HTMLElement | null,
+): { visibleHeight: number; dockHeight: number } {
+  const containerRect = container.getBoundingClientRect();
+  const dockRect = dock?.getBoundingClientRect();
+  const dockHeight = dockRect && dockRect.height > 0 ? dockRect.height : 0;
+  const inset = `${Math.max(0, Math.round(dockHeight))}px`;
+  if (container.style.getPropertyValue('--pish-bubble-dock-inset') !== inset) {
+    container.style.setProperty('--pish-bubble-dock-inset', inset);
+  }
+  const visibleBottom =
+    dockHeight > 0 && dockRect ? Math.min(containerRect.bottom, dockRect.top) : containerRect.bottom;
+  const visibleHeight = Math.max(0, visibleBottom - containerRect.top);
+  if (visibleHeight > 160) {
+    const value = `${Math.floor(visibleHeight)}px`;
+    if (container.style.getPropertyValue('--clarify-available-height') !== value) {
+      container.style.setProperty('--clarify-available-height', value);
+    }
+  } else if (container.style.getPropertyValue('--clarify-available-height')) {
+    container.style.removeProperty('--clarify-available-height');
+  }
+  return { visibleHeight, dockHeight };
+}
+
 const AttachmentPreviewModal = lazy(() =>
   import('./AttachmentPreviewModal').then((module) => ({
     default: module.AttachmentPreviewModal,
@@ -96,7 +131,7 @@ export default function App() {
 
   return (
     <XProvider locale={{ ...zhCN, ...zhCNX }} theme={themeConfig}>
-      <AntdApp>
+      <AntdApp notification={{ maxCount: MAX_NOTIFICATION_TOASTS }}>
         <ErrorBoundary scope="app" title="页面遇到异常">
           <PishApp
             dark={dark}
@@ -292,16 +327,129 @@ function PishApp({
     const element = document.querySelector<HTMLElement>(
       `[data-clarify-id="${CSS.escape(clarifyId)}"]`,
     );
-    element?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (!element) return;
+    const container = element.closest<HTMLElement>('.ant-bubble-list-scroll-box');
+    const dock = document.querySelector<HTMLElement>('.composer-dock');
+    const margin = 8;
+    let viewport: DOMRect;
+    let visibleHeight: number;
+    if (container) {
+      // The absolutely positioned composer dock overlaps the bottom of the
+      // chat scroll box; reserve padding and use only the visible height.
+      visibleHeight = syncBubbleDockLayout(container, dock).visibleHeight;
+      viewport = container.getBoundingClientRect();
+    } else {
+      viewport = document.documentElement.getBoundingClientRect();
+      visibleHeight = viewport.height;
+    }
+    const visibleBottom = viewport.top + visibleHeight;
+    const rect = element.getBoundingClientRect();
+    const fullyVisible =
+      rect.top >= viewport.top &&
+      rect.bottom <= visibleBottom &&
+      rect.left >= viewport.left &&
+      rect.right <= viewport.right;
+    if (fullyVisible) return;
+    const containerHeight = container ? container.clientHeight : 0;
+    if (container && containerHeight > 0 && visibleHeight > 0) {
+      const fits = rect.height <= visibleHeight - margin * 2;
+      let delta: number;
+      if (fits) {
+        const desiredTop = viewport.top + (visibleHeight - rect.height) / 2;
+        delta = desiredTop - rect.top;
+      } else {
+        // Taller than the effective viewport: keep the bottom actions clear of
+        // the dock; the card's own scroll area holds the rest of the content.
+        const desiredBottom = visibleBottom - margin;
+        delta = desiredBottom - rect.bottom;
+      }
+      const reverse = getComputedStyle(container).flexDirection === 'column-reverse';
+      const target = computeClarifyScrollTarget({
+        scrollTop: container.scrollTop,
+        delta,
+        reverse,
+        scrollHeight: container.scrollHeight,
+        clientHeight: container.clientHeight,
+      });
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({ top: target, behavior: 'smooth' });
+      } else {
+        container.scrollTop = target;
+      }
+      return;
+    }
+    const block: ScrollLogicalPosition =
+      rect.height > window.innerHeight * 0.9 ? 'start' : 'nearest';
+    element.scrollIntoView({ block, behavior: 'smooth' });
   }, []);
 
   useEffect(() => {
     if (!pendingClarifyId || connection.authState !== 'ready' || view !== 'chat') return;
-    const frame = window.requestAnimationFrame(() => {
-      scrollToClarify(pendingClarifyId);
+    let second = 0;
+    const first = window.requestAnimationFrame(() => {
+      second = window.requestAnimationFrame(() => {
+        scrollToClarify(pendingClarifyId);
+      });
     });
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      window.cancelAnimationFrame(first);
+      window.cancelAnimationFrame(second);
+    };
   }, [pendingClarifyId, connection.authState, view, scrollToClarify]);
+
+  const detailConversationId = detail?.meta.id ?? null;
+  const hasBubbleMessages = detail !== null && detail.messages.length > 0;
+
+  // Keep the dock inset and clarify available height current as the bubble
+  // container, dock, or viewport changes (for example when a strip appears or
+  // the mobile keyboard resizes the viewport).
+  useEffect(() => {
+    if (
+      connection.authState !== 'ready' ||
+      view !== 'chat' ||
+      detailConversationId === null ||
+      !hasBubbleMessages ||
+      selectedSubagentId !== null
+    ) {
+      return;
+    }
+    const container = document.querySelector<HTMLElement>(
+      '.pish-bubble-list .ant-bubble-list-scroll-box',
+    );
+    if (!container) return;
+    let disposed = false;
+    let frame = 0;
+    const apply = () => {
+      frame = 0;
+      if (disposed || !container.isConnected) return;
+      syncBubbleDockLayout(container, document.querySelector<HTMLElement>('.composer-dock'));
+    };
+    const schedule = () => {
+      if (disposed || frame) return;
+      frame = window.requestAnimationFrame(apply);
+    };
+    apply();
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    observer?.observe(container);
+    const dock = document.querySelector<HTMLElement>('.composer-dock');
+    if (dock) observer?.observe(dock);
+    window.addEventListener('resize', schedule);
+    window.visualViewport?.addEventListener('resize', schedule);
+    return () => {
+      disposed = true;
+      if (frame) window.cancelAnimationFrame(frame);
+      observer?.disconnect();
+      window.removeEventListener('resize', schedule);
+      window.visualViewport?.removeEventListener('resize', schedule);
+    };
+  }, [
+    connection.authState,
+    view,
+    detailConversationId,
+    hasBubbleMessages,
+    selectedSubagentId,
+  ]);
 
   const bubbleRole = useMemo<NonNullable<BubbleListProps['role']>>(
     () => ({
@@ -375,13 +523,13 @@ function PishApp({
     activeId && detailError?.conversationId === activeId ? detailError.message : null;
   const headerBackLabel =
     view === 'settings' ? '返回会话' : viewingSubagent ? '返回父会话' : null;
-  const runningSubagentCount = subagents.subagents.filter(
-    (item) => item.status === 'running' || item.status === 'stopping' || Boolean(item.live),
+  const runningSubagentCount = subagents.subagents.filter((item) =>
+    isSubagentActive(item.status),
   ).length;
   const subagentBadgeCount =
     runningSubagentCount > 0 ? runningSubagentCount : subagents.subagents.length;
-  const runningProcessCount = processes.processes.filter(
-    (item) => item.status === 'running',
+  const runningProcessCount = processes.processes.filter((item) =>
+    isProcessRunning(item.status),
   ).length;
 
   const sidebarProps = {

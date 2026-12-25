@@ -181,7 +181,7 @@ export function ProcessesDrawer({
         setLog((prev) => (sameProcessLog(prev, result) ? prev : result));
         setLogError(null);
         setLogLoading(false);
-        return result.process.status === 'running' ? 900 : null;
+        return isProcessRunning(result.process.status) ? 900 : null;
       } catch (err) {
         if (signal.aborted) return null;
         setLogLoading(false);

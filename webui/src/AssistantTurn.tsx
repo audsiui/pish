@@ -458,6 +458,17 @@ function ClarifyChoiceBody({
   );
 }
 
+function clarifyInteractiveTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    Boolean(
+      target.closest(
+        'a, button, input, textarea, select, summary, .md-table-wrap, [role="button"], [contenteditable="true"]',
+      ),
+    )
+  );
+}
+
 const ClarifyCard = memo(function ClarifyCard({
   part,
   onAnswer,
@@ -474,7 +485,16 @@ const ClarifyCard = memo(function ClarifyCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastValues, setLastValues] = useState<string[] | null>(null);
+  const cardScrollRef = useRef<HTMLDivElement | null>(null);
   const choices = part.choices ?? [];
+
+  useEffect(() => {
+    // A failed submit puts the error Alert at the top of the scroll area; bring
+    // it into view even if the user had scrolled down through long choices.
+    if (!error) return;
+    const scrollArea = cardScrollRef.current;
+    if (scrollArea) scrollArea.scrollTop = 0;
+  }, [error]);
 
   if (part.state === 'settled') {
     const answered = part.reason === 'answered';
@@ -532,12 +552,14 @@ const ClarifyCard = memo(function ClarifyCard({
               {choices.map((choice, index) => (
                 <div
                   key={`${index}-${choice.label}`}
-                  className={`clarify-choice${index === 0 && recommendedFirst ? ' is-recommended' : ''}`}
+                  className={`clarify-choice is-readonly${index === 0 && recommendedFirst ? ' is-recommended' : ''}`}
                 >
-                  <ClarifyChoiceBody
-                    choice={choice}
-                    recommended={index === 0 && recommendedFirst}
-                  />
+                  <div className="clarify-choice-body">
+                    <ClarifyChoiceBody
+                      choice={choice}
+                      recommended={index === 0 && recommendedFirst}
+                    />
+                  </div>
                 </div>
               ))}
             </Flex>
@@ -592,139 +614,179 @@ const ClarifyCard = memo(function ClarifyCard({
     }
   };
 
+  /* eslint-disable jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions */
   const choiceNodes = choices.map((choice, index) => {
     const recommended = index === 0 && choices.length > 1;
+    const isSelected = selected.includes(index);
+    const selectChoice = () => {
+      if (busy) return;
+      if (part.multiSelect) toggle(index);
+      else selectSingle(index);
+    };
+    const className = `clarify-choice${recommended ? ' is-recommended' : ''}${
+      isSelected ? ' is-selected' : ''
+    }${busy ? ' is-disabled' : ''}`;
+    const choiceText = choice.label
+      .replace(/[#*`>_~[\]]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const choiceAriaLabel = choiceText
+      ? `选择选项 ${index + 1}：${choiceText}`
+      : `选择选项 ${index + 1}`;
     return (
       <div
         key={`${index}-${choice.label}`}
-        className={`clarify-choice${recommended ? ' is-recommended' : ''}`}
+        className={className}
+        onClick={(event) => {
+          if (
+            clarifyInteractiveTarget(event.target) ||
+            (event.target instanceof Element &&
+              Boolean(event.target.closest('.clarify-choice-control')))
+          ) {
+            return;
+          }
+          selectChoice();
+        }}
       >
-        {part.multiSelect ? (
-          <Checkbox
-            checked={selected.includes(index)}
-            disabled={busy}
-            onChange={() => toggle(index)}
-          >
-            <ClarifyChoiceBody choice={choice} recommended={recommended} />
-          </Checkbox>
-        ) : (
-          <Radio value={index} disabled={busy}>
-            <ClarifyChoiceBody choice={choice} recommended={recommended} />
-          </Radio>
-        )}
+        <div className="clarify-choice-control">
+          {part.multiSelect ? (
+            <Checkbox
+              checked={isSelected}
+              disabled={busy}
+              aria-label={choiceAriaLabel}
+              onChange={() => toggle(index)}
+            />
+          ) : (
+            <Radio value={index} disabled={busy} aria-label={choiceAriaLabel} />
+          )}
+        </div>
+        <div className="clarify-choice-body">
+          <ClarifyChoiceBody choice={choice} recommended={recommended} />
+        </div>
       </div>
     );
   });
+  /* eslint-enable jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions */
 
   return (
-    <Card size="small" className="clarify-card" data-clarify-id={part.clarifyId}>
-      <Flex vertical gap={10}>
-        <Flex align="center" gap={6}>
-          <Avatar
-            shape="square"
-            size={24}
-            icon={<QuestionCircleOutlined />}
-            style={{ background: token.colorPrimaryBg, color: token.colorPrimary }}
-          />
-          <Typography.Text strong>需要你的确认</Typography.Text>
-          {part.total > 1 && (
-            <Tag style={{ margin: 0 }}>
-              {part.index}/{part.total}
-            </Tag>
-          )}
-        </Flex>
-        <div className="clarify-question">
-          <Markdown text={part.question} />
-        </div>
-        {error && (
-          <Alert
-            type="error"
-            showIcon
-            title="提交回答失败"
-            description={error}
-            action={
-              <Button
-                size="small"
-                disabled={busy || lastValues === null}
-                onClick={() => {
-                  if (lastValues) void submit(lastValues);
+    <Card size="small" className="clarify-card clarify-pending" data-clarify-id={part.clarifyId}>
+      <div className="clarify-card-inner">
+        <div className="clarify-card-scroll" ref={cardScrollRef}>
+          <div className="clarify-card-head">
+            <Flex vertical gap={8}>
+              <Flex align="center" gap={6}>
+                <Avatar
+                  shape="square"
+                  size={24}
+                  icon={<QuestionCircleOutlined />}
+                  style={{ background: token.colorPrimaryBg, color: token.colorPrimary }}
+                />
+                <Typography.Text strong>需要你的确认</Typography.Text>
+                {part.total > 1 && (
+                  <Tag style={{ margin: 0 }}>
+                    {part.index}/{part.total}
+                  </Tag>
+                )}
+              </Flex>
+              <div className="clarify-question">
+                <Markdown text={part.question} />
+              </div>
+            </Flex>
+            {error && (
+              <Alert
+                type="error"
+                showIcon
+                title="提交回答失败"
+                description={error}
+                action={
+                  <Button
+                    size="small"
+                    disabled={busy || lastValues === null}
+                    onClick={() => {
+                      if (lastValues) void submit(lastValues);
+                    }}
+                  >
+                    重试
+                  </Button>
+                }
+              />
+            )}
+          </div>
+          {choices.length > 0 &&
+            (part.multiSelect ? (
+              <div className="clarify-card-choices" role="group" aria-label="选项">
+                <Flex vertical gap={8}>{choiceNodes}</Flex>
+              </div>
+            ) : (
+              <Radio.Group
+                className="clarify-card-choices"
+                disabled={busy}
+                value={selected.length > 0 ? selected[0] : undefined}
+                style={{ width: '100%' }}
+                onChange={(event) => {
+                  const index = Number(event.target.value);
+                  if (Number.isInteger(index)) selectSingle(index);
                 }}
               >
-                重试
-              </Button>
-            }
-          />
-        )}
-        {choices.length > 0 &&
-          (part.multiSelect ? (
-            <Flex vertical gap={8} role="group" aria-label="选项">
-              {choiceNodes}
-            </Flex>
-          ) : (
-            <Radio.Group
-              disabled={busy}
-              value={selected.length > 0 ? selected[0] : undefined}
-              style={{ width: '100%' }}
-              onChange={(event) => {
-                const index = Number(event.target.value);
-                if (Number.isInteger(index)) selectSingle(index);
-              }}
-            >
-              <Flex vertical gap={8} role="group" aria-label="选项">
-                {choiceNodes}
-              </Flex>
-            </Radio.Group>
-          ))}
-        {choices.length > 0 && (
-          <Button
-            block
-            type="primary"
-            size="large"
-            loading={busy}
-            disabled={selected.length === 0}
-            onClick={submitSelected}
-          >
-            {part.multiSelect
-              ? `提交所选${selected.length > 0 ? `（${selected.length}）` : ''}`
-              : '提交所选'}
-          </Button>
-        )}
-        {otherOpen && (
-          <Flex gap={8}>
-            <Input
-              value={otherText}
-              onChange={(event) => setOtherText(event.target.value)}
-              placeholder="输入你的回答…"
-              size="large"
-              autoFocus
-              onPressEnter={submitOther}
-              disabled={busy}
-            />
+                <Flex vertical gap={8} role="group" aria-label="选项">
+                  {choiceNodes}
+                </Flex>
+              </Radio.Group>
+            ))}
+        </div>
+        <div className="clarify-card-actions">
+          {choices.length > 0 && (
             <Button
+              block
               type="primary"
               size="large"
               loading={busy}
-              disabled={!otherText.trim()}
-              onClick={submitOther}
+              disabled={selected.length === 0}
+              onClick={submitSelected}
             >
-              发送
+              {part.multiSelect
+                ? `提交所选${selected.length > 0 ? `（${selected.length}）` : ''}`
+                : '提交所选'}
+            </Button>
+          )}
+          {otherOpen && (
+            <Flex gap={8}>
+              <Input
+                value={otherText}
+                onChange={(event) => setOtherText(event.target.value)}
+                placeholder="输入你的回答…"
+                size="large"
+                autoFocus
+                onPressEnter={submitOther}
+                disabled={busy}
+              />
+              <Button
+                type="primary"
+                size="large"
+                loading={busy}
+                disabled={!otherText.trim()}
+                onClick={submitOther}
+              >
+                发送
+              </Button>
+            </Flex>
+          )}
+          <Flex gap={8}>
+            <Button
+              type="text"
+              icon={<EditOutlined />}
+              onClick={() => setOtherOpen((value) => !value)}
+              disabled={busy}
+            >
+              {otherOpen ? '收起' : '其他…'}
+            </Button>
+            <Button type="text" onClick={() => void submit([])} disabled={busy}>
+              跳过
             </Button>
           </Flex>
-        )}
-        <Flex gap={4}>
-          <Button
-            type="text"
-            icon={<EditOutlined />}
-            onClick={() => setOtherOpen((value) => !value)}
-            disabled={busy}
-          >
-            {otherOpen ? '收起' : '其他…'}
-          </Button>
-          <Button type="text" onClick={() => void submit([])} disabled={busy}>
-            跳过
-          </Button>
-        </Flex>
-      </Flex>
+        </div>
+      </div>
     </Card>
   );
 });

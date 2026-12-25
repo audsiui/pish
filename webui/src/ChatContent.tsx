@@ -1,6 +1,6 @@
-import { Suspense, lazy } from 'react';
-import { Alert, Button, Flex } from 'antd';
-import { CloseCircleOutlined, ReloadOutlined } from '@ant-design/icons';
+import { Suspense, lazy, useState } from 'react';
+import { Alert, Button, Flex, Space } from 'antd';
+import { CloseCircleOutlined, CloseOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { BubbleListProps } from '@ant-design/x';
 import { ChatBubbles } from './ChatBubbles';
 import { EmptyState, NoConversation } from './EmptyState';
@@ -105,6 +105,20 @@ export function ChatContent({
   pendingClarify,
   onScrollToClarify,
 }: ChatContentProps) {
+  const [dismissedClarify, setDismissedClarify] = useState<{
+    conversationId: string | null;
+    clarifyId: string;
+  } | null>(null);
+  const showClarifyBanner =
+    pendingClarify !== null &&
+    !(
+      dismissedClarify &&
+      dismissedClarify.conversationId === activeId &&
+      dismissedClarify.clarifyId === pendingClarify.clarifyId
+    );
+  const clarifySummary = pendingClarify
+    ? pendingClarify.question.replace(/\s+/g, ' ').trim()
+    : '';
   return (
     <div
       key={viewPaneKey}
@@ -193,21 +207,42 @@ export function ChatContent({
             </Flex>
           ) : (
             <Flex vertical flex={1} className="chat-inner">
-              {pendingClarify && (
+              {pendingClarify && showClarifyBanner && (
                 <Alert
+                  key={pendingClarify.clarifyId}
                   className="clarify-jump-banner"
                   type="info"
                   showIcon
-                  title="有待回答的问题"
-                  description={pendingClarify.question}
+                  title={
+                    <div className="clarify-jump-content">
+                      <span className="clarify-jump-label">有待回答的问题</span>
+                      <span className="clarify-jump-summary" title={clarifySummary}>
+                        {clarifySummary}
+                      </span>
+                    </div>
+                  }
                   action={
-                    <Button
-                      size="small"
-                      type="primary"
-                      onClick={() => onScrollToClarify(pendingClarify.clarifyId)}
-                    >
-                      前往回答
-                    </Button>
+                    <Space size={8}>
+                      <Button
+                        size="small"
+                        type="primary"
+                        onClick={() => onScrollToClarify(pendingClarify.clarifyId)}
+                      >
+                        前往回答
+                      </Button>
+                      <Button
+                        size="small"
+                        type="text"
+                        icon={<CloseOutlined />}
+                        aria-label="关闭待回答问题提示"
+                        onClick={() =>
+                          setDismissedClarify({
+                            conversationId: activeId,
+                            clarifyId: pendingClarify.clarifyId,
+                          })
+                        }
+                      />
+                    </Space>
                   }
                 />
               )}

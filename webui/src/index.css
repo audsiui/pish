@@ -732,9 +732,56 @@ textarea::placeholder {
   width: 100%;
 }
 
-.clarify-jump-banner {
+.clarify-jump-banner.ant-alert {
   flex: none;
+  align-items: center;
+  max-height: 48px;
   margin: 8px 12px 0;
+  padding-block: 6px;
+  overflow: hidden;
+}
+
+.clarify-jump-banner .ant-alert-section {
+  flex: 1;
+  min-width: 0;
+}
+
+.clarify-jump-banner .ant-alert-title {
+  min-width: 0;
+}
+
+.clarify-jump-banner .ant-alert-icon {
+  align-self: center;
+}
+
+.clarify-jump-banner .ant-alert-actions {
+  flex: none;
+}
+
+.clarify-jump-content {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.clarify-jump-label {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.clarify-jump-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .chat-bubbles-shell > .pish-bubble-list.ant-bubble-list {
@@ -825,7 +872,7 @@ textarea::placeholder {
 .pish-bubble-list .ant-bubble-list-scroll-box {
   height: 100%;
   max-height: none !important;
-  padding: 12px 12px 4px;
+  padding: 12px 12px calc(4px + var(--pish-bubble-dock-inset, 0px));
   scrollbar-gutter: stable;
 }
 
@@ -1267,6 +1314,47 @@ textarea::placeholder {
   overflow: hidden;
 }
 
+.dock-strip-summary {
+  min-height: 28px;
+}
+
+.dock-strip-title {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: visible;
+}
+
+.dock-strip-title .ant-badge {
+  flex: none;
+  margin-right: 8px;
+}
+
+.dock-strip-title .ant-badge .anticon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  font-size: 14px;
+}
+
+.dock-strip-summary .ant-btn {
+  flex: none;
+}
+
+.dock-strip-summary .ant-btn.ant-btn-sm {
+  height: 26px;
+  min-width: 26px;
+}
+
+.dock-strip-rows {
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
 .subagent-strip-row,
 .process-strip-row {
   cursor: pointer;
@@ -1433,7 +1521,7 @@ textarea::placeholder {
   z-index: 25;
   flex: none;
   width: 100%;
-  padding: 6px 10px 8px;
+  padding: 6px 10px calc(8px + var(--safe-bottom));
   background: var(--chat-bg);
 }
 
@@ -1447,7 +1535,8 @@ textarea::placeholder {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  max-height: min(54vh, 480px);
+  max-height: min(36vh, 320px);
+  max-height: min(36dvh, 320px);
   padding: 18px 12px 8px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -1457,6 +1546,14 @@ textarea::placeholder {
 }
 
 .composer-dock:empty {
+  display: none;
+}
+
+.composer-dock:not(:has(.composer-dock-item:not(:empty))) {
+  display: none;
+}
+
+.composer-dock-item:empty {
   display: none;
 }
 
@@ -1761,10 +1858,22 @@ button.context-meter:focus-visible {
 @media (max-width: 640px) {
   .composer-meta {
     justify-content: center;
+    gap: 2px 8px;
+    margin-top: 4px;
   }
 
-  .composer-meta .composer-hint {
+  .composer-meta .composer-hint:not(.is-critical) {
+    display: none;
+  }
+
+  .composer-meta .composer-hint.is-critical {
+    display: -webkit-box;
     flex-basis: 100%;
+    overflow: hidden;
+    white-space: normal;
+    text-align: center;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
   }
 
   .context-meter {
@@ -2751,7 +2860,7 @@ button.context-meter:focus-visible {
   }
 
   .pish-bubble-list .ant-bubble-list-scroll-box {
-    padding: 20px 24px 8px;
+    padding: 20px 24px calc(8px + var(--pish-bubble-dock-inset, 0px));
   }
 
   .empty-wrap {
@@ -2759,7 +2868,7 @@ button.context-meter:focus-visible {
   }
 
   .composer-area.ant-layout-footer {
-    padding: 8px 24px 18px;
+    padding: 8px 24px calc(18px + var(--safe-bottom));
   }
 
   .composer-dock {
@@ -2793,6 +2902,13 @@ button.context-meter:focus-visible {
     padding: 8px 10px;
   }
 
+  .composer-dock {
+    max-height: min(32vh, 260px);
+    max-height: min(32dvh, 260px);
+    gap: 6px;
+    padding: 8px 8px 6px;
+  }
+
   .subagent-view-scroll {
     padding: 10px 12px 24px;
   }
@@ -2813,11 +2929,64 @@ button.context-meter:focus-visible {
     display: none;
   }
 
+  .chat-header.ant-layout-header {
+    padding-inline: 8px;
+  }
+
+  .chat-header-actions {
+    gap: 2px !important;
+  }
+
+  .chat-header-actions .icon-btn.ant-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    font-size: 16px;
+  }
+
   .subagents-btn.ant-btn,
   .processes-btn.ant-btn {
-    width: 38px;
-    min-width: 38px;
+    width: 34px;
+    min-width: 34px;
     padding-inline: 0;
+  }
+
+  .stop-btn.ant-btn {
+    width: 34px;
+    min-width: 34px;
+    padding-inline: 0;
+  }
+
+  .composer-dock {
+    max-height: min(30vh, 220px);
+    max-height: min(30dvh, 220px);
+  }
+
+  .clarify-jump-banner.ant-alert {
+    max-height: 42px;
+    margin: 6px 8px 0;
+    padding: 4px 8px;
+  }
+
+  .clarify-jump-label,
+  .clarify-jump-summary {
+    font-size: 12px;
+  }
+
+  .dock-strip-summary .ant-btn.ant-btn-sm {
+    height: 28px;
+    min-width: 28px;
+  }
+
+  .paused-banner.ant-alert {
+    padding: 8px 10px;
+  }
+
+  .paused-banner .ant-alert-description {
+    max-height: 66px;
+    overflow-y: auto;
+    font-size: 12px;
+    line-height: 1.5;
   }
 
   .subagent-status-card .ant-card-body {
@@ -2871,11 +3040,91 @@ button.context-meter:focus-visible {
 
 .todo-panel-list {
   max-height: 168px;
+  max-height: min(168px, 22dvh);
   overflow-y: auto;
   padding-right: 4px;
 }
 
+@media (max-width: 640px) {
+  .todo-panel-list {
+    max-height: 140px;
+    max-height: min(140px, 22dvh);
+  }
+}
+
 /* ============================ Rich clarify ============================ */
+
+.clarify-card.ant-card {
+  display: flex;
+  flex-direction: column;
+  max-height: min(70vh, 560px, calc(var(--clarify-available-height, 100vh) - 16px));
+  max-height: min(70dvh, 560px, calc(var(--clarify-available-height, 100dvh) - 16px));
+  overflow: hidden;
+  scroll-margin-block: 8px;
+}
+
+.clarify-card.ant-card .ant-card-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.clarify-card.clarify-pending.ant-card .ant-card-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.clarify-card-inner {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.clarify-card-scroll {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding-right: 2px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-gutter: stable;
+}
+
+.clarify-card-head {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.clarify-card-head .ant-alert-description {
+  overflow-wrap: anywhere;
+}
+
+.clarify-card-choices {
+  width: 100%;
+  min-width: 0;
+}
+
+.clarify-card-actions {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.clarify-question {
+  min-width: 0;
+}
 
 .clarify-question .md p,
 .clarify-choice-label .md p {
@@ -2888,10 +3137,23 @@ button.context-meter:focus-visible {
 }
 
 .clarify-choice {
-  padding: 8px 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.clarify-choice:hover {
+  border-color: var(--border-strong);
 }
 
 .clarify-choice.is-recommended {
@@ -2899,16 +3161,44 @@ button.context-meter:focus-visible {
   background: var(--accent-softer);
 }
 
-.clarify-choice .ant-radio-wrapper,
-.clarify-choice .ant-checkbox-wrapper {
+.clarify-choice.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  box-shadow:
+    inset 0 0 0 2px var(--accent),
+    0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.clarify-choice.is-selected .clarify-choice-label .md {
+  font-weight: 600;
+}
+
+.clarify-choice.is-disabled {
+  cursor: default;
+  opacity: 0.68;
+}
+
+.clarify-choice.is-readonly {
+  cursor: default;
+}
+
+.clarify-choice.is-readonly:hover:not(.is-recommended) {
+  border-color: var(--border);
+}
+
+.clarify-choice-control {
   display: flex;
+  flex: none;
   align-items: flex-start;
-  width: 100%;
+  padding-top: 2px;
+}
+
+.clarify-choice-control .ant-radio-wrapper,
+.clarify-choice-control .ant-checkbox-wrapper {
   margin: 0;
 }
 
-.clarify-choice .ant-radio-wrapper > span:last-child,
-.clarify-choice .ant-checkbox-wrapper > span:last-child {
+.clarify-choice-body {
   flex: 1;
   min-width: 0;
 }
@@ -2916,6 +3206,20 @@ button.context-meter:focus-visible {
 .clarify-choice-label .md {
   font-size: 14px;
   line-height: 23px;
+}
+
+.clarify-choice-desc,
+.clarify-choice-preview {
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.clarify-choice-desc {
+  max-height: 88px;
+}
+
+.clarify-choice-preview {
+  max-height: 132px;
 }
 
 .clarify-choice-desc .md,
@@ -2932,6 +3236,59 @@ button.context-meter:focus-visible {
 
 .clarify-choice-preview .md-code {
   margin: 4px 0;
+}
+
+@media (max-width: 640px) {
+  .clarify-card.ant-card {
+    max-height: min(
+      clamp(220px, calc(100vh - 280px), 520px),
+      calc(var(--clarify-available-height, 100vh) - 16px)
+    );
+    max-height: min(
+      clamp(220px, calc(100dvh - 280px), 520px),
+      calc(var(--clarify-available-height, 100dvh) - 16px)
+    );
+  }
+
+  .clarify-card.ant-card .ant-card-body {
+    padding: 10px;
+  }
+
+  .clarify-card-scroll {
+    gap: 8px;
+  }
+
+  .clarify-question .md {
+    font-size: 13.5px;
+    line-height: 21px;
+  }
+
+  .clarify-choice {
+    padding: 9px 10px;
+  }
+
+  .clarify-choice-label .md {
+    font-size: 13.5px;
+    line-height: 21px;
+  }
+
+  .clarify-choice-desc {
+    max-height: 64px;
+  }
+
+  .clarify-choice-preview {
+    max-height: 96px;
+  }
+
+  .clarify-choice-desc .md,
+  .clarify-choice-preview .md {
+    font-size: 12px;
+    line-height: 19px;
+  }
+
+  .clarify-card-actions .ant-btn-lg {
+    height: 44px;
+  }
 }
 
 .md-image-root.ant-image {
@@ -3776,20 +4133,45 @@ button.context-meter:focus-visible {
   padding-bottom: calc(24px + var(--safe-bottom)) !important;
 }
 
-/* Notification toasts have a fixed 384px width in Ant Design; keep them
-   inside small viewports and away from the safe-area edges. */
-@media (max-width: 520px) {
+/* Notification toasts have a fixed 384px width in Ant Design; on small
+   viewports keep them compact and clear of the safe-area edges instead of
+   spanning the full width and crowding the top of the screen. */
+@media (max-width: 640px) {
   .ant-notification.ant-notification-list {
-    width: 100vw !important;
-    max-width: 100vw !important;
-    inset-inline: 0 !important;
-    padding: calc(12px + var(--safe-top)) 12px calc(12px + var(--safe-bottom)) !important;
+    right: calc(8px + var(--safe-right)) !important;
+    left: auto !important;
+    width: min(calc(100vw - 16px - var(--safe-left) - var(--safe-right)), 360px) !important;
+    max-width: calc(100vw - 16px) !important;
+    max-height: min(42vh, 260px) !important;
+    max-height: min(42dvh, 260px) !important;
+    padding: calc(8px + var(--safe-top)) 0 calc(8px + var(--safe-bottom)) !important;
+    overflow-y: auto !important;
+    overscroll-behavior: contain;
   }
 
   .ant-notification .ant-notification-notice {
     width: 100% !important;
     max-width: 100% !important;
+    max-height: min(30vh, 180px);
+    max-height: min(30dvh, 180px);
     margin-inline: 0 !important;
+    padding: 8px 10px !important;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .ant-notification .ant-notification-notice-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .notification-toast-body {
+    display: -webkit-box;
+    margin-bottom: 4px;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
   }
 }
 
@@ -3874,6 +4256,12 @@ button.context-meter:focus-visible {
     padding-top: calc(8px + var(--safe-top));
   }
 
+  /* Match header action spacing to the -3px hit-slop: 34px buttons become
+     40px targets and the 6px gap keeps adjacent hit boxes from overlapping. */
+  .chat-header-actions {
+    gap: 6px !important;
+  }
+
   .pish-view-pane.cron-body {
     padding-bottom: calc(8px + var(--safe-bottom));
   }
@@ -3882,6 +4270,7 @@ button.context-meter:focus-visible {
   .icon-btn.ant-btn,
   .subagents-btn.ant-btn,
   .processes-btn.ant-btn,
+  .stop-btn.ant-btn,
   .header-back-btn.ant-btn,
   .attach-btn.ant-btn,
   .send-attachments-btn.ant-btn,
@@ -3893,6 +4282,7 @@ button.context-meter:focus-visible {
   .icon-btn.ant-btn::after,
   .subagents-btn.ant-btn::after,
   .processes-btn.ant-btn::after,
+  .stop-btn.ant-btn::after,
   .header-back-btn.ant-btn::after,
   .attach-btn.ant-btn::after,
   .send-attachments-btn.ant-btn::after,
@@ -3915,14 +4305,20 @@ button.context-meter:focus-visible {
 
   .ant-btn.ant-btn-sm.ant-btn-icon-only {
     position: relative;
+    min-width: 32px;
+    min-height: 32px;
     overflow: visible !important;
   }
 
   .ant-btn.ant-btn-sm.ant-btn-icon-only::after {
     content: '';
     position: absolute;
-    inset: -6px;
+    inset: -4px;
     border-radius: inherit;
+  }
+
+  .clarify-card-actions .ant-btn {
+    min-height: 44px;
   }
 
   .ant-drawer-close {

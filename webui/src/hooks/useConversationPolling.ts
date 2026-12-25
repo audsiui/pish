@@ -8,11 +8,14 @@ import type {
   SubagentInfo,
 } from '../types';
 import { PAGE_SIZE } from '../constants';
+import { isProcessRunning } from '../processFormat';
 import { isSubagentActive } from '../subagentFormat';
 import { pollingRetryDelay, usePolling } from '../usePolling';
 import { deepEqual } from '../utils/compare';
 import { describeError, isNotFoundError } from '../utils/errors';
 import { mergeOlderMessages } from '../utils/messages';
+
+const IDLE_POLL_MS = 30_000;
 
 function mergeSubagentDetail(
   prev: SubagentDetailResult | null,
@@ -76,11 +79,12 @@ export function useConversationPolling({
         );
         setSubagentsError(null);
         setSubagentsLoading(false);
-        const active =
-          result.runningCount > 0 ||
-          result.subagents.some((item) => isSubagentActive(item.status) || Boolean(item.live));
+        const active = result.subagents.some((item) => isSubagentActive(item.status));
         if (active) return 1000;
-        return detailRunning ? 2000 : null;
+        if (detailRunning) return 2000;
+        // Slow idle fallback so background work started outside the current
+        // turn still surfaces without keeping the fast active cadence.
+        return IDLE_POLL_MS;
       } catch (error) {
         if (signal.aborted) return null;
         setSubagentsLoading(false);
@@ -107,11 +111,10 @@ export function useConversationPolling({
           deepEqual(prev, result.processes) ? prev : result.processes,
         );
         setProcessesError(null);
-        const active =
-          result.runningCount > 0 ||
-          result.processes.some((item) => item.status === 'running');
+        const active = result.processes.some((item) => isProcessRunning(item.status));
         if (active) return 1000;
-        return detailRunning ? 2000 : null;
+        if (detailRunning) return 2000;
+        return IDLE_POLL_MS;
       } catch (error) {
         if (signal.aborted) return null;
         if (isNotFoundError(error)) {
@@ -142,11 +145,8 @@ export function useConversationPolling({
         setSubagentDetail((prev) => mergeSubagentDetail(prev, result));
         setSubagentError(null);
         setSubagentLoading(false);
-        const live =
-          Boolean(result.subagent.live) ||
-          result.subagent.status === 'running' ||
-          result.subagent.status === 'stopping';
-        return live ? 1000 : null;
+        const active = isSubagentActive(result.subagent.status);
+        return active ? 1000 : null;
       } catch (error) {
         if (signal.aborted) return null;
         setSubagentLoading(false);
