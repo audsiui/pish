@@ -9,13 +9,14 @@ import { useReducedMotion } from 'motion/react';
 import { LOCALE } from './messages';
 import type { GatewayBackend } from './gatewayBackend';
 import { FADE_IN_TRANSITION } from './motionUi';
-import { MotionFlex } from './motionPrimitives';
+import { MotionFlex } from './MotionFlex';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { SkillEditorPanel } from './SkillEditorPanel';
 import { SkillsCatalog } from './SkillsCatalog';
 import { useResource } from './hooks/useResource';
 import { useUnsavedChangesGuard } from './unsavedGuard';
 import { describeError, prefixedError } from './utils/errors';
+import { focusWhenReady } from './utils/focus';
 import { validateSkillName } from './utils/validation';
 import {
   INITIAL_FILE_STATE,
@@ -132,6 +133,18 @@ export function SkillsSettingsView({
     return () => media.removeEventListener('change', update);
   }, []);
 
+  // The loading skeleton has its own back button; when the real detail view
+  // replaces it, the focused button is removed. On narrow screens restore
+  // focus to the back button if it fell back to <body>.
+  useEffect(() => {
+    if (!narrowRef.current || detailLoading) return;
+    if (selectedKey === null && creating === null) return;
+    const active = document.activeElement;
+    if (active === document.body || active === null) {
+      focusWhenReady('.skills-detail-panel .skills-detail-back');
+    }
+  }, [selectedKey, creating, detailLoading, detail]);
+
   const loadFile = async (path: string, key: string) => {
     const seq = ++fileSeqRef.current;
     setFileState((prev) => ({ ...prev, loading: true, error: null }));
@@ -226,26 +239,40 @@ export function SkillsSettingsView({
     });
   };
 
+  const applySelectSkill = (key: string) => {
+    if (key !== selectedKey) setSelectedKey(key);
+    if (narrowRef.current) {
+      // The tapped list item is hidden after switching; land focus on the
+      // detail panel's back button so keyboard users are not dropped to <body>.
+      focusWhenReady('.skills-detail-panel .skills-detail-back');
+    }
+  };
+
+  const focusSkillList = (key?: string | null) => {
+    if (!narrowRef.current) return;
+    focusWhenReady(
+      key
+        ? `.skill-list-item[data-skill-key="${CSS.escape(key)}"]`
+        : '.skill-list-item',
+    );
+  };
+
   const selectSkill = (key: string) => {
     if (creating) {
       discardCreate(
-        () => {
-          if (key !== selectedKey) setSelectedKey(key);
-        },
+        () => applySelectSkill(key),
         '切换到技能会丢弃正在新建的内容。',
       );
       return;
     }
     if (editing) {
       discardEditing(
-        () => {
-          if (key !== selectedKey) setSelectedKey(key);
-        },
+        () => applySelectSkill(key),
         '切换到其他技能会丢弃未保存的修改。',
       );
       return;
     }
-    if (key !== selectedKey) setSelectedKey(key);
+    applySelectSkill(key);
   };
 
   const selectFile = (path: string) => {
@@ -348,26 +375,25 @@ export function SkillsSettingsView({
       body: '',
       tab: 'edit',
     };
+    const startCreate = () => {
+      setCreateError(null);
+      setCreating(fresh);
+      if (narrowRef.current) {
+        focusWhenReady('.skills-detail-panel .skills-detail-back');
+      }
+    };
     if (editing) {
       discardEditing(() => {
         setFileState((prev) => ({ ...prev, editing: null }));
-        setCreateError(null);
-        setCreating(fresh);
+        startCreate();
       }, '开始新建技能会丢弃当前尚未保存的修改。');
       return;
     }
     if (creating) {
-      discardCreate(
-        () => {
-          setCreateError(null);
-          setCreating(fresh);
-        },
-        '重新开始会清空当前填写的内容。',
-      );
+      discardCreate(startCreate, '重新开始会清空当前填写的内容。');
       return;
     }
-    setCreateError(null);
-    setCreating(fresh);
+    startCreate();
   };
 
   const cancelCreate = () => {
@@ -375,6 +401,7 @@ export function SkillsSettingsView({
     discardCreate(() => {
       setCreating(null);
       setCreateError(null);
+      if (narrowRef.current) focusWhenReady('.skill-list-item');
     });
   };
 
@@ -385,7 +412,10 @@ export function SkillsSettingsView({
       window.requestAnimationFrame(() => {
         const element = document.querySelector<HTMLElement>(`[aria-label="${label}"]`);
         if (!element) return;
-        element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        element.scrollIntoView({
+          behavior: reduceMotion ? 'auto' : 'smooth',
+          block: 'center',
+        });
         element.focus({ preventScroll: true });
       });
     });
@@ -560,11 +590,17 @@ export function SkillsSettingsView({
     }
     if (editing) {
       discardEditing(() => {
-        if (narrowRef.current) setSelectedKey(null);
+        if (narrowRef.current) {
+          setSelectedKey(null);
+          focusSkillList(selectedKey);
+        }
       });
       return;
     }
-    if (narrowRef.current) setSelectedKey(null);
+    if (narrowRef.current) {
+      setSelectedKey(null);
+      focusSkillList(selectedKey);
+    }
   };
 
   const categories = useMemo(() => buildCategoryGroups(catalog), [catalog]);
@@ -640,7 +676,6 @@ export function SkillsSettingsView({
       vertical
       gap={14}
       className="settings-view skills-view"
-      key={catalog ? 'ready' : 'loading'}
       ref={rootRef}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
@@ -729,7 +764,6 @@ export function SkillsSettingsView({
               query={query}
               categoryFilter={categoryFilter}
               selectedKey={selectedKey}
-              reduceMotion={Boolean(reduceMotion)}
               onQueryChange={setQuery}
               onCategoryFilterChange={setCategoryFilter}
               onClearFilters={clearFilters}

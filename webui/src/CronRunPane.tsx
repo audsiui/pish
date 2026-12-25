@@ -25,12 +25,11 @@ import {
   ThunderboltOutlined,
   UnorderedListOutlined,
 } from '@ant-design/icons';
-import { motion } from 'motion/react';
 import { AttachmentGrid } from './AttachmentGrid';
-import { EASE_OUT, FADE_IN_TRANSITION } from './motionUi';
-import { MotionFlex } from './motionPrimitives';
+import { FADE_IN_TRANSITION } from './motionUi';
+import { MotionFlex } from './MotionFlex';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
-import { JobDetailCard, MotionActionLabel, PaneHeader, PaneState, Transcript } from './CronPrimitives';
+import { JobDetailCard, PaneHeader, PaneState, Transcript } from './CronPrimitives';
 import {
   deliveryColor,
   deliveryLabel,
@@ -70,6 +69,8 @@ interface CronRunPaneProps {
   onCancelJob: (job: CronJobInfo) => void;
   onRunJob: (job: CronJobInfo) => void;
   onCloseRunDetail: () => void;
+  /** Narrow-screen drill-down: return from job detail to the job list. */
+  onBackToJobs?: () => void;
   onClearRunUnavailable: () => void;
   onClearRunDetailError: () => void;
 }
@@ -100,6 +101,7 @@ export function CronRunPane({
   onCancelJob,
   onRunJob,
   onCloseRunDetail,
+  onBackToJobs,
   onClearRunUnavailable,
   onClearRunDetailError,
 }: CronRunPaneProps) {
@@ -384,6 +386,18 @@ export function CronRunPane({
         <>
           <PaneHeader
             icon={<UnorderedListOutlined />}
+            leading={
+              onBackToJobs ? (
+                <Button
+                  className="header-back-btn"
+                  type="text"
+                  shape="circle"
+                  icon={<ArrowLeftOutlined />}
+                  aria-label="返回计划任务列表"
+                  onClick={onBackToJobs}
+                />
+              ) : undefined
+            }
             title={selectedJob?.name ?? '运行记录'}
             subtitle={selectedJob ? undefined : '选择左侧任务查看运行记录'}
             action={
@@ -397,11 +411,7 @@ export function CronRunPane({
                     disabled={actionBusy !== null && actionBusy !== `cancel:${selectedJob.id}`}
                     onClick={() => onCancelJob(selectedJob)}
                   >
-                    <MotionActionLabel
-                      text={
-                        actionBusy === `cancel:${selectedJob.id}` ? '正在取消' : '取消运行'
-                      }
-                    />
+                    {actionBusy === `cancel:${selectedJob.id}` ? '正在取消' : '取消运行'}
                   </Button>
                 )}
                 {selectedJob?.running === false && selectedJob.state !== 'completed' && (
@@ -414,9 +424,7 @@ export function CronRunPane({
                     disabled={actionBusy !== null && actionBusy !== `run:${selectedJob.id}`}
                     onClick={() => onRunJob(selectedJob)}
                   >
-                    <MotionActionLabel
-                      text={actionBusy === `run:${selectedJob.id}` ? '正在启动' : '立即运行'}
-                    />
+                    {actionBusy === `run:${selectedJob.id}` ? '正在启动' : '立即运行'}
                   </Button>
                 )}
                 <Tooltip title="刷新运行记录">
@@ -559,12 +567,7 @@ export function CronRunPane({
                   style={{ width: '100%' }}
                   renderItem={(run) => (
                     <List.Item style={{ padding: '5px 0', border: 0 }}>
-                      <motion.div
-                        style={{ width: '100%' }}
-                        initial={{ opacity: 0, y: -4 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ duration: 0.18, ease: EASE_OUT }}
-                      >
+                      <div style={{ width: '100%' }}>
                         <Card
                           size="small"
                           hoverable
@@ -608,7 +611,7 @@ export function CronRunPane({
                             </Typography.Text>
                           </Flex>
                         </Card>
-                      </motion.div>
+                      </div>
                     </List.Item>
                   )}
                 />

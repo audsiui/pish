@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Button, Card, Flex, Progress, Tag, Tooltip, Typography, theme } from 'antd';
 import {
   CheckCircleFilled,
@@ -43,17 +43,18 @@ export function TodoPanel({
   running: boolean;
 }) {
   const { token } = theme.useToken();
-  const [expanded, setExpanded] = useState(running);
-  useEffect(() => {
-    // Running turns open the checklist; idle history starts collapsed so a
-    // leftover checklist from an older turn does not occupy the chat.
-    // eslint-disable-next-line react/set-state-in-effect
-    setExpanded(running);
-  }, [running]);
   const visible = useMemo(
     () => (todos ?? []).filter((todo) => todo.status !== 'cancelled'),
     [todos],
   );
+  // Remember a manual expand/collapse only for the current checklist (same
+  // todo ids). A new checklist falls back to "expanded while running", while
+  // an explicit user toggle is no longer overwritten by running state flips.
+  const listKey = visible.map((todo) => todo.id).join('\u0000');
+  const [pref, setPref] = useState<{ key: string; expanded: boolean } | null>(null);
+  const expanded = pref && pref.key === listKey ? pref.expanded : running;
+  const toggleExpanded = () =>
+    setPref({ key: listKey, expanded: !expanded });
   const depths = useMemo(() => depthsFor(visible), [visible]);
   const completed = visible.filter((todo) => todo.status === 'completed').length;
   const allCompleted = visible.length > 0 && completed === visible.length;
@@ -84,7 +85,7 @@ export function TodoPanel({
             size="small"
             aria-label={expanded ? '收起任务清单' : '展开任务清单'}
             icon={expanded ? <DownOutlined /> : <RightOutlined />}
-            onClick={() => setExpanded((value) => !value)}
+            onClick={toggleExpanded}
           />
           <Typography.Text strong style={{ fontSize: 13 }}>
             任务清单

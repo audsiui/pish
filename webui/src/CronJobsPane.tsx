@@ -26,10 +26,8 @@ import {
   ThunderboltOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
-import { motion } from 'motion/react';
-import { FADE_IN_TRANSITION } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
-import { MotionActionLabel, PaneHeader, PaneState } from './CronPrimitives';
+import { PaneHeader, PaneState } from './CronPrimitives';
 import {
   deliveryTargetLabel,
   formatTime,
@@ -158,11 +156,8 @@ export function CronJobsPane({
           />
         </PaneState>
       ) : (
-        <motion.div
+        <div
           style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={FADE_IN_TRANSITION}
         >
           <List
             className="cron-jobs-list cron-scroll"
@@ -279,13 +274,7 @@ export function CronJobsPane({
                             }
                             onClick={() => onCancel(job)}
                           >
-                            <MotionActionLabel
-                              text={
-                                actionBusy === `cancel:${job.id}`
-                                  ? '正在取消'
-                                  : '取消运行'
-                              }
-                            />
+                            {actionBusy === `cancel:${job.id}` ? '正在取消' : '取消运行'}
                           </Button>
                         ) : job.state !== 'completed' ? (
                           <Button
@@ -299,13 +288,7 @@ export function CronJobsPane({
                             }
                             onClick={() => onRun(job)}
                           >
-                            <MotionActionLabel
-                              text={
-                                actionBusy === `run:${job.id}`
-                                  ? '正在启动'
-                                  : '立即运行'
-                              }
-                            />
+                            {actionBusy === `run:${job.id}` ? '正在启动' : '立即运行'}
                           </Button>
                         ) : null}
                         {job.state === 'scheduled' && (
@@ -372,7 +355,7 @@ export function CronJobsPane({
               );
             }}
           />
-        </motion.div>
+        </div>
       )}
     </Card>
   );

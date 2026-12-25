@@ -10,6 +10,7 @@ import {
 import { findFocusMessage, hasTemporaryMessages } from '../conversationCache';
 import { describeError as errorText, isNotFoundError } from '../utils/errors';
 import { mergeOlderMessages } from '../utils/messages';
+import { scrollBehavior } from '../motionUi';
 import type { AppAuthState, ConversationEvent } from '../types';
 import type { ChatSessionController } from './useChatSession';
 import type { NavigationController } from './useNavigation';
@@ -347,8 +348,12 @@ export function useConversationSync({
           `[data-message-id="${CSS.escape(targetId)}"]`,
         ) as HTMLElement | null;
         if (!element) return;
-        element.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        element.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
         element.classList.add('search-hit-flash');
+        // Move keyboard focus to the hit so a screen reader / Tab order lands
+        // on the revealed message instead of dropping back to the document.
+        element.setAttribute('tabindex', '-1');
+        element.focus({ preventScroll: true });
         focusFlashElementRef.current = element;
         focusFlashTimerRef.current = window.setTimeout(() => {
           focusFlashTimerRef.current = null;

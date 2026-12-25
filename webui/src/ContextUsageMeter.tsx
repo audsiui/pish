@@ -42,7 +42,10 @@ export const ContextUsageMeter = memo(function ContextUsageMeter({
   const content = (
     <>
       <span className="context-meter-track" aria-hidden="true">
-        <span className="context-meter-fill" style={{ width: `${view.fillPercent}%` }} />
+        <span
+          className="context-meter-fill"
+          style={{ transform: `scaleX(${Math.min(100, Math.max(0, view.fillPercent)) / 100})` }}
+        />
         {view.thresholdPercent > 0 && view.thresholdPercent < 100 && (
           <span
             className="context-meter-threshold"

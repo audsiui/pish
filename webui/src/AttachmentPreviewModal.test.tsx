@@ -61,10 +61,13 @@ describe('Attachment image preview', () => {
       expect(preview.querySelector('.ant-image-preview-img')?.getAttribute('src')).toBe(
         '/api/attachments/img-1',
       );
-      expect(preview.querySelector('button[aria-label="zoomIn"]')).toBeTruthy();
-      expect(preview.querySelector('button[aria-label="zoomOut"]')).toBeTruthy();
-      expect(preview.querySelector('button[aria-label="rotateLeft"]')).toBeTruthy();
-      expect(preview.querySelector('button[aria-label="rotateRight"]')).toBeTruthy();
+      expect(preview.querySelector('button[aria-label="放大"]')).toBeTruthy();
+      expect(preview.querySelector('button[aria-label="缩小"]')).toBeTruthy();
+      expect(preview.querySelector('button[aria-label="向左旋转"]')).toBeTruthy();
+      expect(preview.querySelector('button[aria-label="向右旋转"]')).toBeTruthy();
+      expect(preview.querySelector('.ant-image-preview-close')?.getAttribute('aria-label')).toBe(
+        '关闭图片预览',
+      );
 
       const meta = preview.querySelector('.attachment-image-preview-meta');
       expect(meta?.textContent).toContain('photo.png');
@@ -102,6 +105,7 @@ describe('Attachment image preview', () => {
         '.ant-image-preview-switch-next',
       );
       expect(nextButton).toBeTruthy();
+      expect(nextButton?.getAttribute('aria-label')).toBe('下一张');
       fireEvent.click(nextButton!);
 
       await waitFor(

@@ -98,7 +98,7 @@ export function SettingsDrawer({
   onDelete,
 }: SettingsDrawerProps) {
   const { token } = theme.useToken();
-  const { message } = AntdApp.useApp();
+  const { message, modal } = AntdApp.useApp();
   const [compacting, setCompacting] = useState(false);
   const [modelPending, setModelPending] = useState(false);
   const [reasoningPending, setReasoningPending] = useState(false);
@@ -142,6 +142,27 @@ export function SettingsDrawer({
 
   const commitModel = () => {
     void submitModel(modelDraft);
+  };
+
+  const modelDraftDirty =
+    detail !== null &&
+    modelDraft.trim().length > 0 &&
+    modelDraft.trim() !== detail.meta.model;
+
+  const requestCloseDrawer = () => {
+    if (!modelDraftDirty) {
+      onClose();
+      return;
+    }
+    modal.confirm({
+      title: '关闭会话设置？',
+      content: `模型「${modelDraft.trim()}」尚未应用，关闭后这次修改将丢失。`,
+      okText: '放弃并关闭',
+      cancelText: '继续编辑',
+      okButtonProps: { danger: true },
+      centered: true,
+      onOk: onClose,
+    });
   };
 
   const submitReasoning = async (value: ReasoningLevel) => {
@@ -205,7 +226,7 @@ export function SettingsDrawer({
   return (
     <Drawer
       open={open}
-      onClose={onClose}
+      onClose={requestCloseDrawer}
       destroyOnHidden
       placement="right"
       size="min(94vw, 600px)"
@@ -263,6 +284,19 @@ export function SettingsDrawer({
                   onSelect={(value) => {
                     setModelDraft(String(value));
                     void submitModel(String(value));
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                    // Let an open suggestion list handle Enter through onSelect.
+                    if (
+                      document.querySelector(
+                        '.settings-model-popup .ant-select-item-option-active',
+                      )
+                    ) {
+                      return;
+                    }
+                    event.preventDefault();
+                    commitModel();
                   }}
                 />
                 <Flex align="center" justify="space-between" wrap="wrap" gap={8}>

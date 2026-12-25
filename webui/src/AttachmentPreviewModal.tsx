@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
   type ReactNode,
 } from 'react';
@@ -301,7 +302,12 @@ function PdfPreview({ attachment }: { attachment: AttachmentInfo }) {
     };
   }, [attachment.url]);
   return (
-    <div className="attachment-pdf-viewer">
+    <div
+      className="attachment-pdf-viewer"
+      tabIndex={0}
+      role="region"
+      aria-label="PDF 文档预览，可滚动阅读"
+    >
       {state.status === 'loading' && <PreviewLoading />}
       {state.status === 'error' && <PreviewError message={state.message} />}
       <div ref={containerRef} className="attachment-pdf-pages" aria-label="PDF 页面列表" role="group" />
@@ -356,7 +362,12 @@ function DocxPreview({ attachment }: { attachment: AttachmentInfo }) {
     };
   }, [attachment.url]);
   return (
-    <div className="attachment-docx-viewer">
+    <div
+      className="attachment-docx-viewer"
+      tabIndex={0}
+      role="region"
+      aria-label="Word 文档预览，可滚动阅读"
+    >
       {state.status === 'loading' && <PreviewLoading />}
       {state.status === 'error' && <PreviewError message={state.message} />}
       <div ref={containerRef} className="attachment-docx-pages" />
@@ -402,7 +413,12 @@ function SpreadsheetPreview({ attachment }: { attachment: AttachmentInfo }) {
   if (workbook.sheets.length === 1) {
     return (
       <div className="attachment-sheet-preview">
-        <div className="attachment-sheet-scroll">
+        <div
+          className="attachment-sheet-scroll"
+          tabIndex={0}
+          role="region"
+          aria-label="工作表数据，可滚动查看"
+        >
           <div
             className="attachment-sheet-table"
             dangerouslySetInnerHTML={{ __html: workbook.sheets[0].html }}
@@ -419,7 +435,12 @@ function SpreadsheetPreview({ attachment }: { attachment: AttachmentInfo }) {
           key: String(index),
           label: sheet.name || `工作表 ${index + 1}`,
           children: (
-            <div className="attachment-sheet-scroll">
+            <div
+              className="attachment-sheet-scroll"
+              tabIndex={0}
+              role="region"
+              aria-label={`工作表 ${sheet.name || index + 1} 数据，可滚动查看`}
+            >
               <div
                 className="attachment-sheet-table"
                 dangerouslySetInnerHTML={{ __html: sheet.html }}
@@ -440,6 +461,7 @@ function CodePreview({
   value: string;
 }) {
   const [extensions, setExtensions] = useState<Extension[]>([]);
+  const viewerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     let active = true;
     const description = LanguageDescription.matchFilename(languages, filename);
@@ -456,8 +478,47 @@ function CodePreview({
       active = false;
     };
   }, [filename]);
+  // Read-only CodeMirror sets contenteditable=false (not focusable), so the
+  // wrapper handles reading keys and scrolls the viewer via the keyboard.
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const scroller = viewerRef.current?.querySelector<HTMLElement>('.cm-scroller');
+    if (!scroller) return;
+    let delta = 0;
+    switch (event.key) {
+      case 'ArrowDown':
+        delta = 48;
+        break;
+      case 'ArrowUp':
+        delta = -48;
+        break;
+      case 'PageDown':
+        delta = scroller.clientHeight * 0.9;
+        break;
+      case 'PageUp':
+        delta = -scroller.clientHeight * 0.9;
+        break;
+      case 'Home':
+        delta = -scroller.scrollHeight;
+        break;
+      case 'End':
+        delta = scroller.scrollHeight;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    scroller.scrollBy({ top: delta });
+  };
   return (
-    <div className="attachment-text-viewer">
+    // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- focusable read-only scroll region captures reading keys for CodeMirror
+    <div
+      className="attachment-text-viewer"
+      ref={viewerRef}
+      tabIndex={0}
+      role="region"
+      aria-label={`代码预览：${filename}，使用方向键或 PageUp/PageDown 滚动`}
+      onKeyDown={handleKeyDown}
+    >
       <CodeMirror
         value={value}
         readOnly
@@ -508,7 +569,12 @@ function TextPreview({ attachment }: { attachment: AttachmentInfo }) {
   let content;
   if (isMarkdown) {
     content = (
-      <div className="attachment-markdown-preview">
+      <div
+        className="attachment-markdown-preview"
+        tabIndex={0}
+        role="region"
+        aria-label="Markdown 文档预览，可滚动阅读"
+      >
         <Markdown text={state.text} />
       </div>
     );
@@ -645,6 +711,48 @@ function ImagePreviewModal({
       </div>
     );
   };
+
+  // Ant Design's image preview toolbar ships hard-coded English aria-labels
+  // (zoomIn, rotateLeft, ...) and leaves its close / prev-next buttons
+  // unlabeled. Localize them on the portal DOM as soon as the preview mounts.
+  useEffect(() => {
+    if (!open) return;
+    const TOOLBAR_LABELS: Record<string, string> = {
+      zoomIn: '放大',
+      zoomOut: '缩小',
+      rotateLeft: '向左旋转',
+      rotateRight: '向右旋转',
+      flipX: '水平翻转',
+      flipY: '垂直翻转',
+      prev: '上一张',
+      next: '下一张',
+    };
+    const apply = () => {
+      const scope = document.querySelector<HTMLElement>(
+        '.attachment-image-preview-overlay',
+      );
+      if (!scope) return;
+      scope
+        .querySelectorAll<HTMLElement>('.ant-image-preview-actions-action')
+        .forEach((element) => {
+          const label = element.getAttribute('aria-label') ?? '';
+          const localized = TOOLBAR_LABELS[label];
+          if (localized) element.setAttribute('aria-label', localized);
+        });
+      const close = scope.querySelector<HTMLElement>('.ant-image-preview-close');
+      if (close && !close.getAttribute('aria-label')) {
+        close.setAttribute('aria-label', '关闭图片预览');
+      }
+      const prev = scope.querySelector<HTMLElement>('.ant-image-preview-switch-prev');
+      if (prev && !prev.getAttribute('aria-label')) prev.setAttribute('aria-label', '上一张');
+      const next = scope.querySelector<HTMLElement>('.ant-image-preview-switch-next');
+      if (next && !next.getAttribute('aria-label')) next.setAttribute('aria-label', '下一张');
+    };
+    apply();
+    const observer = new MutationObserver(apply);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [open]);
 
   const previewConfig = {
     open,

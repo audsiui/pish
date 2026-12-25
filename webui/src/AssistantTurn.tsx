@@ -193,7 +193,44 @@ const ReasoningBlock = memo(function ReasoningBlock({ part }: { part: ReasoningP
   );
 });
 
-const TOOL_OUTPUT_MAX_CHARS = 4000;
+/** Short human-readable hint extracted from tool arguments for the collapsed header. */
+function toolArgumentSummary(argumentsText: string): string {
+  const trimmed = argumentsText.trim();
+  if (!trimmed) return '';
+  let summary = '';
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      const preferredKeys = [
+        'command',
+        'cmd',
+        'path',
+        'file_path',
+        'filePath',
+        'pattern',
+        'query',
+        'url',
+        'goal',
+        'target',
+        'name',
+        'description',
+      ];
+      for (const key of preferredKeys) {
+        const value = record[key];
+        if (typeof value === 'string' && value.trim()) {
+          summary = value.trim();
+          break;
+        }
+      }
+    }
+  } catch {
+    // Arguments may still be streaming or non-JSON; fall back to the first line.
+  }
+  if (!summary) summary = trimmed.split(/\r?\n/)[0] ?? '';
+  const singleLine = summary.replace(/\s+/g, ' ').trim();
+  return singleLine.length > 80 ? `${singleLine.slice(0, 79)}…` : singleLine;
+}
 
 const ToolOutputBox = memo(function ToolOutputBox({
   output,
@@ -209,8 +246,8 @@ const ToolOutputBox = memo(function ToolOutputBox({
       </pre>
       {output.truncated && (
         <div className="tool-output-footer">
-          输出过长，仅显示前 {TOOL_OUTPUT_MAX_CHARS.toLocaleString(LOCALE)} 字符（共{' '}
-          {output.totalChars.toLocaleString(LOCALE)} 字符）
+          输出过长，仅显示前 {output.text.length.toLocaleString(LOCALE)} 字符（共{' '}
+          {output.totalChars.toLocaleString(LOCALE)} 字符），复制按钮只复制可见节选
         </div>
       )}
     </div>
@@ -220,10 +257,10 @@ const ToolOutputBox = memo(function ToolOutputBox({
 const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
   const { token } = theme.useToken();
   const { message: toast } = AntdApp.useApp();
-  const [open, setOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'input' | 'output'>(() =>
-    (part.arguments ?? '').trim().length > 0 ? 'input' : 'output',
-  );
+  // `null` = follow status defaults: failed tool calls open on the output tab
+  // so the error is visible immediately; explicit user toggles win afterwards.
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const [userTab, setUserTab] = useState<'input' | 'output' | null>(null);
   const [copied, setCopied] = useState(false);
   const meta = TOOL_META[part.name] ?? { label: part.name, icon: <ThunderboltOutlined /> };
   const statusLabel =
@@ -251,8 +288,16 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
   const output = part.output && part.output.text.length > 0 ? part.output : undefined;
   const hasOutput = Boolean(output);
   const hasOutputTab = hasOutput || hasAttachments;
+  const hasDetail = hasInput || hasOutputTab;
+  const isFailed = part.status === 'error';
+  // Failed tool calls open by default (once they have details to show), and
+  // prefer the output tab when an error output exists.
+  const open = userOpen ?? (isFailed && hasDetail);
+  const defaultTab: 'input' | 'output' =
+    isFailed && hasOutput ? 'output' : hasInput ? 'input' : 'output';
   const effectiveTab: 'input' | 'output' =
-    hasInput && hasOutputTab ? activeTab : hasInput ? 'input' : 'output';
+    hasInput && hasOutputTab ? (userTab ?? defaultTab) : hasInput ? 'input' : 'output';
+  const summary = toolArgumentSummary(argumentsText);
 
   const copyOutput = async () => {
     if (!output) return;
@@ -275,9 +320,10 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
         size="small"
         className="tool-output-copy"
         icon={copied ? <CheckCircleFilled /> : <CopyOutlined />}
+        title={output.truncated ? '仅复制当前可见的输出节选' : '复制完整输出'}
         onClick={() => void copyOutput()}
       >
-        {copied ? '已复制' : '复制'}
+        {copied ? '已复制' : output.truncated ? '复制节选' : '复制'}
       </Button>
     </Flex>
   ) : null;
@@ -306,13 +352,21 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
       </Typography.Text>
       <Typography.Text
         code
-        ellipsis
         className="ui-text-meta"
-        style={{ minWidth: 0, flex: '0 1 auto' }}
+        style={{ flex: 'none' }}
       >
         {part.name}
       </Typography.Text>
-      <Flex align="center" gap={6} style={{ marginLeft: 'auto', flex: 'none' }}>
+      {summary && summary !== part.name && (
+        <Typography.Text
+          type="secondary"
+          ellipsis={{ tooltip: summary }}
+          className="ui-text-meta tool-card-summary"
+        >
+          {summary}
+        </Typography.Text>
+      )}
+      <Flex align="center" gap={6} style={{ marginLeft: summary ? 0 : 'auto', flex: 'none' }}>
         {duration && (
           <Typography.Text type="secondary" className="ui-text-meta">
             {duration}
@@ -323,7 +377,7 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
     </Flex>
   );
 
-  if (!hasInput && !hasOutputTab) {
+  if (!hasDetail) {
     return (
       <Card
         size="small"
@@ -349,7 +403,7 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
         size="small"
         className="tool-detail-tabs"
         activeKey={effectiveTab}
-        onChange={(key) => setActiveTab(key === 'output' ? 'output' : 'input')}
+        onChange={(key) => setUserTab(key === 'output' ? 'output' : 'input')}
         tabBarExtraContent={effectiveTab === 'output' ? outputExtras : null}
         items={[
           {
@@ -397,7 +451,7 @@ const ToolCard = memo(function ToolCard({ part }: { part: ToolPart }) {
       activeKey={open ? ['input'] : []}
       onChange={(keys) => {
         const active = Array.isArray(keys) ? keys : [keys];
-        setOpen(active.includes('input'));
+        setUserOpen(active.includes('input'));
       }}
       items={[
         {

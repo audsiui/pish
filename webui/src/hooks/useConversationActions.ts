@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GatewayBackend } from '../gatewayBackend';
 import { GatewayRequestError } from '../gatewayBackend';
 import { PAGE_SIZE } from '../constants';
@@ -96,7 +96,6 @@ export function useConversationActions({
   const {
     getStagedAttachments,
     hasActiveUploads,
-    clearStagedAttachments,
     replaceStagedAttachments,
   } = attachments;
 
@@ -106,6 +105,10 @@ export function useConversationActions({
   const modelRequestRef = useRef(0);
   const reasoningRequestRef = useRef(0);
   const loadOlderRef = useRef<() => void>(() => undefined);
+  const [stoppingId, setStoppingId] = useState<string | null>(null);
+  // Derived so switching conversations never shows the previous one's stop
+  // spinner, without an extra effect-driven render.
+  const stopping = stoppingId !== null && stoppingId === activeId;
 
   const handleClarifyAnswer = useCallback(
     async (clarifyId: string, values: string[]) => {
@@ -253,8 +256,13 @@ export function useConversationActions({
         if (pendingSendsRef.current.get(conversationId)?.submissionId === submissionId) {
           pendingSendsRef.current.delete(conversationId);
         }
-        if (clearAfter) {
-          clearStagedAttachments(conversationId);
+        if (clearAfter && attachmentIds.length > 0) {
+          // Remove only the attachments that were actually sent: files added
+          // while the request was in flight must stay staged.
+          const remaining = getStagedAttachments(conversationId).filter(
+            (item) => !attachmentIds.includes(item.id),
+          );
+          replaceStagedAttachments(conversationId, remaining);
         }
         if (result.paused) {
           message.warning(
@@ -272,29 +280,39 @@ export function useConversationActions({
             pendingSendsRef.current.delete(conversationId);
           }
         }
-        message.error(describeError(error));
+        if (error instanceof GatewayRequestError && error.code === 'timeout') {
+          message.error('发送请求超时：消息可能已经发出，请先核对聊天记录再决定是否重试');
+        } else {
+          message.error(describeError(error));
+        }
         return false;
       }
     },
     [
       activeIdRef,
       backend,
-      clearStagedAttachments,
       getStagedAttachments,
       hasActiveUploads,
       message,
+      replaceStagedAttachments,
     ],
   );
 
   const handleStop = useCallback(async () => {
-    if (!activeId) return;
+    const conversationId = activeIdRef.current;
+    if (!conversationId || stoppingId === conversationId) return;
+    setStoppingId(conversationId);
     try {
-      const result = await backend.interrupt(activeId);
-      if (!result.ok) message.info(result.message ?? '当前没有运行中的回合');
+      const result = await backend.interrupt(conversationId);
+      if (!result.ok && activeIdRef.current === conversationId) {
+        message.info(result.message ?? '当前没有运行中的回合');
+      }
     } catch (error) {
-      message.error(describeError(error));
+      if (activeIdRef.current === conversationId) message.error(describeError(error));
+    } finally {
+      setStoppingId((current) => (current === conversationId ? null : current));
     }
-  }, [activeId, backend, message]);
+  }, [activeIdRef, backend, message, stoppingId]);
 
   const handleDiscard = useCallback(async () => {
     if (!activeId || discarding || retryingPaused) return;
@@ -605,6 +623,7 @@ export function useConversationActions({
     handleRetryMessage,
     sendText,
     handleStop,
+    stopping,
     confirmDiscardUnknown,
     handleRecoveryRetry,
     handleModelChange,

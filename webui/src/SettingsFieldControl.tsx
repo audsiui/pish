@@ -268,7 +268,7 @@ export function SettingsFieldControl({
         disabled={restartLocked}
         inputMode={field.kind === 'int' || field.kind === 'float' ? 'decimal' : undefined}
         placeholder={field.kind === 'list' ? '用逗号分隔' : undefined}
-        status={issue ? 'error' : undefined}
+        status={issue && dirty ? 'error' : undefined}
         style={{ width: '100%' }}
         onChange={(event) => onChange(field, event.target.value)}
       />

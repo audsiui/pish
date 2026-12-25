@@ -14,14 +14,17 @@ import {
   Typography,
 } from 'antd';
 import {
+  ApartmentOutlined,
   ClockCircleOutlined,
   CloseCircleOutlined,
   CloseOutlined,
+  CodeOutlined,
   FileOutlined,
   SendOutlined,
 } from '@ant-design/icons';
 import { ComposerInput } from './ComposerInput';
 import { ContextUsageMeter } from './ContextUsageMeter';
+import { useMediaQuery } from './hooks/useMediaQuery';
 import { ProcessStrip } from './ProcessStrip';
 import { SubagentStrip } from './SubagentStrip';
 import type { UploadTask } from './hooks/useComposerAttachments';
@@ -47,6 +50,8 @@ interface ChatComposerDockProps {
   composerPrefill: { conversationId: string; text: string; seq: number } | null;
   retryingPaused: boolean;
   discarding: boolean;
+  stopping?: boolean;
+  onStop: () => void;
   onOpenSubagents: () => void;
   onSelectSubagent: (subagent: SubagentInfo) => void;
   onOpenProcesses: () => void;
@@ -91,6 +96,8 @@ export function ChatComposerDock({
   composerPrefill,
   retryingPaused,
   discarding,
+  stopping = false,
+  onStop,
   onOpenSubagents,
   onSelectSubagent,
   onOpenProcesses,
@@ -110,6 +117,12 @@ export function ChatComposerDock({
   onFiles,
   onOpenSettings,
 }: ChatComposerDockProps) {
+  // On phones the two full-width strip cards each took a row above the
+  // composer. Collapse them into one compact activity pill row that opens the
+  // same drawers, reclaiming ~60px of vertical space (more while typing).
+  const compactActivity = useMediaQuery('(max-width: 640px)');
+  const hasRunningActivity = runningSubagentCount > 0 || runningProcessCount > 0;
+  const showCompactActivity = compactActivity && hasRunningActivity;
   const steers = detail.steers ?? [];
   const hint = detail.pendingClarify
     ? '请先在上方卡片中回答或跳过'
@@ -133,25 +146,54 @@ export function ChatComposerDock({
   return (
     <Layout.Footer className="composer-area">
       <div className="composer-dock">
-        {runningSubagentCount > 0 && (
-          <DockItem key={`subagent-strip:${activeId ?? 'none'}`}>
-            <SubagentStrip
-              conversationId={activeId}
-              subagents={subagents}
-              onOpenAll={onOpenSubagents}
-              onSelect={onSelectSubagent}
-            />
+        {showCompactActivity ? (
+          <DockItem key={`mobile-activity:${activeId ?? 'none'}`}>
+            <div className="mobile-activity-bar" role="group" aria-label="运行中的后台任务">
+              {runningSubagentCount > 0 && (
+                <button
+                  type="button"
+                  aria-label={`${runningSubagentCount} 个子代理运行中，点击查看`}
+                  onClick={onOpenSubagents}
+                >
+                  <ApartmentOutlined aria-hidden="true" />
+                  <span>子代理 {runningSubagentCount} 运行中</span>
+                </button>
+              )}
+              {runningProcessCount > 0 && (
+                <button
+                  type="button"
+                  aria-label={`${runningProcessCount} 个后台终端运行中，点击查看`}
+                  onClick={onOpenProcesses}
+                >
+                  <CodeOutlined aria-hidden="true" />
+                  <span>终端 {runningProcessCount} 运行中</span>
+                </button>
+              )}
+            </div>
           </DockItem>
-        )}
-        {runningProcessCount > 0 && (
-          <DockItem key={`process-strip:${activeId ?? 'none'}`}>
-            <ProcessStrip
-              conversationId={activeId}
-              processes={processes}
-              onOpenAll={onOpenProcesses}
-              onSelect={onSelectProcess}
-            />
-          </DockItem>
+        ) : (
+          <>
+            {runningSubagentCount > 0 && (
+              <DockItem key={`subagent-strip:${activeId ?? 'none'}`}>
+                <SubagentStrip
+                  conversationId={activeId}
+                  subagents={subagents}
+                  onOpenAll={onOpenSubagents}
+                  onSelect={onSelectSubagent}
+                />
+              </DockItem>
+            )}
+            {runningProcessCount > 0 && (
+              <DockItem key={`process-strip:${activeId ?? 'none'}`}>
+                <ProcessStrip
+                  conversationId={activeId}
+                  processes={processes}
+                  onOpenAll={onOpenProcesses}
+                  onSelect={onSelectProcess}
+                />
+              </DockItem>
+            )}
+          </>
         )}
         {detail.paused && (
           <DockItem key="paused-banner">
@@ -227,7 +269,8 @@ export function ChatComposerDock({
                       type="text"
                       size="small"
                       icon={<CloseOutlined />}
-                      aria-label="取消插话"
+                      aria-label={`取消第 ${index + 1} 条插话：${item.text.slice(0, 24)}`}
+                      title="取消这条插话"
                       onClick={() => onRemoveSteer(item.id)}
                     />
                   </Flex>
@@ -286,7 +329,8 @@ export function ChatComposerDock({
                       type="text"
                       size="small"
                       icon={<CloseOutlined />}
-                      aria-label="取消排队"
+                      aria-label={`取消第 ${index + 1} 条排队：${item.text.slice(0, 24)}`}
+                      title="取消这条排队消息"
                       onClick={() => onRemoveQueueItem(item.id)}
                     />
                   </Flex>
@@ -425,6 +469,8 @@ export function ChatComposerDock({
           onPrefillConsumed={onPrefillConsumed}
           onSteerDefaultChange={onSteerDefaultChange}
           onSend={onSend}
+          onStop={onStop}
+          stopping={stopping}
           onFiles={onFiles}
         />
         <Flex align="center" gap={10} wrap className="composer-meta">

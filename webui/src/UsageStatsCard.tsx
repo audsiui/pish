@@ -60,7 +60,7 @@ function TokenValue({ label, value }: { label: string; value: number }) {
   const compact = formatCompactTokens(value);
   return (
     <Tooltip title={`${full} tokens`}>
-      <span className="usage-num" tabIndex={0} aria-label={`${label} tokens：${full}`}>
+      <span className="usage-num" aria-label={`${label} tokens：${full}`}>
         {compact}
       </span>
     </Tooltip>
@@ -71,7 +71,7 @@ function CostValue({ value }: { value: number }) {
   const text = formatCost(value);
   return (
     <Tooltip title={`估算费用 ${text}`}>
-      <span className="usage-num usage-cost-cell" tabIndex={0} aria-label={`估算费用：${text}`}>
+      <span className="usage-num usage-cost-cell" aria-label={`估算费用：${text}`}>
         {text}
       </span>
     </Tooltip>
@@ -424,7 +424,6 @@ export function UsageStatsCard({
                 <Tooltip title={`估算费用 ${formatCost(summary.totals.estimatedCostUsd)}`}>
                   <span
                     className="usage-kpi-value usage-kpi-cost-value usage-num"
-                    tabIndex={0}
                     aria-label={`估算费用：${formatCost(summary.totals.estimatedCostUsd)}`}
                   >
                     {formatCost(summary.totals.estimatedCostUsd)}
@@ -440,7 +439,6 @@ export function UsageStatsCard({
                     <Tooltip title={`${full} tokens`}>
                       <span
                         className="usage-kpi-value usage-num"
-                        tabIndex={0}
                         aria-label={`${item.label}：${full}`}
                       >
                         {formatCompactTokens(item.value)}

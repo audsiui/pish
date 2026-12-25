@@ -44,6 +44,7 @@ interface ChatHeaderProps {
   runningProcessCount: number;
   processes: BackgroundProcessInfo[];
   unreadCount: number;
+  stopping?: boolean;
   onOpenSidebar: () => void;
   onHeaderBack: () => void;
   onStop: () => void;
@@ -77,6 +78,7 @@ export function ChatHeader({
   runningProcessCount,
   processes,
   unreadCount,
+  stopping = false,
   onOpenSidebar,
   onHeaderBack,
   onStop,
@@ -160,6 +162,8 @@ export function ChatHeader({
             size="small"
             icon={<StopOutlined />}
             aria-label="停止"
+            loading={stopping}
+            disabled={stopping}
             onClick={onStop}
           >
             <span className="header-entry-label">停止</span>
@@ -187,7 +191,11 @@ export function ChatHeader({
                 type="text"
                 shape="round"
                 icon={<ApartmentOutlined />}
-                aria-label="子代理"
+                aria-label={
+                  runningSubagentCount > 0
+                    ? `子代理，${runningSubagentCount} 个运行中`
+                    : '子代理'
+                }
                 onClick={onOpenSubagents}
               >
                 <span className="header-entry-label">子代理</span>
@@ -217,7 +225,11 @@ export function ChatHeader({
                 type="text"
                 shape="round"
                 icon={<CodeOutlined />}
-                aria-label={TERMS.backgroundTerminal}
+                aria-label={
+                  runningProcessCount > 0
+                    ? `${TERMS.backgroundTerminal}，${runningProcessCount} 个运行中`
+                    : TERMS.backgroundTerminal
+                }
                 onClick={onOpenProcesses}
               >
                 <span className="header-entry-label">{TERMS.backgroundTerminal}</span>
@@ -236,7 +248,7 @@ export function ChatHeader({
             type="text"
             shape="circle"
             icon={<BellOutlined />}
-            aria-label="通知"
+            aria-label={unreadCount > 0 ? `通知，${unreadCount} 条未读` : '通知'}
             onClick={onOpenNotifications}
           />
         </Badge>

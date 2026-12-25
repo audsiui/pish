@@ -5,8 +5,6 @@ import {
   ThunderboltOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
-import { motion } from 'motion/react';
-import { EASE_OUT } from './motionUi';
 import { UiEmptyState } from './UiPrimitives';
 import { usageSummary } from './skillsModel';
 import type { SkillCatalogEntry } from './types';
@@ -25,7 +23,6 @@ interface SkillsCatalogProps {
   query: string;
   categoryFilter: string;
   selectedKey: string | null;
-  reduceMotion: boolean;
   onQueryChange: (value: string) => void;
   onCategoryFilterChange: (filter: string) => void;
   onClearFilters: () => void;
@@ -40,7 +37,6 @@ export function SkillsCatalog({
   query,
   categoryFilter,
   selectedKey,
-  reduceMotion,
   onQueryChange,
   onCategoryFilterChange,
   onClearFilters,
@@ -116,27 +112,15 @@ export function SkillsCatalog({
                 {group.items.map((item) => {
                   const selected = item.key === selectedKey;
                   return (
-                    <motion.button
+                    <button
                       key={item.key}
                       type="button"
                       className={`skill-list-item${selected ? ' is-active' : ''}`}
+                      data-skill-key={item.key}
                       aria-pressed={selected}
+                      aria-label={`${item.name}：${item.description || '无描述'}`}
                       onClick={() => onSelect(item.key)}
-                      whileTap={reduceMotion ? undefined : { scale: 0.988 }}
-                      transition={{ duration: 0.12, ease: EASE_OUT }}
                     >
-                      {selected && (
-                        <motion.span
-                          layoutId="skill-active-pill"
-                          className="skill-active-pill"
-                          aria-hidden="true"
-                          transition={
-                            reduceMotion
-                              ? { duration: 0 }
-                              : { duration: 0.18, ease: EASE_OUT }
-                          }
-                        />
-                      )}
                       <span className="skill-list-content">
                         <span className="skill-list-row">
                           <span className="skill-list-name">{item.name}</span>
@@ -166,7 +150,7 @@ export function SkillsCatalog({
                           {usageSummary(item.usage)}
                         </span>
                       </span>
-                    </motion.button>
+                    </button>
                   );
                 })}
               </Flex>

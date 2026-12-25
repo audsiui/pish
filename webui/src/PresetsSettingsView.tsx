@@ -22,8 +22,8 @@ import {
   UploadOutlined,
 } from '@ant-design/icons';
 import type { GatewayBackend } from './gatewayBackend';
-import { FADE_IN_TRANSITION } from './motionUi';
-import { MotionFlex } from './motionPrimitives';
+import { FADE_IN_TRANSITION, scrollBehavior } from './motionUi';
+import { MotionFlex } from './MotionFlex';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { useResource } from './hooks/useResource';
 import { useUnsavedChangesGuard } from './unsavedGuard';
@@ -204,7 +204,7 @@ export function PresetsSettingsView({
     window.requestAnimationFrame(() => {
       const element = document.querySelector<HTMLElement>(`[aria-label="${label}"]`);
       if (!element) return;
-      element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      element.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
       element.focus({ preventScroll: true });
     });
   };
@@ -301,30 +301,31 @@ export function PresetsSettingsView({
 
   useUnsavedChangesGuard(editorDirty);
 
-  const requestCloseEditor = () => {
+  const confirmReplaceEditor = (proceed: () => void) => {
     if (editorSaving) return;
     if (!editorDirty) {
-      closeEditor();
+      proceed();
       return;
     }
     modal.confirm({
       title: '放弃未保存的人格预设？',
-      content: '当前人格预设的修改尚未保存，关闭后将丢失。',
+      content: '当前人格预设的修改尚未保存，继续操作将丢失这些修改。',
       okText: '放弃修改',
       cancelText: '继续编辑',
       okButtonProps: { danger: true },
       centered: true,
       zIndex: 1200,
-      onOk: () => closeEditor(),
+      onOk: proceed,
     });
   };
+
+  const requestCloseEditor = () => confirmReplaceEditor(closeEditor);
 
   return (
     <MotionFlex
       vertical
       gap={14}
       className="settings-view"
-      key={data ? 'ready' : 'loading'}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={FADE_IN_TRANSITION}
@@ -344,14 +345,20 @@ export function PresetsSettingsView({
           </Button>
           <Button
             icon={<UploadOutlined />}
-            onClick={() => {
-              openCreate();
-              importInputRef.current?.click();
-            }}
+            onClick={() =>
+              confirmReplaceEditor(() => {
+                openCreate();
+                importInputRef.current?.click();
+              })
+            }
           >
             导入 JSON
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+          <Button
+            type="primary"
+            icon={<PlusOutlined />}
+            onClick={() => confirmReplaceEditor(openCreate)}
+          >
             新建预设
           </Button>
         </Space>
@@ -443,7 +450,10 @@ export function PresetsSettingsView({
               title="暂无预设"
               description="新建一个预设，用几轮示例对话定义助手的人格与说话方式。"
               actions={
-                <Button icon={<PlusOutlined />} onClick={openCreate}>
+                <Button
+                  icon={<PlusOutlined />}
+                  onClick={() => confirmReplaceEditor(openCreate)}
+                >
                   新建预设
                 </Button>
               }
@@ -497,7 +507,9 @@ export function PresetsSettingsView({
                         <Button
                           size="small"
                           icon={<EditOutlined />}
-                          onClick={() => void openEdit(preset.name)}
+                          onClick={() =>
+                            confirmReplaceEditor(() => void openEdit(preset.name))
+                          }
                         >
                           编辑
                         </Button>
@@ -529,8 +541,8 @@ export function PresetsSettingsView({
         size="min(94vw, 680px)"
         rootClassName="preset-editor-drawer"
         title={editor?.mode === 'edit' ? `编辑预设：${editor.name}` : '新建人格预设'}
-        extra={
-          <Space size={8}>
+        footer={
+          <Flex justify="flex-end" gap={8} className="drawer-action-footer">
             <Button onClick={requestCloseEditor}>取消</Button>
             <Button
               type="primary"
@@ -540,7 +552,7 @@ export function PresetsSettingsView({
             >
               保存
             </Button>
-          </Space>
+          </Flex>
         }
         styles={{ body: { padding: '14px 18px 24px' } }}
       >

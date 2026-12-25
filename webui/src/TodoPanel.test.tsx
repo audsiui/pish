@@ -72,6 +72,17 @@ describe('TodoPanel', () => {
     expect(screen.getByText('任务 1')).toBeTruthy();
   });
 
+  it('keeps a manual collapse when running flips for the same checklist', () => {
+    const view = renderPanel([todo('1', 'pending'), todo('2', 'in_progress')], true);
+    fireEvent.click(screen.getByRole('button', { name: '收起任务清单' }));
+    expect(screen.queryByText('任务 1')).toBeNull();
+
+    rerenderPanel(view, [todo('1', 'pending'), todo('2', 'in_progress')], false);
+    rerenderPanel(view, [todo('1', 'pending'), todo('2', 'in_progress')], true);
+    expect(screen.getByRole('button', { name: '展开任务清单' })).toBeTruthy();
+    expect(screen.queryByText('任务 1')).toBeNull();
+  });
+
   it('treats a cancelled-only checklist as empty', () => {
     const { container } = renderPanel([todo('1', 'cancelled')], false);
     expect(container.querySelector('.todo-panel')).toBeNull();

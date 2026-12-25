@@ -87,8 +87,6 @@ export const ChatBubbles = memo(function ChatBubbles({
     top: number;
     count: number;
   } | null>(null);
-  const scrollingToBottomRef = useRef(false);
-  const scrollResetTimerRef = useRef<number | null>(null);
   const atBottomRef = useRef(true);
   const lastSignatureRef = useRef<string | null>(null);
   const previousWindowRef = useRef<{
@@ -129,15 +127,6 @@ export const ChatBubbles = memo(function ChatBubbles({
       cancelled = true;
     };
   }, [contentSignature]);
-
-  useEffect(
-    () => () => {
-      if (scrollResetTimerRef.current !== null) {
-        window.clearTimeout(scrollResetTimerRef.current);
-      }
-    },
-    [],
-  );
 
   const captureScrollAnchor = useCallback(() => {
     const box = shellRef.current?.querySelector<HTMLElement>(
@@ -232,12 +221,9 @@ export const ChatBubbles = memo(function ChatBubbles({
 
   const handleScroll = (event: UIEvent<HTMLDivElement>) => {
     const box = event.currentTarget;
+    // The list is column-reverse: bottom is scrollTop === 0 (negative upwards).
     const bottom =
       box.scrollHeight <= box.clientHeight + 4 || box.scrollTop > -24;
-    if (scrollingToBottomRef.current) {
-      if (!bottom) return;
-      scrollingToBottomRef.current = false;
-    }
     atBottomRef.current = bottom;
     setAtBottom((previous) => (previous === bottom ? previous : bottom));
     if (bottom) setHasNew(false);
@@ -251,32 +237,9 @@ export const ChatBubbles = memo(function ChatBubbles({
     atBottomRef.current = true;
     setAtBottom(true);
     setHasNew(false);
-    const reduceMotion =
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
-    const from = box.scrollTop;
-    if (Math.abs(from) <= 0.5 || reduceMotion) {
-      box.scrollTop = 0;
-      return;
-    }
-    scrollingToBottomRef.current = true;
-    if (typeof box.scrollTo === 'function') {
-      box.scrollTo({ top: 0, behavior: 'smooth' });
-    } else {
-      box.scrollTop = 0;
-      scrollingToBottomRef.current = false;
-    }
-    if (scrollResetTimerRef.current !== null) {
-      window.clearTimeout(scrollResetTimerRef.current);
-    }
-    scrollResetTimerRef.current = window.setTimeout(() => {
-      scrollResetTimerRef.current = null;
-      if (!scrollingToBottomRef.current) return;
-      scrollingToBottomRef.current = false;
-      atBottomRef.current = true;
-      setAtBottom(true);
-      setHasNew(false);
-      box.scrollTop = 0;
-    }, 600);
+    // Jump directly to the bottom edge. An animated smooth scroll here fights
+    // streaming growth and any manual wheel/touch attempt to stay in history.
+    box.scrollTop = 0;
   };
 
   const userOffsetById = useMemo(() => {

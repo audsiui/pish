@@ -22,8 +22,8 @@ import {
   SearchOutlined,
 } from '@ant-design/icons';
 import { AuthRequiredError, type GatewayBackend } from './gatewayBackend';
-import { FADE_IN_TRANSITION } from './motionUi';
-import { MotionFlex } from './motionPrimitives';
+import { FADE_IN_TRANSITION, scrollBehavior } from './motionUi';
+import { MotionFlex } from './MotionFlex';
 import { UiEmptyState, UiSettingsSkeleton } from './UiPrimitives';
 import { PricingEditor } from './PricingEditor';
 import { SettingsFieldControl } from './SettingsFieldControl';
@@ -415,22 +415,33 @@ export function SettingsConfigView({
       if (isAdvancedField(field) && scope === 'basic') setScope('advanced');
       else if (!isAdvancedField(field) && scope === 'advanced') setScope('basic');
     }
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        const containers = Array.from(
-          sectionsRef.current?.querySelectorAll<HTMLElement>(
-            `[data-settings-field="${CSS.escape(key)}"]`,
-          ) ?? [],
-        );
-        const container = containers[containers.length - 1];
-        if (!container) return;
-        container.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        const control = container.querySelector<HTMLElement>(
-          '.settings-field-control input, .settings-field-control textarea, .settings-field-control button, .settings-field-control .ant-select-selector, .pricing-card input, input, textarea',
-        );
-        control?.focus({ preventScroll: true });
+    let attempts = 0;
+    const tryFocus = () => {
+      const containers = Array.from(
+        sectionsRef.current?.querySelectorAll<HTMLElement>(
+          `[data-settings-field="${CSS.escape(key)}"]`,
+        ) ?? [],
+      );
+      const container = containers[containers.length - 1];
+      if (!container) {
+        // Clearing the search or scope switch can take more than a couple of
+        // frames to commit; retry briefly instead of dropping focus silently.
+        attempts += 1;
+        if (attempts < 12) window.requestAnimationFrame(tryFocus);
+        return;
+      }
+      const reduceMotion =
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+      container.scrollIntoView({
+        behavior: reduceMotion ? 'auto' : 'smooth',
+        block: 'center',
       });
-    });
+      const control = container.querySelector<HTMLElement>(
+        '.settings-field-control input, .settings-field-control textarea, .settings-field-control button, .settings-field-control .ant-select-selector, .pricing-card input, input, textarea',
+      );
+      control?.focus({ preventScroll: true });
+    };
+    window.requestAnimationFrame(() => window.requestAnimationFrame(tryFocus));
   };
 
   const handleSave = async () => {
@@ -671,9 +682,12 @@ export function SettingsConfigView({
 
   const scrollToGroup = (id: string) => {
     setActiveGroupId(id);
-    document
-      .getElementById(`settings-group-${id}`)
-      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const target = document.getElementById(`settings-group-${id}`);
+    if (!target) return;
+    // Move keyboard focus with the scroll so the next Tab lands inside the
+    // selected group instead of continuing along the chip row.
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
   };
 
   const handleOpenPricing = () => {
@@ -728,7 +742,6 @@ export function SettingsConfigView({
       vertical
       gap={14}
       className="settings-view"
-      key={settings ? 'ready' : 'loading'}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={FADE_IN_TRANSITION}
@@ -1017,6 +1030,8 @@ export function SettingsConfigView({
                     key={group.id}
                     id={`settings-group-${group.id}`}
                     className="settings-section"
+                    tabIndex={-1}
+                    aria-label={`${group.title}设置`}
                   >
                     <Card
                       size="small"

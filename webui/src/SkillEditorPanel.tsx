@@ -28,11 +28,9 @@ import {
   ReloadOutlined,
   SaveOutlined,
 } from '@ant-design/icons';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { LOCALE } from './messages';
 import { formatBytes, formatDateTime, formatRelativeTime } from './format';
 import { Markdown } from './Markdown';
-import { EASE_OUT } from './motionUi';
 import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiPrimitives';
 import { validateSkillName } from './utils/validation';
 import {
@@ -168,8 +166,6 @@ export function SkillEditorPanel({
   onCreateErrorChange,
   onCreateErrorKindChange,
 }: SkillEditorPanelProps) {
-  const reduceMotion = useReducedMotion();
-
   const renderFileContent = (content: string, path: string, skillMd: boolean) => {
     if (isMarkdownPath(path)) {
       if (skillMd) {
@@ -230,52 +226,36 @@ export function SkillEditorPanel({
             description={editError}
           />
         )}
-        <AnimatePresence mode="wait" initial={false}>
-          {editing.tab === 'edit' ? (
-            <motion.div
-              key="skill-edit-pane"
-              className="skill-edit-pane"
-              initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-              transition={{ duration: 0.16, ease: EASE_OUT }}
-            >
-              <Input.TextArea
-                className="skill-editor"
-                value={editing.draft}
-                spellCheck={false}
-                autoSize={{ minRows: 16, maxRows: 40 }}
-                aria-label={`编辑 ${editing.filePath}`}
-                onChange={(event) =>
-                  onEditingChange((prev) =>
-                    prev ? { ...prev, draft: event.target.value } : prev,
-                  )
-                }
-              />
-            </motion.div>
-          ) : (
-            <motion.div
-              key="skill-preview-pane"
-              className="skill-edit-pane"
-              initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-              transition={{ duration: 0.16, ease: EASE_OUT }}
-            >
-              <div className="skill-preview-frame">
-                {editing.draft.trim() ? (
-                  renderFileContent(
-                    editing.draft,
-                    editing.filePath,
-                    editing.filePath === 'SKILL.md',
-                  )
-                ) : (
-                  <Typography.Text type="secondary">（内容为空）</Typography.Text>
-                )}
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {editing.tab === 'edit' ? (
+          <div className="skill-edit-pane">
+            <Input.TextArea
+              className="skill-editor"
+              value={editing.draft}
+              spellCheck={false}
+              autoSize={{ minRows: 16, maxRows: 40 }}
+              aria-label={`编辑 ${editing.filePath}`}
+              onChange={(event) =>
+                onEditingChange((prev) =>
+                  prev ? { ...prev, draft: event.target.value } : prev,
+                )
+              }
+            />
+          </div>
+        ) : (
+          <div className="skill-edit-pane">
+            <div className="skill-preview-frame">
+              {editing.draft.trim() ? (
+                renderFileContent(
+                  editing.draft,
+                  editing.filePath,
+                  editing.filePath === 'SKILL.md',
+                )
+              ) : (
+                <Typography.Text type="secondary">（内容为空）</Typography.Text>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -467,17 +447,12 @@ export function SkillEditorPanel({
         {editing ? (
           renderEditBody()
         ) : (
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div
-              key={`${detail.key}:${fileSelection}`}
-              className="skill-file-body"
-              role="region"
-              aria-label={`技能文件内容：${fileSelection}`}
-              initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-              transition={{ duration: 0.16, ease: EASE_OUT }}
-            >
+          <div
+            key={`${detail.key}:${fileSelection}`}
+            className="skill-file-body"
+            role="region"
+            aria-label={`技能文件内容：${fileSelection}`}
+          >
               {currentFileLoading ? (
                 <div className="skill-file-skeleton" aria-hidden="true">
                   <UiSkeleton width="32%" height={16} />
@@ -523,8 +498,7 @@ export function SkillEditorPanel({
                   )}
                 </>
               )}
-            </motion.div>
-          </AnimatePresence>
+          </div>
         )}
       </>
     );
@@ -657,55 +631,39 @@ export function SkillEditorPanel({
               {charCount(creating.body).toLocaleString(LOCALE)} 字符
             </Typography.Text>
           </div>
-          <AnimatePresence mode="wait" initial={false}>
-            {creating.tab === 'edit' ? (
-              <motion.div
-                key="skill-create-edit"
-                className="skill-edit-pane"
-                initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
-                <Input.TextArea
-                  className="skill-editor"
-                  value={creating.body}
-                  spellCheck={false}
-                  autoSize={{ minRows: 12, maxRows: 30 }}
-                  placeholder="支持 Markdown，例如使用步骤、检查清单与示例。"
-                  aria-label="技能正文"
-                  onChange={(event) =>
-                    onCreatingChange((prev) =>
-                      prev ? { ...prev, body: event.target.value } : prev,
-                    )
-                  }
-                />
-                <Typography.Text type="secondary" className="ui-text-meta">
-                  创建后可在编辑模式修改完整 SKILL.md（平台与工具集条件等 frontmatter）。
-                </Typography.Text>
-              </motion.div>
-            ) : (
-              <motion.div
-                key="skill-create-preview"
-                className="skill-edit-pane"
-                initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
-                <div className="skill-preview-frame">
-                  <pre className="skill-frontmatter">{front}</pre>
-                  <div className="memory-reader skill-reader">
-                    {creating.body.trim() ? (
-                      <Markdown text={creating.body} />
-                    ) : (
-                      <Typography.Text type="secondary">（正文为空）</Typography.Text>
-                    )}
-                  </div>
+          {creating.tab === 'edit' ? (
+            <div className="skill-edit-pane">
+              <Input.TextArea
+                className="skill-editor"
+                value={creating.body}
+                spellCheck={false}
+                autoSize={{ minRows: 12, maxRows: 30 }}
+                placeholder="支持 Markdown，例如使用步骤、检查清单与示例。"
+                aria-label="技能正文"
+                onChange={(event) =>
+                  onCreatingChange((prev) =>
+                    prev ? { ...prev, body: event.target.value } : prev,
+                  )
+                }
+              />
+              <Typography.Text type="secondary" className="ui-text-meta">
+                创建后可在编辑模式修改完整 SKILL.md（平台与工具集条件等 frontmatter）。
+              </Typography.Text>
+            </div>
+          ) : (
+            <div className="skill-edit-pane">
+              <div className="skill-preview-frame">
+                <pre className="skill-frontmatter">{front}</pre>
+                <div className="memory-reader skill-reader">
+                  {creating.body.trim() ? (
+                    <Markdown text={creating.body} />
+                  ) : (
+                    <Typography.Text type="secondary">（正文为空）</Typography.Text>
+                  )}
                 </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+              </div>
+            </div>
+          )}
         </Flex>
       </>
     );

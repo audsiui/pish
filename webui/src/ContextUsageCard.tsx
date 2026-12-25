@@ -59,7 +59,10 @@ export const ContextUsageCard = memo(function ContextUsageCard({
           aria-valuenow={view.percent}
           aria-valuetext={`${approx}${view.percent}%`}
         >
-          <span className="context-usage-fill" style={{ width: `${view.fillPercent}%` }} />
+          <span
+            className="context-usage-fill"
+            style={{ transform: `scaleX(${Math.min(100, Math.max(0, view.fillPercent)) / 100})` }}
+          />
           {view.thresholdPercent > 0 && view.thresholdPercent < 100 && (
             <span
               className="context-usage-threshold"

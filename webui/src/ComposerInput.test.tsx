@@ -18,13 +18,21 @@ function remoteDraft(text: string, updatedAt = 50_000): void {
   );
 }
 
-function renderComposer(onSend = vi.fn(async () => true)) {
+function renderComposer(
+  overrides: Partial<{
+    onSend: (raw: string, clearAfter?: boolean, delivery?: 'steer' | 'queue') => Promise<boolean>;
+    running: boolean;
+    onStop: () => void;
+    stopping: boolean;
+  }> = {},
+) {
+  const onSend = overrides.onSend ?? vi.fn(async () => true);
   render(
     <AntdApp>
       <ComposerInput
         conversationId="c1"
         pendingClarify={false}
-        running={false}
+        running={overrides.running ?? false}
         touchInput={false}
         hasStagedAttachments={false}
         uploading={0}
@@ -33,6 +41,8 @@ function renderComposer(onSend = vi.fn(async () => true)) {
         onPrefillConsumed={vi.fn()}
         onSteerDefaultChange={vi.fn()}
         onSend={onSend}
+        onStop={overrides.onStop}
+        stopping={overrides.stopping}
         onFiles={vi.fn()}
       />
     </AntdApp>,
@@ -81,5 +91,66 @@ describe('ComposerInput cross-tab draft sync', () => {
     remoteDraft('remote after blur', 90_000);
     await waitFor(() => expect(textarea.value).toBe('remote after blur'));
     expect(getDraft('c1')).toBe('remote after blur');
+  });
+});
+
+function deferredBoolean() {
+  let resolve!: (value: boolean) => void;
+  const promise = new Promise<boolean>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+describe('ComposerInput send safety and stop controls', () => {
+  it('ignores duplicate sends while in flight and keeps text typed meanwhile', async () => {
+    const pending = deferredBoolean();
+    const onSend = vi.fn(() => pending.promise);
+    const { textarea } = renderComposer({ onSend });
+
+    fireEvent.change(textarea, { target: { value: 'first message' } });
+    const sendButton = screen.getByRole('button', { name: '发送' });
+    fireEvent.click(sendButton);
+    fireEvent.click(sendButton);
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith('first message', true, undefined);
+
+    // The user keeps composing while the request is still pending.
+    fireEvent.change(textarea, { target: { value: 'next message' } });
+    pending.resolve(true);
+    await waitFor(() => expect(textarea.value).toBe('next message'));
+    expect(getDraft('c1')).toBe('next message');
+  });
+
+  it('clears the submitted text only when it is unchanged after a successful send', async () => {
+    const pending = deferredBoolean();
+    const onSend = vi.fn(() => pending.promise);
+    const { textarea } = renderComposer({ onSend });
+
+    fireEvent.change(textarea, { target: { value: 'only message' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    pending.resolve(true);
+    await waitFor(() => expect(textarea.value).toBe(''));
+    expect(getDraft('c1')).toBe('');
+  });
+
+  it('offers a stop control while running and stops via click or Escape', () => {
+    const onStop = vi.fn();
+    const { textarea } = renderComposer({ running: true, onStop });
+
+    // With an empty composer the stop button replaces the disabled send button.
+    expect(screen.queryByRole('button', { name: '发送' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '停止生成' }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(textarea, { key: 'Escape' });
+    expect(onStop).toHaveBeenCalledTimes(2);
+
+    // Once the user types a steering/queue message, send is available again
+    // next to the stop button.
+    fireEvent.change(textarea, { target: { value: 'steer this' } });
+    expect(screen.getByRole('button', { name: '发送' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '停止生成' })).toBeTruthy();
   });
 });

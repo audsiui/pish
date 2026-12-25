@@ -61,6 +61,7 @@ import {
 } from './theme';
 import type { AttachmentInfo } from './types';
 import { computeClarifyScrollTarget } from './utils/clarifyScroll';
+import { scrollBehavior } from './motionUi';
 
 const backend = new GatewayBackend();
 const MAX_NOTIFICATION_TOASTS = 2;
@@ -302,6 +303,15 @@ function PishApp({
   useEffect(() => {
     const handleComposerShortcut = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === '/') {
+        // Never pull focus out of an open modal/drawer into the composer
+        // behind the backdrop.
+        if (
+          document.querySelector(
+            '.ant-modal-wrap:not([style*="display: none"]), .ant-drawer-open, [role="dialog"][aria-modal="true"]',
+          )
+        ) {
+          return;
+        }
         if (focusComposerInput()) event.preventDefault();
       }
     };
@@ -372,7 +382,7 @@ function PishApp({
         clientHeight: container.clientHeight,
       });
       if (typeof container.scrollTo === 'function') {
-        container.scrollTo({ top: target, behavior: 'smooth' });
+        container.scrollTo({ top: target, behavior: scrollBehavior() });
       } else {
         container.scrollTop = target;
       }
@@ -380,7 +390,7 @@ function PishApp({
     }
     const block: ScrollLogicalPosition =
       rect.height > window.innerHeight * 0.9 ? 'start' : 'nearest';
-    element.scrollIntoView({ block, behavior: 'smooth' });
+    element.scrollIntoView({ block, behavior: scrollBehavior() });
   }, []);
 
   useEffect(() => {
@@ -612,6 +622,7 @@ function PishApp({
             runningProcessCount={runningProcessCount}
             processes={processes.processes}
             unreadCount={notifications.unreadCount}
+            stopping={actions.stopping}
             onOpenSidebar={() => setSidebarOpen(true)}
             onHeaderBack={navigation.handleHeaderBack}
             onStop={() => void actions.handleStop()}
@@ -686,6 +697,8 @@ function PishApp({
             composerPrefill={session.composerPrefill}
             retryingPaused={session.retryingPaused}
             discarding={session.discarding}
+            stopping={actions.stopping}
+            onStop={() => void actions.handleStop()}
             onOpenSubagents={navigation.handleOpenSubagents}
             onSelectSubagent={navigation.handleSelectSubagent}
             onOpenProcesses={navigation.handleOpenProcesses}

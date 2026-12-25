@@ -3,6 +3,7 @@ import type { MemoryEntryDetail, MemorySnapshot } from '../types';
 import type { GatewayBackend } from '../gatewayBackend';
 import { describeError } from '../utils/errors';
 import { validateSkillName } from '../utils/validation';
+import { scrollBehavior } from '../motionUi';
 
 export type EntryBodyTab = 'edit' | 'preview';
 
@@ -59,7 +60,7 @@ function focusEntryField(label: string): void {
     window.requestAnimationFrame(() => {
       const element = document.querySelector<HTMLElement>(`[aria-label="${label}"]`);
       if (!element) return;
-      element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      element.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
       element.focus({ preventScroll: true });
     });
   });

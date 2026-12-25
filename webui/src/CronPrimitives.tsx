@@ -15,11 +15,9 @@ import {
   UnorderedListOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import { AnimatePresence, motion } from 'motion/react';
 import { AttachmentGrid } from './AttachmentGrid';
 import { AssistantTurn } from './AssistantTurn';
 import { Markdown } from './Markdown';
-import { EASE_OUT } from './motionUi';
 import {
   deliveryTargetLabel,
   formatTime,
@@ -32,33 +30,18 @@ async function noopClarifyAnswer(): Promise<void> {
   // Cron transcripts are read-only; any historical clarify card is settled.
 }
 
-export function MotionActionLabel({ text }: { text: string }) {
-  return (
-    <AnimatePresence mode="wait" initial={false}>
-      <motion.span
-        key={text}
-        initial={{ opacity: 0, y: 2 }}
-        animate={{ opacity: 1, y: 0 }}
-        exit={{ opacity: 0, y: -2 }}
-        transition={{ duration: 0.12, ease: EASE_OUT }}
-        style={{ display: 'inline-block' }}
-      >
-        {text}
-      </motion.span>
-    </AnimatePresence>
-  );
-}
-
 export function PaneHeader({
   icon,
   title,
   subtitle,
   action,
+  leading,
 }: {
   icon: ReactNode;
   title: string;
   subtitle?: string;
   action?: ReactNode;
+  leading?: ReactNode;
 }) {
   const { token } = theme.useToken();
   return (
@@ -69,6 +52,7 @@ export function PaneHeader({
       style={{ padding: '14px 16px 10px', flex: 'none' }}
     >
       <Flex align="center" gap={10} style={{ minWidth: 0 }}>
+        {leading}
         <Avatar
           shape="square"
           size={36}

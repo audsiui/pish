@@ -7,7 +7,7 @@ import { SettingsConfigView } from './SettingsConfigView';
 import type { GatewayBackend } from './gatewayBackend';
 import type { RuntimeStatus, SettingsField, SettingsSnapshot } from './types';
 
-vi.mock('./motionPrimitives', () => ({
+vi.mock('./MotionFlex', () => ({
   MotionFlex: ({ children, className }: { children?: ReactNode; className?: string }) => (
     <div className={className}>{children}</div>
   ),

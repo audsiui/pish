@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { PresetsSettingsView } from './PresetsSettingsView';
 import type { GatewayBackend } from './gatewayBackend';
 
-vi.mock('./motionPrimitives', () => ({
+vi.mock('./MotionFlex', () => ({
   MotionFlex: ({ children, className }: { children?: ReactNode; className?: string }) => (
     <div className={className}>{children}</div>
   ),

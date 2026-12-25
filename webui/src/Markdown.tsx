@@ -150,15 +150,17 @@ function StreamingTail({ content }: { content?: string }) {
 
 /**
  * Streaming configuration passed to Ant Design X Markdown while a turn is
- * still receiving deltas. Typewriter pacing and incremental sectioning are
- * Ant Design X's own streaming renderer; this component only supplies the
- * "more is coming" flag and the tail cursor.
+ * still receiving deltas. Delta frames are already coalesced per animation
+ * frame before they reach the UI, so an extra typewriter queue would only add
+ * lag, flicker on half-parsed blocks, and a large catch-up jump when the turn
+ * finishes. Render real tokens as they arrive with incremental sectioning and
+ * a CSS-only tail cursor instead.
  */
 const STREAMING: StreamingOption = {
   hasNextChunk: true,
   incremental: true,
   incompleteMarkdown: 'complete',
-  typewriter: true,
+  typewriter: false,
   tail: { content: '▋', component: StreamingTail },
 };
 

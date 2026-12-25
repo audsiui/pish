@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Typography } from 'antd';
-import { motion } from 'motion/react';
 import {
   BarChartOutlined,
   DatabaseOutlined,
@@ -17,7 +16,6 @@ import { MemorySettingsView } from './MemorySettingsView';
 import { PresetsSettingsView } from './PresetsSettingsView';
 import { SkillsSettingsView } from './SkillsSettingsView';
 import { ErrorBoundary } from './ErrorBoundary';
-import { FADE_IN_TRANSITION } from './motionUi';
 import { resetRestartState } from './restartStore';
 import {
   getSettingsRevision,
@@ -114,6 +112,12 @@ export function SettingsPage({
   useLayoutEffect(() => {
     const node = mainRef.current;
     if (node) node.scrollTop = 0;
+    // On narrow screens the category rail scrolls horizontally; keep the
+    // active item visible when navigation changes programmatically.
+    const activeRailItem = document.querySelector<HTMLElement>(
+      '.settings-rail-item.is-active',
+    );
+    activeRailItem?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [section]);
 
   const labelFor = (key: SettingsSection) =>
@@ -126,14 +130,12 @@ export function SettingsPage({
           设置分类
         </Typography.Text>
         {SECTIONS.map((item) => (
-          <motion.button
+          <button
             key={item.key}
             type="button"
             className={`settings-rail-item${section === item.key ? ' is-active' : ''}`}
             aria-current={section === item.key ? 'page' : undefined}
             onClick={() => selectSection(item.key)}
-            whileTap={{ scale: 0.985 }}
-            transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
           >
             <span className="settings-rail-icon" aria-hidden="true">
               {item.icon}
@@ -142,20 +144,17 @@ export function SettingsPage({
               <span className="settings-rail-label">{item.label}</span>
               <span className="settings-rail-hint">{item.hint}</span>
             </span>
-          </motion.button>
+          </button>
         ))}
       </nav>
 
       <div className="settings-main" ref={mainRef}>
         {visited.has('config') && (
-          <motion.div
+          <div
             className="settings-pane"
             role="region"
             aria-label={`${labelFor('config')}面板`}
             style={{ display: section === 'config' ? 'block' : 'none' }}
-            initial={false}
-            animate={{ opacity: section === 'config' ? 1 : 0 }}
-            transition={FADE_IN_TRANSITION}
           >
             <ErrorBoundary
               compact
@@ -168,17 +167,14 @@ export function SettingsPage({
                 onOpenRuntime={() => selectSection('runtime')}
               />
             </ErrorBoundary>
-          </motion.div>
+          </div>
         )}
         {visited.has('models') && (
-          <motion.div
+          <div
             className="settings-pane"
             role="region"
             aria-label={`${labelFor('models')}面板`}
             style={{ display: section === 'models' ? 'block' : 'none' }}
-            initial={false}
-            animate={{ opacity: section === 'models' ? 1 : 0 }}
-            transition={FADE_IN_TRANSITION}
           >
             <ErrorBoundary
               compact
@@ -192,17 +188,14 @@ export function SettingsPage({
                 onOpenRuntime={() => selectSection('runtime')}
               />
             </ErrorBoundary>
-          </motion.div>
+          </div>
         )}
         {visited.has('skills') && (
-          <motion.div
+          <div
             className="settings-pane is-skills"
             role="region"
             aria-label={`${labelFor('skills')}面板`}
             style={{ display: section === 'skills' ? 'block' : 'none' }}
-            initial={false}
-            animate={{ opacity: section === 'skills' ? 1 : 0 }}
-            transition={FADE_IN_TRANSITION}
           >
             <ErrorBoundary
               compact
@@ -217,17 +210,14 @@ export function SettingsPage({
                 onAutoLoadChanged={notifySettingsChanged}
               />
             </ErrorBoundary>
-          </motion.div>
+          </div>
         )}
         {visited.has('memory') && (
-          <motion.div
+          <div
             className="settings-pane"
             role="region"
             aria-label={`${labelFor('memory')}面板`}
             style={{ display: section === 'memory' ? 'block' : 'none' }}
-            initial={false}
-            animate={{ opacity: section === 'memory' ? 1 : 0 }}
-            transition={FADE_IN_TRANSITION}
           >
             <ErrorBoundary
               compact
@@ -237,17 +227,14 @@ export function SettingsPage({
             >
               <MemorySettingsView backend={backend} />
             </ErrorBoundary>
-          </motion.div>
+          </div>
         )}
         {visited.has('presets') && (
-          <motion.div
+          <div
             className="settings-pane"
             role="region"
             aria-label={`${labelFor('presets')}面板`}
             style={{ display: section === 'presets' ? 'block' : 'none' }}
-            initial={false}
-            animate={{ opacity: section === 'presets' ? 1 : 0 }}
-            transition={FADE_IN_TRANSITION}
           >
             <ErrorBoundary
               compact
@@ -260,17 +247,14 @@ export function SettingsPage({
                 onOpenRuntime={() => selectSection('runtime')}
               />
             </ErrorBoundary>
-          </motion.div>
+          </div>
         )}
         {visited.has('runtime') && (
-          <motion.div
+          <div
             className="settings-pane"
             role="region"
             aria-label={`${labelFor('runtime')}面板`}
             style={{ display: section === 'runtime' ? 'block' : 'none' }}
-            initial={false}
-            animate={{ opacity: section === 'runtime' ? 1 : 0 }}
-            transition={FADE_IN_TRANSITION}
           >
             <ErrorBoundary
               compact
@@ -280,7 +264,7 @@ export function SettingsPage({
             >
               <SettingsRuntimeView backend={backend} active={section === 'runtime'} />
             </ErrorBoundary>
-          </motion.div>
+          </div>
         )}
       </div>
     </div>

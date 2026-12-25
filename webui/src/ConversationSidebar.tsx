@@ -91,6 +91,7 @@ export function ConversationSidebar({
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
   const itemRefs = useRef(new Map<string, HTMLButtonElement>());
   const onSearchRef = useRef(onSearch);
   const searchSeqRef = useRef(0);
@@ -152,6 +153,12 @@ export function ConversationSidebar({
   };
 
   const hasActiveInList = conversations.some((conversation) => conversation.id === activeId);
+  // If the remembered row disappears (deleted/filtered), fall back to the
+  // active row so the list never ends up with zero keyboard tab stops.
+  const activeFocusedId =
+    focusedId !== null && conversations.some((conversation) => conversation.id === focusedId)
+      ? focusedId
+      : null;
 
   return (
     <Flex vertical className="sidebar-inner" style={{ width: '100%', height: '100%', minHeight: 0 }}>
@@ -409,8 +416,8 @@ export function ConversationSidebar({
                   {conversations.map((conversation, index) => {
                     const hasDraft = draftConversationIds.has(conversation.id);
                     const isActive = conversation.id === activeId;
-                    const isTabStop = focusedId
-                      ? focusedId === conversation.id
+                    const isTabStop = activeFocusedId
+                      ? activeFocusedId === conversation.id
                       : isActive || (!hasActiveInList && index === 0);
                     const title = conversation.title || '新会话';
                     return (
@@ -438,6 +445,13 @@ export function ConversationSidebar({
                             ) {
                               event.preventDefault();
                               focusSibling(conversation.id, event.key);
+                            } else if (
+                              event.key === 'ContextMenu' ||
+                              (event.shiftKey && event.key === 'F10')
+                            ) {
+                              // Keyboard equivalent of right-clicking a row.
+                              event.preventDefault();
+                              setMenuOpenId(conversation.id);
                             }
                           }}
                           onClick={() => onSelect(conversation.id)}
@@ -480,11 +494,15 @@ export function ConversationSidebar({
                           }}
                           trigger={['click']}
                           placement="bottomRight"
+                          open={menuOpenId === conversation.id}
+                          onOpenChange={(open) =>
+                            setMenuOpenId(open ? conversation.id : null)
+                          }
                         >
                           <button
                             type="button"
                             className="conv-row-menu"
-                            tabIndex={focusedId === conversation.id ? 0 : -1}
+                            tabIndex={activeFocusedId === conversation.id ? 0 : -1}
                             aria-label={`会话操作：${title}`}
                             aria-haspopup="menu"
                           >

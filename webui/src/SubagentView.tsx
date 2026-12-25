@@ -25,7 +25,7 @@ import { AttachmentGrid } from './AttachmentGrid';
 import { Markdown } from './Markdown';
 import { SystemNoticeCard } from './SystemNoticeCard';
 import { FADE_IN_TRANSITION } from './motionUi';
-import { MotionFlex } from './motionPrimitives';
+import { MotionFlex } from './MotionFlex';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import {
   cacheHitRate,

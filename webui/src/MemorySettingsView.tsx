@@ -28,13 +28,12 @@ import {
   SaveOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { LOCALE } from './messages';
 import type { GatewayBackend } from './gatewayBackend';
 import { formatBytes, formatDateTime, formatRelativeTime } from './format';
 import { Markdown } from './Markdown';
-import { EASE_OUT, FADE_IN_TRANSITION } from './motionUi';
-import { MotionFlex } from './motionPrimitives';
+import { FADE_IN_TRANSITION } from './motionUi';
+import { MotionFlex } from './MotionFlex';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
 import { useMemoryEntryEditor } from './hooks/useMemoryEntryEditor';
 import { useResource } from './hooks/useResource';
@@ -112,7 +111,6 @@ function MemoryEntriesPanel({
   const normalized = normalizeEntries(entries);
   const dirty = normalized.join('\n§\n') !== savedEntries.join('\n§\n');
   const percent = file.limit > 0 ? Math.min(100, (chars / file.limit) * 100) : 0;
-  const reduceMotion = useReducedMotion();
 
   const addEntry = () => {
     onModeChange('edit');
@@ -180,16 +178,8 @@ function MemoryEntriesPanel({
         )}
       </Flex>
 
-      <AnimatePresence mode="wait" initial={false}>
-        {mode === 'view' ? (
-          <motion.div
-            key="memory-view"
-            className="memory-read-list"
-            initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-            transition={{ duration: 0.16, ease: EASE_OUT }}
-          >
+      {mode === 'view' ? (
+          <div className="memory-read-list">
             {normalized.length === 0 ? (
               <UiEmptyState
                 compact
@@ -211,16 +201,9 @@ function MemoryEntriesPanel({
                 </article>
               ))
             )}
-          </motion.div>
+          </div>
         ) : (
-          <motion.div
-            key="memory-edit"
-            className="memory-edit-list"
-            initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-            transition={{ duration: 0.16, ease: EASE_OUT }}
-          >
+          <div className="memory-edit-list">
             <Flex vertical gap={8}>
               {entries.length === 0 ? (
                 <UiEmptyState
@@ -282,16 +265,14 @@ function MemoryEntriesPanel({
                 )}
               </Flex>
             </Flex>
-          </motion.div>
+          </div>
         )}
-      </AnimatePresence>
     </Flex>
   );
 }
 
 export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
   const { message, modal } = AntdApp.useApp();
-  const reduceMotion = useReducedMotion();
   const [drafts, setDrafts] = useState<Partial<Record<MemoryTargetKey, string[]>>>({});
   const {
     data: snapshot,
@@ -411,16 +392,17 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
   const entriesFor = (target: MemoryTargetKey) =>
     drafts[target] ?? snapshot?.[target].entries ?? [];
 
-  const fileDraftsDirty = snapshot
-    ? (['memory', 'user'] as const).some((target) => {
-        const pendingEntries = drafts[target];
-        if (!pendingEntries) return false;
-        return (
-          normalizeEntries(pendingEntries).join('\n§\n') !==
-          snapshot[target].entries.join('\n§\n')
-        );
-      })
-    : false;
+  const isFileDraftDirty = (target: MemoryTargetKey): boolean => {
+    const pendingEntries = drafts[target];
+    if (!snapshot || !pendingEntries) return false;
+    return (
+      normalizeEntries(pendingEntries).join('\n§\n') !==
+      snapshot[target].entries.join('\n§\n')
+    );
+  };
+
+  const fileDraftsDirty =
+    snapshot !== null && (['memory', 'user'] as const).some(isFileDraftDirty);
 
   useUnsavedChangesGuard(fileDraftsDirty || entryDirty);
 
@@ -451,6 +433,12 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
 
   const requestResetFileDraft = (target: MemoryTargetKey) => {
     if (!snapshot || !drafts[target]) return;
+    // The draft may have been edited back to match the saved snapshot; in
+    // that case reset quietly instead of claiming there are unsaved changes.
+    if (!isFileDraftDirty(target)) {
+      resetFileDraft(target);
+      return;
+    }
     modal.confirm({
       title: '放弃未保存的修改？',
       content: `将撤销 ${snapshot[target].filename} 的未保存修改。`,
@@ -562,16 +550,8 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
           />
         ) : (
           <Flex vertical gap={8}>
-            <AnimatePresence initial={false}>
               {visible.map((entry) => (
-                <motion.div
-                  key={entry.name}
-                  layout={!reduceMotion}
-                  initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={reduceMotion ? undefined : { opacity: 0 }}
-                  transition={{ duration: 0.16, ease: EASE_OUT }}
-                >
+                <div key={entry.name}>
                   <Card size="small" className="memory-entry-card memory-entry-list-card">
                     <Flex align="center" justify="space-between" gap={10}>
                       <button
@@ -627,9 +607,8 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
                       </Dropdown>
                     </Flex>
                   </Card>
-                </motion.div>
+                </div>
               ))}
-            </AnimatePresence>
           </Flex>
         )}
       </Flex>
@@ -747,16 +726,8 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
               }
             />
           </Flex>
-          <AnimatePresence mode="wait" initial={false}>
-            {entryBodyTab === 'edit' ? (
-              <motion.div
-                key="entry-body-edit"
-                className="memory-drawer-pane"
-                initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
+          {entryBodyTab === 'edit' ? (
+              <div className="memory-drawer-pane">
                 <Flex vertical gap={4}>
                   <Input.TextArea
                     id="memory-entry-content"
@@ -778,16 +749,9 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
                     {contentChars.toLocaleString(LOCALE)} / 20,000 字符
                   </Typography.Text>
                 </Flex>
-              </motion.div>
+              </div>
             ) : (
-              <motion.div
-                key="entry-body-preview"
-                className="memory-drawer-pane"
-                initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
+              <div className="memory-drawer-pane">
                 <div className="memory-preview-frame memory-reader">
                   {entryDraft.content.trim() ? (
                     <Markdown text={entryDraft.content} />
@@ -795,9 +759,8 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
                     <Typography.Text type="secondary">（正文为空）</Typography.Text>
                   )}
                 </div>
-              </motion.div>
+              </div>
             )}
-          </AnimatePresence>
         </Flex>
       </Flex>
     );
@@ -831,7 +794,6 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
       vertical
       gap={14}
       className="settings-view"
-      key={snapshot ? 'ready' : 'loading'}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={FADE_IN_TRANSITION}
@@ -910,9 +872,9 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
         size="min(94vw, 720px)"
         rootClassName="memory-entry-drawer"
         title={drawerTitle}
-        extra={
+        footer={
           entryDrawer?.mode === 'view' ? (
-            <Space size={8}>
+            <Flex justify="flex-end" gap={8} className="drawer-action-footer">
               <Button
                 icon={<EditOutlined />}
                 disabled={!entryDetail || entryDetailLoading}
@@ -923,13 +885,14 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
               <Button
                 danger
                 icon={<DeleteOutlined />}
+                disabled={!entryDetail || entryDetailLoading}
                 onClick={() => handleDeleteEntry(entryDrawer.name)}
               >
                 删除
               </Button>
-            </Space>
+            </Flex>
           ) : entryDrawer ? (
-            <Space size={8}>
+            <Flex justify="flex-end" gap={8} className="drawer-action-footer">
               <Button onClick={handleCancelDrawerAction} disabled={entrySaving}>
                 取消
               </Button>
@@ -942,7 +905,7 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
               >
                 保存
               </Button>
-            </Space>
+            </Flex>
           ) : null
         }
         styles={{ body: { padding: '16px 20px 28px' } }}
@@ -963,31 +926,19 @@ export function MemorySettingsView({ backend }: { backend: GatewayBackend }) {
             }
           />
         ) : entryDrawer?.mode === 'view' ? (
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div
-              key={`entry-view-${entryDetail?.name ?? entryDrawer.name}`}
-              className="memory-drawer-pane"
-              initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-              transition={{ duration: 0.16, ease: EASE_OUT }}
-            >
-              {entryDetail ? renderEntryView(entryDetail) : null}
-            </motion.div>
-          </AnimatePresence>
+          <div
+            key={`entry-view-${entryDetail?.name ?? entryDrawer.name}`}
+            className="memory-drawer-pane"
+          >
+            {entryDetail ? renderEntryView(entryDetail) : null}
+          </div>
         ) : entryDrawer ? (
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div
-              key={`entry-edit-${entryDrawer.mode}`}
-              className="memory-drawer-pane"
-              initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={reduceMotion ? undefined : { opacity: 0, y: -3 }}
-              transition={{ duration: 0.16, ease: EASE_OUT }}
-            >
-              {renderEntryEditor()}
-            </motion.div>
-          </AnimatePresence>
+          <div
+            key={`entry-edit-${entryDrawer.mode}`}
+            className="memory-drawer-pane"
+          >
+            {renderEntryEditor()}
+          </div>
         ) : null}
       </Drawer>
     </MotionFlex>

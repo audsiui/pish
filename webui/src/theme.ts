@@ -259,6 +259,8 @@ export function buildThemeConfig(dark: boolean): ThemeConfig {
       // `--accent` is the foreground accent; solid controls use `--accent-solid`
       // so white button text stays above 4.5:1 in both themes.
       colorPrimary: palette.accentSolid,
+      colorPrimaryBorder: palette.focusRing,
+      colorPrimaryBorderHover: palette.focusRing,
       colorInfo: palette.accent,
       colorLink: palette.accentText,
       colorSuccess: palette.success,
@@ -275,6 +277,9 @@ export function buildThemeConfig(dark: boolean): ThemeConfig {
       colorBorder: palette.border,
       colorBorderSecondary: palette.border,
       borderRadius: 14,
+      borderRadiusLG: 12,
+      borderRadiusSM: 8,
+      borderRadiusXS: 6,
       fontFamily: FONT_FAMILY,
       fontSize: 15,
     },

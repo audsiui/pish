@@ -160,7 +160,8 @@ export function UiCardsSkeleton({
   return (
     <div
       className={`ui-cards-skeleton${reveal ? ' ui-skeleton-pulse' : ''} ${className}`}
-      aria-hidden="true"
+      role="status"
+      aria-label="正在加载"
     >
       {Array.from({ length: cards }, (_, card) => (
         <div key={card} className="ui-skel-card">
@@ -179,10 +180,14 @@ export function UiCardsSkeleton({
 
 export function UiSettingsSkeleton() {
   return (
-    <div className="ui-settings-skeleton ui-skeleton-pulse" aria-hidden="true">
+    <div
+      className="ui-settings-skeleton ui-skeleton-pulse"
+      role="status"
+      aria-label="正在加载设置"
+    >
       <div className="ui-skel-toolbar">
-        <UiSkeleton width={280} height={32} radius={10} />
-        <UiSkeleton width={168} height={30} radius={999} />
+        <UiSkeleton width="46%" height={32} radius={10} style={{ maxWidth: 280 }} />
+        <UiSkeleton width="28%" height={30} radius={999} style={{ maxWidth: 168 }} />
       </div>
       <UiCardsSkeleton cards={2} rows={5} reveal={false} />
     </div>

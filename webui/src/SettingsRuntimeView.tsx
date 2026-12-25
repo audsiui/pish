@@ -23,9 +23,8 @@ import {
 import type { GatewayBackend } from './gatewayBackend';
 import { formatDateTime, formatRelativeTime } from './format';
 import { FADE_IN_TRANSITION } from './motionUi';
-import { MotionFlex, useSkeletonPulse } from './motionPrimitives';
+import { MotionFlex } from './MotionFlex';
 import { UiCardsSkeleton, UiEmptyState, UiSkeleton } from './UiPrimitives';
-import { motion } from 'motion/react';
 import { useResource } from './hooks/useResource';
 import {
   getRestartState,
@@ -39,6 +38,7 @@ import {
   restartConfirmContent,
 } from './settingsRestart';
 import { usePolling } from './usePolling';
+import { countUnsavedChanges } from './unsavedGuard';
 import { sleep } from './utils/async';
 import { describeError } from './utils/errors';
 import { settingsOptionLabel } from './messages';
@@ -60,7 +60,7 @@ function updateSummary(update: UpdateStatusInfo): ReactNode {
   if (update.available) {
     return (
       <Space size={6} wrap>
-        <Tag color="orange" style={{ margin: 0 }}>
+        <Tag color="warning" style={{ margin: 0 }}>
           可更新到 v{update.latestVersion ?? '?'}
         </Tag>
         {update.releaseUrl && (
@@ -102,7 +102,6 @@ export function SettingsRuntimeView({
   active?: boolean;
 }) {
   const { message, modal } = AntdApp.useApp();
-  const logSkeletonPulse = useSkeletonPulse();
   const restartState = useRestartState();
   const statusResource = useResource<RuntimeStatus>(
     () => backend.getRuntimeStatus(),
@@ -193,7 +192,7 @@ export function SettingsRuntimeView({
   const handleUpdate = () => {
     if (actionLocked || isRestartInProgress(getRestartState().action)) return;
     const webuiNote = restartConfirmContent({
-      unsavedCount: 0,
+      unsavedCount: countUnsavedChanges(),
       webuiRestartPending: webuiPending,
     });
     modal.confirm({
@@ -243,7 +242,7 @@ export function SettingsRuntimeView({
   const handleRestart = () => {
     if (actionLocked || isRestartInProgress(getRestartState().action)) return;
     const webuiNote = restartConfirmContent({
-      unsavedCount: 0,
+      unsavedCount: countUnsavedChanges(),
       webuiRestartPending: webuiPending,
     });
     modal.confirm({
@@ -316,7 +315,6 @@ export function SettingsRuntimeView({
       vertical
       gap={14}
       className="settings-view"
-      key={status ? 'ready' : 'loading'}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={FADE_IN_TRANSITION}
@@ -612,28 +610,18 @@ export function SettingsRuntimeView({
             />
           )}
           {logs ? (
-            <motion.pre
-              className="runtime-log-pre"
-              tabIndex={0}
-              aria-label="运行日志"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={FADE_IN_TRANSITION}
-            >
+            <pre className="runtime-log-pre" tabIndex={0} aria-label="运行日志">
               {logs.content || '暂无日志'}
-            </motion.pre>
+            </pre>
           ) : logsLoading ? (
-            <motion.div
-              className="runtime-log-skeleton"
+            <div
+              className="runtime-log-skeleton ui-skeleton-pulse"
               aria-hidden="true"
-              initial={logSkeletonPulse.initial}
-              animate={logSkeletonPulse.animate}
-              transition={logSkeletonPulse.transition}
             >
               {['62%', '84%', '46%', '74%', '92%', '58%', '70%', '38%'].map((width, index) => (
                 <UiSkeleton key={index} width={width} height={10} />
               ))}
-            </motion.div>
+            </div>
           ) : !logsError ? (
             <pre className="runtime-log-pre">暂无日志</pre>
           ) : null}
