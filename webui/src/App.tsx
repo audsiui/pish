@@ -26,7 +26,7 @@ import { ChatContent } from './ChatContent';
 import { ChatDropOverlay } from './ChatDropOverlay';
 import { AttachmentPreviewFallback } from './AttachmentPreviewFallback';
 import { ChatHeader } from './ChatHeader';
-import { focusComposerInput } from './utils/dom';
+import { focusComposerInput, hasVisibleDialog } from './utils/dom';
 import { ConversationSidebar } from './ConversationSidebar';
 import { ErrorBoundary } from './ErrorBoundary';
 import { NotificationsDrawer } from './NotificationsDrawer';
@@ -312,11 +312,7 @@ function PishApp({
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === '/') {
         // Never pull focus out of an open modal/drawer into the composer
         // behind the backdrop.
-        if (
-          document.querySelector(
-            '.ant-modal-wrap:not([style*="display: none"]), .ant-drawer-open, [role="dialog"][aria-modal="true"]',
-          )
-        ) {
+        if (hasVisibleDialog()) {
           return;
         }
         if (focusComposerInput()) event.preventDefault();

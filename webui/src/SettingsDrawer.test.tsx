@@ -1,5 +1,6 @@
 import { App as AntdApp } from 'antd';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { SettingsDrawer } from './SettingsDrawer';
 import type { ConversationDetail, UsageInfo } from './types';
@@ -48,7 +49,10 @@ function detail(): ConversationDetail {
   } as ConversationDetail;
 }
 
-function renderDrawer(onOpenGlobalSettings = vi.fn()) {
+function renderDrawer(
+  onOpenGlobalSettings = vi.fn(),
+  onModelChange = vi.fn(async () => true),
+) {
   render(
     <AntdApp>
       <SettingsDrawer
@@ -59,7 +63,7 @@ function renderDrawer(onOpenGlobalSettings = vi.fn()) {
         modelsLoading={false}
         modelsError={null}
         onRefreshModels={vi.fn(async () => undefined)}
-        onModelChange={vi.fn(async () => true)}
+        onModelChange={onModelChange}
         onReasoningChange={vi.fn(async () => true)}
         onCompact={vi.fn(async () => undefined)}
         onDelete={vi.fn()}
@@ -67,7 +71,7 @@ function renderDrawer(onOpenGlobalSettings = vi.fn()) {
       />
     </AntdApp>,
   );
-  return { onOpenGlobalSettings };
+  return { onOpenGlobalSettings, onModelChange };
 }
 
 describe('SettingsDrawer session vs global settings', () => {
@@ -93,5 +97,28 @@ describe('SettingsDrawer session vs global settings', () => {
     // AntD's large controls are 40px high, matching the themed 40px buttons.
     expect(drawer?.querySelectorAll('.ant-select-lg')).toHaveLength(2);
     expect(screen.getByText('中（medium）')).toBeTruthy();
+  });
+
+  it('submits a typed model on Enter after a closed dropdown left a stale active option', async () => {
+    const user = userEvent.setup();
+    const onModelChange = vi.fn(async () => true);
+    renderDrawer(undefined, onModelChange);
+
+    const input = screen.getByRole('combobox', { name: '模型' });
+    await user.clear(input);
+    await user.type(input, 'gpt-y');
+    await user.tab();
+
+    const staleDropdown = document.createElement('div');
+    staleDropdown.className =
+      'settings-model-popup ant-select-dropdown ant-select-dropdown-hidden';
+    staleDropdown.innerHTML =
+      '<div class="ant-select-item ant-select-item-option ant-select-item-option-active"></div>';
+    document.body.appendChild(staleDropdown);
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    staleDropdown.remove();
+
+    await waitFor(() => expect(onModelChange).toHaveBeenCalledWith('gpt-y'));
   });
 });

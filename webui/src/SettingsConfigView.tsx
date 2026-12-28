@@ -446,7 +446,7 @@ export function SettingsConfigView({
         block: 'center',
       });
       const control = container.querySelector<HTMLElement>(
-        '.settings-field-control input, .settings-field-control textarea, .settings-field-control button, .settings-field-control .ant-select-selector, .pricing-card input, input, textarea',
+        '.settings-field-control input, .settings-field-control textarea, .settings-field-control button, .settings-field-control .ant-select-input, .pricing-card input, input, textarea',
       );
       control?.focus({ preventScroll: true });
     };

@@ -100,6 +100,7 @@ export function SettingsDrawer({
   const modelRequestRef = useRef(0);
   const reasoningRequestRef = useRef(0);
   const [modelEdit, setModelEdit] = useState<{ source: string; value: string } | null>(null);
+  const [modelListOpen, setModelListOpen] = useState(false);
   const modelSource = detail ? `${detail.meta.id}:${detail.meta.model}` : '';
   const modelDraft =
     detail && modelEdit?.source === modelSource ? modelEdit.value : (detail?.meta.model ?? '');
@@ -281,6 +282,7 @@ export function SettingsDrawer({
                       disabled={modelPending}
                       style={{ flex: 1, minWidth: 0 }}
                       classNames={{ popup: { root: 'settings-model-popup' } }}
+                      onOpenChange={setModelListOpen}
                       onChange={(value) => setModelDraft(String(value))}
                       onSelect={(value) => {
                         setModelDraft(String(value));
@@ -290,6 +292,7 @@ export function SettingsDrawer({
                         if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
                         // Let an open suggestion list handle Enter through onSelect.
                         if (
+                          modelListOpen &&
                           document.querySelector(
                             '.settings-model-popup .ant-select-item-option-active',
                           )

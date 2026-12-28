@@ -197,6 +197,31 @@ function toolPart(callId: string, overrides: Partial<ToolPart> = {}): ToolPart {
 }
 
 describe('ToolCard expansion and header', () => {
+  it('renders the argument summary inside the antd 6 collapse title', () => {
+    const { container } = renderTurn({
+      ...messageWith(toolPart('summary')),
+      state: 'completed',
+    });
+    const header = container.querySelector('.tool-card .ant-collapse-header');
+    const title = header?.querySelector('.ant-collapse-title');
+    expect(header).toBeTruthy();
+    expect(title).toBeTruthy();
+    expect(title?.parentElement).toBe(header);
+    expect(title?.querySelector('.tool-card-summary')?.textContent).toBe('echo hi');
+    expect(container.querySelector('.ant-collapse-header-text')).toBeNull();
+  });
+
+  it('renders the antd 6 collapse panel and body classes styled by the tool card', () => {
+    const { container } = renderTurn({
+      ...messageWith(toolPart('collapse')),
+      state: 'completed',
+    });
+    const item = container.querySelector('.tool-card .ant-collapse-item-active');
+    expect(item?.querySelector('.ant-collapse-panel-active')).toBeTruthy();
+    expect(item?.querySelector('.ant-collapse-body')).toBeTruthy();
+    expect(container.querySelector('.ant-collapse-content-box')).toBeNull();
+  });
+
   it('auto-expands only the last failed tool while keeping manual toggles working', () => {
     const message: AssistantMessage = {
       ...messageWith(toolPart('t1')),

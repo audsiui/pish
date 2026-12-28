@@ -191,7 +191,7 @@ textarea {
   background-color: var(--scrollbar-thumb-hover);
 }
 
-.ant-modal-content {
+.ant-modal-container {
   border-radius: var(--radius-2xl) !important;
 }
 
@@ -247,7 +247,6 @@ textarea {
 .ant-collapse-header:focus-visible,
 .reasoning-block .ant-think-status-wrapper:focus-visible,
 .ant-dropdown-menu-item:focus-visible,
-.ant-select-item-option:focus-visible,
 a:focus-visible,
 button:not(.ant-btn):focus-visible {
   outline: 2px solid var(--focus-ring) !important;
@@ -269,7 +268,7 @@ button:not(.ant-btn):focus-visible {
   outline: none !important;
 }
 
-.ant-select-focused .ant-select-selector {
+.ant-select-focused {
   outline: 2px solid var(--focus-ring) !important;
   outline-offset: 1px;
 }
@@ -290,7 +289,7 @@ textarea::placeholder {
   opacity: 1;
 }
 
-.ant-select-selection-placeholder {
+.ant-select-placeholder {
   color: var(--text-tertiary) !important;
   opacity: 1;
 }
@@ -1337,14 +1336,14 @@ textarea::placeholder {
   min-height: 0;
 }
 
-.attachment-sheet-preview .ant-tabs-content-holder {
+.attachment-sheet-preview .ant-tabs-body-holder {
   flex: 1;
   min-height: 0;
   overflow: hidden;
 }
 
-.attachment-sheet-preview .ant-tabs-content,
-.attachment-sheet-preview .ant-tabs-tabpane {
+.attachment-sheet-preview .ant-tabs-body,
+.attachment-sheet-preview .ant-tabs-content {
   height: 100%;
 }
 
@@ -1682,7 +1681,7 @@ textarea::placeholder {
   margin-inline: -4px;
 }
 
-.subagent-result-collapse .ant-collapse-content-box {
+.subagent-result-collapse .ant-collapse-body {
   padding: 4px 8px 0 !important;
 }
 
@@ -2961,7 +2960,7 @@ button.context-meter:focus-visible {
   padding: 7px 10px !important;
 }
 
-.tool-card .ant-collapse-header-text {
+.tool-card .ant-collapse-title {
   min-width: 0;
 }
 
@@ -2969,11 +2968,11 @@ button.context-meter:focus-visible {
   white-space: nowrap;
 }
 
-.tool-card .ant-collapse-content-box {
+.tool-card .ant-collapse-body {
   padding: 0 !important;
 }
 
-.tool-card .ant-collapse-content {
+.tool-card.ant-collapse-ghost > .ant-collapse-item > .ant-collapse-panel {
   border-top: 1px solid var(--border);
   background: transparent;
 }
@@ -3515,16 +3514,16 @@ button.context-meter:focus-visible {
   background: var(--accent-softer);
 }
 
-.empty-prompts .ant-prompts-item-content {
+.empty-prompts.ant-prompts .ant-prompts-item .ant-prompts-content {
   width: 100%;
 }
 
-.empty-prompts .ant-prompts-item-label {
+.empty-prompts.ant-prompts .ant-prompts-item .ant-prompts-label {
   font-size: 13px;
   font-weight: 600;
 }
 
-.empty-prompts .ant-prompts-item-desc {
+.empty-prompts.ant-prompts .ant-prompts-item .ant-prompts-label + .ant-prompts-desc {
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -5266,10 +5265,7 @@ button.context-meter:focus-visible {
   .ant-input-number-input,
   .ant-select-input,
   .ant-select-content,
-  .ant-select-placeholder,
-  .ant-select-selection-search-input,
-  .ant-select-selection-item,
-  .ant-select-selection-placeholder {
+  .ant-select-placeholder {
     font-size: 16px !important;
   }
 
@@ -5307,10 +5303,6 @@ button.context-meter:focus-visible {
     font-size: 16px !important;
   }
 
-  .ant-select-single:not(.ant-select-sm) .ant-select-selector {
-    height: 40px !important;
-  }
-
   .ant-select-single:not(.ant-select-sm) .ant-select-content {
     height: auto;
     font-size: 16px !important;
@@ -5320,16 +5312,6 @@ button.context-meter:focus-visible {
   .ant-select-single:not(.ant-select-sm) .ant-select-input {
     height: 24px;
     line-height: 24px;
-  }
-
-  .ant-select-single:not(.ant-select-sm) .ant-select-selection-item,
-  .ant-select-single:not(.ant-select-sm) .ant-select-selection-placeholder {
-    line-height: 38px !important;
-  }
-
-  .ant-select-single:not(.ant-select-sm) .ant-select-selection-search {
-    height: 38px;
-    line-height: 38px;
   }
 
   .chat-header.ant-layout-header {
@@ -6913,7 +6895,7 @@ button.context-meter:focus-visible {
   }
 
   .ant-collapse .ant-motion-collapse,
-  .ant-collapse-content.ant-motion-collapse,
+  .ant-collapse-panel.ant-motion-collapse,
   .ant-think .ant-motion-collapse,
   .ant-motion-collapse {
     transition: none !important;

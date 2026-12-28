@@ -5,3 +5,14 @@ export function focusComposerInput(): boolean {
   input.focus();
   return true;
 }
+
+/**
+ * True when an aria-modal dialog actually has layout. antd keeps closed modals
+ * and drawers in the DOM with `display: none`, so checking only their class
+ * names or ARIA attributes would treat a hidden overlay as open.
+ */
+export function hasVisibleDialog(): boolean {
+  return Array.from(
+    document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'),
+  ).some((dialog) => dialog.getClientRects().length > 0);
+}
