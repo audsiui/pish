@@ -967,6 +967,7 @@ async fn get_cron_run(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         .filter(|job| job.origin_channel == "webui")
         .ok_or_else(|| gateway_error("not_found", "计划任务不存在"))?;
     let run = view::cron_run_info(&row, &job.name);
+    let result_text = row.result_text.clone();
     let page = match row.session_id.as_deref() {
         Some(session_id) => view::conversation_history_page(
             state.sessions.store(),
@@ -987,6 +988,7 @@ async fn get_cron_run(state: &Arc<AppState>, params: Value) -> Result<Value, Gat
         messages: page.messages,
         has_more: page.has_more,
         next_before_seq: page.next_before_seq,
+        result_text,
     })
 }
 

@@ -3777,7 +3777,14 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
     state
         .cron
         .store
-        .finish_execution(&webui_exec, "completed", None, None, Some("delivered"))
+        .finish_execution(
+            &webui_exec,
+            "completed",
+            None,
+            None,
+            Some("delivered"),
+            Some("report body"),
+        )
         .await
         .unwrap();
 
@@ -3793,6 +3800,8 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0]["id"], webui_exec.as_str());
     assert_eq!(runs[0]["jobName"], webui_job.name.as_str());
+    assert_eq!(runs[0]["resultPreview"], "report body");
+    assert_eq!(runs[0]["sessionCleared"], false);
     assert_eq!(
         runs[0]["attachments"][0]["url"],
         format!("/api/conversations/{}/attachments/{}", session.id, file.id)
@@ -3826,6 +3835,8 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
     .await
     .unwrap();
     assert_eq!(detail["run"]["id"], webui_exec.as_str());
+    assert_eq!(detail["resultText"], "report body");
+    assert_eq!(detail["run"]["sessionCleared"], false);
     assert_eq!(
         detail["run"]["attachments"][0]["url"],
         format!("/api/conversations/{}/attachments/{}", session.id, file.id)
@@ -3837,6 +3848,27 @@ async fn webui_gateway_cron_views_and_actions_are_channel_isolated() {
         "cron run detail must include the session transcript"
     );
     assert_eq!(detail["hasMore"], false);
+
+    // Pruning the run session keeps the returned text available, and the
+    // detail reports that the transcript itself is gone.
+    state
+        .cron
+        .store
+        .clear_execution_session(&session.id)
+        .await
+        .unwrap();
+    let detail = gateway::handle_request(
+        &state,
+        &mut conn,
+        "cron.run.get",
+        serde_json::json!({"id": webui_exec}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["resultText"], "report body");
+    assert_eq!(detail["run"]["sessionCleared"], true);
+    assert!(detail["run"].get("sessionId").is_none(), "{detail}");
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 0);
 
     for method in ["conversation.get", "conversation.history"] {
         let error = gateway::handle_request(

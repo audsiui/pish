@@ -1226,6 +1226,12 @@ pub struct CronRunInfo {
     pub delivery_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Bounded preview of the run's returned text for run lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_preview: Option<String>,
+    /// True when the run's session has been pruned; the transcript is gone.
+    #[serde(default)]
+    pub session_cleared: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentInfo>,
 }
@@ -1263,6 +1269,9 @@ pub struct CronRunDetailResult {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_before_seq: Option<i64>,
+    /// Full text the run returned; available even after the session is pruned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

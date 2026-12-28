@@ -303,6 +303,21 @@ pub fn subagent_info(
     }
 }
 
+const CRON_RESULT_PREVIEW_CHARS: usize = 240;
+
+fn cron_result_preview(result: Option<&str>) -> Option<String> {
+    let text = result?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() <= CRON_RESULT_PREVIEW_CHARS {
+        return Some(text);
+    }
+    let mut preview: String = text.chars().take(CRON_RESULT_PREVIEW_CHARS).collect();
+    preview.push('…');
+    Some(preview)
+}
+
 pub fn cron_run_info(row: &ExecutionRow, job_name: &str) -> CronRunInfo {
     let attachments = crate::attachments::parse_stored_files(row.files_json.as_deref())
         .iter()
@@ -322,6 +337,8 @@ pub fn cron_run_info(row: &ExecutionRow, job_name: &str) -> CronRunInfo {
         detail: row.detail.clone(),
         delivery_outcome: row.delivery_outcome.clone(),
         session_id: row.session_id.clone(),
+        result_preview: cron_result_preview(row.result_text.as_deref()),
+        session_cleared: row.session_cleared,
         attachments,
     }
 }
@@ -1510,5 +1527,24 @@ mod subagent_info_tests {
         assert_eq!(stopping.status, "stopping");
         assert!(stopping.live.is_some());
         assert_eq!(stopping.model, "stale-snapshot-model");
+    }
+}
+
+#[cfg(test)]
+mod cron_result_preview_tests {
+    use super::{CRON_RESULT_PREVIEW_CHARS, cron_result_preview};
+
+    #[test]
+    fn preview_collapses_whitespace_and_caps_length() {
+        assert_eq!(cron_result_preview(None), None);
+        assert_eq!(cron_result_preview(Some("  \n ")), None);
+        assert_eq!(
+            cron_result_preview(Some("  签到\n成功  ")),
+            Some("签到 成功".to_string())
+        );
+        let long = "签".repeat(CRON_RESULT_PREVIEW_CHARS + 5);
+        let preview = cron_result_preview(Some(&long)).expect("preview");
+        assert_eq!(preview.chars().count(), CRON_RESULT_PREVIEW_CHARS + 1);
+        assert!(preview.ends_with('…'));
     }
 }

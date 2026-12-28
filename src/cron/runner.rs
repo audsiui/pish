@@ -32,6 +32,9 @@ pub struct RunOutcome {
     pub error: Option<String>,
     pub detail: Option<String>,
     pub delivery_outcome: Option<String>,
+    /// Text delivered to the user for this run; persisted with the execution
+    /// ledger so it stays readable after the run's session is pruned.
+    pub result_text: Option<String>,
     pub cancelled: bool,
     pub files: Vec<StoredFile>,
 }
@@ -501,6 +504,7 @@ async fn run_no_agent(
         success: true,
         delivery_outcome: Some(delivery.label().to_string()),
         detail: Some(format!("no_agent (source: {})", ctx.source)),
+        result_text: Some(stdout.to_string()),
         ..RunOutcome::default()
     }
 }
@@ -590,6 +594,7 @@ async fn cancelled_outcome(
         error: Some("cancelled".to_string()),
         detail: Some("run cancelled".to_string()),
         delivery_outcome: delivery.map(|outcome| outcome.label().to_string()),
+        result_text: partial,
         cancelled: true,
         files: files.to_vec(),
     }
@@ -658,6 +663,7 @@ async fn handle_agent_response(
                 success: true,
                 delivery_outcome: Some(delivery.label().to_string()),
                 detail: Some(format!("agent run ({})", ctx.source)),
+                result_text: Some(content),
                 ..RunOutcome::default()
             }
         }
@@ -773,6 +779,7 @@ async fn fail_with_notice(
         error: Some(error),
         detail: Some(detail.to_string()),
         delivery_outcome: delivery.map(|outcome| outcome.label().to_string()),
+        result_text: None,
         cancelled: false,
         files: files.to_vec(),
     }

@@ -680,6 +680,10 @@ export interface CronRunDetailResult {
   hasMore: boolean;
   messages: ChatMessage[];
   nextBeforeSeq?: number | null;
+  /**
+   * Full text the run returned; available even after the session is pruned.
+   */
+  resultText?: string | null;
   run: CronRunInfo;
 }
 export interface CronRunInfo {
@@ -692,7 +696,15 @@ export interface CronRunInfo {
   id: string;
   jobId: string;
   jobName: string;
+  /**
+   * Bounded preview of the run's returned text for run lists.
+   */
+  resultPreview?: string | null;
   scheduledInstant?: string | null;
+  /**
+   * True when the run's session has been pruned; the transcript is gone.
+   */
+  sessionCleared?: boolean;
   sessionId?: string | null;
   source: string;
   startedAt?: string | null;

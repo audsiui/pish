@@ -51,6 +51,10 @@ pub struct ExecutionRow {
     pub delivery_outcome: Option<String>,
     pub session_id: Option<String>,
     pub files_json: Option<String>,
+    /// Final response text of the run, kept even after its session is pruned.
+    pub result_text: Option<String>,
+    /// True when the run's session was deleted and no transcript remains.
+    pub session_cleared: bool,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -164,6 +168,19 @@ impl CronStore {
                 .execute(&self.pool)
                 .await?;
         }
+        if !has_column("result_text") {
+            sqlx::query("ALTER TABLE cron_executions ADD COLUMN result_text TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
+        if !has_column("session_cleared") {
+            sqlx::query(
+                "ALTER TABLE cron_executions
+                 ADD COLUMN session_cleared INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
         Ok(())
     }
 
@@ -213,10 +230,12 @@ impl CronStore {
         Ok(())
     }
 
-    /// Clear run-session links before a cron session row is deleted.
+    /// Clear run-session links before a cron session row is deleted. The run's
+    /// result text stays so the run detail can still show what it returned.
     pub async fn clear_execution_session(&self, session_id: &str) -> Result<()> {
         sqlx::query(
-            "UPDATE cron_executions SET session_id = NULL, files_json = NULL
+            "UPDATE cron_executions
+             SET session_id = NULL, files_json = NULL, session_cleared = 1
              WHERE session_id = ?",
         )
         .bind(session_id)
@@ -247,7 +266,7 @@ impl CronStore {
         Ok(sqlx::query_as::<_, ExecutionRow>(
             "SELECT id, job_id, source, status, scheduled_instant, claimed_at,
                     started_at, finished_at, error, detail, delivery_outcome,
-                    session_id, files_json
+                    session_id, files_json, result_text, session_cleared
              FROM cron_executions WHERE id = ?",
         )
         .bind(id)
@@ -262,13 +281,15 @@ impl CronStore {
         error: Option<&str>,
         detail: Option<&str>,
         delivery_outcome: Option<&str>,
+        result_text: Option<&str>,
     ) -> Result<()> {
         if !EXECUTION_STATES.contains(&status) {
             bail!("非法执行状态: {status}");
         }
         sqlx::query(
             "UPDATE cron_executions
-             SET status = ?, finished_at = ?, error = ?, detail = ?, delivery_outcome = ?
+             SET status = ?, finished_at = ?, error = ?, detail = ?, delivery_outcome = ?,
+                 result_text = ?
              WHERE id = ?",
         )
         .bind(status)
@@ -276,6 +297,7 @@ impl CronStore {
         .bind(error)
         .bind(detail)
         .bind(delivery_outcome)
+        .bind(result_text)
         .bind(id)
         .execute(&self.pool)
         .await?;
@@ -339,7 +361,7 @@ impl CronStore {
                 sqlx::query_as::<_, ExecutionRow>(
                     "SELECT id, job_id, source, status, scheduled_instant, claimed_at,
                             started_at, finished_at, error, detail, delivery_outcome,
-                            session_id, files_json
+                            session_id, files_json, result_text, session_cleared
                      FROM cron_executions WHERE job_id = ?
                      ORDER BY claimed_at DESC LIMIT ?",
                 )
@@ -352,7 +374,7 @@ impl CronStore {
                 sqlx::query_as::<_, ExecutionRow>(
                     "SELECT id, job_id, source, status, scheduled_instant, claimed_at,
                             started_at, finished_at, error, detail, delivery_outcome,
-                            session_id, files_json
+                            session_id, files_json, result_text, session_cleared
                      FROM cron_executions
                      ORDER BY claimed_at DESC LIMIT ?",
                 )
@@ -379,7 +401,7 @@ impl CronStore {
         let sql = format!(
             "SELECT id, job_id, source, status, scheduled_instant, claimed_at,
                     started_at, finished_at, error, detail, delivery_outcome,
-                    session_id, files_json
+                    session_id, files_json, result_text, session_cleared
              FROM cron_executions WHERE job_id IN ({placeholders})
              ORDER BY claimed_at DESC LIMIT ?"
         );
@@ -838,7 +860,7 @@ mod tests {
             .unwrap();
         let done = store.create_execution("job-3", "tick", None).await.unwrap();
         store
-            .finish_execution(&done, "completed", None, None, Some("delivered"))
+            .finish_execution(&done, "completed", None, None, Some("delivered"), None)
             .await
             .unwrap();
 
@@ -876,13 +898,20 @@ mod tests {
             .set_execution_files(&id, Some(r#"[{"id":"f1"}]"#))
             .await
             .unwrap();
+        store
+            .finish_execution(&id, "completed", None, None, Some("delivered"), Some("ok"))
+            .await
+            .unwrap();
         let row = store.get_execution(&id).await.unwrap().unwrap();
         assert_eq!(row.session_id.as_deref(), Some("sess-1"));
         assert_eq!(row.files_json.as_deref(), Some(r#"[{"id":"f1"}]"#));
+        assert_eq!(row.result_text.as_deref(), Some("ok"));
+        assert!(!row.session_cleared);
         let rows = store.list_executions(Some("job-1"), 10).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].session_id.as_deref(), Some("sess-1"));
         assert_eq!(rows[0].files_json.as_deref(), Some(r#"[{"id":"f1"}]"#));
+        assert_eq!(rows[0].result_text.as_deref(), Some("ok"));
         store.set_execution_files(&id, None).await.unwrap();
         assert!(
             store
@@ -893,6 +922,67 @@ mod tests {
                 .files_json
                 .is_none()
         );
+
+        // Pruning the run session clears the transcript link and attachments
+        // but keeps the result text readable in the execution ledger.
+        store.clear_execution_session("sess-1").await.unwrap();
+        let row = store.get_execution(&id).await.unwrap().unwrap();
+        assert!(row.session_id.is_none());
+        assert!(row.files_json.is_none());
+        assert!(row.session_cleared);
+        assert_eq!(row.result_text.as_deref(), Some("ok"));
+        let rows = store
+            .list_executions_for_jobs(&["job-1".to_string()], 10)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].result_text.as_deref(), Some("ok"));
+        assert!(rows[0].session_cleared);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn legacy_execution_table_migrates_result_columns() {
+        let root = std::env::temp_dir().join(format!("pish-cron-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        let paths = test_paths(&root);
+        let options = SqliteConnectOptions::new()
+            .filename(db_path(&paths))
+            .create_if_missing(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE cron_executions (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                scheduled_instant TEXT,
+                claimed_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                error TEXT,
+                detail TEXT,
+                delivery_outcome TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO cron_executions
+             (id, job_id, source, status, claimed_at, detail)
+             VALUES ('legacy', 'job-1', 'tick', 'completed', '2026-01-01T00:00:00Z', 'legacy run')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = CronStore::open(&paths).await.unwrap();
+        let row = store.get_execution("legacy").await.unwrap().unwrap();
+        assert_eq!(row.status, "completed");
+        assert_eq!(row.detail.as_deref(), Some("legacy run"));
+        assert!(row.result_text.is_none());
+        assert!(!row.session_cleared);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1096,7 +1186,14 @@ mod tests {
         for index in 0..3 {
             let id = store.create_execution("job", "tick", None).await.unwrap();
             store
-                .finish_execution(&id, "completed", None, Some(&format!("run {index}")), None)
+                .finish_execution(
+                    &id,
+                    "completed",
+                    None,
+                    Some(&format!("run {index}")),
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
         }

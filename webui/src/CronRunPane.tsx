@@ -16,6 +16,7 @@ import {
   ArrowLeftOutlined,
   CloseCircleOutlined,
   FileSearchOutlined,
+  FileTextOutlined,
   HistoryOutlined,
   MessageOutlined,
   ReloadOutlined,
@@ -26,6 +27,7 @@ import {
 } from '@ant-design/icons';
 import { AttachmentGrid } from './AttachmentGrid';
 import { useNow } from './hooks/useNow';
+import { Markdown } from './Markdown';
 import { FADE_IN_TRANSITION } from './motionUi';
 import { MotionFlex } from './MotionFlex';
 import { UiCardsSkeleton, UiEmptyState } from './UiPrimitives';
@@ -109,6 +111,7 @@ export function CronRunPane({
 }: CronRunPaneProps) {
   const { token } = theme.useToken();
   const detailRun = runDetail?.run;
+  const resultText = runDetail?.resultText ?? null;
   const detailRunning = Boolean(
     detailRun && !detailRun.finishedAt && (detailRun.status === 'running' || detailRun.status === 'claimed'),
   );
@@ -355,12 +358,37 @@ export function CronRunPane({
                 )}
               </Flex>
             </Card>
+            {resultText && (
+              <Card
+                size="small"
+                className="cron-run-result"
+                styles={{ body: { padding: 16 } }}
+              >
+                <Flex vertical gap={8}>
+                  <Flex align="center" gap={6}>
+                    <FileTextOutlined style={{ color: token.colorPrimary }} />
+                    <Typography.Text strong style={{ fontSize: 14 }}>
+                      返回内容
+                    </Typography.Text>
+                  </Flex>
+                  <Markdown text={resultText} />
+                </Flex>
+              </Card>
+            )}
             {!runDetail.run.sessionId ? (
               <UiEmptyState
                 compact
                 icon={<FileSearchOutlined />}
-                title="运行会话已被清理"
-                description="仅保留本次运行的结果元数据，历史对话不可再查看。"
+                title={runDetail.run.sessionCleared ? '运行会话已被清理' : '本次运行未创建会话'}
+                description={
+                  runDetail.run.sessionCleared
+                    ? resultText
+                      ? '完整会话历史不可再查看，本次运行的返回内容已保留在上方。'
+                      : '仅保留本次运行的结果元数据，历史对话不可再查看。'
+                    : resultText
+                      ? '本次运行没有创建会话记录，返回内容已保留在上方。'
+                      : '本次运行没有创建会话记录，也没有返回内容。'
+                }
               />
             ) : runDetail.messages.length === 0 ? (
               <UiEmptyState
@@ -611,6 +639,19 @@ export function CronRunPane({
                               {formatTime(run.startedAt ?? run.claimedAt)}
                               {runDuration(run) ? ` · ${runDuration(run)}` : ''}
                             </Typography.Text>
+                            {run.resultPreview && (
+                              <Typography.Paragraph
+                                ellipsis={{ rows: 2 }}
+                                className="cron-run-result-preview"
+                                style={{
+                                  margin: 0,
+                                  paddingInlineStart: 8,
+                                  borderInlineStart: `2px solid ${token.colorBorderSecondary}`,
+                                }}
+                              >
+                                {run.resultPreview}
+                              </Typography.Paragraph>
+                            )}
                             <Typography.Paragraph
                               type="secondary"
                               ellipsis={{ rows: 2 }}

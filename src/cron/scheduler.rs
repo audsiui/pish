@@ -340,6 +340,7 @@ async fn dispatch_due(state: &Arc<AppState>, job: &CronJob) -> Result<bool> {
                             None,
                             Some("dispatch limit reached"),
                             None,
+                            None,
                         )
                         .await;
                     let _ = jobs::mark_job_run(
@@ -376,6 +377,7 @@ async fn dispatch_due(state: &Arc<AppState>, job: &CronJob) -> Result<bool> {
                             "cancelled",
                             None,
                             Some("job changed before dispatch"),
+                            None,
                             None,
                         )
                         .await;
@@ -426,7 +428,7 @@ async fn finish_dispatch_failure(
     let cron = state.cron.clone();
     let _ = cron
         .store
-        .finish_execution(execution_id, "failed", Some(error), None, None)
+        .finish_execution(execution_id, "failed", Some(error), None, None, None)
         .await;
     let _ = jobs::record_dispatch_error(&cron.jobs, &job.id, error);
     cron.finish(&job.id, execution_id);
@@ -468,6 +470,7 @@ pub async fn dispatch_trigger(state: &Arc<AppState>, trigger: CronTrigger) -> Re
                     &execution_id,
                     "failed",
                     Some(&format!("{err:#}")),
+                    None,
                     None,
                     None,
                 )
@@ -560,6 +563,7 @@ async fn run_and_finish(
                     Some("run task panicked"),
                     None,
                     None,
+                    None,
                 )
                 .await;
             drop(permit);
@@ -597,6 +601,7 @@ async fn run_and_finish(
             outcome.error.as_deref(),
             outcome.detail.as_deref(),
             outcome.delivery_outcome.as_deref(),
+            outcome.result_text.as_deref(),
         )
         .await
     {

@@ -2549,6 +2549,13 @@
           ],
           "format": "int64"
         },
+        "resultText": {
+          "description": "Full text the run returned; available even after the session is pruned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "run": {
           "$ref": "#/$defs/CronRunInfo"
         }
@@ -2630,11 +2637,23 @@
         "jobName": {
           "type": "string"
         },
+        "resultPreview": {
+          "description": "Bounded preview of the run's returned text for run lists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "scheduledInstant": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "sessionCleared": {
+          "description": "True when the run's session has been pruned; the transcript is gone.",
+          "type": "boolean",
+          "default": false
         },
         "sessionId": {
           "type": [

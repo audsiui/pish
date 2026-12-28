@@ -272,6 +272,31 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
         .add_usage(&newest.id, &crate::usage::TokenUsage::new(2, 1), 0.02)
         .await
         .unwrap();
+    let old_run = state
+        .cron
+        .store
+        .create_execution("job-old", "tick", None)
+        .await
+        .unwrap();
+    state
+        .cron
+        .store
+        .set_execution_session(&old_run, &old.id)
+        .await
+        .unwrap();
+    state
+        .cron
+        .store
+        .finish_execution(
+            &old_run,
+            "completed",
+            None,
+            None,
+            Some("delivered"),
+            Some("old run result"),
+        )
+        .await
+        .unwrap();
 
     let removed = state.prune_cron_sessions(1).await.unwrap();
     assert_eq!(removed, 1, "only the oldest cron session is trimmed");
@@ -294,6 +319,20 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
     assert_eq!(totals.completion_tokens, 8);
     assert_eq!(totals.total_tokens, 24);
     assert!((totals.estimated_cost_usd - 0.16).abs() < 1e-9);
+    let pruned_run = state
+        .cron
+        .store
+        .get_execution(&old_run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pruned_run.session_id.is_none());
+    assert!(pruned_run.session_cleared);
+    assert_eq!(
+        pruned_run.result_text.as_deref(),
+        Some("old run result"),
+        "pruning the session must keep the run result readable"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -328,6 +367,8 @@ async fn cron_tick_runs_agent_job() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].status, "completed", "{rows:?}");
+    assert_eq!(rows[0].result_text.as_deref(), Some("cron-reply"));
+    assert!(!rows[0].session_cleared);
 
     let stored = state.cron.jobs.get(&job.id).unwrap().unwrap();
     assert_eq!(stored.last_status.as_deref(), Some("ok"));
@@ -465,6 +506,20 @@ async fn cron_no_agent_script_delivers_stdout() {
         .unwrap();
     assert_eq!(quiet_rows[0].status, "completed");
     assert_eq!(quiet_rows[0].delivery_outcome.as_deref(), Some("skipped"));
+    assert!(quiet_rows[0].result_text.is_none());
+
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 5)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].result_text.as_deref(), Some("watchdog-ok"));
+    assert!(
+        rows[0].session_id.is_none(),
+        "script runs never create a session"
+    );
+    assert!(!rows[0].session_cleared);
 
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
@@ -1867,6 +1922,7 @@ async fn webui_cron_run_records_session_files_and_notification() {
     let row = &rows[0];
     assert_eq!(row.status, "completed", "{row:?}");
     assert_eq!(row.delivery_outcome.as_deref(), Some("delivered"));
+    assert_eq!(row.result_text.as_deref(), Some("report delivered"));
     let session_id = row.session_id.as_deref().expect("execution session id");
     let stored_files = crate::attachments::parse_stored_files(row.files_json.as_deref());
     assert_eq!(stored_files.len(), 1, "{row:?}");
