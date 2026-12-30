@@ -433,22 +433,40 @@ impl SessionManager {
     }
 
     /// Drop a cached session without touching its row or files. Used by cron
-    /// after a run: the caller owns the only remaining `Arc` by then, and the
-    /// durable transcript stays available through `resume`.
+    /// after a run: the durable transcript stays available through `resume`.
     ///
-    /// The strong-count check that protects LRU eviction is intentionally not
-    /// applied here: a turn task may still hold a clone for a few instructions
-    /// after the terminal event, but it never mutates the session again.
+    /// The caller must not hold its own clone. Removal is refused while any
+    /// other `Arc` is alive (for example the `run_queue` task that is still
+    /// delivering pending notices after the terminal event) and while the
+    /// session still has in-memory work that dropping the cache entry would
+    /// lose.
     pub fn forget(&self, id: &str) -> bool {
         let mut cache = self.sessions.lock().expect("lock poisoned");
         let Some(session) = cache.entries.get(id) else {
             return false;
         };
-        if session.is_busy() || session.queued_len() > 0 {
+        if Arc::strong_count(session) > 1
+            || !session.is_evictable()
+            || session.pending_notice_count() > 0
+        {
             return false;
         }
         cache.remove(id);
         true
+    }
+
+    /// Whether a cached session is still referenced outside the cache or has
+    /// in-memory work (pending notices, queued prompts, a running turn/review)
+    /// that must survive. Retention uses this so it never deletes a session
+    /// that a finishing turn task still owns.
+    pub(crate) fn cached_session_in_use(&self, id: &str) -> bool {
+        let cache = self.sessions.lock().expect("lock poisoned");
+        let Some(session) = cache.entries.get(id) else {
+            return false;
+        };
+        Arc::strong_count(session) > 1
+            || !session.is_evictable()
+            || session.pending_notice_count() > 0
     }
 
     /// Serializes cron retention passes so two parallel jobs cannot both delete

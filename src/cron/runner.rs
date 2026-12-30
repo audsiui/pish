@@ -39,6 +39,14 @@ pub struct RunOutcome {
     pub files: Vec<StoredFile>,
 }
 
+/// Monitor state detected before an agent run. It is only written to disk once
+/// the run actually handled the change, so a failed or cancelled attempt keeps
+/// the old snapshot and the next attempt still sees the difference.
+struct PendingMonitor {
+    snapshot: PathBuf,
+    outcome: MonitorOutcome,
+}
+
 pub fn output_root(paths: &crate::paths::PishPaths) -> PathBuf {
     paths.home.join("cron").join("output")
 }
@@ -77,6 +85,7 @@ pub async fn execute(
 
     // Unchanged monitor output suppresses the agent entirely.
     let mut monitor_block = None;
+    let mut pending_monitor = None;
     if job.has_monitor() {
         let snapshot = monitor::snapshot_path(&output_root(&state.paths), &job.id);
         let previous = std::fs::read_to_string(&snapshot).ok();
@@ -99,13 +108,8 @@ pub async fn execute(
         if !outcome.changed {
             return no_change_success(state, job, ctx).await;
         }
-        if let Err(err) = persist_monitor(state, job, &snapshot, &outcome) {
-            log::warn!("保存 monitor 状态失败（{}）: {err:#}", job.id);
-        }
-        if outcome.first_run {
-            log::debug!("已记录定时任务 {} 的 monitor 基线", job.id);
-        }
-        monitor_block = outcome.context_block;
+        monitor_block = outcome.context_block.clone();
+        pending_monitor = Some(PendingMonitor { snapshot, outcome });
     }
 
     // Script output is injected; failure is evidence for the agent.
@@ -243,7 +247,15 @@ pub async fn execute(
         DeliveryTarget::Local => None,
     };
     let outcome = run_agent_turn(
-        state, job, ctx, &session, prompt, origin, inactivity, &cancel,
+        state,
+        job,
+        ctx,
+        &session,
+        prompt,
+        origin,
+        inactivity,
+        &cancel,
+        pending_monitor.as_ref(),
     )
     .await;
 
@@ -279,6 +291,7 @@ async fn run_agent_turn(
     origin: Option<ChannelRoute>,
     inactivity: Option<std::time::Duration>,
     cancel: &CancellationToken,
+    monitor: Option<&PendingMonitor>,
 ) -> RunOutcome {
     let (events, mut rx) = crate::turn::turn_events();
     let turn_cancel = cancel.child_token();
@@ -335,7 +348,14 @@ async fn run_agent_turn(
     let session_ref = Some(session);
     let mut outcome = match drive.end {
         TurnEnd::Completed(text) => {
-            handle_agent_response(state, job, ctx, &prompt, &text, session_ref, &files).await
+            let outcome =
+                handle_agent_response(state, job, ctx, &prompt, &text, session_ref, &files).await;
+            if outcome.success
+                && let Some(pending) = monitor
+            {
+                commit_monitor(state, job, pending);
+            }
+            outcome
         }
         TurnEnd::Interrupted(partial) => {
             let partial = partial.or_else(|| last_assistant_text(session));
@@ -485,7 +505,7 @@ async fn run_no_agent(
     if stdout.is_empty() || script::suppress_agent(&output.stdout) {
         return suppressed_success(state, job, ctx, "script produced no output").await;
     }
-    if let Err(err) = save_output(state, job, "no_agent", "", stdout) {
+    if let Err(err) = save_output(state, job, "no_agent", "", stdout, true) {
         log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
     }
     let body = response_body(state, job, stdout);
@@ -522,6 +542,7 @@ async fn suppressed_success(
         "no_change",
         "",
         "no_change (agent run suppressed)",
+        false,
     ) {
         log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
     }
@@ -574,9 +595,10 @@ async fn cancelled_outcome(
     if let Err(err) = save_output(
         state,
         job,
-        "agent",
+        "cancelled",
         "",
         partial.as_deref().unwrap_or("[cancelled]"),
+        false,
     ) {
         log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
     }
@@ -623,7 +645,7 @@ async fn handle_agent_response(
             .await
         }
         ResponseKind::Silent => {
-            if let Err(err) = save_output(state, job, "agent", prompt, "[SILENT]") {
+            if let Err(err) = save_output(state, job, "agent", prompt, "[SILENT]", false) {
                 log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
             }
             let stamp = RunStamp {
@@ -643,7 +665,7 @@ async fn handle_agent_response(
             }
         }
         ResponseKind::Report(content) => {
-            if let Err(err) = save_output(state, job, "agent", prompt, &content) {
+            if let Err(err) = save_output(state, job, "agent", prompt, &content, true) {
                 log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
             }
             let body = response_body(state, job, &content);
@@ -771,7 +793,14 @@ async fn fail_with_notice(
         );
     }
 
-    if let Err(err) = save_output(state, job, "agent", "", &format!("[failed] {error}")) {
+    if let Err(err) = save_output(
+        state,
+        job,
+        "failed",
+        "",
+        &format!("[failed] {error}"),
+        false,
+    ) {
         log::warn!("保存 cron 输出失败（{}）: {err:#}", job.id);
     }
     RunOutcome {
@@ -815,7 +844,7 @@ async fn finish_run(state: &Arc<AppState>, job: &CronJob, execution_id: &str, st
                     "cron 任务「{}」结果投递失败，请检查投递配置或网络后重试。",
                     job.name
                 );
-                if let Err(err) = save_output(state, job, "delivery_failure", "", &text) {
+                if let Err(err) = save_output(state, job, "delivery_failure", "", &text, false) {
                     log::warn!("保存 cron 投递失败记录失败（{}）: {err:#}", job.id);
                 }
                 let body = response_body(state, job, &text);
@@ -828,6 +857,14 @@ async fn finish_run(state: &Arc<AppState>, job: &CronJob, execution_id: &str, st
         } else if let Err(err) = cron.store.close_incidents_for_job(&job.id).await {
             log::warn!("关闭 cron incident 失败（{}）: {err:#}", job.id);
         }
+    }
+}
+
+fn commit_monitor(state: &Arc<AppState>, job: &CronJob, pending: &PendingMonitor) {
+    if let Err(err) = persist_monitor(state, job, &pending.snapshot, &pending.outcome) {
+        log::warn!("保存 monitor 状态失败（{}）: {err:#}", job.id);
+    } else if pending.outcome.first_run {
+        log::debug!("已记录定时任务 {} 的 monitor 基线", job.id);
     }
 }
 
@@ -870,25 +907,69 @@ fn load_context(state: &Arc<AppState>, job: &CronJob) -> (Vec<(String, String)>,
             continue;
         };
         if source == "self" || source == &job.id {
+            // Same fallback as other sources: a legacy pointer may still name a
+            // failed or delivery-failure record, or the file may have been
+            // removed by output retention.
             previous_output = upstream
                 .last_output_path
                 .as_deref()
-                .and_then(|path| read_response_section(Path::new(path)).ok());
+                .and_then(|path| read_report(Path::new(path)))
+                .or_else(|| {
+                    latest_own_output(&output_root, &job.id).and_then(|path| read_report(&path))
+                });
             continue;
         }
-        if let Some(text) = upstream
+        // The pointer can be stale (deleted by retention, or left on a failed
+        // record by an older version); fall back to the newest usable report.
+        let report = upstream
             .last_output_path
             .as_deref()
-            .and_then(|path| read_response_section(Path::new(path)).ok())
-        {
+            .and_then(|path| read_report(Path::new(path)))
+            .or_else(|| {
+                latest_own_output(&output_root, &upstream.id).and_then(|path| read_report(&path))
+            });
+        if let Some(text) = report {
             context.push((upstream.name.clone(), text));
         }
     }
     if job.continuity && previous_output.is_none() {
-        previous_output = latest_own_output(&output_root, &job.id)
-            .and_then(|path| read_response_section(&path).ok());
+        previous_output =
+            latest_own_output(&output_root, &job.id).and_then(|path| read_report(&path));
     }
     (context, previous_output)
+}
+
+/// Extract the response body of a stored run only when the document is a
+/// completed report. Failure, cancellation, silence, `no_change` and
+/// delivery-failure records are never injected as previous output, including
+/// legacy documents that older versions wrote under the `agent` mode.
+fn publishable_response(mode: &str, response: &str) -> Option<String> {
+    if !matches!(mode, "agent" | "no_agent") {
+        return None;
+    }
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if mode == "agent"
+        && (trimmed.starts_with("[failed]")
+            || trimmed.starts_with("[cancelled]")
+            || trimmed.starts_with("[SILENT]")
+            || trimmed.starts_with("[CRON_FAILURE]"))
+    {
+        return None;
+    }
+    Some(response.to_string())
+}
+
+fn read_report(path: &Path) -> Option<String> {
+    let document = std::fs::read_to_string(path).ok()?;
+    let mode = document
+        .lines()
+        .find_map(|line| line.strip_prefix("**Mode:** "))
+        .map(str::trim)?;
+    let response = read_response_section(path).ok()?;
+    publishable_response(mode, &response)
 }
 
 fn latest_own_output(output_root: &Path, job_id: &str) -> Option<PathBuf> {
@@ -900,7 +981,10 @@ fn latest_own_output(output_root: &Path, job_id: &str) -> Option<PathBuf> {
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
         .collect();
     files.sort();
-    files.pop()
+    files
+        .into_iter()
+        .rev()
+        .find(|path| read_report(path).is_some())
 }
 
 /// Tool subset for a cron session: job selection, minus clarify.
@@ -1079,6 +1163,7 @@ fn save_output(
     mode: &str,
     prompt: &str,
     response: &str,
+    publish: bool,
 ) -> Result<PathBuf> {
     let dir = output_root(&state.paths).join(&job.id);
     std::fs::create_dir_all(&dir)
@@ -1095,7 +1180,7 @@ fn save_output(
     );
     crate::paths::write_private(&path, document.as_bytes())
         .with_context(|| format!("写入 cron 输出失败: {}", path.display()))?;
-    if let Err(err) = jobs::set_last_output(&state.cron.jobs, &job.id, &path) {
+    if publish && let Err(err) = jobs::set_last_output(&state.cron.jobs, &job.id, &path) {
         log::warn!("记录 last_output_path 失败（{}）: {err:#}", job.id);
     }
     if let Err(err) = crate::cron::store::prune_output_dir(&dir, state.cron.cfg.output_retention) {

@@ -147,6 +147,10 @@ pub(crate) async fn execute(
                         .take(200)
                         .collect::<String>()
                         .replace(['\n', '\r'], " ");
+                    // Dropping the tool future on cancel or the outer deadline
+                    // keeps the batch prompt, so tool executors must release
+                    // their resources when dropped (terminal's shell guard kills
+                    // its process tree and aborts its output readers).
                     let outcome = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
@@ -222,6 +226,8 @@ pub(crate) async fn execute(
             .replace(['\n', '\r'], " ");
         let args = std::mem::take(&mut call.args);
         let started = Instant::now();
+        // See the parallel path: cancellation drops this future on purpose, so
+        // the tool itself must clean up on drop.
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,

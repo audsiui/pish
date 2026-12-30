@@ -30,6 +30,10 @@ pub(crate) async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
     let mut connected = false;
     let mut compress = false;
     let mut conn = ConnState::default();
+    // Dropping this set on disconnect aborts connection-bound async RPCs.
+    // State-changing pipelines that must not be cancelled mid-way (such as
+    // conversation.retry) detach their critical section inside the handler,
+    // so an abrupt close cannot leave an archived transcript without a resend.
     let mut inflight = tokio::task::JoinSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_INTERVAL_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

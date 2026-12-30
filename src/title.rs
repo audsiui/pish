@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon::{AppState, provider_for};
 use crate::provider;
 use crate::session::Session;
+use crate::turn_loop::retry::complete_with_retry;
 
 const TITLE_SYSTEM_PROMPT: &str = r#"You name conversations so the user can find them later in a list of past sessions.
 
@@ -101,10 +102,10 @@ async fn generate_and_apply(
         provider::system_message(TITLE_SYSTEM_PROMPT),
         provider::user_message(message_prompt(first_message)),
     ];
-    let (raw, _usage) = provider
-        .complete(messages, cancel)
+    // Same transient-error retry and `stream_options` capability fallback the
+    // turn loop uses; a title request that doubles as a probe must not bypass it.
+    let (raw, _usage) = complete_with_retry(&provider, messages, cancel)
         .await
-        .map_err(anyhow::Error::from)
         .context("标题请求失败")?;
     let Some(title) = parse_generated_title(&raw) else {
         log::warn!("自动生成会话标题为空: 会话={}", session.id);
@@ -162,6 +163,55 @@ mod tests {
         let long = "a".repeat(100);
         let title = parse_generated_title(&long).unwrap();
         assert_eq!(title.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retries_without_stream_options_after_endpoint_rejection() {
+        let rejection = r#"{"error":{"message":"Unrecognized request argument supplied: stream_options","type":"invalid_request_error"}}"#;
+        let body = concat!(
+            "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"修复登录问题\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut server = crate::turn_loop::test_support::spawn(vec![
+            (
+                "400 Bad Request".to_string(),
+                "application/json".to_string(),
+                rejection.to_string(),
+            ),
+            (
+                "200 OK".to_string(),
+                "text/event-stream".to_string(),
+                body.to_string(),
+            ),
+        ])
+        .await;
+        let harness = crate::turn_loop::test_support::harness(server.port, |_| {}).await;
+        let fallback = derive_title("帮我修一下登录问题");
+        harness
+            .session
+            .set_title(harness.state.sessions.store(), &fallback)
+            .await
+            .unwrap();
+        generate_and_apply(
+            &harness.state,
+            &harness.session,
+            "帮我修一下登录问题",
+            &fallback,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(harness.session.info().title, "修复登录问题");
+        let first = server.requests.recv().await.expect("initial title request");
+        assert!(first.contains("\"stream_options\""), "{first}");
+        let retry = server
+            .requests
+            .recv()
+            .await
+            .expect("retry after the endpoint rejects stream_options");
+        assert!(!retry.contains("\"stream_options\""), "{retry}");
+        harness.cleanup();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

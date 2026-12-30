@@ -492,6 +492,7 @@ export function CronRunPane({
                   <Button
                     type="primary"
                     icon={<ArrowLeftOutlined />}
+                    aria-label="返回运行列表"
                     onClick={onClearRunUnavailable}
                   >
                     返回运行列表
@@ -516,7 +517,9 @@ export function CronRunPane({
                     >
                       重试
                     </Button>
-                    <Button onClick={onClearRunDetailError}>返回运行列表</Button>
+                    <Button aria-label="返回运行列表" onClick={onClearRunDetailError}>
+                      返回运行列表
+                    </Button>
                   </>
                 }
               />

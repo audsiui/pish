@@ -122,6 +122,11 @@ export function SettingsConfigView({
   const restartLocked = restartAction !== null;
   const settingsRef = useRef<SettingsSnapshot | null>(null);
   const ignoreOwnNotifyRef = useRef(false);
+  const saveSnapshotRef = useRef<{
+    draft: Record<string, string>;
+    clearSecrets: string[];
+    pricingDraft: SettingsPricingEntry[] | null;
+  } | null>(null);
 
   const applyLoadedSettings = useCallback((next: SettingsSnapshot) => {
     const previous = settingsRef.current;
@@ -185,6 +190,21 @@ export function SettingsConfigView({
     setInvalidField(null);
   };
 
+  // While a save request is in flight, the persisted baseline is the value
+  // that was just submitted, not the stale snapshot rendered from `settings`.
+  // Comparing against it lets a user revert an in-flight field to the old
+  // value without the draft entry being dropped as "unchanged".
+  const pendingBaselineValue = (field: SettingsField): string => {
+    const snapshot = saveSnapshotRef.current;
+    if (snapshot) {
+      if (Object.prototype.hasOwnProperty.call(snapshot.draft, field.key)) {
+        return snapshot.draft[field.key] ?? field.value;
+      }
+      if (snapshot.clearSecrets.includes(field.key)) return '';
+    }
+    return field.value;
+  };
+
   const setFieldValue = (field: SettingsField, value: string) => {
     if (restartAction !== null) return;
     clearFieldFeedback();
@@ -200,7 +220,7 @@ export function SettingsConfigView({
     }
     setDraft((prev) => {
       const next = { ...prev };
-      if (value === field.value) delete next[field.key];
+      if (value === pendingBaselineValue(field)) delete next[field.key];
       else next[field.key] = value;
       return next;
     });
@@ -211,7 +231,7 @@ export function SettingsConfigView({
     clearFieldFeedback();
     setDraft((prev) => {
       const next = { ...prev };
-      if (field.defaultValue === field.value) delete next[field.key];
+      if (field.defaultValue === pendingBaselineValue(field)) delete next[field.key];
       else next[field.key] = field.defaultValue!;
       return next;
     });
@@ -496,9 +516,21 @@ export function SettingsConfigView({
       return;
     }
     if (Object.keys(changes).length === 0) return;
+    const submittedDraft = { ...draft };
+    const submittedClearSecrets = [...clearSecrets];
+    // Snapshot what we are about to persist so newer edits made while the
+    // request is in flight are not wiped out when the response arrives.
+    const submittedPricingDraft = pricingDraft
+      ? pricingDraft.map((entry) => ({ ...entry }))
+      : null;
     setSaving(true);
     setSaveError(null);
     setInvalidField(null);
+    saveSnapshotRef.current = {
+      draft: submittedDraft,
+      clearSecrets: submittedClearSecrets,
+      pricingDraft: submittedPricingDraft,
+    };
     const providerChanged = 'api_base' in changes || 'api_key' in changes;
     const webuiChanged = hasWebuiRestartKeys(changes);
     try {
@@ -507,10 +539,35 @@ export function SettingsConfigView({
       settingsRef.current = next;
       setSettings(next);
       setExternalStale(false);
-      setDraft({});
-      setClearSecrets([]);
+      setDraft((prev) => {
+        const nextDraft = { ...prev };
+        let changed = false;
+        for (const [key, value] of Object.entries(submittedDraft)) {
+          if (nextDraft[key] === value) {
+            delete nextDraft[key];
+            changed = true;
+          }
+        }
+        return changed ? nextDraft : prev;
+      });
+      setClearSecrets((prev) => {
+        if (submittedClearSecrets.length === 0) return prev;
+        const submitted = new Set(submittedClearSecrets);
+        const nextClear = prev.filter((key) => !submitted.has(key));
+        return nextClear.length === prev.length ? prev : nextClear;
+      });
       const nextPricing = findPricingField(next);
-      setPricingDraft(nextPricing ? pricingEntriesForSettings(next) : null);
+      const nextPricingEntries = nextPricing ? pricingEntriesForSettings(next) : null;
+      setPricingDraft((prev) => {
+        if (
+          prev !== null &&
+          submittedPricingDraft !== null &&
+          canonicalPricing(prev) !== canonicalPricing(submittedPricingDraft)
+        ) {
+          return prev;
+        }
+        return nextPricingEntries;
+      });
       ignoreOwnNotifyRef.current = true;
       notifySettingsChanged();
       const webuiPending = nextPendingWebuiRestart(
@@ -533,8 +590,22 @@ export function SettingsConfigView({
       const detail = describeError(error);
       setSaveError({ kind: 'save', message: detail });
       setInvalidField(null);
+      // The failed save left the persisted values untouched, so an in-flight
+      // edit back to the old value is no longer a pending change.
+      setDraft((prev) => {
+        let nextDraft: Record<string, string> | null = null;
+        for (const [key, value] of Object.entries(prev)) {
+          const field = settings.fields.find((item) => item.key === key);
+          if (field && !field.secret && value === field.value) {
+            nextDraft ??= { ...prev };
+            delete nextDraft[key];
+          }
+        }
+        return nextDraft ?? prev;
+      });
       message.error('保存失败，请查看错误详情');
     } finally {
+      saveSnapshotRef.current = null;
       if (!isDisposed()) setSaving(false);
     }
   };

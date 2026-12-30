@@ -130,6 +130,10 @@ export function CronView({
           onRetryRunDetail={(runId) => {
             void cron.loadRunDetail(runId);
             setMobileLevel('run');
+            // On success this lands on the run detail's back button; if the
+            // retry fails again, the error state's "返回运行列表" button shares
+            // the same aria-label so focus is recovered instead of falling to
+            // <body>.
             focusWhenReady('.cron-runs-pane button[aria-label="返回运行列表"]');
           }}
           onLoadRunDetail={(runId) => {
@@ -159,11 +163,17 @@ export function CronView({
           }
           onClearRunUnavailable={() => {
             cron.closeRunDetail();
-            if (narrow) setMobileLevel('runs');
+            if (narrow) {
+              setMobileLevel('runs');
+              focusWhenReady('.cron-runs-pane button[aria-label="返回计划任务列表"]');
+            }
           }}
           onClearRunDetailError={() => {
             cron.closeRunDetail();
-            if (narrow) setMobileLevel('runs');
+            if (narrow) {
+              setMobileLevel('runs');
+              focusWhenReady('.cron-runs-pane button[aria-label="返回计划任务列表"]');
+            }
           }}
         />
       )}

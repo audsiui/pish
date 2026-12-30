@@ -302,14 +302,156 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
         Err(err) => return tool_error(err),
     };
     let delegation_id = format!("deleg_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    let parent_origin = runtime.origin.clone();
-    let parent_origin_wire = parent_origin.as_ref().map(ChannelRoute::as_wire);
-    // Both the parent shell state and the workspace come from the live parent
-    // session, so a child starts exactly where the parent is.
-    let (shell_cwd, shell_env) = {
-        let shell = parent.shell.lock().await;
-        (shell.cwd(), shell.env_snapshot())
+    let request = DispatchRequest {
+        state,
+        parent,
+        tasks,
+        delegation_id,
+        parent_origin: runtime.origin.clone(),
+        excluded_tools: runtime.excluded_tools.clone(),
+        permits,
+        cancel: runtime.cancel.child_token(),
     };
+    // Creating the batch writes several durable rows across awaits. The tool
+    // batch cancels (and times out) by dropping this future, which used to drop
+    // the preparation half-way and leave a running delegation, subagent runs
+    // and child sessions behind. Run the writes in a managed task: dropping
+    // this future only cancels its token, and the task rolls back before it
+    // returns and never starts the supervisor once cancelled.
+    let _cancel_on_drop = CancelOnDrop(request.cancel.clone());
+    let task = tokio::spawn(dispatch_managed(request));
+    match task.await {
+        Ok(response) => response,
+        Err(err) => {
+            log::error!("子代理派发任务异常终止: {err}");
+            tool_error("子代理派发任务异常终止")
+        }
+    }
+}
+
+/// Everything one dispatch needs to create its batch in a managed task.
+struct DispatchRequest {
+    state: Arc<crate::daemon::AppState>,
+    parent: Arc<Session>,
+    tasks: Vec<DelegationTask>,
+    delegation_id: String,
+    parent_origin: Option<ChannelRoute>,
+    excluded_tools: Vec<&'static str>,
+    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+    cancel: CancellationToken,
+}
+
+/// Cancels the managed dispatch task when the tool future that started it is
+/// dropped (turn cancellation or the batch's outer tool deadline).
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Tracks everything a dispatch created before it committed. The managed task
+/// rolls back inline on cancellation; if that task itself is aborted (runtime
+/// shutdown or panic) the drop guard still schedules the same deletion.
+struct DispatchGuard {
+    state: Arc<crate::daemon::AppState>,
+    delegation_id: String,
+    children: Vec<Arc<Session>>,
+    created: bool,
+    committed: bool,
+}
+
+impl DispatchGuard {
+    fn new(state: Arc<crate::daemon::AppState>, delegation_id: String) -> Self {
+        Self {
+            state,
+            delegation_id,
+            children: Vec::new(),
+            created: false,
+            committed: false,
+        }
+    }
+
+    /// The delegation row now exists, so from here on drop must clean up.
+    fn mark_created(&mut self) {
+        self.created = true;
+    }
+
+    fn record_child(&mut self, child: &Arc<Session>) {
+        self.children.push(child.clone());
+    }
+
+    /// Delete every row and session created so far. Idempotent, so the drop
+    /// guard can retry when an inline rollback was aborted half-way.
+    async fn rollback(&mut self) {
+        if self.created {
+            rollback(&self.state, &self.children, &self.delegation_id).await;
+        }
+        self.committed = true;
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        if self.committed || !self.created {
+            return;
+        }
+        let state = self.state.clone();
+        let delegation_id = self.delegation_id.clone();
+        let children = self.children.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    rollback(&state, &children, &delegation_id).await;
+                });
+            }
+            Err(_) => {
+                log::warn!("子代理派发回滚无法执行（缺少运行时）: 批次={delegation_id}")
+            }
+        }
+    }
+}
+
+/// The durable part of `spawn`, run in its own task so it is never dropped at
+/// an await point. Every write is followed by a cancellation check; a
+/// cancelled dispatch rolls back before it returns, and there is no await
+/// between the final check, registration and starting the supervisor.
+async fn dispatch_managed(request: DispatchRequest) -> String {
+    let DispatchRequest {
+        state,
+        parent,
+        tasks,
+        delegation_id,
+        parent_origin,
+        excluded_tools,
+        permits,
+        cancel,
+    } = request;
+    let mut guard = DispatchGuard::new(state.clone(), delegation_id.clone());
+    let parent_origin_wire = parent_origin.as_ref().map(ChannelRoute::as_wire);
+    #[cfg(test)]
+    let gate_goal = tasks
+        .first()
+        .map(|task| task.goal.clone())
+        .unwrap_or_default();
+
+    // Both the parent shell state and the workspace come from the live parent
+    // session, so a child starts exactly where the parent is. Waiting for the
+    // lock is cancellable: a long-running terminal command must not pin this
+    // batch's permits after the caller went away.
+    let (shell_cwd, shell_env) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return tool_error("子代理派发已取消"),
+        shell = parent.shell.lock() => (shell.cwd(), shell.env_snapshot()),
+    };
+    if cancel.is_cancelled() {
+        return tool_error("子代理派发已取消");
+    }
     if let Err(err) = state
         .sessions
         .store()
@@ -318,10 +460,18 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
     {
         return tool_error(format!("创建子代理批次失败: {err:#}"));
     }
+    guard.mark_created();
+    #[cfg(test)]
+    super::tests::dispatch_test_gate(&gate_goal, "delegation_created", &delegation_id).await;
+    if cancel.is_cancelled() {
+        guard.rollback().await;
+        return tool_error("子代理派发已取消");
+    }
+
     let options = TurnOptions {
         max_iterations: state.config.delegation.max_iterations,
         excluded_tools: {
-            let mut excluded = runtime.excluded_tools.clone();
+            let mut excluded = excluded_tools;
             excluded.extend_from_slice(&BLOCKED_TOOLS);
             excluded.sort_unstable();
             excluded.dedup();
@@ -332,17 +482,25 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
     };
 
     let mut seeds = Vec::with_capacity(tasks.len());
-    let mut created: Vec<Arc<Session>> = Vec::with_capacity(tasks.len());
     for (task_index, task) in tasks.into_iter().enumerate() {
         let child = match create_child(&state, &parent, &task, shell_cwd.clone(), shell_env.clone())
             .await
         {
             Ok(child) => child,
             Err(err) => {
-                rollback(&state, &created, &delegation_id).await;
+                guard.rollback().await;
                 return tool_error(format!("创建子代理会话失败: {err:#}"));
             }
         };
+        // Record immediately: from here on the session exists and must be
+        // removed if the dispatch is cancelled before it commits.
+        guard.record_child(&child);
+        #[cfg(test)]
+        super::tests::dispatch_test_gate(&task.goal, "child_created", &child.id).await;
+        if cancel.is_cancelled() {
+            guard.rollback().await;
+            return tool_error("子代理派发已取消");
+        }
         let subagent_id = format!(
             "sa-{task_index}-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -359,11 +517,15 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
             )
             .await
         {
-            created.push(child);
-            rollback(&state, &created, &delegation_id).await;
+            guard.rollback().await;
             return tool_error(format!("创建子代理运行记录失败: {err:#}"));
         }
-        created.push(child.clone());
+        #[cfg(test)]
+        super::tests::dispatch_test_gate(&task.goal, "run_created", &subagent_id).await;
+        if cancel.is_cancelled() {
+            guard.rollback().await;
+            return tool_error("子代理派发已取消");
+        }
         seeds.push(RunSeed {
             delegation_id: delegation_id.clone(),
             subagent_id,
@@ -374,6 +536,12 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
             origin: parent_origin.clone(),
             cancel: CancellationToken::new(),
         });
+    }
+    // No awaits between this last check, registration and starting the
+    // supervisor, so a cancelled dispatch can never register or start it.
+    if cancel.is_cancelled() {
+        guard.rollback().await;
+        return tool_error("子代理派发已取消");
     }
 
     let mut subagent_ids = Vec::with_capacity(seeds.len());
@@ -406,6 +574,8 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
         parent.id,
         subagent_ids.join(","),
     );
+    // `permits` moves with the seeds into the supervisor; a cancelled dispatch
+    // returns before this point and releases them only after rollback.
     spawn_supervisor(
         state,
         delegation_id.clone(),
@@ -415,6 +585,7 @@ async fn spawn(runtime: &ToolRuntime, args: DelegationArgs) -> String {
         permits,
         options,
     );
+    guard.commit();
     json!({
         "status": "dispatched",
         "delegation_id": delegation_id,

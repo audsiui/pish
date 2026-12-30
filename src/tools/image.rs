@@ -31,10 +31,12 @@ async fn view_image_inner(runtime: &ToolRuntime, args: Value) -> Result<Value> {
             VISION_PROMPT,
             std::slice::from_ref(&image),
         )];
-        let (text, _) = vision
-            .complete(messages, &runtime.cancel)
-            .await
-            .map_err(|err| anyhow::anyhow!("vision 模型请求失败: {err}"))?;
+        // Share the turn loop's transient-error retry and `stream_options`
+        // capability fallback instead of calling the provider bare.
+        let (text, _) =
+            crate::turn_loop::retry::complete_with_retry(vision, messages, &runtime.cancel)
+                .await
+                .map_err(|err| anyhow::anyhow!("vision 模型请求失败: {err}"))?;
         let description = text.trim().to_string();
         if description.is_empty() {
             bail!("vision model returned an empty description");
@@ -144,5 +146,54 @@ mod tests {
         std::fs::write(&path, b"text").unwrap();
         assert!(load_image(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aux_vision_retries_without_stream_options() {
+        let rejection = r#"{"error":{"message":"Unrecognized request argument supplied: stream_options","type":"invalid_request_error"}}"#;
+        let mut server = crate::turn_loop::test_support::spawn(vec![
+            (
+                "400 Bad Request".to_string(),
+                "application/json".to_string(),
+                rejection.to_string(),
+            ),
+            (
+                "200 OK".to_string(),
+                "text/event-stream".to_string(),
+                crate::turn_loop::test_support::text_stream("a red square"),
+            ),
+        ])
+        .await;
+        let harness = crate::turn_loop::test_support::harness(server.port, |_| {}).await;
+        let dir = temp_dir();
+        let path = dir.join("shot.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255]))
+            .save(&path)
+            .unwrap();
+        let mut runtime = harness.runtime();
+        runtime.vision = Some(crate::daemon::provider_for(&harness.state, "vision-model"));
+        let result = view_image(
+            &runtime,
+            serde_json::json!({"path": path.display().to_string()}),
+        )
+        .await;
+        let value: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["mode"], "aux", "{value}");
+        assert_eq!(value["description"], "a red square", "{value}");
+        let first = server
+            .requests
+            .recv()
+            .await
+            .expect("initial vision request");
+        assert!(first.contains("\"stream_options\""), "{first}");
+        let retry = server
+            .requests
+            .recv()
+            .await
+            .expect("retry after the endpoint rejects stream_options");
+        assert!(!retry.contains("\"stream_options\""), "{retry}");
+        let _ = std::fs::remove_dir_all(dir);
+        harness.cleanup();
     }
 }

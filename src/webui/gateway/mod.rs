@@ -1837,6 +1837,15 @@ fn rewind_error(message: impl Into<String>) -> GatewayError {
     }
 }
 
+fn shutting_down_error() -> GatewayError {
+    GatewayError {
+        code: "shutting_down".to_string(),
+        message: "daemon 正在关闭，重试已取消".to_string(),
+        details: None,
+        retryable: Some(true),
+    }
+}
+
 /// Rebuild the model-facing input for a rewound user row. Uploaded attachments
 /// are refreshed from their sidecars; images come from the replay copy saved by
 /// the original turn, falling back to the upload bytes for legacy rows.
@@ -1935,8 +1944,30 @@ async fn rewind_conversation(state: &Arc<AppState>, params: Value) -> Result<Val
 }
 
 async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Value, GatewayError> {
+    // This handler is connection-bound in the WebSocket gateway: its task is
+    // aborted when the client disconnects. Retry archives the previous turn
+    // before resending it, so an abort between those steps would leave the
+    // transcript archived with no replacement turn. Run the whole pipeline as
+    // an independent task; the gateway still awaits and sends its result while
+    // the socket is alive, but dropping the connection only detaches the retry
+    // instead of cancelling it, and the pipeline either resends or rolls back.
+    if state.shutdown.is_cancelled() {
+        return Err(shutting_down_error());
+    }
+    let retry_state = state.clone();
+    let task = tokio::spawn(async move { retry_conversation_owned(retry_state, params).await });
+    match task.await {
+        Ok(result) => result,
+        Err(err) => Err(internal_error(format!("重试任务异常结束: {err}"))),
+    }
+}
+
+async fn retry_conversation_owned(
+    state: Arc<AppState>,
+    params: Value,
+) -> Result<Value, GatewayError> {
     let params: ConversationRetryParams = parse_params(params)?;
-    let session = require_conversation(state, &params.id).await?;
+    let session = require_conversation(&state, &params.id).await?;
     let _lock = state.sessions.lock_session_ops(&session.id).await;
     if session.pending_clarify_info().is_some() {
         return Err(gateway_error(
@@ -1999,14 +2030,33 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
         .validate_recovery_retry(state.sessions.store(), &target)
         .await
         .map_err(rewind_error)?;
-    let input = retry_input_from_row(state, &session, &target)
+    let input = retry_input_from_row(&state, &session, &target)
         .await
         .map_err(rewind_error)?;
+    // Do not start a new archive once the daemon is shutting down. Everything
+    // before the rewind is read-only, so returning here leaves the transcript
+    // and pause state untouched.
+    if state.shutdown.is_cancelled() {
+        return Err(shutting_down_error());
+    }
     let archived = session
         .rewind_to_message(state.sessions.store(), &target)
         .await
         .map_err(internal_error)?;
-    let recovered = match daemon::resolve_recovery_pause(state, &session).await {
+    // No pause has been resolved yet; restore only the rows if shutdown began
+    // during the rewind.
+    if state.shutdown.is_cancelled() {
+        if let Err(restore_err) = session
+            .restore_rewind(state.sessions.store(), &archived)
+            .await
+        {
+            log::error!("关闭时恢复撤回消息失败: {restore_err:#}");
+        }
+        publish_conversation_snapshot(&state, &session).await;
+        publish_upsert(&state, &session).await;
+        return Err(shutting_down_error());
+    }
+    let recovered = match daemon::resolve_recovery_pause(&state, &session).await {
         Ok(recovered) => recovered,
         Err(error) => {
             // Rewind already archived the rows; restore them before reporting
@@ -2017,8 +2067,8 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
             {
                 log::error!("解除恢复暂停失败后恢复撤回消息失败: {restore_err:#}");
             }
-            publish_conversation_snapshot(state, &session).await;
-            publish_upsert(state, &session).await;
+            publish_conversation_snapshot(&state, &session).await;
+            publish_upsert(&state, &session).await;
             return Err(internal_error(error));
         }
     };
@@ -2029,12 +2079,31 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
         archived.len(),
         recovered.resolved,
     );
-    publish_conversation_snapshot(state, &session).await;
+    publish_conversation_snapshot(&state, &session).await;
     session.set_clarify_available(true);
     let text = input.text.clone();
     let attachments = input.attachments.clone();
     let (events, rx) = crate::turn::turn_events();
     let cancel = CancellationToken::new();
+    // The rewind already happened, so finish either by resending or by fully
+    // rolling back. If shutdown began while the snapshot was being published,
+    // restore the archived rows and pause instead of starting a new turn.
+    if state.shutdown.is_cancelled() {
+        if let Err(restore_err) = session
+            .restore_rewind(state.sessions.store(), &archived)
+            .await
+        {
+            log::error!("关闭时恢复撤回消息失败: {restore_err:#}");
+        }
+        if let Err(rollback_err) =
+            daemon::rollback_recovery_pause(&state, &session, &recovered).await
+        {
+            log::error!("关闭时回滚恢复暂停失败: {rollback_err:#}");
+        }
+        publish_conversation_snapshot(&state, &session).await;
+        publish_upsert(&state, &session).await;
+        return Err(shutting_down_error());
+    }
     let outcome = match daemon::submit_turn_with_delivery(
         state.clone(),
         session.clone(),
@@ -2060,12 +2129,12 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
                 log::error!("重发提交失败后恢复撤回消息失败: {restore_err:#}");
             }
             if let Err(rollback_err) =
-                daemon::rollback_recovery_pause(state, &session, &recovered).await
+                daemon::rollback_recovery_pause(&state, &session, &recovered).await
             {
                 log::error!("重发提交失败后回滚恢复暂停失败: {rollback_err:#}");
             }
-            publish_conversation_snapshot(state, &session).await;
-            publish_upsert(state, &session).await;
+            publish_conversation_snapshot(&state, &session).await;
+            publish_upsert(&state, &session).await;
             return Err(GatewayError {
                 code: "submit_failed".to_string(),
                 message: error,
@@ -2087,9 +2156,9 @@ async fn retry_conversation(state: &Arc<AppState>, params: Value) -> Result<Valu
                 },
             )
             .await;
-        publish_upsert(state, &session).await;
+        publish_upsert(&state, &session).await;
     } else if outcome.steered {
-        publish_upsert(state, &session).await;
+        publish_upsert(&state, &session).await;
     }
     to_json(ConversationSendResult {
         queued: outcome.queued,

@@ -28,7 +28,10 @@ impl Store {
         }
 
         match self.search_fts(&compiled.exact, limit, options).await {
-            Ok(rows) if !rows.is_empty() => return Ok(rows),
+            // An empty page at offset > 0 means the exact route is exhausted;
+            // relaxing to trigram or any-term OR at the same offset would
+            // surface rows the earlier pages never showed.
+            Ok(rows) if !rows.is_empty() || options.offset > 0 => return Ok(rows),
             Ok(_) => {}
             Err(err) => {
                 log::warn!("FTS 搜索失败，回退 LIKE: {err:#}");
@@ -37,14 +40,14 @@ impl Store {
         }
         if compiled.trigram_eligible() {
             match self.search_trigram(&compiled.trigram, limit, options).await {
-                Ok(rows) if !rows.is_empty() => return Ok(rows),
+                Ok(rows) if !rows.is_empty() || options.offset > 0 => return Ok(rows),
                 Ok(_) => {}
                 Err(err) => log::warn!("trigram 搜索失败: {err:#}"),
             }
         }
         if let Some(any_term) = compiled.any_term.as_deref() {
             match self.search_fts(any_term, limit, options).await {
-                Ok(rows) if !rows.is_empty() => return Ok(rows),
+                Ok(rows) if !rows.is_empty() || options.offset > 0 => return Ok(rows),
                 Ok(_) => {}
                 Err(err) => log::warn!("逐词 OR 搜索失败: {err:#}"),
             }

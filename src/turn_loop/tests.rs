@@ -1321,6 +1321,144 @@ async fn cancelling_mid_batch_marks_running_tool_skipped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_terminal_batch_kills_the_process_tree() {
+    fn process_exists(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            let filter = format!("PID eq {pid}");
+            std::process::Command::new("tasklist")
+                .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+                .output()
+                .ok()
+                .is_some_and(|output| {
+                    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                        line.split(',')
+                            .nth(1)
+                            .is_some_and(|value| value.trim_matches('"') == pid.to_string())
+                    })
+                })
+        }
+        #[cfg(unix)]
+        {
+            std::path::Path::new(&format!("/proc/{pid}")).exists()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let workspace = harness.session.workspace();
+    let marker = workspace.join("grandchild-survived.txt");
+    let pidfile = workspace.join("grandchild.pid");
+    // The command backgrounds a grandchild that outlives a direct shell kill
+    // and writes `marker` several seconds later. The pid file proves the grandchild
+    // existed before cancellation, so the test cannot pass by cancelling early.
+    let command = if cfg!(windows) {
+        "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','ping -n 8 127.0.0.1 >nul && echo survived > grandchild-survived.txt' -WorkingDirectory (Get-Location).Path -PassThru -WindowStyle Hidden; Set-Content -LiteralPath 'grandchild.pid' -Value $p.Id; Start-Sleep -Seconds 30".to_string()
+    } else {
+        "( sleep 8; printf survived > grandchild-survived.txt ) & printf '%s' $! > grandchild.pid; wait"
+            .to_string()
+    };
+    let runtime = harness.runtime();
+    let calls = vec![ValidCall {
+        id: "call-tree".to_string(),
+        name: "terminal".to_string(),
+        args: serde_json::json!({"command": command}),
+    }];
+    let cancel = CancellationToken::new();
+    let (events, mut events_rx) = crate::turn::turn_events();
+    let catalog = crate::tools::ToolCatalog::test_catalog(&["terminal"]);
+    let cancel_clone = cancel.clone();
+    let batch = tokio::spawn(async move {
+        crate::turn_loop::tool_batch::execute(
+            &runtime,
+            &catalog,
+            calls,
+            &cancel_clone,
+            &events,
+            "t1",
+        )
+        .await
+    });
+    let tool_started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await {
+                Ok(TurnEvent::ToolStarted { .. }) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(tool_started, "terminal tool must start before cancellation");
+    let grandchild_started = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if std::fs::metadata(&pidfile).is_ok_and(|meta| meta.len() > 0) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        grandchild_started,
+        "grandchild must start before cancellation"
+    );
+    let started = std::time::Instant::now();
+    cancel.cancel();
+    let results = batch.await.unwrap().expect("tool batch");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "cancel must stop the in-flight tool promptly"
+    );
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, ToolStatus::Skipped);
+    // The tree kill runs asynchronously from `Drop`, and `taskkill /T` can take
+    // seconds on a loaded machine. Wait for the grandchild process itself to
+    // disappear rather than asserting after a fixed short sleep; the delayed
+    // marker still proves that a grandchild which survived would be detected.
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .expect("grandchild pid file")
+        .trim()
+        .parse()
+        .expect("grandchild pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while process_exists(pid) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        !process_exists(pid),
+        "a grandchild survived cancellation (pid {pid})"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !marker.exists(),
+        "a grandchild survived cancellation: {}",
+        marker.display()
+    );
+    let shell_dir = harness.dir.join("shell").join(&harness.session.id);
+    let leftovers: Vec<String> = std::fs::read_dir(&shell_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with("cmd-") || name.starts_with("cwd-") || name.starts_with("env-")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "cancelled run leaked temporary command files: {leftovers:?}"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_tool_batch_persists_skipped_results() {
     let server = spawn(Vec::new()).await;
     let harness = harness(server.port, |_| {}).await;

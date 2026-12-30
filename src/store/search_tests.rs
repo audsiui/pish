@@ -243,6 +243,60 @@ async fn punctuation_queries_reach_the_word_index() {
 }
 
 #[tokio::test]
+async fn ascii_offset_past_the_exact_page_stays_empty() {
+    let dir =
+        std::env::temp_dir().join(format!("pish-search-ascii-offset-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&test_paths(&dir)).await.unwrap();
+    store
+        .create_session("s1", "ascii", "mock", "system")
+        .await
+        .unwrap();
+    for (id, content) in [("m1", "alpha beta"), ("m2", "alpha gamma")] {
+        store
+            .insert_message(
+                id,
+                "s1",
+                NewMessage {
+                    role: "user",
+                    content,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // Only m1 matches both terms through the exact FTS route.
+    let first = store
+        .search_messages("alpha beta", 10, SearchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].message_id, "m1");
+
+    // The exact route is exhausted. Relaxing to any-term OR at the same offset
+    // would surface m2, which the first page never showed.
+    let page = store
+        .search_messages(
+            "alpha beta",
+            10,
+            SearchOptions {
+                offset: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(page.is_empty(), "{page:?}");
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn cjk_offset_past_the_trigram_page_stays_empty() {
     let dir = std::env::temp_dir().join(format!("pish-search-cjk-offset-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -896,3 +896,179 @@ async fn switch_session_recovery_hint_requires_queue_paused() {
     drop(state);
     let _ = std::fs::remove_dir_all(harness.dir);
 }
+
+#[test]
+fn telegram_retry_delay_backs_off_and_caps() {
+    use std::time::Duration;
+    let base = super::dispatch::RETRY_BASE_DELAY;
+    assert_eq!(base, Duration::from_secs(1));
+    assert_eq!(
+        super::dispatch::retry_delay(0, base),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        super::dispatch::retry_delay(1, base),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        super::dispatch::retry_delay(2, base),
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        super::dispatch::retry_delay(3, base),
+        Duration::from_secs(8)
+    );
+    assert_eq!(
+        super::dispatch::retry_delay(5, base),
+        Duration::from_secs(32)
+    );
+    assert_eq!(
+        super::dispatch::retry_delay(6, base),
+        super::dispatch::RETRY_MAX_DELAY
+    );
+    assert_eq!(
+        super::dispatch::retry_delay(u32::MAX, base),
+        Duration::from_secs(60),
+        "backoff must stay capped"
+    );
+    let fast = Duration::from_millis(1);
+    assert_eq!(super::dispatch::retry_delay(0, fast), fast);
+    assert_eq!(super::dispatch::retry_delay(1, fast), fast * 2);
+    assert_eq!(super::dispatch::retry_delay(2, fast), fast * 4);
+}
+
+#[tokio::test]
+async fn telegram_supervisor_retries_after_failure_and_marks_running() {
+    use crate::turn_loop::test_support::harness;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    let harness = harness(1, |config| {
+        config.review.enabled = false;
+    })
+    .await;
+    let state = harness.state.clone();
+    state.set_telegram_health("starting", None);
+    let attempts = Arc::new(AtomicU32::new(0));
+    let seen_health = Arc::new(Mutex::new(Vec::<String>::new()));
+    let supervisor_state = state.clone();
+    let closure_attempts = attempts.clone();
+    let closure_health = seen_health.clone();
+    let task = tokio::spawn(async move {
+        let closure_state = supervisor_state.clone();
+        super::dispatch::supervise_attempts(
+            supervisor_state.as_ref(),
+            Duration::from_millis(5),
+            move || {
+                let state = closure_state.clone();
+                let attempts = closure_attempts.clone();
+                let seen_health = closure_health.clone();
+                async move {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    seen_health
+                        .lock()
+                        .expect("health log lock")
+                        .push(state.telegram_health().state);
+                    if attempt < 2 {
+                        return Err(super::dispatch::AttemptFailure::before_connect(format!(
+                            "startup failed {attempt}"
+                        )));
+                    }
+                    // The failed attempts must have left health at `error`
+                    // before the adapter can report a live connection.
+                    state.set_telegram_health("running", None);
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            },
+        )
+        .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.telegram_health().state == "running" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "supervisor never retried to a healthy adapter: {:?}",
+            state.telegram_health()
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        3,
+        "two failures then success"
+    );
+    let health = seen_health.lock().expect("health log lock").clone();
+    assert_eq!(health, vec!["starting", "error", "error"]);
+    assert_eq!(state.telegram_health().state, "running");
+    assert!(state.telegram_health().error.is_none());
+
+    // Shutdown must end the active attempt instead of leaving the supervisor
+    // or its backoff sleep running forever.
+    state.shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("supervisor must stop on shutdown")
+        .expect("supervisor task must not panic")
+        .expect("supervisor must return Ok on shutdown");
+    drop(state);
+    let _ = std::fs::remove_dir_all(harness.dir);
+}
+
+#[tokio::test]
+async fn telegram_run_reports_get_me_failure_without_panicking() {
+    use crate::turn_loop::test_support::harness;
+    use std::time::Duration;
+    let harness = harness(1, |config| {
+        config.review.enabled = false;
+    })
+    .await;
+    let state = harness.state.clone();
+    state.set_telegram_health("starting", None);
+    let config = state.config.telegram.clone();
+    let bot = teloxide::Bot::new("test-token")
+        .set_api_url(reqwest::Url::parse("http://127.0.0.1:1/").unwrap());
+    let run_state = state.clone();
+    let task = tokio::spawn(async move {
+        super::dispatch::run_with_bot(run_state, config, bot, Duration::from_millis(20)).await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let health = state.telegram_health();
+        if health.state == "error" {
+            let message = health.error.unwrap_or_default();
+            assert!(
+                message.contains("get_me"),
+                "failure should explain the initial API call: {message}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "get_me failure was not reported: {health:?}"
+        );
+        assert!(!task.is_finished(), "failed adapter must keep supervising");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !task.is_finished(),
+        "the supervisor must stay alive to retry after the first failure"
+    );
+
+    state.shutdown.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("supervisor must stop on shutdown")
+        .expect("get_me failure must not panic");
+    assert!(
+        result.is_ok(),
+        "shutdown must end the supervisor cleanly: {result:?}"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(harness.dir);
+}

@@ -7017,6 +7017,421 @@ async fn webui_retry_submit_failure_rolls_back_pause_and_unknown_state() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn webui_retry_survives_connection_abort_after_rewind() {
+    use crate::turn_loop::test_support::{spawn, stop_stream, text_stream};
+    let dir = temp_webui_dir("retry-disconnect");
+    let server = spawn(vec![stop_stream(&text_stream("fresh reply"))]).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{}/v1", server.port);
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    let second = session
+        .push_message(&store, "user", "second")
+        .await
+        .unwrap();
+    session
+        .push_message_meta(
+            &store,
+            "assistant",
+            "[Previous turn ended before a reply was produced.]",
+            None,
+            None,
+            None,
+            MessageMeta {
+                finish_reason: Some("failed_turn".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Hold the snapshot publication gate so the retry task parks after
+    // archiving the old turn and before it can submit the replacement.
+    let gate = state.webui.begin_snapshot(&id).await;
+    let retry_state = state.clone();
+    let retry_id = id.clone();
+    let retry_task = tokio::spawn(async move {
+        let mut conn = gateway::ConnState::default();
+        gateway::handle_request(
+            &retry_state,
+            &mut conn,
+            "conversation.retry",
+            serde_json::json!({"id": retry_id, "submissionId": "retry-disconnect-1"}),
+        )
+        .await
+    });
+
+    // Wait until the rewind has committed: only the earlier turn remains
+    // active. The retry is now parked on the publication gate, so it cannot
+    // have submitted the replacement yet.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let rows = store.load_messages(&id).await.unwrap();
+        if rows.len() == 2 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("retry did not archive the failed turn before resending: {rows:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // This is what dropping the connection-owned JoinSet does to an in-flight
+    // async RPC.
+    retry_task.abort();
+    assert!(retry_task.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        store.load_messages(&id).await.unwrap().len(),
+        2,
+        "retry must be aborted after archiving but before resending"
+    );
+
+    drop(gate);
+
+    // The detached retry must still finish resending; otherwise the transcript
+    // is left with the archived turn and no replacement.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let rows = store.load_messages(&id).await.unwrap();
+        let done = rows
+            .iter()
+            .any(|row| row.role == "assistant" && row.content.contains("fresh reply"));
+        if done && !session.is_busy() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("retry aborted with the connection never resent the turn: {rows:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let rows = store.load_messages(&id).await.unwrap();
+    let contents: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.role.as_str(), row.content.as_str()))
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            ("user", "first"),
+            ("assistant", "first answer"),
+            ("user", "second"),
+            ("assistant", "fresh reply"),
+        ],
+        "an aborted connection must not leave the old turn archived without a resend"
+    );
+    assert!(
+        store.load_message(&id, &second.id).await.unwrap().is_some(),
+        "the original prompt stays archived for audit"
+    );
+    assert_eq!(
+        store.get_session(&id).await.unwrap().unwrap().queue_paused,
+        0
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_retry_over_websocket_survives_disconnect_after_rewind() {
+    use crate::turn_loop::test_support::{spawn, stop_stream, text_stream};
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::routing::get;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    let dir = temp_webui_dir("retry-ws-disconnect");
+    let model = spawn(vec![stop_stream(&text_stream("fresh reply"))]).await;
+    let (state, _trigger_rx) = test_webui_state_with(&dir, |config| {
+        config.api_base = format!("http://127.0.0.1:{}/v1", model.port);
+        config.review.enabled = false;
+    })
+    .await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    session
+        .push_message(&store, "user", "second")
+        .await
+        .unwrap();
+    session
+        .push_message_meta(
+            &store,
+            "assistant",
+            "[Previous turn ended before a reply was produced.]",
+            None,
+            None,
+            None,
+            MessageMeta {
+                finish_reason: Some("failed_turn".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let socket_state = state.clone();
+    let router = axum::Router::new().route(
+        "/ws",
+        get(move |ws: WebSocketUpgrade| {
+            let state = socket_state.clone();
+            async move {
+                ws.max_message_size(gateway::MAX_PAYLOAD_BYTES as usize)
+                    .max_frame_size(gateway::MAX_PAYLOAD_BYTES as usize)
+                    .on_upgrade(move |socket| gateway::handle_socket(socket, state))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let connect = serde_json::json!({
+        "type": "req",
+        "id": "1",
+        "method": "connect",
+        "params": {
+            "minProtocol": 1,
+            "maxProtocol": 1,
+            "client": {"id": "test", "version": "0", "platform": "web"},
+            "caps": [],
+        }
+    });
+    socket
+        .send(ClientMessage::Text(connect.to_string().into()))
+        .await
+        .unwrap();
+    loop {
+        let Some(Ok(ClientMessage::Text(text))) = socket.next().await else {
+            panic!("gateway closed before connect response");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if parsed["type"] == "res" && parsed["id"] == "1" {
+            assert_eq!(parsed["ok"], true);
+            break;
+        }
+    }
+
+    // Hold the snapshot publication gate so the retry is guaranteed to be
+    // parked after archiving the old turn and before submitting the new one.
+    let gate = state.webui.begin_snapshot(&id).await;
+    let retry = serde_json::json!({
+        "type": "req",
+        "id": "2",
+        "method": "conversation.retry",
+        "params": {"id": id, "submissionId": "retry-ws-disconnect-1"},
+    });
+    socket
+        .send(ClientMessage::Text(retry.to_string().into()))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let rows = store.load_messages(&id).await.unwrap();
+        if rows.len() == 2 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("retry did not archive the failed turn before resending: {rows:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Close the client socket before the retry can resend. The gateway loop
+    // exits and drops its connection-owned JoinSet, aborting pending async
+    // RPC tasks; wait until the server has closed its side too.
+    socket.close(None).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        match tokio::time::timeout_at(deadline, socket.next()).await {
+            Ok(None | Some(Err(_))) => break,
+            Ok(Some(Ok(_))) => {}
+            Err(_) => panic!("gateway did not close the socket after client disconnect"),
+        }
+    }
+    assert_eq!(
+        store.load_messages(&id).await.unwrap().len(),
+        2,
+        "retry must be interrupted after archiving but before resending"
+    );
+
+    drop(gate);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let rows = store.load_messages(&id).await.unwrap();
+        let done = rows
+            .iter()
+            .any(|row| row.role == "assistant" && row.content.contains("fresh reply"));
+        if done && !session.is_busy() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("retry aborted with the WebSocket never resent the turn: {rows:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let rows = store.load_messages(&id).await.unwrap();
+    let contents: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.role.as_str(), row.content.as_str()))
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            ("user", "first"),
+            ("assistant", "first answer"),
+            ("user", "second"),
+            ("assistant", "fresh reply"),
+        ],
+        "closing the WebSocket must not leave the old turn archived without a resend"
+    );
+    assert_eq!(
+        store.get_session(&id).await.unwrap().unwrap().queue_paused,
+        0
+    );
+    server.abort();
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn webui_retry_shutdown_after_rewind_rolls_back_instead_of_resending() {
+    let dir = temp_webui_dir("retry-shutdown");
+    let (state, _trigger_rx) = test_webui_state(&dir).await;
+    let session = state
+        .sessions
+        .create_with_preset_channel("m", "sys".to_string(), None, "webui")
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    let store = state.sessions.store().clone();
+    session.push_message(&store, "user", "first").await.unwrap();
+    session
+        .push_message(&store, "assistant", "first answer")
+        .await
+        .unwrap();
+    session
+        .push_message(&store, "user", "second")
+        .await
+        .unwrap();
+    session
+        .push_message_meta(
+            &store,
+            "assistant",
+            "[Previous turn ended before a reply was produced.]",
+            None,
+            None,
+            None,
+            MessageMeta {
+                finish_reason: Some("failed_turn".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before: Vec<(String, String)> = session
+        .messages_snapshot()
+        .iter()
+        .map(|row| (row.role.clone(), row.content.clone()))
+        .collect();
+
+    let gate = state.webui.begin_snapshot(&id).await;
+    let retry_state = state.clone();
+    let retry_id = id.clone();
+    let retry_task = tokio::spawn(async move {
+        let mut conn = gateway::ConnState::default();
+        gateway::handle_request(
+            &retry_state,
+            &mut conn,
+            "conversation.retry",
+            serde_json::json!({"id": retry_id, "submissionId": "retry-shutdown-1"}),
+        )
+        .await
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if store.load_messages(&id).await.unwrap().len() == 2 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("retry did not archive the failed turn before shutdown");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // The daemon starts shutting down while the detached retry is parked
+    // between the rewind and the resend, and the connection disappears.
+    state.shutdown.cancel();
+    retry_task.abort();
+    assert!(retry_task.await.unwrap_err().is_cancelled());
+    drop(gate);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    let after = loop {
+        let rows = store.load_messages(&id).await.unwrap();
+        let snapshot: Vec<(String, String)> = session
+            .messages_snapshot()
+            .iter()
+            .map(|row| (row.role.clone(), row.content.clone()))
+            .collect();
+        // `restore_rewind` commits the rows before refreshing the in-memory
+        // transcript, so wait for both views to settle before asserting.
+        if rows.len() == before.len() && snapshot == before {
+            break snapshot;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "shutdown must restore the archived transcript: db={rows:?} memory={snapshot:?}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        after, before,
+        "shutdown must roll back the rewind instead of leaving it archived"
+    );
+    assert!(
+        store
+            .admission_by_submission(&id, "retry-shutdown-1")
+            .await
+            .unwrap()
+            .is_none(),
+        "shutdown rollback must not leave a retry admission behind"
+    );
+    assert!(!session.is_busy());
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn drain_upserts(
     rx: &mut tokio::sync::broadcast::Receiver<crate::webui::hub::HubBroadcast>,
     id: &str,

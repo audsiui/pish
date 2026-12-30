@@ -301,9 +301,25 @@ impl AppState {
             .await?;
         let mut removed = 0;
         for id in ids {
-            if self.sessions.peek_cached(&id).is_some_and(|session| {
-                session.is_busy() || session.review_running() || session.queued_len() > 0
-            }) {
+            // Migration 0017 also marked user sessions whose title starts with
+            // `cron: ` as cron. Such a session has no cron metadata, so only a
+            // row with `cron_job_id` is provably safe to auto-delete. Older
+            // real cron rows without metadata are kept rather than risk
+            // deleting user data.
+            match self.sessions.store().get_session(&id).await {
+                Ok(Some(row)) if row.cron_job_id.is_some() => {}
+                Ok(Some(_)) => {
+                    log::debug!("跳过无 cron 元数据的会话 {id}（不自动清理）");
+                    continue;
+                }
+                Ok(None) => continue,
+                Err(err) => {
+                    log::warn!("读取 cron 会话 {id} 失败: {err:#}");
+                    continue;
+                }
+            }
+            if self.sessions.cached_session_in_use(&id) {
+                log::debug!("跳过仍在使用的缓存 cron 会话 {id}");
                 continue;
             }
             if let Err(err) = self.delete_session(&id).await {

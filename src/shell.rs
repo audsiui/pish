@@ -17,6 +17,9 @@ use crate::spill::{Spill, prune_spills};
 
 pub const MAX_OUTPUT: usize = 30_000;
 const HEAD_RATIO: f64 = 0.4;
+/// How long a finished shell may keep draining its output pipes before a
+/// lingering grandchild is cut off.
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 const INTERRUPTED: &str = "Command interrupted";
@@ -140,6 +143,12 @@ impl ShellSession {
         let script_path = self.state_dir.join(format!("cmd-{token}{}", SCRIPT_EXT));
         let cwd_path = self.state_dir.join(format!("cwd-{token}"));
         let env_path = self.state_dir.join(format!("env-{token}"));
+        // Removed on every exit path, including a dropped `run_in` future.
+        let _temp_files = TempCommandFiles(vec![
+            script_path.clone(),
+            cwd_path.clone(),
+            env_path.clone(),
+        ]);
 
         let script = build_script(command, &cwd, &cwd_path, &env_path);
         write_script(&script_path, &script)?;
@@ -161,18 +170,16 @@ impl ShellSession {
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
-            Err(err) => {
-                let _ = std::fs::remove_file(&script_path);
-                let _ = std::fs::remove_file(&cwd_path);
-                let _ = std::fs::remove_file(&env_path);
-                return Err(err).context("无法启动 shell");
-            }
+            Err(err) => return Err(err).context("无法启动 shell"),
         };
         let stdout = child.stdout.take().context("无法读取 shell stdout")?;
         let stderr = child.stderr.take().context("无法读取 shell stderr")?;
         let collector = Arc::new(Mutex::new(ShellCollector::new(&self.state_dir)));
-        let mut stdout_task = tokio::spawn(read_output(stdout, collector.clone()));
-        let mut stderr_task = tokio::spawn(read_output(stderr, collector.clone()));
+        let mut process = ShellProcess::new(
+            child,
+            tokio::spawn(read_output(stdout, collector.clone())),
+            tokio::spawn(read_output(stderr, collector.clone())),
+        );
 
         enum Outcome {
             Exited(std::io::Result<std::process::ExitStatus>),
@@ -180,7 +187,7 @@ impl ShellSession {
             TimedOut,
         }
         let outcome = {
-            let wait = child.wait();
+            let wait = process.child_mut().wait();
             tokio::pin!(wait);
             tokio::select! {
                 _ = cancel.cancelled() => Outcome::Cancelled,
@@ -193,18 +200,18 @@ impl ShellSession {
             Outcome::Exited(Ok(status)) => (status.code(), String::new()),
             Outcome::Exited(Err(err)) => {
                 log::warn!("等待 shell 进程失败: {err}");
-                kill_process_tree(&mut child).await;
+                process.kill_tree().await;
                 (
                     None,
                     "\n[Command failed while waiting for exit]".to_string(),
                 )
             }
             Outcome::Cancelled => {
-                kill_process_tree(&mut child).await;
+                process.kill_tree().await;
                 (Some(130), format!("\n[{INTERRUPTED}]"))
             }
             Outcome::TimedOut => {
-                kill_process_tree(&mut child).await;
+                process.kill_tree().await;
                 (
                     Some(124),
                     format!("\n[{TIMED_OUT} after {}s]", timeout.as_secs_f64()),
@@ -214,23 +221,14 @@ impl ShellSession {
 
         // If the command itself backgrounded a grandchild, the pipe may stay
         // open after the shell exits. Bound the drain so the tool call returns.
-        let readers = async {
-            let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
-        };
-        if tokio::time::timeout(Duration::from_secs(2), readers)
-            .await
-            .is_err()
-        {
-            stdout_task.abort();
-            stderr_task.abort();
-        }
+        process.drain_readers().await;
+        // The child is reaped or killed and both readers are finished; nothing
+        // remains for the drop guard to clean up on the normal path.
+        process.disarm();
 
         if persist && matches!(outcome, Outcome::Exited(Ok(_))) {
             self.apply_state(&cwd_path, &env_path);
         }
-        let _ = std::fs::remove_file(&script_path);
-        let _ = std::fs::remove_file(&cwd_path);
-        let _ = std::fs::remove_file(&env_path);
 
         let (output, truncated, full_output_path, total_chars) = {
             let mut collector = collector.lock().expect("lock poisoned");
@@ -260,6 +258,122 @@ impl ShellSession {
         };
         if !env.is_empty() {
             self.env = Some(env);
+        }
+    }
+}
+
+/// Temporary script/state files for one command. Dropping the guard deletes
+/// them, so a cancelled or timed-out `run_in` future cannot leak them.
+struct TempCommandFiles(Vec<PathBuf>);
+
+impl Drop for TempCommandFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The spawned shell together with its stdout/stderr readers. Owning all three
+/// lets `run_in` clean up even when its future is dropped mid-run: the tool
+/// batch cancels and times out by dropping the tool future, which otherwise
+/// left the descendants running and the reader tasks detached holding pipes.
+struct ShellProcess {
+    child: Option<Child>,
+    stdout_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ShellProcess {
+    fn new(
+        child: Child,
+        stdout_task: tokio::task::JoinHandle<()>,
+        stderr_task: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            child: Some(child),
+            stdout_task: Some(stdout_task),
+            stderr_task: Some(stderr_task),
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("shell child is present until disarmed")
+    }
+
+    async fn kill_tree(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            kill_process_tree(child).await;
+        }
+    }
+
+    /// Drain both readers, bounded so a grandchild holding the pipes open
+    /// cannot keep the tool call waiting. Readers still running at the deadline
+    /// are aborted; while waiting they stay owned here so a dropped `run_in`
+    /// future can still reach them.
+    async fn drain_readers(&mut self) {
+        let timed_out = {
+            let stdout = self.stdout_task.as_mut();
+            let stderr = self.stderr_task.as_mut();
+            match (stdout, stderr) {
+                (Some(stdout), Some(stderr)) => tokio::time::timeout(READER_DRAIN_TIMEOUT, async {
+                    let _ = tokio::join!(stdout, stderr);
+                })
+                .await
+                .is_err(),
+                // A missing reader is treated like one that never finished so
+                // whichever handle remains is aborted rather than detached.
+                _ => true,
+            }
+        };
+        if let Some(handle) = self.stdout_task.take()
+            && timed_out
+        {
+            handle.abort();
+        }
+        if let Some(handle) = self.stderr_task.take()
+            && timed_out
+        {
+            handle.abort();
+        }
+    }
+
+    /// Both the child and its readers are finished; disarm the drop guard.
+    fn disarm(&mut self) {
+        self.child = None;
+        self.stdout_task = None;
+        self.stderr_task = None;
+    }
+}
+
+impl Drop for ShellProcess {
+    fn drop(&mut self) {
+        if let Some(handle) = self.stdout_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // `kill_process_tree` awaits its OS helper, which `Drop` cannot do.
+        // Hand the child to a background task so `taskkill /T` (or the Unix
+        // process-group signals) still sees a live root process while tearing
+        // down the descendants; `kill_on_drop` alone only kills the shell.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    kill_process_tree(&mut child).await;
+                });
+            }
+            Err(_) => {
+                // No runtime left to drive the background kill; at least stop
+                // the direct shell.
+                let _ = child.start_kill();
+            }
         }
     }
 }

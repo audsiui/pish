@@ -53,9 +53,9 @@ impl Session {
         info.completion_tokens = info
             .completion_tokens
             .saturating_add(usage.completion_tokens);
-        info.total_tokens = info
-            .total_tokens
-            .saturating_add(usage.prompt_tokens.saturating_add(usage.completion_tokens));
+        // Match the database/ledger total, which books the provider's
+        // `usage.total_tokens` rather than recomputing it from the breakdown.
+        info.total_tokens = info.total_tokens.saturating_add(usage.total_tokens);
         info.cached_tokens = info.cached_tokens.saturating_add(usage.cached_tokens);
         info.reasoning_tokens = info.reasoning_tokens.saturating_add(usage.reasoning_tokens);
         info.estimated_cost_usd += cost;

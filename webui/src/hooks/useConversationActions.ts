@@ -96,6 +96,7 @@ export function useConversationActions({
   const {
     getStagedAttachments,
     hasActiveUploads,
+    removeStagedAttachments,
     replaceStagedAttachments,
   } = attachments;
 
@@ -259,10 +260,7 @@ export function useConversationActions({
         if (clearAfter && attachmentIds.length > 0) {
           // Remove only the attachments that were actually sent: files added
           // while the request was in flight must stay staged.
-          const remaining = getStagedAttachments(conversationId).filter(
-            (item) => !attachmentIds.includes(item.id),
-          );
-          replaceStagedAttachments(conversationId, remaining);
+          removeStagedAttachments(conversationId, attachmentIds);
         }
         if (result.paused) {
           message.warning(
@@ -294,7 +292,7 @@ export function useConversationActions({
       getStagedAttachments,
       hasActiveUploads,
       message,
-      replaceStagedAttachments,
+      removeStagedAttachments,
     ],
   );
 

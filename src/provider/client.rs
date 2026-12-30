@@ -444,12 +444,10 @@ impl Provider {
         })
     }
 
-    /// One non-tool completion (compaction summaries, vision descriptions).
-    ///
-    /// Implemented on the streaming path so a rejected request keeps the real
-    /// HTTP status: openai_dive's non-streaming `create` turns a 5xx body into
-    /// a status-less `InvalidRequestError`, which would stop the retry policy
-    /// from retrying a transient server failure.
+    /// Test-only bare completion helper. Production callers (compaction, title,
+    /// vision) go through `turn_loop::retry` so they share retry and parameter
+    /// fallback policy; this method stays available to provider-level tests.
+    #[cfg(test)]
     pub async fn complete(
         &self,
         messages: Vec<ChatMessage>,

@@ -191,6 +191,148 @@ fn write_script(dir: &std::path::Path, stem: &str, unix: &str, windows: &str) ->
     }
 }
 
+#[derive(Clone)]
+enum FakeReply {
+    Text(&'static str),
+    Status(u16),
+    Stall,
+}
+
+/// SSE server driven by one scripted reply per provider request. Unlike
+/// `fake_reply_stream`, each request can fail, succeed, or stream once and
+/// stall, which is enough to drive multi-run cron retry/cancellation tests.
+async fn fake_scripted_server(replies: Vec<FakeReply>) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let index = counter.fetch_add(1, Ordering::SeqCst);
+            let reply = replies
+                .get(index)
+                .cloned()
+                .unwrap_or(FakeReply::Status(500));
+            let _ = crate::turn_loop::test_support::read_request(&mut socket).await;
+            match reply {
+                FakeReply::Text(content) => {
+                    if socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let chunk = serde_json::json!({
+                        "id": "x",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": "m",
+                        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]
+                    });
+                    let done = serde_json::json!({
+                        "id": "x",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": "m",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                    });
+                    let _ = socket
+                        .write_all(
+                            format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n").as_bytes(),
+                        )
+                        .await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = socket.shutdown().await;
+                }
+                FakeReply::Status(status) => {
+                    let (line, body) = match status {
+                        401 => (
+                            "401 Unauthorized",
+                            r#"{"error":{"message":"bad key","type":"invalid_request_error"}}"#,
+                        ),
+                        _ => (
+                            "500 Internal Server Error",
+                            r#"{"error":{"message":"boom","type":"server_error"}}"#,
+                        ),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = socket.shutdown().await;
+                }
+                FakeReply::Stall => {
+                    if socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let first = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+                    let _ = socket.write_all(first.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    // Keep the socket open without blocking the next accept.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+    (port, requests)
+}
+
+async fn cron_prompt_for_execution(
+    state: &Arc<AppState>,
+    row: &crate::cron::store::ExecutionRow,
+) -> String {
+    let session_id = row
+        .session_id
+        .clone()
+        .expect("execution records its session");
+    state
+        .sessions
+        .resume(&session_id)
+        .await
+        .unwrap()
+        .messages_snapshot()
+        .into_iter()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.clone())
+        .unwrap_or_default()
+}
+
+async fn wait_for_requests(counter: &AtomicUsize, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while counter.load(Ordering::SeqCst) < expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "provider did not receive the expected request"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Monitor snapshots store the source's exact bytes; PowerShell emits CRLF on
+/// Windows while shell scripts emit LF. Normalize only for assertions.
+fn read_monitor_snapshot(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prune_cron_sessions_removes_tree_and_dirs() {
     let dir = temp_dir("cron-prune");
@@ -219,6 +361,7 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
         )
         .await
         .unwrap();
+    let old_id = old.id.clone();
     // Distinct `updated_at` values: retention orders by recency.
     tokio::time::sleep(Duration::from_millis(20)).await;
     let child = state
@@ -233,6 +376,7 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
         )
         .await
         .unwrap();
+    let child_id = child.id.clone();
     tokio::time::sleep(Duration::from_millis(20)).await;
     let newest = state
         .sessions
@@ -248,6 +392,7 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
         )
         .await
         .unwrap();
+    let newest_id = newest.id.clone();
     store
         .create_subagent_delegation("delegation", &old.id, None)
         .await
@@ -256,20 +401,20 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
         .create_subagent_run("subagent", "delegation", &child.id, 0, "goal")
         .await
         .unwrap();
-    for id in [&old.id, &child.id] {
+    for id in [&old_id, &child_id] {
         std::fs::create_dir_all(dir.join("shell").join(id)).unwrap();
         std::fs::create_dir_all(dir.join("attachments").join(id)).unwrap();
     }
     store
-        .add_usage(&old.id, &crate::usage::TokenUsage::new(10, 5), 0.1)
+        .add_usage(&old_id, &crate::usage::TokenUsage::new(10, 5), 0.1)
         .await
         .unwrap();
     store
-        .add_usage(&child.id, &crate::usage::TokenUsage::new(4, 2), 0.04)
+        .add_usage(&child_id, &crate::usage::TokenUsage::new(4, 2), 0.04)
         .await
         .unwrap();
     store
-        .add_usage(&newest.id, &crate::usage::TokenUsage::new(2, 1), 0.02)
+        .add_usage(&newest_id, &crate::usage::TokenUsage::new(2, 1), 0.02)
         .await
         .unwrap();
     let old_run = state
@@ -281,7 +426,7 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
     state
         .cron
         .store
-        .set_execution_session(&old_run, &old.id)
+        .set_execution_session(&old_run, &old_id)
         .await
         .unwrap();
     state
@@ -297,23 +442,27 @@ async fn prune_cron_sessions_removes_tree_and_dirs() {
         )
         .await
         .unwrap();
+    // Retention treats sessions still referenced by a caller as in use.
+    drop(old);
+    drop(child);
+    drop(newest);
 
     let removed = state.prune_cron_sessions(1).await.unwrap();
     assert_eq!(removed, 1, "only the oldest cron session is trimmed");
-    assert!(store.get_session(&old.id).await.unwrap().is_none());
+    assert!(store.get_session(&old_id).await.unwrap().is_none());
     assert!(
-        store.get_session(&child.id).await.unwrap().is_none(),
+        store.get_session(&child_id).await.unwrap().is_none(),
         "the delegated child row goes with the parent"
     );
-    assert!(store.get_session(&newest.id).await.unwrap().is_some());
+    assert!(store.get_session(&newest_id).await.unwrap().is_some());
     assert!(
         store.get_subagent_run("subagent").await.unwrap().is_none(),
         "the ledger row is cascaded away with the child session"
     );
-    assert!(!dir.join("shell").join(&old.id).exists());
-    assert!(!dir.join("attachments").join(&old.id).exists());
-    assert!(!dir.join("shell").join(&child.id).exists());
-    assert!(!dir.join("attachments").join(&child.id).exists());
+    assert!(!dir.join("shell").join(&old_id).exists());
+    assert!(!dir.join("attachments").join(&old_id).exists());
+    assert!(!dir.join("shell").join(&child_id).exists());
+    assert!(!dir.join("attachments").join(&child_id).exists());
     let totals = store.usage_totals().await.unwrap();
     assert_eq!(totals.prompt_tokens, 16);
     assert_eq!(totals.completion_tokens, 8);
@@ -922,6 +1071,526 @@ async fn cronjob_tool_enforces_channel_isolation() {
     assert!(cross_ack.contains("未找到"), "{cross_ack}");
 
     drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_monitor_commits_snapshot_only_after_a_successful_run() {
+    let dir = temp_dir("cron-monitor-commit");
+    let mut replies = Vec::new();
+    for _ in 0..5 {
+        replies.push(FakeReply::Status(500));
+    }
+    replies.push(FakeReply::Text("baseline ok"));
+    for _ in 0..5 {
+        replies.push(FakeReply::Status(500));
+    }
+    replies.push(FakeReply::Text("change ok"));
+    let (port, requests) = fake_scripted_server(replies).await;
+    let (state, _trigger_rx) =
+        test_state(&dir, port, CronConfig::default(), TelegramConfig::default()).await;
+    let state_file = dir.join("monitor-state.txt");
+    std::fs::write(&state_file, "a\n").unwrap();
+    let script = if cfg!(windows) {
+        write_script(
+            &dir,
+            "monitor-commit",
+            "",
+            &format!("Get-Content -LiteralPath '{}'\n", state_file.display()),
+        )
+    } else {
+        write_script(
+            &dir,
+            "monitor-commit",
+            &format!("#!/usr/bin/env bash\ncat '{}'\n", state_file.display()),
+            "",
+        )
+    };
+    let job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("report".to_string()),
+            monitor: Some(script),
+            continuity: true,
+            ..NewJob::default()
+        },
+        false,
+    )
+    .unwrap();
+    let snapshot = state
+        .paths
+        .home
+        .join("cron")
+        .join("output")
+        .join(&job.id)
+        .join("monitor_last_output.txt");
+
+    // First run: provider unavailable -> the baseline must stay pending.
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    assert!(
+        !snapshot.exists(),
+        "a failed run must not advance the monitor snapshot"
+    );
+    let stored = state.cron.jobs.get(&job.id).unwrap().unwrap();
+    assert!(stored.monitor_state.is_none());
+    let failed_rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 10)
+        .await
+        .unwrap();
+    assert_ne!(failed_rows[0].status, "completed");
+    let failed_prompt = cron_prompt_for_execution(&state, &failed_rows[0]).await;
+    assert!(
+        failed_prompt.contains("MONITOR BASELINE"),
+        "{failed_prompt}"
+    );
+
+    // Retry: same monitor output is still a first-run baseline and now commits.
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 6);
+    assert_eq!(read_monitor_snapshot(&snapshot), "a\n");
+    let baseline_monitor = state
+        .cron
+        .jobs
+        .get(&job.id)
+        .unwrap()
+        .unwrap()
+        .monitor_state
+        .expect("successful baseline records monitor state");
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "completed");
+    assert_eq!(rows[0].result_text.as_deref(), Some("baseline ok"));
+    let baseline_prompt = cron_prompt_for_execution(&state, &rows[0]).await;
+    assert!(
+        baseline_prompt.contains("MONITOR BASELINE"),
+        "{baseline_prompt}"
+    );
+
+    // Changed output fails -> the old baseline must remain so the retry sees it.
+    std::fs::write(&state_file, "a\nb\n").unwrap();
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 11);
+    assert_eq!(
+        read_monitor_snapshot(&snapshot),
+        "a\n",
+        "a failed change check must leave the previous snapshot intact"
+    );
+    let unchanged_monitor = state
+        .cron
+        .jobs
+        .get(&job.id)
+        .unwrap()
+        .unwrap()
+        .monitor_state
+        .unwrap();
+    assert_eq!(
+        unchanged_monitor.last_output_hash,
+        baseline_monitor.last_output_hash
+    );
+    let failed_rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 10)
+        .await
+        .unwrap();
+    assert_ne!(failed_rows[0].status, "completed");
+    let changed_prompt = cron_prompt_for_execution(&state, &failed_rows[0]).await;
+    assert!(
+        changed_prompt.contains("MONITOR CHANGE DETECTED"),
+        "{changed_prompt}"
+    );
+    assert!(changed_prompt.contains("+b"), "{changed_prompt}");
+
+    // Retry: the change is still detected, the agent handles it, then it commits.
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 12);
+    assert_eq!(read_monitor_snapshot(&snapshot), "a\nb\n");
+    let committed_monitor = state
+        .cron
+        .jobs
+        .get(&job.id)
+        .unwrap()
+        .unwrap()
+        .monitor_state
+        .unwrap();
+    assert_ne!(
+        committed_monitor.last_output_hash,
+        baseline_monitor.last_output_hash
+    );
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "completed");
+    assert_eq!(rows[0].result_text.as_deref(), Some("change ok"));
+    let success_prompt = cron_prompt_for_execution(&state, &rows[0]).await;
+    assert!(
+        success_prompt.contains("MONITOR CHANGE DETECTED"),
+        "{success_prompt}"
+    );
+    assert!(success_prompt.contains("+b"), "{success_prompt}");
+
+    // Unchanged afterwards: the agent is suppressed.
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        12,
+        "a committed snapshot suppresses the next unchanged run"
+    );
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "completed");
+    assert_eq!(rows[0].delivery_outcome.as_deref(), Some("skipped"));
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_monitor_cancel_leaves_the_old_snapshot_for_retry() {
+    let dir = temp_dir("cron-monitor-cancel");
+    let (port, requests) = fake_scripted_server(vec![
+        FakeReply::Text("baseline ok"),
+        FakeReply::Stall,
+        FakeReply::Text("change ok"),
+    ])
+    .await;
+    let (state, _trigger_rx) =
+        test_state(&dir, port, CronConfig::default(), TelegramConfig::default()).await;
+    let state_file = dir.join("monitor-state.txt");
+    std::fs::write(&state_file, "a\n").unwrap();
+    let script = if cfg!(windows) {
+        write_script(
+            &dir,
+            "monitor-cancel",
+            "",
+            &format!("Get-Content -LiteralPath '{}'\n", state_file.display()),
+        )
+    } else {
+        write_script(
+            &dir,
+            "monitor-cancel",
+            &format!("#!/usr/bin/env bash\ncat '{}'\n", state_file.display()),
+            "",
+        )
+    };
+    let job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("report".to_string()),
+            monitor: Some(script),
+            context_from: vec!["self".to_string()],
+            ..NewJob::default()
+        },
+        false,
+    )
+    .unwrap();
+    let snapshot = state
+        .paths
+        .home
+        .join("cron")
+        .join("output")
+        .join(&job.id)
+        .join("monitor_last_output.txt");
+
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(read_monitor_snapshot(&snapshot), "a\n");
+    let baseline_output = state
+        .cron
+        .jobs
+        .get(&job.id)
+        .unwrap()
+        .unwrap()
+        .last_output_path
+        .expect("baseline report recorded");
+    let baseline_monitor = state
+        .cron
+        .jobs
+        .get(&job.id)
+        .unwrap()
+        .unwrap()
+        .monitor_state
+        .unwrap();
+
+    // Changed output is being handled when the operator cancels the run.
+    std::fs::write(&state_file, "a\nb\n").unwrap();
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_for_requests(&requests, 2).await;
+    assert!(
+        state.cron.cancel(&job.id),
+        "the in-flight run is cancellable"
+    );
+    wait_idle(&state, &job.id).await;
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "cancelled");
+    assert_eq!(
+        read_monitor_snapshot(&snapshot),
+        "a\n",
+        "a cancelled run must leave the previous monitor snapshot in place"
+    );
+    let after_cancel = state.cron.jobs.get(&job.id).unwrap().unwrap();
+    assert_eq!(
+        after_cancel.monitor_state.unwrap().last_output_hash,
+        baseline_monitor.last_output_hash
+    );
+    assert_eq!(
+        after_cancel.last_output_path.as_deref(),
+        Some(baseline_output.as_str()),
+        "a cancelled run must not replace the last successful report pointer"
+    );
+
+    // The retry still detects the same change and commits after success.
+    force_due(&state, &job.id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job.id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(read_monitor_snapshot(&snapshot), "a\nb\n");
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job.id), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "completed");
+    assert_eq!(rows[0].result_text.as_deref(), Some("change ok"));
+    let retry_prompt = cron_prompt_for_execution(&state, &rows[0]).await;
+    assert!(
+        retry_prompt.contains("MONITOR CHANGE DETECTED"),
+        "{retry_prompt}"
+    );
+    assert!(retry_prompt.contains("+b"), "{retry_prompt}");
+    assert!(
+        retry_prompt.contains("## Previous Run Output\n\nbaseline ok"),
+        "{retry_prompt}"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_last_output_keeps_success_report_across_delivery_and_run_failures() {
+    let dir = temp_dir("cron-last-output");
+    let (port, requests) = fake_scripted_server(vec![
+        FakeReply::Text("first report"),
+        FakeReply::Text("second report"),
+        FakeReply::Text("[CRON_FAILURE] boom"),
+        FakeReply::Text("fourth report"),
+    ])
+    .await;
+    let (state, _trigger_rx) = test_state(
+        &dir,
+        port,
+        CronConfig {
+            preflight: false,
+            ..CronConfig::default()
+        },
+        TelegramConfig::default(),
+    )
+    .await;
+    let job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("report".to_string()),
+            context_from: vec!["self".to_string()],
+            continuity: true,
+            ..NewJob::default()
+        },
+        false,
+    )
+    .unwrap();
+    let output_dir = state.paths.home.join("cron").join("output").join(&job.id);
+    let job_id = job.id.clone();
+
+    // Run 1: ordinary successful report.
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let first_pointer = state
+        .cron
+        .jobs
+        .get(&job_id)
+        .unwrap()
+        .unwrap()
+        .last_output_path
+        .expect("successful report recorded");
+    let first_doc = std::fs::read_to_string(&first_pointer).unwrap();
+    assert!(first_doc.contains("**Mode:** agent"), "{first_doc}");
+    assert!(first_doc.contains("first report"), "{first_doc}");
+
+    // Run 2: the agent report succeeds, but its delivery fails because
+    // Telegram is not configured. The delivery_failure record must not replace
+    // the report pointer.
+    state
+        .cron
+        .jobs
+        .update(|all| {
+            if let Some(job) = all.iter_mut().find(|job| job.id == job_id) {
+                job.deliver = "telegram".to_string();
+            }
+            Ok(())
+        })
+        .unwrap();
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job_id), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "completed", "{rows:?}");
+    assert_eq!(rows[0].delivery_outcome.as_deref(), Some("failed"));
+    assert_eq!(rows[0].result_text.as_deref(), Some("second report"));
+    let after_delivery = state
+        .cron
+        .jobs
+        .get(&job_id)
+        .unwrap()
+        .unwrap()
+        .last_output_path
+        .expect("report pointer remains set");
+    let delivery_doc = std::fs::read_to_string(&after_delivery).unwrap();
+    assert!(delivery_doc.contains("**Mode:** agent"), "{delivery_doc}");
+    assert!(delivery_doc.contains("second report"), "{delivery_doc}");
+    assert!(
+        !delivery_doc.contains("delivery_failure"),
+        "the pointer must not move to the delivery-failure record: {delivery_doc}"
+    );
+    let mut docs: Vec<String> = std::fs::read_dir(&output_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    docs.sort();
+    assert!(
+        docs.iter()
+            .any(|document| document.contains("**Mode:** delivery_failure")),
+        "{docs:?}"
+    );
+
+    // Run 3: the agent itself fails; the pointer still keeps the last report.
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job_id), 10)
+        .await
+        .unwrap();
+    assert_ne!(rows[0].status, "completed", "{rows:?}");
+    let after_failure = state
+        .cron
+        .jobs
+        .get(&job_id)
+        .unwrap()
+        .unwrap()
+        .last_output_path
+        .expect("report pointer remains set");
+    assert_eq!(
+        after_failure, after_delivery,
+        "a failed run must not replace the last successful report pointer"
+    );
+    let failed_doc = std::fs::read_to_string(&after_failure).unwrap();
+    assert!(failed_doc.contains("second report"), "{failed_doc}");
+    let mut docs: Vec<String> = std::fs::read_dir(&output_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    docs.sort();
+    assert!(
+        docs.iter()
+            .any(|document| document.contains("**Mode:** failed") && document.contains("[failed]")),
+        "{docs:?}"
+    );
+
+    // Run 4: the prompt must receive the last usable report. The pointer is
+    // cleared first to exercise the newest-valid-output fallback, which has to
+    // skip the newer failed and delivery-failure records.
+    state
+        .cron
+        .jobs
+        .update(|all| {
+            if let Some(job) = all.iter_mut().find(|job| job.id == job_id) {
+                job.last_output_path = None;
+            }
+            Ok(())
+        })
+        .unwrap();
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job_id), 10)
+        .await
+        .unwrap();
+    let prompt = cron_prompt_for_execution(&state, &rows[0]).await;
+    assert!(
+        prompt.contains("## Previous Run Output\n\nsecond report"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("[failed]"), "{prompt}");
+    assert!(!prompt.contains("delivery_failure"), "{prompt}");
+    let final_pointer = state
+        .cron
+        .jobs
+        .get(&job_id)
+        .unwrap()
+        .unwrap()
+        .last_output_path
+        .expect("the successful run records its report");
+    let final_doc = std::fs::read_to_string(&final_pointer).unwrap();
+    assert!(final_doc.contains("fourth report"), "{final_doc}");
+
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1869,6 +2538,306 @@ async fn notifications_route_channels_without_crossing() {
         hub.try_recv().is_err(),
         "telegram delivery must not broadcast to WebUI"
     );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_silent_success_commits_monitor_but_keeps_previous_report() {
+    let dir = temp_dir("cron-monitor-silent");
+    let (port, requests) = fake_scripted_server(vec![
+        FakeReply::Text("good report"),
+        FakeReply::Text("[SILENT]"),
+        FakeReply::Text("after silent"),
+    ])
+    .await;
+    let (state, _trigger_rx) =
+        test_state(&dir, port, CronConfig::default(), TelegramConfig::default()).await;
+    let state_file = dir.join("monitor-state.txt");
+    std::fs::write(&state_file, "a\n").unwrap();
+    let script = if cfg!(windows) {
+        write_script(
+            &dir,
+            "monitor-silent",
+            "",
+            &format!("Get-Content -LiteralPath '{}'\n", state_file.display()),
+        )
+    } else {
+        write_script(
+            &dir,
+            "monitor-silent",
+            &format!("#!/usr/bin/env bash\ncat '{}'\n", state_file.display()),
+            "",
+        )
+    };
+    let job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("report".to_string()),
+            monitor: Some(script),
+            context_from: vec!["self".to_string()],
+            ..NewJob::default()
+        },
+        false,
+    )
+    .unwrap();
+    let job_id = job.id.clone();
+    let snapshot = state
+        .paths
+        .home
+        .join("cron")
+        .join("output")
+        .join(&job_id)
+        .join("monitor_last_output.txt");
+
+    // Baseline report becomes the previous output pointer.
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let report_pointer = state
+        .cron
+        .jobs
+        .get(&job_id)
+        .unwrap()
+        .unwrap()
+        .last_output_path
+        .expect("baseline report recorded");
+    let baseline_monitor = state
+        .cron
+        .jobs
+        .get(&job_id)
+        .unwrap()
+        .unwrap()
+        .monitor_state
+        .unwrap();
+
+    // A monitor change handled with [SILENT] is a successful run: the monitor
+    // snapshot advances, but the report pointer must not become the silence.
+    std::fs::write(&state_file, "a\nb\n").unwrap();
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(read_monitor_snapshot(&snapshot), "a\nb\n");
+    let after_silent = state.cron.jobs.get(&job_id).unwrap().unwrap();
+    assert_ne!(
+        after_silent.monitor_state.unwrap().last_output_hash,
+        baseline_monitor.last_output_hash
+    );
+    assert_eq!(
+        after_silent.last_output_path.as_deref(),
+        Some(report_pointer.as_str()),
+        "a silent reply must keep the previous usable report pointer"
+    );
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job_id), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "completed");
+    assert_eq!(rows[0].delivery_outcome.as_deref(), Some("skipped"));
+
+    // Unchanged monitor output still suppresses the next tick.
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    // The next real change sees the older report, not [SILENT].
+    std::fs::write(&state_file, "a\nb\nc\n").unwrap();
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(read_monitor_snapshot(&snapshot), "a\nb\nc\n");
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job_id), 10)
+        .await
+        .unwrap();
+    let prompt = cron_prompt_for_execution(&state, &rows[0]).await;
+    assert!(
+        prompt.contains("## Previous Run Output\n\ngood report"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("## Previous Run Output\n\n[SILENT]"),
+        "{prompt}"
+    );
+    let final_pointer = state
+        .cron
+        .jobs
+        .get(&job_id)
+        .unwrap()
+        .unwrap()
+        .last_output_path
+        .expect("the later report restores the pointer");
+    let final_doc = std::fs::read_to_string(final_pointer).unwrap();
+    assert!(final_doc.contains("after silent"), "{final_doc}");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_self_context_falls_back_when_pointer_names_a_failure_record() {
+    let dir = temp_dir("cron-self-context-legacy-pointer");
+    let (port, requests) = fake_scripted_server(vec![
+        FakeReply::Text("good report"),
+        FakeReply::Text("[CRON_FAILURE] boom"),
+        FakeReply::Text("next report"),
+    ])
+    .await;
+    let (state, _trigger_rx) = test_state(
+        &dir,
+        port,
+        CronConfig {
+            preflight: false,
+            ..CronConfig::default()
+        },
+        TelegramConfig::default(),
+    )
+    .await;
+    let job = jobs::create_job(
+        &state.cron.jobs,
+        NewJob {
+            schedule: "every 5m".to_string(),
+            prompt: Some("report".to_string()),
+            context_from: vec!["self".to_string()],
+            // Deliberately off: self context must fall back on its own.
+            continuity: false,
+            ..NewJob::default()
+        },
+        false,
+    )
+    .unwrap();
+    let job_id = job.id.clone();
+    let output_dir = state.paths.home.join("cron").join("output").join(&job_id);
+    let read_docs = || -> Vec<(std::path::PathBuf, String)> {
+        let mut docs: Vec<_> = std::fs::read_dir(&output_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+            .map(|path| {
+                let text = std::fs::read_to_string(&path).unwrap();
+                (path, text)
+            })
+            .collect();
+        docs.sort_by(|left, right| left.0.cmp(&right.0));
+        docs
+    };
+    state
+        .cron
+        .jobs
+        .update(|all| {
+            if let Some(job) = all.iter_mut().find(|job| job.id == job_id) {
+                job.deliver = "telegram".to_string();
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Run 1: report succeeds, delivery fails and writes a delivery_failure doc.
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job_id), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "completed");
+    assert_eq!(rows[0].delivery_outcome.as_deref(), Some("failed"));
+    let docs = read_docs();
+    let delivery_path = docs
+        .iter()
+        .rev()
+        .find(|(_, text)| text.contains("**Mode:** delivery_failure"))
+        .map(|(path, _)| path.clone())
+        .expect("delivery failure record stored");
+
+    // Simulate a pre-fix job whose pointer was overwritten by that record.
+    state
+        .cron
+        .jobs
+        .update(|all| {
+            if let Some(job) = all.iter_mut().find(|job| job.id == job_id) {
+                job.last_output_path = Some(delivery_path.display().to_string());
+            }
+            Ok(())
+        })
+        .unwrap();
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job_id), 10)
+        .await
+        .unwrap();
+    assert_ne!(rows[0].status, "completed");
+    let prompt = cron_prompt_for_execution(&state, &rows[0]).await;
+    assert!(
+        prompt.contains("## Previous Run Output\n\ngood report"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("[failed]"), "{prompt}");
+    assert!(!prompt.contains("投递失败"), "{prompt}");
+
+    // Run 2 stored a failed doc; a legacy pointer to it must be skipped too.
+    let docs = read_docs();
+    let failed_path = docs
+        .iter()
+        .rev()
+        .find(|(_, text)| text.contains("**Mode:** failed"))
+        .map(|(path, _)| path.clone())
+        .expect("failed record stored");
+    state
+        .cron
+        .jobs
+        .update(|all| {
+            if let Some(job) = all.iter_mut().find(|job| job.id == job_id) {
+                job.last_output_path = Some(failed_path.display().to_string());
+            }
+            Ok(())
+        })
+        .unwrap();
+    force_due(&state, &job_id);
+    assert_eq!(scheduler::tick(&state).await.unwrap(), 1);
+    wait_idle(&state, &job_id).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    let rows = state
+        .cron
+        .store
+        .list_executions(Some(&job_id), 10)
+        .await
+        .unwrap();
+    let prompt = cron_prompt_for_execution(&state, &rows[0]).await;
+    assert!(
+        prompt.contains("## Previous Run Output\n\ngood report"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("[failed]"), "{prompt}");
+    let pointer = state
+        .cron
+        .jobs
+        .get(&job_id)
+        .unwrap()
+        .unwrap()
+        .last_output_path
+        .expect("the successful run restores the report pointer");
+    let doc = std::fs::read_to_string(pointer).unwrap();
+    assert!(doc.contains("next report"), "{doc}");
 
     drop(state);
     let _ = std::fs::remove_dir_all(dir);

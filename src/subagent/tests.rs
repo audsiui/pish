@@ -13,6 +13,54 @@ use crate::turn_loop::{TurnExitReason, TurnOutcome, TurnState, TurnStatus};
 use super::result::{apply_summary_budget, apply_summary_budget_shared};
 use super::{BLOCKED_TOOLS, SubagentResult, SubagentTokens};
 
+const DISPATCH_GATE_MARKER: &str = "__test_dispatch_gate__";
+
+#[derive(Clone)]
+struct DispatchGate {
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+static DISPATCH_GATE: std::sync::Mutex<Option<DispatchGate>> = std::sync::Mutex::new(None);
+
+/// Test-side handle for pausing a marked dispatch at one of its creation
+/// milestones; dropping it uninstalls the gate.
+pub(crate) struct DispatchGateHandle {
+    pub(crate) rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    pub(crate) release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Drop for DispatchGateHandle {
+    fn drop(&mut self) {
+        *DISPATCH_GATE.lock().expect("lock poisoned") = None;
+    }
+}
+
+pub(crate) fn install_dispatch_gate() -> DispatchGateHandle {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    *DISPATCH_GATE.lock().expect("lock poisoned") = Some(DispatchGate {
+        tx,
+        release: release.clone(),
+    });
+    DispatchGateHandle { rx, release }
+}
+
+/// Called by `dispatch_managed` under `#[cfg(test)]` right after each durable
+/// write. Only goals carrying the marker pause, so concurrent tests are
+/// unaffected.
+pub(crate) async fn dispatch_test_gate(goal: &str, point: &str, detail: &str) {
+    if !goal.starts_with(DISPATCH_GATE_MARKER) {
+        return;
+    }
+    let gate = DISPATCH_GATE.lock().expect("lock poisoned").clone();
+    let Some(gate) = gate else {
+        return;
+    };
+    let _ = gate.tx.send(format!("{point}:{detail}"));
+    gate.release.notified().await;
+}
+
 fn text_response(text: &str) -> (String, String, String) {
     (
         "200 OK".to_string(),
@@ -55,6 +103,64 @@ where
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Wait for a marked dispatch to reach `target`, then drop the tool future
+/// mid-dispatch (the same way turn cancellation or the batch's outer timeout
+/// does) and let the managed task run its rollback. Returns every milestone
+/// event observed before the drop.
+async fn cancel_dispatch_at(
+    harness: &Harness,
+    gate: &mut DispatchGateHandle,
+    target: &str,
+) -> Vec<String> {
+    let runtime = harness.runtime();
+    let mut task = tokio::spawn(async move {
+        super::dispatch::delegate(&runtime, json!({"goal": DISPATCH_GATE_MARKER})).await
+    });
+    let mut events = Vec::new();
+    let reached = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let Some(event) = gate.rx.recv().await else {
+                return false;
+            };
+            events.push(event.clone());
+            if event.starts_with(target) {
+                task.abort();
+                let _ = (&mut task).await;
+                gate.release.notify_one();
+                return true;
+            }
+            gate.release.notify_one();
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(reached, "dispatch did not pause at {target}: {events:?}");
+    events
+}
+
+/// Poll until the cancelled dispatch left no delegation, run, child session,
+/// cache entry, registry entry or held permit behind.
+async fn wait_for_dispatch_rollback(harness: &Harness) {
+    let store = harness.state.sessions.store().clone();
+    let parent_id = harness.session.id.clone();
+    wait_until("cancelled dispatch rollback", || async {
+        let delegations = store.list_subagent_delegations(&parent_id).await.unwrap();
+        let runs = store
+            .list_subagent_runs_for_parent(&parent_id)
+            .await
+            .unwrap();
+        let live = harness.state.subagents.list(&parent_id);
+        let permits_free = harness.state.subagents.try_acquire_each(1).is_ok();
+        delegations.is_empty()
+            && runs.is_empty()
+            && live.is_empty()
+            && permits_free
+            && harness.state.sessions.cached_len() == 1
+            && store.session_count().await.unwrap() == 1
+    })
+    .await;
 }
 
 async fn seed_delegation(
@@ -312,6 +418,25 @@ async fn dispatch_returns_immediately_and_delivers_once() {
         "{}",
         notice.text
     );
+    // The finished child is durable but must not stay pinned in the cache:
+    // `forget` only evicts an unreferenced session, so the runner has to drop
+    // its own Arc and the registry's snapshot first.
+    let finished_run = harness
+        .state
+        .sessions
+        .store()
+        .get_subagent_run(&subagent_id)
+        .await
+        .unwrap()
+        .expect("finished run row");
+    assert!(
+        !harness
+            .state
+            .sessions
+            .is_cached(&finished_run.child_session_id),
+        "a finished child must leave the session cache"
+    );
+    assert_eq!(harness.state.sessions.cached_len(), 1);
 
     // The child session is a durable, hidden subagent transcript.
     let children = harness
@@ -717,6 +842,29 @@ async fn spawn_rejects_bad_input_before_creating_anything() {
         harness.notice_rx.try_recv().is_err(),
         "rejected calls must not dispatch anything"
     );
+    harness.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_dispatch_rolls_back_every_created_row() {
+    let server = spawn(Vec::new()).await;
+    let mut harness = harness(server.port, |_| {}).await;
+    let mut gate = install_dispatch_gate();
+    for target in ["delegation_created", "child_created", "run_created"] {
+        let events = cancel_dispatch_at(&harness, &mut gate, target).await;
+        assert!(
+            events.iter().any(|event| event.starts_with(target)),
+            "expected {target} in {events:?}"
+        );
+        wait_for_dispatch_rollback(&harness).await;
+        // A cancelled batch must not have started the supervisor: no child
+        // notice can arrive and nothing stays registered.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            harness.notice_rx.try_recv().is_err(),
+            "cancelled dispatch at {target} started a notice"
+        );
+    }
     harness.cleanup();
 }
 

@@ -465,3 +465,176 @@ async fn haness_create_user(store: &Store) -> String {
         .unwrap();
     id
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_memory_token_total_uses_provider_total() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let session = harness
+        .state
+        .sessions
+        .create("m", "system".to_string())
+        .await
+        .unwrap();
+    let usage = crate::usage::TokenUsage {
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        // Provider-reported total deliberately differs from the breakdown sum.
+        total_tokens: 27,
+        cached_tokens: 2,
+        reasoning_tokens: 1,
+    };
+    session
+        .add_usage(harness.state.sessions.store(), &usage, 0.0)
+        .await
+        .unwrap();
+    let info = session.info();
+    assert_eq!(info.prompt_tokens, 10);
+    assert_eq!(info.completion_tokens, 5);
+    assert_eq!(info.total_tokens, 27);
+    let row = harness
+        .state
+        .sessions
+        .store()
+        .get_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.total_tokens, 27,
+        "the in-memory snapshot must agree with the persisted ledger total"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forget_refuses_while_another_owner_or_notice_is_pending() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let manager = manager(&harness.state, &harness.dir, 0);
+
+    let session = manager.create("m", "system".to_string()).await.unwrap();
+    let id = session.id.clone();
+    assert!(
+        !manager.forget(&id),
+        "an externally referenced session must stay cached"
+    );
+    session.push_notice(SessionNotice {
+        session_id: id.clone(),
+        origin: None,
+        text: "late notice".to_string(),
+        delivery_id: None,
+    });
+    drop(session);
+    assert!(
+        !manager.forget(&id),
+        "a session with pending notices must stay cached"
+    );
+    assert!(manager.is_cached(&id));
+
+    let resumed = manager.resume(&id).await.unwrap();
+    let _ = resumed.take_notices();
+    drop(resumed);
+    assert!(
+        manager.forget(&id),
+        "once unreferenced and idle it can be dropped"
+    );
+    assert_eq!(manager.cached_len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_skips_sessions_still_owned_or_without_cron_metadata() {
+    let server = spawn(Vec::new()).await;
+    let harness = harness(server.port, |_| {}).await;
+    let manager = &harness.state.sessions;
+    let workspace = harness.state.config.workspace.clone();
+    let sleep = || tokio::time::sleep(std::time::Duration::from_millis(20));
+
+    // Simulates a pre-0017 user session that 0017 misclassified as cron:
+    // kind is `cron`, but no cron_job_id was ever recorded.
+    let legacy = manager
+        .create_with_kind(
+            "m",
+            "system".to_string(),
+            workspace.clone(),
+            None,
+            "cron: user conversation",
+            "cron",
+        )
+        .await
+        .unwrap();
+    let legacy_id = legacy.id.clone();
+    drop(legacy);
+    sleep().await;
+    let prunable = manager
+        .create_cron(
+            "m",
+            "system".to_string(),
+            workspace.clone(),
+            None,
+            "prunable",
+            "webui",
+            "job-prunable",
+            "run-prunable",
+        )
+        .await
+        .unwrap();
+    let prunable_id = prunable.id.clone();
+    drop(prunable);
+    sleep().await;
+    let held = manager
+        .create_cron(
+            "m",
+            "system".to_string(),
+            workspace.clone(),
+            None,
+            "held",
+            "webui",
+            "job-held",
+            "run-held",
+        )
+        .await
+        .unwrap();
+    let held_id = held.id.clone();
+    sleep().await;
+    let newest = manager
+        .create_cron(
+            "m",
+            "system".to_string(),
+            workspace,
+            None,
+            "newest",
+            "webui",
+            "job-newest",
+            "run-newest",
+        )
+        .await
+        .unwrap();
+    let newest_id = newest.id.clone();
+    drop(newest);
+
+    let removed = harness.state.prune_cron_sessions(1).await.unwrap();
+    assert_eq!(removed, 1, "only the eligible cron session is pruned");
+    let store = harness.state.sessions.store();
+    assert!(
+        store.session_exists(&legacy_id).await.unwrap(),
+        "an unverifiable legacy cron row must not be deleted by retention"
+    );
+    assert!(
+        store.session_exists(&held_id).await.unwrap(),
+        "a cached session with another live owner must be skipped"
+    );
+    assert!(!store.session_exists(&prunable_id).await.unwrap());
+    assert!(store.session_exists(&newest_id).await.unwrap());
+
+    drop(held);
+    let removed = harness.state.prune_cron_sessions(1).await.unwrap();
+    assert_eq!(removed, 1, "the held session is pruned once released");
+    assert!(
+        store.session_exists(&newest_id).await.unwrap(),
+        "the retained window stays intact"
+    );
+    assert!(
+        store.session_exists(&legacy_id).await.unwrap(),
+        "legacy row without cron metadata stays protected"
+    );
+}

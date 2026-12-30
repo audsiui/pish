@@ -346,8 +346,13 @@ async fn run_child(state: Arc<AppState>, seed: RunSeed, options: TurnOptions) ->
         missed_steer_full_path: None,
     };
     // The child is idle and its transcript is durable: drop it from the cache
-    // so a batch of children cannot evict the parent conversation.
-    state.sessions.forget(&seed.child.id);
+    // so a batch of children cannot evict the parent conversation. `forget`
+    // only removes a session nothing else owns, so first release both the
+    // registry's live snapshot and this seed's Arc, then forget by id.
+    state.subagents.finish(&result.subagent_id);
+    let child_id = result.session_id.clone();
+    drop(seed);
+    state.sessions.forget(&child_id);
     result
 }
 

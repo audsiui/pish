@@ -41,6 +41,8 @@ export function useComposerAttachments({
   const uploadControllersRef = useRef<
     Map<string, { controller: AbortController; conversationId: string }>
   >(new Map());
+  const conversationAbortEpochRef = useRef<Map<string, number>>(new Map());
+  const globalAbortEpochRef = useRef(0);
   const activeIdRef = useRef<string | null>(activeId);
 
   useEffect(() => {
@@ -136,12 +138,30 @@ export function useComposerAttachments({
     [replaceStagedAttachments],
   );
 
+  const removeStagedAttachments = useCallback(
+    (conversationId: string, attachmentIds: string[]) => {
+      if (attachmentIds.length === 0) return;
+      const removedIds = new Set(attachmentIds);
+      setStagedByConversation((prev) => {
+        const list = prev.get(conversationId);
+        if (!list) return prev;
+        const nextList = list.filter((item) => !removedIds.has(item.id));
+        if (nextList.length === list.length) return prev;
+        const next = new Map(prev);
+        if (nextList.length === 0) next.delete(conversationId);
+        else next.set(conversationId, nextList);
+        return next;
+      });
+    },
+    [],
+  );
+
   const runUploadTask = useCallback(
     async (
       conversationId: string,
       file: File,
       existingTaskId?: string,
-    ): Promise<boolean> => {
+    ): Promise<void> => {
       const taskId = existingTaskId ?? newUploadTaskId();
       const controller = new AbortController();
       uploadControllersRef.current.set(taskId, { controller, conversationId });
@@ -179,12 +199,12 @@ export function useComposerAttachments({
         uploadControllersRef.current.delete(taskId);
         removeUploadTask(conversationId, taskId);
         addStagedAttachments(conversationId, [attachment]);
-        return true;
+        return;
       } catch (error) {
         uploadControllersRef.current.delete(taskId);
         if (controller.signal.aborted) {
           removeUploadTask(conversationId, taskId);
-          return false;
+          return;
         }
         const errorMessage = describeError(error);
         updateUploadTask(conversationId, taskId, {
@@ -192,7 +212,7 @@ export function useComposerAttachments({
           error: errorMessage,
         });
         message.error(`${file.name || '附件'}: ${errorMessage}`);
-        return true;
+        return;
       }
     },
     [addStagedAttachments, backend, message, removeUploadTask, updateUploadTask],
@@ -225,15 +245,28 @@ export function useComposerAttachments({
         return;
       }
       const list = Array.from(files);
+      const conversationEpoch = conversationAbortEpochRef.current.get(conversationId) ?? 0;
+      const globalEpoch = globalAbortEpochRef.current;
+      // Only a conversation/session-level abort stops the rest of the batch;
+      // cancelling the file that is currently uploading lets the loop continue
+      // with the remaining files.
+      const abortedSinceStart = () =>
+        globalAbortEpochRef.current !== globalEpoch ||
+        (conversationAbortEpochRef.current.get(conversationId) ?? 0) !== conversationEpoch;
       for (const file of list) {
-        const keepGoing = await runUploadTask(conversationId, file);
-        if (!keepGoing) break;
+        if (abortedSinceStart()) break;
+        await runUploadTask(conversationId, file);
+        if (abortedSinceStart()) break;
       }
     },
     [message, runUploadTask],
   );
 
   const abortUploadsForConversation = useCallback((conversationId: string) => {
+    conversationAbortEpochRef.current.set(
+      conversationId,
+      (conversationAbortEpochRef.current.get(conversationId) ?? 0) + 1,
+    );
     for (const [taskId, entry] of [...uploadControllersRef.current]) {
       if (entry.conversationId !== conversationId) continue;
       uploadControllersRef.current.delete(taskId);
@@ -242,6 +275,7 @@ export function useComposerAttachments({
   }, []);
 
   const abortAllUploads = useCallback(() => {
+    globalAbortEpochRef.current += 1;
     for (const entry of [...uploadControllersRef.current.values()]) {
       entry.controller.abort();
     }
@@ -288,6 +322,7 @@ export function useComposerAttachments({
     handleFiles,
     retryUploadTask,
     cancelUploadTask,
+    removeStagedAttachments,
     replaceStagedAttachments,
     clearStagedAttachments,
     clearConversationAttachments,
