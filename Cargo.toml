@@ -1,6 +1,6 @@
 [package]
 name = "pish"
-version = "0.3.29"
+version = "0.3.30"
 edition = "2024"
 rust-version = "1.89"
 description = "Personal AI agent CLI and daemon"
